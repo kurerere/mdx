@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -76,11 +76,21 @@ pub(crate) fn is_hidden_name(name: &str) -> bool {
     name.starts_with('.')
 }
 
+fn cmp_names_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 pub(crate) fn sort_dir_entries(entries: &mut [DirEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| cmp_names_case_insensitive(&a.name, &b.name))
             .then_with(|| a.name.cmp(&b.name))
     });
 }
@@ -102,16 +112,38 @@ fn scan_directory_with<F>(
     dir: &Path,
     dir_canon: Option<&Path>,
     ancestor_canonicals: &[PathBuf],
-    mut canonicalize: F,
+    canonicalize: F,
 ) -> std::io::Result<Vec<DirEntry>>
 where
     F: FnMut(&Path) -> std::io::Result<PathBuf>,
 {
-    let mut ancestors: HashSet<PathBuf> = ancestor_canonicals.iter().cloned().collect();
+    let mut ancestors: HashSet<&Path> =
+        HashSet::with_capacity(ancestor_canonicals.len() + usize::from(dir_canon.is_some()));
+    for ancestor in ancestor_canonicals {
+        ancestors.insert(ancestor.as_path());
+    }
     if let Some(canon) = dir_canon {
-        ancestors.insert(canon.to_path_buf());
+        ancestors.insert(canon);
     }
 
+    scan_directory_with_cycle_check(
+        dir,
+        dir_canon,
+        |canon| ancestors.contains(canon),
+        canonicalize,
+    )
+}
+
+fn scan_directory_with_cycle_check<C, F>(
+    dir: &Path,
+    dir_canon: Option<&Path>,
+    mut is_cycle: C,
+    mut canonicalize: F,
+) -> std::io::Result<Vec<DirEntry>>
+where
+    C: FnMut(&Path) -> bool,
+    F: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
     let read_dir = std::fs::read_dir(dir)?;
     let mut entries = Vec::new();
     for item in read_dir {
@@ -131,10 +163,7 @@ where
                 Ok(meta) => {
                     let target_is_dir = meta.is_dir();
                     let target_canon = canonicalize(&path).ok();
-                    let cycle = target_is_dir
-                        && target_canon
-                            .as_ref()
-                            .is_some_and(|canon| ancestors.contains(canon));
+                    let cycle = target_is_dir && target_canon.as_deref().is_some_and(&mut is_cycle);
                     (target_is_dir, target_canon, cycle)
                 }
                 Err(_) => {
@@ -144,7 +173,7 @@ where
             }
         } else if ft.is_dir() {
             let canon = dir_canon.map(|parent| parent.join(&file_name));
-            let cycle = canon.as_ref().is_some_and(|c| ancestors.contains(c));
+            let cycle = canon.as_deref().is_some_and(&mut is_cycle);
             (true, canon, cycle)
         } else {
             (false, None, false)
@@ -254,9 +283,9 @@ fn normalized_relative_path(root: &Path, path: &Path) -> String {
     }
 }
 
-/// Recursively indexes files under `root`, reusing `scan_directory_with` for symlink-cycle
-/// detection. Always skips `.git`, skips hidden directories/files and non-Markdown files
-/// unless `show_all_files` is enabled, and caps results at `max_files`.
+/// Recursively indexes files under `root`, reusing `scan_directory_with_cycle_check` for
+/// symlink-cycle detection. Always skips `.git`, skips hidden directories/files and non-Markdown
+/// files unless `show_all_files` is enabled, and caps results at `max_files`.
 pub(crate) fn scan_recursive_files(
     root: &Path,
     show_all_files: bool,
@@ -266,17 +295,19 @@ pub(crate) fn scan_recursive_files(
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     visited_dirs.insert(root_canon.clone().unwrap_or_else(|| root.to_path_buf()));
 
-    let initial_ancestors: Vec<PathBuf> = root_canon.iter().cloned().collect();
-    let mut queue: VecDeque<(PathBuf, Option<PathBuf>, Vec<PathBuf>, bool)> = VecDeque::new();
-    queue.push_back((root.to_path_buf(), root_canon, initial_ancestors, true));
+    let mut queue: VecDeque<(PathBuf, Option<PathBuf>, bool)> = VecDeque::new();
+    queue.push_back((root.to_path_buf(), root_canon, true));
 
     let mut files = Vec::new();
     let mut truncated = false;
 
-    'walk: while let Some((dir, dir_canon, ancestors, is_root)) = queue.pop_front() {
-        let entries = match scan_directory_with(&dir, dir_canon.as_deref(), &ancestors, |p| {
-            std::fs::canonicalize(p)
-        }) {
+    'walk: while let Some((dir, dir_canon, is_root)) = queue.pop_front() {
+        let entries = match scan_directory_with_cycle_check(
+            &dir,
+            dir_canon.as_deref(),
+            |canon| visited_dirs.contains(canon),
+            |p| std::fs::canonicalize(p),
+        ) {
             Ok(entries) => entries,
             Err(err) if is_root => return Err(err),
             Err(_) => continue,
@@ -300,13 +331,7 @@ pub(crate) fn scan_recursive_files(
                 if !visited_dirs.insert(visit_key) {
                     continue;
                 }
-                let mut next_ancestors = ancestors.clone();
-                if let Some(canon) = &entry.canonical_path
-                    && !next_ancestors.contains(canon)
-                {
-                    next_ancestors.push(canon.clone());
-                }
-                queue.push_back((entry.path, entry.canonical_path, next_ancestors, false));
+                queue.push_back((entry.path, entry.canonical_path, false));
             } else {
                 if !show_all_files && (entry.is_hidden || !entry.is_markdown) {
                     continue;
@@ -337,6 +362,7 @@ pub(crate) fn scan_recursive_files(
 pub(crate) struct FolderTreeState {
     pub(crate) root: Option<PathBuf>,
     pub(crate) root_canonical: Option<PathBuf>,
+    pub(crate) canonical_paths: HashMap<PathBuf, PathBuf>,
     pub(crate) pinned: bool,
     pub(crate) show_all_files: bool,
     pub(crate) expanded: BTreeSet<PathBuf>,
@@ -352,6 +378,7 @@ pub(crate) struct FolderTreeState {
 impl FolderTreeState {
     pub(crate) fn set_root(&mut self, root: PathBuf, pinned: bool) {
         self.root_canonical = None;
+        self.canonical_paths.clear();
         self.root = Some(root.clone());
         self.pinned = pinned;
         self.expanded.clear();
@@ -367,6 +394,7 @@ impl FolderTreeState {
     pub(crate) fn clear(&mut self) {
         self.root = None;
         self.root_canonical = None;
+        self.canonical_paths.clear();
         self.pinned = false;
         self.expanded.clear();
         self.entries.clear();
@@ -511,8 +539,11 @@ impl FolderTreeState {
 
     pub(crate) fn ancestor_canonicals_for(&self, dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if let Some(root_c) = &self.root_canonical {
-            out.push(root_c.clone());
+        let mut seen: HashSet<&Path> = HashSet::new();
+        if let Some(root_c) = self.root_canonical.as_deref()
+            && seen.insert(root_c)
+        {
+            out.push(root_c.to_path_buf());
         }
         let Some(root) = &self.root else {
             return out;
@@ -521,11 +552,8 @@ impl FolderTreeState {
             let mut cur = root.clone();
             for comp in rel.components() {
                 cur.push(comp);
-                if let Some(DirScanState::Loaded(list)) =
-                    cur.parent().and_then(|parent| self.entries.get(parent))
-                    && let Some(entry) = list.iter().find(|e| e.path == cur)
-                    && let Some(canon) = &entry.canonical_path
-                    && !out.contains(canon)
+                if let Some(canon) = self.canonical_paths.get(&cur)
+                    && seen.insert(canon.as_path())
                 {
                     out.push(canon.clone());
                 }
@@ -545,16 +573,34 @@ impl FolderTreeState {
             return false;
         }
         let is_root = self.root.as_deref() == Some(dir.as_path());
-        if is_root && dir_canonical.is_some() {
-            self.root_canonical = dir_canonical;
-        }
         if !is_root && !self.expanded.contains(&dir) && !self.entries.contains_key(&dir) {
             return false;
+        }
+        if is_root && let Some(canon) = dir_canonical {
+            self.canonical_paths.insert(dir.clone(), canon.clone());
+            self.root_canonical = Some(canon);
+        } else if !is_root && let Some(canon) = dir_canonical {
+            self.canonical_paths.insert(dir.clone(), canon);
+        }
+        if let Some(DirScanState::Loaded(prev_entries)) = self.entries.get(&dir) {
+            for prev in prev_entries {
+                if prev.is_dir {
+                    self.canonical_paths.remove(&prev.path);
+                }
+            }
         }
         match outcome {
             Ok(entries) => {
                 if is_root {
                     self.status_error = None;
+                }
+                for entry in &entries {
+                    if entry.is_dir
+                        && let Some(canon) = &entry.canonical_path
+                    {
+                        self.canonical_paths
+                            .insert(entry.path.clone(), canon.clone());
+                    }
                 }
                 self.entries.insert(dir, DirScanState::Loaded(entries));
             }
@@ -1350,5 +1396,473 @@ mod tests {
         let outcome = results[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.files.len(), 1);
         assert_eq!(outcome.files[0].relative_path, "docs/guide.md");
+    }
+
+    #[test]
+    fn ancestor_canonicals_for_tracks_nested_and_symlinked_dirs_across_updates_and_resets() {
+        let root = PathBuf::from("/workspace");
+        let root_canon = PathBuf::from("/real/workspace");
+        let a = root.join("a");
+        let a_canon = root_canon.join("a");
+        let b = a.join("b");
+        let b_canon = a_canon.join("b");
+        let link = a.join("link");
+        let external_canon = PathBuf::from("/real/external");
+        let link_child = link.join("child");
+        let link_child_canon = external_canon.join("child");
+        let self_link = a.join("self-link");
+
+        let make_dir = |name: &str, path: &Path, canon: Option<PathBuf>| DirEntry {
+            name: name.to_owned(),
+            path: path.to_path_buf(),
+            canonical_path: canon,
+            is_dir: true,
+            is_hidden: false,
+            is_markdown: false,
+            is_symlink_cycle: false,
+        };
+
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.clone(), true);
+        assert!(tree.ancestor_canonicals_for(&root).is_empty());
+
+        assert!(tree.insert_scan_result(
+            root.clone(),
+            Some(root_canon.clone()),
+            tree.scan_gen,
+            Ok(vec![make_dir("a", &a, Some(a_canon.clone()))]),
+        ));
+        assert_eq!(
+            tree.ancestor_canonicals_for(&root),
+            vec![root_canon.clone()]
+        );
+        assert_eq!(
+            tree.ancestor_canonicals_for(&a),
+            vec![root_canon.clone(), a_canon.clone()]
+        );
+
+        assert!(tree.toggle_expand(&a));
+        assert!(tree.insert_scan_result(
+            a.clone(),
+            Some(a_canon.clone()),
+            tree.scan_gen,
+            Ok(vec![
+                make_dir("b", &b, Some(b_canon.clone())),
+                make_dir("link", &link, Some(external_canon.clone())),
+                make_dir("self-link", &self_link, Some(root_canon.clone())),
+            ]),
+        ));
+        assert_eq!(
+            tree.ancestor_canonicals_for(&b),
+            vec![root_canon.clone(), a_canon.clone(), b_canon.clone()]
+        );
+        // Duplicate canonical path (symlink pointing back to root) is deduplicated.
+        assert_eq!(
+            tree.ancestor_canonicals_for(&self_link),
+            vec![root_canon.clone(), a_canon.clone()]
+        );
+
+        assert!(tree.toggle_expand(&link));
+        assert!(tree.insert_scan_result(
+            link.clone(),
+            Some(external_canon.clone()),
+            tree.scan_gen,
+            Ok(vec![make_dir(
+                "child",
+                &link_child,
+                Some(link_child_canon.clone())
+            )]),
+        ));
+        assert_eq!(
+            tree.ancestor_canonicals_for(&link_child),
+            vec![
+                root_canon.clone(),
+                a_canon.clone(),
+                external_canon.clone(),
+                link_child_canon.clone(),
+            ]
+        );
+
+        // Rescanning `a` without `b` removes `b` from the canonical-path index.
+        assert!(tree.insert_scan_result(
+            a.clone(),
+            Some(a_canon.clone()),
+            tree.scan_gen,
+            Ok(vec![make_dir("link", &link, Some(external_canon.clone()))]),
+        ));
+        assert_eq!(
+            tree.ancestor_canonicals_for(&b),
+            vec![root_canon.clone(), a_canon.clone()]
+        );
+
+        // `set_root` clears the canonical-path index.
+        let other_root = PathBuf::from("/other");
+        tree.set_root(other_root.clone(), true);
+        assert!(tree.canonical_paths.is_empty());
+        assert!(tree.ancestor_canonicals_for(&other_root).is_empty());
+        assert!(tree.ancestor_canonicals_for(&b).is_empty());
+
+        // `clear` also clears the canonical-path index.
+        assert!(tree.insert_scan_result(
+            other_root.clone(),
+            Some(PathBuf::from("/real/other")),
+            tree.scan_gen,
+            Ok(Vec::new()),
+        ));
+        assert!(!tree.canonical_paths.is_empty());
+        tree.clear();
+        assert!(tree.canonical_paths.is_empty());
+        assert!(tree.ancestor_canonicals_for(&other_root).is_empty());
+    }
+
+    #[test]
+    fn sort_dir_entries_matches_to_lowercase_for_ascii_and_unicode_with_case_ties() {
+        let raw_items: &[(&str, bool)] = &[
+            ("zebra.md", false),
+            ("Alpha.md", false),
+            ("alpha.md", false),
+            ("ALPHA.md", false),
+            ("beta.md", false),
+            ("Beta.md", false),
+            ("Äpfel.md", false),
+            ("äpfel.md", false),
+            ("Éclair.md", false),
+            ("éclair.md", false),
+            ("café.md", false),
+            ("car.md", false),
+            ("ΌΔΟΣ.md", false),
+            ("όδος.md", false),
+            ("Docs", true),
+            ("docs", true),
+            ("DOCS", true),
+            ("Über", true),
+            ("über", true),
+            ("assets", true),
+        ];
+
+        let build_entries = || -> Vec<DirEntry> {
+            raw_items
+                .iter()
+                .map(|(name, is_dir)| DirEntry {
+                    name: (*name).to_owned(),
+                    path: PathBuf::from(name),
+                    canonical_path: None,
+                    is_dir: *is_dir,
+                    is_hidden: false,
+                    is_markdown: !*is_dir,
+                    is_symlink_cycle: false,
+                })
+                .collect()
+        };
+
+        let mut actual = build_entries();
+        sort_dir_entries(&mut actual);
+
+        let mut expected = build_entries();
+        expected.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let actual_keys: Vec<(&str, bool)> =
+            actual.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        let expected_keys: Vec<(&str, bool)> = expected
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir))
+            .collect();
+        assert_eq!(actual_keys, expected_keys);
+    }
+
+    #[ignore = "benchmark harness; run with cargo test --release -- --ignored --nocapture"]
+    #[test]
+    fn bench_folder_tree_dirs_to_refresh_and_recursive_scan() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. Synthetic tree with 50 expanded directories at depth 5 and 500 entries per parent.
+        let root = PathBuf::from("/bench-root");
+        let root_canon = PathBuf::from("/real/bench-root");
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.clone(), true);
+
+        let build_parent_entries = |parent: &Path, parent_canon: &Path, child_dirs: &[String]| {
+            let mut entries = Vec::with_capacity(500);
+            for idx in 0..(500 - child_dirs.len()) {
+                let name = format!("file-{idx:04}.md");
+                entries.push(DirEntry {
+                    path: parent.join(&name),
+                    name,
+                    canonical_path: None,
+                    is_dir: false,
+                    is_hidden: false,
+                    is_markdown: true,
+                    is_symlink_cycle: false,
+                });
+            }
+            for dir_name in child_dirs {
+                entries.push(DirEntry {
+                    path: parent.join(dir_name),
+                    name: dir_name.clone(),
+                    canonical_path: Some(parent_canon.join(dir_name)),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_markdown: false,
+                    is_symlink_cycle: false,
+                });
+            }
+            entries
+        };
+
+        let branch_names: Vec<String> = (0..10).map(|i| format!("branch-{i:02}")).collect();
+        assert!(tree.insert_scan_result(
+            root.clone(),
+            Some(root_canon.clone()),
+            tree.scan_gen,
+            Ok(build_parent_entries(&root, &root_canon, &branch_names)),
+        ));
+
+        for branch in &branch_names {
+            let mut cur = root.join(branch);
+            let mut cur_canon = root_canon.join(branch);
+            for depth in 1..=5 {
+                tree.expanded.insert(cur.clone());
+                let next_name = format!("level-{depth}");
+                let children = if depth < 5 {
+                    vec![next_name.clone()]
+                } else {
+                    Vec::new()
+                };
+                assert!(tree.insert_scan_result(
+                    cur.clone(),
+                    Some(cur_canon.clone()),
+                    tree.scan_gen,
+                    Ok(build_parent_entries(&cur, &cur_canon, &children)),
+                ));
+                cur = cur.join(&next_name);
+                cur_canon = cur_canon.join(&next_name);
+            }
+        }
+        assert_eq!(tree.expanded.len(), 50);
+
+        let linear_ancestor_canonicals_for = |t: &FolderTreeState, dir: &Path| -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            if let Some(root_c) = &t.root_canonical {
+                out.push(root_c.clone());
+            }
+            let Some(r) = &t.root else {
+                return out;
+            };
+            if let Ok(rel) = dir.strip_prefix(r) {
+                let mut cur = r.clone();
+                for comp in rel.components() {
+                    cur.push(comp);
+                    if let Some(DirScanState::Loaded(list)) =
+                        cur.parent().and_then(|parent| t.entries.get(parent))
+                        && let Some(entry) = list.iter().find(|e| e.path == cur)
+                        && let Some(canon) = &entry.canonical_path
+                        && !out.contains(canon)
+                    {
+                        out.push(canon.clone());
+                    }
+                }
+            }
+            out
+        };
+
+        let baseline_dirs_to_refresh = |t: &FolderTreeState| -> Vec<(PathBuf, Vec<PathBuf>)> {
+            let Some(r) = &t.root else {
+                return Vec::new();
+            };
+            let mut dirs = Vec::with_capacity(1 + t.expanded.len());
+            dirs.push((r.clone(), linear_ancestor_canonicals_for(t, r)));
+            for expanded in &t.expanded {
+                if expanded != r {
+                    dirs.push((
+                        expanded.clone(),
+                        linear_ancestor_canonicals_for(t, expanded),
+                    ));
+                }
+            }
+            dirs
+        };
+
+        assert_eq!(tree.dirs_to_refresh(), baseline_dirs_to_refresh(&tree));
+
+        let iters = 200;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(baseline_dirs_to_refresh(&tree));
+        }
+        let baseline_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(tree.dirs_to_refresh());
+        }
+        let indexed_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "dirs_to_refresh (50 expanded, depth 5, 500 entries/parent): baseline={baseline_us:.1}us indexed={indexed_us:.1}us speedup={:.2}x",
+            baseline_us / indexed_us.max(0.001)
+        );
+
+        // 2. Multi-level 10,000-file repository for scan_recursive_files.
+        let tmp = tempfile::tempdir().unwrap();
+        let fs_root = tmp.path();
+        for d1 in 0..10 {
+            for d2 in 0..10 {
+                let dir = fs_root.join(format!("Area-{d1:02}/Sub-{d2:02}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for f in 0..100 {
+                    let prefix = if f % 2 == 0 { "Doc" } else { "doc" };
+                    std::fs::write(dir.join(format!("{prefix}-{f:03}.md")), "# x\n").unwrap();
+                }
+            }
+        }
+
+        let baseline_scan_dir = |dir: &Path,
+                                 dir_canon: Option<&Path>,
+                                 ancestor_canonicals: &[PathBuf]|
+         -> std::io::Result<Vec<DirEntry>> {
+            let mut ancestors: HashSet<PathBuf> = ancestor_canonicals.iter().cloned().collect();
+            if let Some(canon) = dir_canon {
+                ancestors.insert(canon.to_path_buf());
+            }
+            let mut entries = Vec::new();
+            for item in std::fs::read_dir(dir)? {
+                let Ok(entry) = item else {
+                    continue;
+                };
+                let path = entry.path();
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy().into_owned();
+                let is_hidden = is_hidden_name(&name);
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let (is_dir, canonical_path, is_symlink_cycle) = if ft.is_symlink() {
+                    match std::fs::metadata(&path) {
+                        Ok(meta) => {
+                            let target_is_dir = meta.is_dir();
+                            let target_canon = std::fs::canonicalize(&path).ok();
+                            let cycle = target_is_dir
+                                && target_canon
+                                    .as_ref()
+                                    .is_some_and(|canon| ancestors.contains(canon));
+                            (target_is_dir, target_canon, cycle)
+                        }
+                        Err(_) => (false, None, false),
+                    }
+                } else if ft.is_dir() {
+                    let canon = dir_canon.map(|parent| parent.join(&file_name));
+                    let cycle = canon.as_ref().is_some_and(|c| ancestors.contains(c));
+                    (true, canon, cycle)
+                } else {
+                    (false, None, false)
+                };
+                let is_markdown = !is_dir && is_markdown_file(&path);
+                entries.push(DirEntry {
+                    name,
+                    path,
+                    canonical_path,
+                    is_dir,
+                    is_hidden,
+                    is_markdown,
+                    is_symlink_cycle,
+                });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            Ok(entries)
+        };
+
+        let baseline_scan_recursive = |root: &Path| -> std::io::Result<RecursiveIndexOutcome> {
+            let root_canon = std::fs::canonicalize(root).ok();
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+            visited_dirs.insert(root_canon.clone().unwrap_or_else(|| root.to_path_buf()));
+            let initial_ancestors: Vec<PathBuf> = root_canon.iter().cloned().collect();
+            let mut queue: VecDeque<(PathBuf, Option<PathBuf>, Vec<PathBuf>, bool)> =
+                VecDeque::new();
+            queue.push_back((root.to_path_buf(), root_canon, initial_ancestors, true));
+            let mut files = Vec::new();
+            let mut truncated = false;
+            'walk: while let Some((dir, dir_canon, ancestors, is_root)) = queue.pop_front() {
+                let entries = match baseline_scan_dir(&dir, dir_canon.as_deref(), &ancestors) {
+                    Ok(entries) => entries,
+                    Err(err) if is_root => return Err(err),
+                    Err(_) => continue,
+                };
+                for entry in entries {
+                    if entry.is_dir {
+                        if entry.name == ".git" || entry.is_hidden || entry.is_symlink_cycle {
+                            continue;
+                        }
+                        let visit_key = entry
+                            .canonical_path
+                            .clone()
+                            .unwrap_or_else(|| entry.path.clone());
+                        if !visited_dirs.insert(visit_key) {
+                            continue;
+                        }
+                        let mut next_ancestors = ancestors.clone();
+                        if let Some(canon) = &entry.canonical_path
+                            && !next_ancestors.contains(canon)
+                        {
+                            next_ancestors.push(canon.clone());
+                        }
+                        queue.push_back((entry.path, entry.canonical_path, next_ancestors, false));
+                    } else {
+                        if entry.is_hidden || !entry.is_markdown {
+                            continue;
+                        }
+                        if files.len() >= MAX_INDEXED_FILES {
+                            truncated = true;
+                            break 'walk;
+                        }
+                        let relative_path = normalized_relative_path(root, &entry.path);
+                        let canonical_path = entry
+                            .canonical_path
+                            .or_else(|| dir_canon.as_ref().map(|parent| parent.join(&entry.name)));
+                        files.push(IndexedFile {
+                            path: entry.path,
+                            canonical_path,
+                            relative_path,
+                            file_name: entry.name,
+                            is_markdown: entry.is_markdown,
+                        });
+                    }
+                }
+            }
+            Ok(RecursiveIndexOutcome { files, truncated })
+        };
+
+        // Warm OS directory cache before timing.
+        let warm = scan_recursive_files(fs_root, false, MAX_INDEXED_FILES).unwrap();
+        assert_eq!(warm.files.len(), 10_000);
+        assert!(!warm.truncated);
+
+        let scan_iters = 5;
+        let t_base = Instant::now();
+        for _ in 0..scan_iters {
+            let res = baseline_scan_recursive(fs_root).unwrap();
+            black_box(res.files.len());
+        }
+        let baseline_scan_ms = t_base.elapsed().as_secs_f64() * 1e3 / scan_iters as f64;
+
+        let t_opt = Instant::now();
+        for _ in 0..scan_iters {
+            let res = scan_recursive_files(fs_root, false, MAX_INDEXED_FILES).unwrap();
+            black_box(res.files.len());
+        }
+        let optimized_scan_ms = t_opt.elapsed().as_secs_f64() * 1e3 / scan_iters as f64;
+        eprintln!(
+            "scan_recursive_files (10,000 files, 100 leaf dirs): baseline={baseline_scan_ms:.2}ms optimized={optimized_scan_ms:.2}ms speedup={:.2}x",
+            baseline_scan_ms / optimized_scan_ms.max(0.001)
+        );
     }
 }
