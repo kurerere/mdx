@@ -840,9 +840,23 @@ pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> 
     )
 }
 
-pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
+pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: f32) -> Kit {
+    let dark = preset.is_dark();
     let mut k = Kit::neutral(dark);
-    if !dark {
+    if let Some(palette) = preset.native_palette() {
+        k.c.page = palette.page;
+        k.c.bg_base = palette.bg_base;
+        k.c.layer_01 = palette.layer_01;
+        k.c.layer_02 = palette.layer_02;
+        k.c.text_base = palette.text_base;
+        k.c.text_muted = palette.text_muted;
+        k.c.text_faint = palette.text_faint;
+        k.c.text_accent = palette.text_accent;
+        k.c.border_base = palette.border_base;
+        k.c.border_focus = palette.border_focus;
+        k.c.icon_accent = palette.text_accent;
+        k.c.icon_muted = palette.text_muted;
+    } else if !dark {
         k.c.page = k.c.bg_base;
         k.c.text_faint = rune::color::hex("#686c73").expect("valid hex color");
         let accent = rune::color::hex("#175cc0").expect("valid hex color");
@@ -860,6 +874,20 @@ pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
     k.with_text_scale(text_scale)
 }
 
+pub(crate) fn kit_for_preset(preset: crate::settings::ThemePreset) -> Kit {
+    kit_with_preset(preset, 1.0)
+}
+
+pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
+    let preset = if dark {
+        crate::settings::ThemePreset::Dark
+    } else {
+        crate::settings::ThemePreset::Light
+    };
+    kit_with_preset(preset, text_scale)
+}
+
+#[cfg(test)]
 pub(crate) fn kit(dark: bool) -> Kit {
     kit_with_scale(dark, 1.0)
 }
@@ -1075,12 +1103,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.updater.set_reduced_motion(cx.is_reduced_motion());
     let system_dark = cx.system_dark();
     s.set_system_dark(system_dark);
-    let dark = s.appearance.theme.is_dark(system_dark);
+    let preset = s.appearance.active_preset(system_dark);
     let system_text_scale = cx.system_text_scale();
     s.set_system_text_scale(system_text_scale);
     let text_scale =
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
-    let k = kit_with_scale(dark, text_scale);
+    let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();

@@ -36273,4 +36273,146 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save self-write must not trigger ExternalChange notice"
         );
     }
+
+    #[test]
+    fn settings_switches_builtin_reading_presets_and_system_follows_chosen_presets() {
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+
+        click(&mut rt, "theme-card-sepia");
+        assert_eq!(rt.state.appearance.theme, Theme::Light);
+        assert_eq!(
+            rt.state.appearance.active_preset(false),
+            crate::settings::ThemePreset::Sepia
+        );
+        assert!(rt.find("theme-card-sepia-check").is_some());
+        assert!(rt.find("theme-card-light-check").is_none());
+        let sepia_kit = crate::ui::kit_for_preset(crate::settings::ThemePreset::Sepia);
+        assert!(colors_close(
+            element_info(&rt, "app").fill,
+            sepia_kit.c.page
+        ));
+
+        click(&mut rt, "theme-card-nord");
+        assert_eq!(rt.state.appearance.theme, Theme::Dark);
+        assert_eq!(
+            rt.state.appearance.active_preset(false),
+            crate::settings::ThemePreset::Nord
+        );
+        assert!(rt.find("theme-card-nord-check").is_some());
+        assert!(rt.find("theme-card-sepia-check").is_none());
+        let nord_kit = crate::ui::kit_for_preset(crate::settings::ThemePreset::Nord);
+        assert!(colors_close(element_info(&rt, "app").fill, nord_kit.c.page));
+
+        click(&mut rt, "theme-system");
+        assert_eq!(rt.state.appearance.theme, Theme::System);
+        assert_eq!(
+            rt.state.appearance.active_preset(false),
+            crate::settings::ThemePreset::Sepia
+        );
+        assert_eq!(
+            rt.state.appearance.active_preset(true),
+            crate::settings::ThemePreset::Nord
+        );
+        // Because env.system_dark is false, the active native page matches Sepia.
+        assert!(colors_close(
+            element_info(&rt, "app").fill,
+            sepia_kit.c.page
+        ));
+    }
+
+    #[test]
+    fn settings_pick_and_clear_export_css_path_updates_appearance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let css_path = dir.path().join("company.css");
+        std::fs::write(&css_path, "body { line-height: 1.9; }").expect("write css");
+
+        let mut rt = runtime();
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        assert!(rt.state.appearance.export_css_path.is_none());
+
+        rt.update(|_, tx| tx.scroll_into_view_in("settings-content", "setting-export-css"));
+        rt.frame(0.0);
+
+        click(&mut rt, "export-css-choose");
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(Some(css_path.clone())).unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.appearance.export_css_path, Some(css_path));
+
+        click(&mut rt, "export-css-clear");
+        assert!(rt.state.appearance.export_css_path.is_none());
+    }
+
+    #[test]
+    fn export_html_applies_active_preset_and_custom_css_with_missing_file_fallback_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let css_path = dir.path().join("brand.css");
+        std::fs::write(&css_path, "body { letter-spacing: 0.02em; }").expect("write css");
+        let out_valid = dir.path().join("valid.html");
+        let out_missing = dir.path().join("missing-css.html");
+
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state
+            .appearance
+            .select_preset(crate::settings::ThemePreset::Sepia);
+        state.appearance.export_css_path = Some(css_path.clone());
+        state.open_document_in_tab(OpenDocument::file(
+            "# Branded\n\nHello.\n".to_owned(),
+            dir.path().join("branded.md"),
+        ));
+        let tab_id = state.active_tab().id;
+
+        assert!(enqueue_export_for_tab(
+            &mut state,
+            tab_id,
+            crate::export::ExportFormat::Html,
+            out_valid.clone(),
+            None,
+        ));
+        state.export_worker.flush();
+        let mut tx = Tx::default();
+        assert!(state.apply_completed_exports(&mut tx));
+
+        let html_valid = std::fs::read_to_string(&out_valid).expect("read exported html");
+        assert!(html_valid.contains("data-theme=\"sepia\""));
+        assert!(html_valid.contains("--mdx-bg: #f6f0e4;"));
+        assert!(html_valid.contains("letter-spacing: 0.02em;"));
+        let valid_notice = state
+            .export_notice
+            .as_ref()
+            .expect("export notice expected");
+        assert!(!valid_notice.message.contains("Custom CSS"));
+
+        std::fs::remove_file(&css_path).expect("remove css file");
+        assert!(enqueue_export_for_tab(
+            &mut state,
+            tab_id,
+            crate::export::ExportFormat::Html,
+            out_missing.clone(),
+            None,
+        ));
+        state.export_worker.flush();
+        assert!(state.apply_completed_exports(&mut tx));
+
+        let html_fallback = std::fs::read_to_string(&out_missing).expect("read fallback html");
+        assert!(html_fallback.contains("data-theme=\"sepia\""));
+        assert!(html_fallback.contains("--mdx-bg: #f6f0e4;"));
+        assert!(!html_fallback.contains("letter-spacing: 0.02em;"));
+        let fallback_notice = state
+            .export_notice
+            .as_ref()
+            .expect("fallback notice expected");
+        assert!(fallback_notice.message.contains("brand.css"));
+        assert!(fallback_notice.message.contains("fell back"));
+    }
 }

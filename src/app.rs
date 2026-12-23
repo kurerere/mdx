@@ -17,7 +17,10 @@ use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
     SidebarMode, create_new_markdown_file,
 };
-use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
+use crate::i18n::{
+    Language, export_css_fallback_notice, export_pdf_fallback_message, export_succeeded_message,
+    strings,
+};
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
     self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
@@ -2319,10 +2322,9 @@ impl State {
         self.last_system_dark.store(dark, Ordering::Relaxed);
     }
 
-    pub(crate) fn is_effective_dark(&self) -> bool {
+    pub(crate) fn active_theme_preset(&self) -> settings::ThemePreset {
         self.appearance
-            .theme
-            .is_dark(self.last_system_dark.load(Ordering::Relaxed))
+            .active_preset(self.last_system_dark.load(Ordering::Relaxed))
     }
 
     pub(crate) fn effective_text_scale(&self) -> f32 {
@@ -2367,10 +2369,13 @@ impl State {
     fn snapshot_config(&self) -> settings::PersistedConfig {
         settings::PersistedConfig {
             theme: self.appearance.theme,
+            light_preset: self.appearance.light_preset.sanitize_light(),
+            dark_preset: self.appearance.dark_preset.sanitize_dark(),
             language: self.appearance.language,
             base_font: self.appearance.base_font.clone(),
             code_font: self.appearance.code_font.clone(),
             text_scale: self.appearance.text_scale,
+            export_css_path: self.appearance.export_css_path.clone(),
             shortcuts: self.shortcuts.clone(),
             outline_width: self.outline_width,
             sidebar_mode: self.sidebar_mode,
@@ -2609,10 +2614,13 @@ impl State {
             }
         };
         self.appearance.theme = cfg.theme;
+        self.appearance.light_preset = cfg.light_preset.sanitize_light();
+        self.appearance.dark_preset = cfg.dark_preset.sanitize_dark();
         self.appearance.language = cfg.language;
         self.appearance.base_font = cfg.base_font;
         self.appearance.code_font = cfg.code_font;
         self.appearance.text_scale = settings::sanitize_text_scale(cfg.text_scale);
+        self.appearance.export_css_path = cfg.export_css_path;
         self.shortcuts = cfg.shortcuts;
         self.invalidate_document_layouts_for_scale(self.effective_text_scale());
         if cfg.outline_width.is_finite() {
@@ -4562,15 +4570,29 @@ impl State {
             let apply_to = |s: &mut State| match &res.outcome {
                 ExportOutcome::Exported { path, .. } => {
                     s.errors.clear_for_export(res.tab_id);
+                    let base = export_succeeded_message(lang, &file_name(path));
+                    let message = match &res.css_fallback {
+                        Some(fallback) => {
+                            format!("{base} {}", export_css_fallback_notice(lang, fallback))
+                        }
+                        None => base,
+                    };
                     s.export_notice = Some(ExportNotice {
-                        message: export_succeeded_message(lang, &file_name(path)),
+                        message,
                         open_path: None,
                     });
                 }
                 ExportOutcome::PdfFallbackReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
+                    let base = export_pdf_fallback_message(lang, &file_name(html_path));
+                    let message = match &res.css_fallback {
+                        Some(fallback) => {
+                            format!("{base} {}", export_css_fallback_notice(lang, fallback))
+                        }
+                        None => base,
+                    };
                     s.export_notice = Some(ExportNotice {
-                        message: export_pdf_fallback_message(lang, &file_name(html_path)),
+                        message,
                         open_path: Some(html_path.clone()),
                     });
                 }
@@ -6918,6 +6940,43 @@ pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
     });
 }
 
+pub(crate) fn pick_export_css_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => {
+            s.appearance.export_css_path = Some(path);
+            s.persist_config();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
+    }
+}
+
+pub(crate) fn request_pick_export_css(s: &mut State, tx: &mut Tx) {
+    s.errors.clear_open_dialog();
+    let t = strings(s.appearance.language);
+    let directory = s
+        .appearance
+        .export_css_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let options = FileDialogOptions {
+        title: t.export_css_dialog_title.into(),
+        directory,
+        filters: vec![
+            ("CSS".into(), vec!["css".into()]),
+            (t.all_files_filter.into(), vec!["*".into()]),
+        ],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut State, result, _| {
+        pick_export_css_dialog_result(s, result);
+    });
+}
+
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
     s.errors.clear();
@@ -7065,9 +7124,11 @@ pub(crate) fn enqueue_export_for_tab(
     #[cfg(test)] browser_override: Option<Option<PathBuf>>,
 ) -> bool {
     let lang = s.appearance.language;
-    let dark = s.is_effective_dark();
+    let preset = s.active_theme_preset();
+    let dark = preset.is_dark();
     let base_font = s.appearance.base_font.clone();
     let code_font = s.appearance.code_font.clone();
+    let export_css_path = s.appearance.export_css_path.clone();
     let wake_handle = s.primary_handle.clone();
     let window_key = s
         .find_window_for_tab(tab_id)
@@ -7094,7 +7155,9 @@ pub(crate) fn enqueue_export_for_tab(
         lang,
         base_font.as_deref(),
         code_font.as_deref(),
-    );
+    )
+    .with_preset(preset)
+    .with_custom_css_path(export_css_path);
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
