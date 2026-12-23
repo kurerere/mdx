@@ -48,6 +48,8 @@ pub(crate) struct MermaidPreviewDebounce {
 pub(crate) enum LinkTarget {
     ExternalUrl(String),
     LocalMarkdown(PathBuf),
+    LocalMarkdownHeading { path: PathBuf, heading: String },
+    CreateMarkdown { path: PathBuf },
 }
 
 pub(crate) fn link_at_offset(edit: &TextEdit, offset: usize) -> Option<&str> {
@@ -57,10 +59,31 @@ pub(crate) fn link_at_offset(edit: &TextEdit, offset: usize) -> Option<&str> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_link_target(
     raw_url: &str,
     active_doc_path: Option<&Path>,
 ) -> Option<LinkTarget> {
+    resolve_link_target_in_workspace(raw_url, active_doc_path, None, None, &[])
+}
+
+pub(crate) fn resolve_link_target_in_workspace(
+    raw_url: &str,
+    active_doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    workspace_root_canonical: Option<&Path>,
+    workspace_notes: &[crate::wikilink::WorkspaceNote],
+) -> Option<LinkTarget> {
+    if let Some(wiki_raw) = crate::rich_md::decode_wikilink_url(raw_url) {
+        return resolve_wikilink_target(
+            wiki_raw,
+            active_doc_path,
+            workspace_root,
+            workspace_root_canonical,
+            workspace_notes,
+        );
+    }
+
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
@@ -106,9 +129,89 @@ pub(crate) fn resolve_link_target(
     Some(LinkTarget::LocalMarkdown(canonical))
 }
 
+fn resolve_wikilink_target(
+    wiki_raw: &str,
+    active_doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    workspace_root_canonical: Option<&Path>,
+    workspace_notes: &[crate::wikilink::WorkspaceNote],
+) -> Option<LinkTarget> {
+    let trimmed = wiki_raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let (target_part, heading) = crate::wikilink::split_target_and_heading(trimmed);
+    if target_part.is_empty() {
+        let heading = heading?;
+        let active = active_doc_path?;
+        let canonical =
+            crate::windows::canonicalize_path(active).unwrap_or_else(|| active.to_path_buf());
+        return Some(LinkTarget::LocalMarkdownHeading {
+            path: canonical,
+            heading: heading.to_owned(),
+        });
+    }
+    if !crate::wikilink::is_safe_relative_target(target_part) {
+        return None;
+    }
+
+    if let Some(found) = crate::wikilink::resolve_wikilink_to_canonical(
+        trimmed,
+        active_doc_path,
+        workspace_root,
+        workspace_root_canonical,
+        workspace_notes,
+    ) {
+        return if let Some(h) = heading {
+            Some(LinkTarget::LocalMarkdownHeading {
+                path: found,
+                heading: h.to_owned(),
+            })
+        } else {
+            Some(LinkTarget::LocalMarkdown(found))
+        };
+    }
+
+    // Target does not exist yet: prepare a safe click-to-create path in the active directory
+    // or workspace root, ensuring it cannot escape the workspace root.
+    let base_dir = active_doc_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or(workspace_root)?;
+    let rel_with_ext = if crate::folder_tree::is_markdown_file(Path::new(target_part)) {
+        target_part.to_owned()
+    } else {
+        format!("{target_part}.md")
+    };
+    let candidate = base_dir.join(rel_with_ext);
+    let root_canon = workspace_root_canonical
+        .map(Path::to_path_buf)
+        .or_else(|| workspace_root.and_then(crate::windows::canonicalize_path));
+    if let Some(root_c) = root_canon.as_deref() {
+        let base_c =
+            crate::windows::canonicalize_path(base_dir).unwrap_or_else(|| base_dir.to_path_buf());
+        if !base_c.starts_with(root_c) {
+            return None;
+        }
+    }
+    Some(LinkTarget::CreateMarkdown { path: candidate })
+}
+
 pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
-    let active_path = s.active_document().and_then(OpenDocument::path);
-    let Some(target) = resolve_link_target(raw_url, active_path) else {
+    let active_path = s
+        .active_document()
+        .and_then(OpenDocument::path)
+        .map(Path::to_path_buf);
+    let workspace_root = s.folder_tree.root.clone();
+    let workspace_root_canon = s.folder_tree.root_canonical.clone();
+    let target = resolve_link_target_in_workspace(
+        raw_url,
+        active_path.as_deref(),
+        workspace_root.as_deref(),
+        workspace_root_canon.as_deref(),
+        &s.folder_tree.link_index.notes,
+    );
+    let Some(target) = target else {
         return false;
     };
     match target {
@@ -117,6 +220,40 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
             true
         }
         LinkTarget::LocalMarkdown(path) => {
+            crate::windows::handle_open_files(s, &[path], tx);
+            true
+        }
+        LinkTarget::LocalMarkdownHeading { path, heading } => {
+            let same_doc = s
+                .active_document()
+                .and_then(OpenDocument::canonical_path)
+                .is_some_and(|p| p == path.as_path());
+            if !same_doc {
+                crate::windows::handle_open_files(s, &[path], tx);
+            }
+            if let Some(doc) = s.active_document_mut() {
+                doc.jump_to_heading_text(&heading, tx);
+            }
+            true
+        }
+        LinkTarget::CreateMarkdown { path } => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                return false;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+            s.refresh_folder_tree();
+            s.refresh_link_index_for_file(&path);
             crate::windows::handle_open_files(s, &[path], tx);
             true
         }
@@ -873,6 +1010,8 @@ pub(crate) struct OpenDocument {
     pub(crate) collapsed_frontmatter: Vec<u64>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
+    pub(crate) wikilink_dismissed: Option<(Option<u64>, usize)>,
+    pub(crate) wikilink_selected: usize,
     pub(crate) link_popover: Option<LinkPopoverState>,
     pub(crate) format_block_picker: bool,
     pub(crate) code_lang_picker: Option<CodeLangPickerState>,
@@ -995,6 +1134,8 @@ impl OpenDocument {
             collapsed_frontmatter: Vec::new(),
             slash_dismissed_block: None,
             slash_selected: 0,
+            wikilink_dismissed: None,
+            wikilink_selected: 0,
             link_popover: None,
             format_block_picker: false,
             code_lang_picker: None,
@@ -5602,12 +5743,24 @@ impl OpenDocument {
         let Some(range) = selection_range(edit) else {
             return;
         };
-        let existing = edit.active_link().unwrap_or("").to_owned();
+        let existing_raw = edit.active_link().unwrap_or("");
+        let (existing, is_wikilink) =
+            if let Some(wiki) = crate::rich_md::decode_wikilink_url(existing_raw) {
+                (wiki.to_owned(), true)
+            } else {
+                (existing_raw.to_owned(), false)
+            };
         let mut url_edit = TextEdit::new(existing);
         url_edit.set_selection(0, url_edit.text.len());
         url_edit.focused = true;
         self.format_block_picker = false;
-        self.link_popover = Some(LinkPopoverState::new(block_id, table_cell, range, url_edit));
+        self.link_popover = Some(LinkPopoverState::new_with_wikilink(
+            block_id,
+            table_cell,
+            range,
+            url_edit,
+            is_wikilink,
+        ));
         tx.focus("link-url-input", true);
     }
 
@@ -5616,7 +5769,7 @@ impl OpenDocument {
             return;
         };
         let snap = self.snapshot_block_for_history(lp.block_id);
-        let url = lp.url_edit.text.trim().to_owned();
+        let url = lp.effective_url();
         if let Some(edit) = rich_target_edit_mut(&mut self.blocks, lp.block_id, lp.table_cell) {
             let lo = lp.range.start.min(edit.text.len());
             let hi = lp.range.end.min(edit.text.len());
@@ -5638,6 +5791,116 @@ impl OpenDocument {
             None => format!("rich-block-{}", lp.block_id),
         };
         tx.focus(key, false);
+    }
+
+    pub(crate) fn jump_to_heading_text(&mut self, heading: &str, tx: &mut Tx) {
+        let needle = heading.trim().to_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        if self.mode == DocumentMode::Source {
+            self.refresh_source_headings_if_dirty();
+        }
+        let found = self
+            .cached_headings
+            .iter()
+            .find(|h| h.text.trim().to_lowercase() == needle)
+            .or_else(|| {
+                self.cached_headings.iter().find(|h| {
+                    let slug = h.text.trim().to_lowercase().replace(' ', "-");
+                    slug == needle
+                })
+            })
+            .cloned();
+        let Some(h) = found else {
+            return;
+        };
+        self.active_heading = Some(h.key.clone());
+        if self.mode == DocumentMode::Source {
+            self.jump_to_source_offset(h.offset, tx);
+        } else {
+            tx.scroll_key_to(h.key, 24.0);
+        }
+    }
+
+    pub(crate) fn jump_to_backlink_offset(&mut self, byte_offset: usize, tx: &mut Tx) {
+        if self.mode == DocumentMode::Source {
+            self.jump_to_source_offset(byte_offset, tx);
+            return;
+        }
+        if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset)
+            && let Some(key) = self.cached_row_keys.get(idx).cloned()
+        {
+            tx.scroll_key_to(key, 48.0);
+        }
+    }
+
+    pub(crate) fn apply_wikilink_completion(
+        &mut self,
+        block_id: Option<u64>,
+        trigger_start: usize,
+        caret: usize,
+        target: &str,
+        tx: &mut Tx,
+    ) {
+        self.wikilink_dismissed = None;
+        self.wikilink_selected = 0;
+        match (self.mode, block_id) {
+            (DocumentMode::Preview, Some(bid)) => {
+                let snap = self.snapshot_block_for_history(bid);
+                if let Some(EditorBlock::Rich { edit, .. }) = self.blocks.materialize_by_id_mut(bid)
+                {
+                    let start = edit
+                        .text
+                        .floor_char_boundary(trigger_start.min(edit.text.len()));
+                    let mut end = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let trailing = &edit.text[end..];
+                    if trailing.starts_with("]]") {
+                        end += 2;
+                    } else if trailing.starts_with(']') {
+                        end += 1;
+                    }
+                    edit.set_selection(start, end);
+                    edit.insert(target);
+                    let link_end = start + target.len();
+                    edit.set_selection(start, link_end);
+                    let encoded = crate::rich_md::encode_wikilink_url(target);
+                    edit.set_link(Some(&encoded));
+                    edit.set_caret(link_end);
+                    edit.focused = true;
+                }
+                self.bump_block_rev(bid);
+                self.refresh_single_block_metadata(bid);
+                self.mark_blocks_modified();
+                self.record_block_history(snap, false);
+                tx.focus(format!("rich-block-{bid}"), false);
+            }
+            (DocumentMode::Source, None) => {
+                self.ensure_source_snapshot();
+                let start = self
+                    .edit
+                    .text
+                    .floor_char_boundary(trigger_start.min(self.edit.text.len()));
+                let mut end = self
+                    .edit
+                    .text
+                    .floor_char_boundary(caret.min(self.edit.text.len()));
+                let trailing = &self.edit.text[end..];
+                if trailing.starts_with("]]") {
+                    end += 2;
+                } else if trailing.starts_with(']') {
+                    end += 1;
+                }
+                let replacement = format!("[[{target}]]");
+                self.edit.set_selection(start, end);
+                self.edit.insert(&replacement);
+                let after = start + replacement.len();
+                self.edit.set_caret(after);
+                self.edit.focused = true;
+                self.commit_source_snapshot_with_coalesce_and_tx(false, tx);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn remove_link_popover(&mut self, tx: &mut Tx) {
