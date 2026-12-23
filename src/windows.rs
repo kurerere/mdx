@@ -16,7 +16,9 @@ use crate::app::{
 use crate::document::OpenDocument;
 use crate::error::ErrorQueue;
 use crate::export::ExportNotice;
-use crate::folder_tree::FolderTreeState;
+use crate::folder_tree::{
+    FileDeleteConfirmState, FileTreeContextMenuState, FileTreeInlineEditState, FolderTreeState,
+};
 use crate::i18n::Language;
 use crate::palette::CommandPaletteState;
 use crate::settings::SettingsDialogState;
@@ -33,6 +35,9 @@ pub(crate) struct WindowSlot {
     pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) folder_tree: FolderTreeState,
+    pub(crate) file_tree_context_menu: Option<FileTreeContextMenuState>,
+    pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
+    pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
     pub(crate) workspace_search: WorkspaceSearchState,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_drag: Option<SplitDragState>,
@@ -82,6 +87,9 @@ impl WindowSlot {
             files_menu: None,
             sidebar_open,
             folder_tree,
+            file_tree_context_menu: None,
+            file_tree_inline_edit: None,
+            file_delete_confirm: None,
             workspace_search: WorkspaceSearchState::default(),
             outline_drag: None,
             split_drag: None,
@@ -177,6 +185,9 @@ impl State {
             files_menu: self.files_menu.take(),
             sidebar_open: self.sidebar_open,
             folder_tree: std::mem::take(&mut self.folder_tree),
+            file_tree_context_menu: self.file_tree_context_menu.take(),
+            file_tree_inline_edit: self.file_tree_inline_edit.take(),
+            file_delete_confirm: self.file_delete_confirm.take(),
             workspace_search: std::mem::take(&mut self.workspace_search),
             outline_drag: self.outline_drag.take(),
             split_drag: self.split_drag.take(),
@@ -206,6 +217,9 @@ impl State {
         self.files_menu = incoming.files_menu;
         self.sidebar_open = incoming.sidebar_open;
         self.folder_tree = incoming.folder_tree;
+        self.file_tree_context_menu = incoming.file_tree_context_menu;
+        self.file_tree_inline_edit = incoming.file_tree_inline_edit;
+        self.file_delete_confirm = incoming.file_delete_confirm;
         self.workspace_search = incoming.workspace_search;
         self.outline_drag = incoming.outline_drag;
         self.split_drag = incoming.split_drag;

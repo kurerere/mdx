@@ -47,6 +47,10 @@ pub(crate) enum FlatRowKind {
     File {
         is_markdown: bool,
     },
+    InlineCreate {
+        is_dir: bool,
+        parent_dir: PathBuf,
+    },
     Status {
         message: String,
     },
@@ -347,6 +351,7 @@ pub(crate) struct FolderTreeState {
     pub(crate) tree_rev: u64,
     pub(crate) flat_rows: Vec<FlatTreeRow>,
     pub(crate) status_error: Option<String>,
+    pub(crate) pending_inline_create: Option<(PathBuf, bool)>,
 }
 
 impl FolderTreeState {
@@ -360,6 +365,7 @@ impl FolderTreeState {
         self.link_index.reset_for_root(Some(root.clone()));
         self.entries.insert(root, DirScanState::Loading);
         self.status_error = None;
+        self.pending_inline_create = None;
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.rebuild_flat_rows();
     }
@@ -373,6 +379,7 @@ impl FolderTreeState {
         self.file_index = None;
         self.link_index.reset_for_root(None);
         self.status_error = None;
+        self.pending_inline_create = None;
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.flat_rows.clear();
         self.tree_rev = self.tree_rev.wrapping_add(1);
@@ -492,6 +499,105 @@ impl FolderTreeState {
         };
         self.rebuild_flat_rows();
         needs_scan
+    }
+
+    /// Ensures `dir` is expanded (unless it is the root or a symlink cycle).
+    /// Returns `true` if `dir` needs a background scan.
+    pub(crate) fn ensure_expanded(&mut self, dir: &Path) -> bool {
+        if self.root.as_deref() == Some(dir) || self.is_symlink_cycle_path(dir) {
+            return false;
+        }
+        let dir_buf = dir.to_path_buf();
+        let inserted = self.expanded.insert(dir_buf.clone());
+        let needs_scan = match self.entries.get(&dir_buf) {
+            Some(DirScanState::Loaded(_)) | Some(DirScanState::Loading) => false,
+            Some(DirScanState::Error(_)) | None => {
+                self.entries.insert(dir_buf, DirScanState::Loading);
+                true
+            }
+        };
+        if inserted || needs_scan {
+            self.rebuild_flat_rows();
+        }
+        needs_scan
+    }
+
+    pub(crate) fn set_pending_inline_create(&mut self, pending: Option<(PathBuf, bool)>) {
+        if self.pending_inline_create != pending {
+            self.pending_inline_create = pending;
+            self.rebuild_flat_rows();
+        }
+    }
+
+    pub(crate) fn is_symlink_cycle_path(&self, path: &Path) -> bool {
+        self.flat_rows.iter().any(|row| {
+            row.path == path
+                && matches!(
+                    row.kind,
+                    FlatRowKind::Dir {
+                        symlink_cycle: true,
+                        ..
+                    }
+                )
+        })
+    }
+
+    pub(crate) fn is_path_within_root(&self, path: &Path) -> bool {
+        let Some(root) = self.root.as_deref() else {
+            return false;
+        };
+        path_is_within_root(root, self.root_canonical.as_deref(), path)
+    }
+
+    /// Updates `expanded` and `entries` keys when `old_path` is renamed to `new_path`.
+    pub(crate) fn update_paths_for_rename(&mut self, old_path: &Path, new_path: &Path) {
+        let updated_expanded: BTreeSet<PathBuf> = self
+            .expanded
+            .iter()
+            .map(|p| remap_renamed_path(p, old_path, new_path).unwrap_or_else(|| p.clone()))
+            .collect();
+        self.expanded = updated_expanded;
+
+        let old_entries = std::mem::take(&mut self.entries);
+        let mut new_entries = BTreeMap::new();
+        for (dir_key, state) in old_entries {
+            let mapped_key = remap_renamed_path(&dir_key, old_path, new_path).unwrap_or(dir_key);
+            let mapped_state = match state {
+                DirScanState::Loaded(mut list) => {
+                    for entry in &mut list {
+                        if let Some(mapped) = remap_renamed_path(&entry.path, old_path, new_path) {
+                            if let Some(name) = mapped.file_name() {
+                                entry.name = name.to_string_lossy().into_owned();
+                                entry.is_hidden = is_hidden_name(&entry.name);
+                            }
+                            entry.path = mapped;
+                            entry.is_markdown = !entry.is_dir && is_markdown_file(&entry.path);
+                            entry.canonical_path = std::fs::canonicalize(&entry.path).ok();
+                        }
+                    }
+                    sort_dir_entries(&mut list);
+                    DirScanState::Loaded(list)
+                }
+                other => other,
+            };
+            new_entries.insert(mapped_key, mapped_state);
+        }
+        self.entries = new_entries;
+        self.rebuild_flat_rows();
+    }
+
+    /// Prunes `deleted_path` and any descendants from `expanded` and `entries`.
+    pub(crate) fn prune_deleted_path(&mut self, deleted_path: &Path) {
+        self.expanded
+            .retain(|p| p != deleted_path && !p.starts_with(deleted_path));
+        self.entries
+            .retain(|p, _| p != deleted_path && !p.starts_with(deleted_path));
+        for state in self.entries.values_mut() {
+            if let DirScanState::Loaded(list) = state {
+                list.retain(|e| e.path != deleted_path && !e.path.starts_with(deleted_path));
+            }
+        }
+        self.rebuild_flat_rows();
     }
 
     /// Returns the list of directories that should be scanned on a refresh (root + all expanded).
@@ -632,6 +738,21 @@ impl FolderTreeState {
         let Some(state) = self.entries.get(dir) else {
             return;
         };
+        if let Some((parent_dir, is_dir)) = &self.pending_inline_create
+            && parent_dir == dir
+        {
+            rows.push(FlatTreeRow {
+                key: "files-inline-create-row".to_owned(),
+                path: parent_dir.clone(),
+                canonical_path: None,
+                name: String::new(),
+                depth,
+                kind: FlatRowKind::InlineCreate {
+                    is_dir: *is_dir,
+                    parent_dir: parent_dir.clone(),
+                },
+            });
+        }
         match state {
             DirScanState::Loading => {}
             DirScanState::Error(msg) => {
@@ -1018,6 +1139,932 @@ impl Drop for FolderScanWorker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileTreeOpKind {
+    CreateFile,
+    CreateFolder,
+    Rename,
+    Duplicate,
+    Trash,
+    PermanentDelete,
+    Reveal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileNameValidationError {
+    Empty,
+    PathSeparator,
+    DotSegment,
+    IllegalChar,
+    ReservedName,
+    TrailingDotOrSpace,
+    AlreadyExists,
+    OutsideRoot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FileTreeContextMenuState {
+    pub(crate) path: PathBuf,
+    pub(crate) is_dir: bool,
+    pub(crate) symlink_cycle: bool,
+    pub(crate) row_key: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileTreeInlineEditKind {
+    CreateFile {
+        parent_dir: PathBuf,
+    },
+    CreateFolder {
+        parent_dir: PathBuf,
+    },
+    Rename {
+        path: PathBuf,
+        is_dir: bool,
+        original_name: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FileTreeInlineEditState {
+    pub(crate) kind: FileTreeInlineEditKind,
+    pub(crate) edit: rune::TextEdit,
+    pub(crate) error: Option<FileNameValidationError>,
+    pub(crate) has_focused: bool,
+    pub(crate) trigger_key: String,
+    pub(crate) rev: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileDeleteConfirmState {
+    pub(crate) path: PathBuf,
+    pub(crate) is_dir: bool,
+    pub(crate) permanent_fallback: bool,
+    pub(crate) dirty_tab_names: Vec<String>,
+    pub(crate) fallback_reason: Option<String>,
+    pub(crate) trigger_key: String,
+}
+
+pub(crate) fn remap_renamed_path(
+    candidate: &Path,
+    old_path: &Path,
+    new_path: &Path,
+) -> Option<PathBuf> {
+    if candidate == old_path {
+        return Some(new_path.to_path_buf());
+    }
+    let rel = candidate.strip_prefix(old_path).ok()?;
+    Some(new_path.join(rel))
+}
+
+pub(crate) fn path_matches_or_descends(candidate: &Path, target: &Path) -> bool {
+    candidate == target || candidate.starts_with(target)
+}
+
+pub(crate) fn path_is_within_root(
+    root: &Path,
+    root_canonical: Option<&Path>,
+    candidate: &Path,
+) -> bool {
+    if candidate == root {
+        return true;
+    }
+    if candidate.starts_with(root) {
+        // Also verify canonicalized path when available so symlinks escaping root are caught.
+        if let Some(root_c) = root_canonical {
+            let check_target = if candidate.exists() {
+                std::fs::canonicalize(candidate).ok()
+            } else {
+                candidate
+                    .parent()
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+            };
+            if let Some(canon) = check_target {
+                return canon == root_c || canon.starts_with(root_c);
+            }
+        }
+        return true;
+    }
+    if let Some(root_c) = root_canonical
+        && let Ok(canon) = std::fs::canonicalize(candidate)
+    {
+        return canon == root_c || canon.starts_with(root_c);
+    }
+    false
+}
+
+/// Returns the byte length of the filename stem to preselect during inline editing.
+/// For directories, dotfiles (e.g. `.gitignore`), or extensionless files, selects the full name.
+pub(crate) fn filename_stem_byte_len(name: &str, is_dir: bool) -> usize {
+    if is_dir || name.is_empty() {
+        return name.len();
+    }
+    if let Some(dot_idx) = name.rfind('.')
+        && dot_idx > 0
+    {
+        return dot_idx;
+    }
+    name.len()
+}
+
+pub(crate) fn default_new_file_name(parent: &Path) -> String {
+    for idx in 1..=9999u32 {
+        let name = if idx == 1 {
+            "untitled.md".to_owned()
+        } else {
+            format!("untitled-{idx}.md")
+        };
+        if !parent.join(&name).exists() {
+            return name;
+        }
+    }
+    "untitled.md".to_owned()
+}
+
+pub(crate) fn default_new_folder_name(parent: &Path) -> String {
+    for idx in 1..=9999u32 {
+        let name = if idx == 1 {
+            "new-folder".to_owned()
+        } else {
+            format!("new-folder-{idx}")
+        };
+        if !parent.join(&name).exists() {
+            return name;
+        }
+    }
+    "new-folder".to_owned()
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn validate_entry_name(
+    root: &Path,
+    root_canonical: Option<&Path>,
+    parent: &Path,
+    raw_name: &str,
+    existing_self: Option<&Path>,
+) -> Result<String, FileNameValidationError> {
+    if !path_is_within_root(root, root_canonical, parent) {
+        return Err(FileNameValidationError::OutsideRoot);
+    }
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err(FileNameValidationError::Empty);
+    }
+    if name == "." || name == ".." {
+        return Err(FileNameValidationError::DotSegment);
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(FileNameValidationError::PathSeparator);
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
+        return Err(FileNameValidationError::IllegalChar);
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(FileNameValidationError::TrailingDotOrSpace);
+    }
+    if is_windows_reserved_name(name) {
+        return Err(FileNameValidationError::ReservedName);
+    }
+    let candidate = parent.join(name);
+    if !path_is_within_root(root, root_canonical, &candidate) {
+        return Err(FileNameValidationError::OutsideRoot);
+    }
+    if let Some(self_path) = existing_self {
+        // Exact same name is a no-op rename (handled by caller without error).
+        if candidate == self_path {
+            return Ok(name.to_owned());
+        }
+        // On case-insensitive filesystems, allow case-only rename of the same entry.
+        let is_case_only_rename = self_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|old_name| old_name.eq_ignore_ascii_case(name));
+        if !is_case_only_rename && candidate.exists() {
+            return Err(FileNameValidationError::AlreadyExists);
+        }
+    } else if candidate.exists() {
+        return Err(FileNameValidationError::AlreadyExists);
+    }
+    Ok(name.to_owned())
+}
+
+pub(crate) fn create_named_file(parent: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let target = parent.join(name);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
+    Ok(target)
+}
+
+pub(crate) fn create_named_subfolder(parent: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let target = parent.join(name);
+    std::fs::create_dir(&target)?;
+    Ok(target)
+}
+
+pub(crate) fn rename_entry(old_path: &Path, new_path: &Path) -> std::io::Result<()> {
+    if old_path == new_path {
+        return Ok(());
+    }
+    let is_case_only = old_path.parent() == new_path.parent()
+        && old_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .zip(new_path.file_name().and_then(|n| n.to_str()))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !is_case_only && new_path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target path already exists",
+        ));
+    }
+    std::fs::rename(old_path, new_path)
+}
+
+const MAX_DUPLICATE_ENTRIES: usize = 10_000;
+const MAX_DUPLICATE_DEPTH: usize = 64;
+const MAX_DUPLICATE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn next_duplicate_path(source: &Path) -> std::io::Result<PathBuf> {
+    let parent = source.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = source.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name")
+    })?;
+    let is_dir = source.is_dir();
+    let stem_len = filename_stem_byte_len(name, is_dir);
+    let (stem, ext) = name.split_at(stem_len);
+
+    for idx in 1..=9999u32 {
+        let candidate_name = if idx == 1 {
+            format!("{stem}-copy{ext}")
+        } else {
+            format!("{stem}-copy-{idx}{ext}")
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many duplicate entries in folder",
+    ))
+}
+
+struct CopyBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn copy_dir_bounded(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> std::io::Result<()> {
+    if depth > MAX_DUPLICATE_DEPTH {
+        return Err(std::io::Error::other(
+            "directory nesting exceeds safe copy limit",
+        ));
+    }
+    budget.entries += 1;
+    if budget.entries > MAX_DUPLICATE_ENTRIES {
+        return Err(std::io::Error::other(
+            "directory contains too many entries to duplicate safely",
+        ));
+    }
+    std::fs::create_dir(dst)?;
+    for item in std::fs::read_dir(src)? {
+        let entry = item?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            // Skip symlinks during recursive copy to prevent symlink loops or root escape.
+            continue;
+        }
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_bounded(&child_src, &child_dst, depth + 1, budget)?;
+        } else if ft.is_file() {
+            budget.entries += 1;
+            if budget.entries > MAX_DUPLICATE_ENTRIES {
+                return Err(std::io::Error::other(
+                    "directory contains too many entries to duplicate safely",
+                ));
+            }
+            let len = entry.metadata()?.len();
+            budget.bytes = budget.bytes.saturating_add(len);
+            if budget.bytes > MAX_DUPLICATE_BYTES {
+                return Err(std::io::Error::other(
+                    "directory size exceeds safe duplicate limit (256 MiB)",
+                ));
+            }
+            std::fs::copy(&child_src, &child_dst)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn duplicate_entry(source: &Path) -> std::io::Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot duplicate symlink entries",
+        ));
+    }
+    let dst = next_duplicate_path(source)?;
+    if meta.is_dir() {
+        let mut budget = CopyBudget {
+            entries: 0,
+            bytes: 0,
+        };
+        if let Err(err) = copy_dir_bounded(source, &dst, 0, &mut budget) {
+            let _ = std::fs::remove_dir_all(&dst);
+            return Err(err);
+        }
+    } else {
+        if meta.len() > MAX_DUPLICATE_BYTES {
+            return Err(std::io::Error::other(
+                "file size exceeds safe duplicate limit (256 MiB)",
+            ));
+        }
+        std::fs::copy(source, &dst)?;
+    }
+    Ok(dst)
+}
+
+#[derive(Debug)]
+pub(crate) enum TrashError {
+    Unavailable(String),
+    Failed(std::io::Error),
+}
+
+pub(crate) fn delete_entry_permanently(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        std::fs::remove_file(path)
+    } else if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
+    if let Err(e) = std::fs::symlink_metadata(path) {
+        return Err(TrashError::Failed(e));
+    }
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Prefer macOS built-in `trash` utility (macOS 14+) or AppleScript Finder move to trash.
+    if let Ok(status) = std::process::Command::new("/usr/bin/trash")
+        .arg(&canon)
+        .status()
+        && status.success()
+    {
+        return Ok(());
+    }
+    let script = "on run argv\n  set p to POSIX file (item 1 of argv)\n  tell application \"Finder\" to delete p\nend run";
+    match std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .arg(&canon)
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(TrashError::Unavailable(if stderr.is_empty() {
+                "macOS Trash is unavailable".to_owned()
+            } else {
+                stderr
+            }))
+        }
+        Err(e) => Err(TrashError::Unavailable(e.to_string())),
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    if let Err(e) = std::fs::symlink_metadata(path) {
+        return Err(TrashError::Failed(e));
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0); // Double null-terminated as required by SHFILEOPSTRUCTW.
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    // SAFETY: `wide` is double null-terminated and lives for the duration of the call.
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res == 0 && op.fAnyOperationsAborted == 0 {
+        Ok(())
+    } else if res == 0 {
+        Err(TrashError::Unavailable(
+            "Recycle Bin operation was aborted".to_owned(),
+        ))
+    } else {
+        Err(TrashError::Unavailable(format!(
+            "Windows Recycle Bin failed (code {res})"
+        )))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn percent_encode_trash_path(path: &Path) -> String {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn trash_entry(path: &Path) -> Result<(), TrashError> {
+    let trash_root = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })
+        .map(|base| base.join("Trash"))
+        .ok_or_else(|| TrashError::Unavailable("HOME/XDG_DATA_HOME is not set".to_owned()))?;
+    trash_entry_in_dir(path, &trash_root)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn trash_entry_in_dir(path: &Path, trash_root: &Path) -> Result<(), TrashError> {
+    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+        return Err(TrashError::Failed(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "file or folder does not exist",
+        )));
+    }
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    if let Err(e) =
+        std::fs::create_dir_all(&files_dir).and_then(|()| std::fs::create_dir_all(&info_dir))
+    {
+        return Err(TrashError::Unavailable(format!(
+            "cannot access Trash directory: {e}"
+        )));
+    }
+
+    let orig_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+    let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let encoded_path = percent_encode_trash_path(&abs_path);
+    let deletion_date = "2026-01-01T00:00:00";
+
+    for idx in 0..=9999u32 {
+        let candidate_name = if idx == 0 {
+            orig_name.to_owned()
+        } else {
+            format!("{orig_name}.{idx}")
+        };
+        let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
+        let dst_path = files_dir.join(&candidate_name);
+        if dst_path.exists() {
+            continue;
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)
+        {
+            Ok(mut info_file) => {
+                use std::io::Write;
+                let info_content =
+                    format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
+                if let Err(e) = info_file.write_all(info_content.as_bytes()) {
+                    let _ = std::fs::remove_file(&info_path);
+                    return Err(TrashError::Unavailable(e.to_string()));
+                }
+                match std::fs::rename(path, &dst_path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&info_path);
+                        return Err(TrashError::Unavailable(format!(
+                            "could not move item to Trash: {e}"
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(TrashError::Unavailable(e.to_string())),
+        }
+    }
+    Err(TrashError::Unavailable(
+        "could not allocate unique Trash entry".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSString;
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = target.to_string_lossy();
+    let full_ns = NSString::from_str(&path_str);
+    let root_ns = NSString::from_str("");
+    let workspace = NSWorkspace::sharedWorkspace();
+    let ok = workspace.selectFile_inFileViewerRootedAtPath(Some(&full_ns), &root_ns);
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("Finder could not reveal {}", target.display()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut display = target.to_string_lossy().into_owned();
+    if let Some(stripped) = display.strip_prefix(r"\\?\") {
+        display = stripped.to_owned();
+    }
+    let arg = format!("/select,\"{display}\"");
+    std::process::Command::new("explorer.exe")
+        .raw_arg(arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch Explorer: {e}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let uri = format!("file://{}", percent_encode_trash_path(&target));
+    // Try FreeDesktop org.freedesktop.FileManager1.ShowItems via dbus-send first.
+    if let Ok(status) = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{uri}"),
+            "string:",
+        ])
+        .status()
+        && status.success()
+    {
+        return Ok(());
+    }
+    let open_dir = if target.is_dir() {
+        target.as_path()
+    } else {
+        target.parent().unwrap_or(target.as_path())
+    };
+    std::process::Command::new("xdg-open")
+        .arg(open_dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open file manager: {e}"))
+}
+
+pub(crate) enum FileTreeOpRequest {
+    Duplicate {
+        source: PathBuf,
+    },
+    Trash {
+        path: PathBuf,
+        is_dir: bool,
+        canonical: Option<PathBuf>,
+        trigger_key: String,
+    },
+    PermanentDelete {
+        path: PathBuf,
+        canonical: Option<PathBuf>,
+    },
+    Reveal {
+        path: PathBuf,
+    },
+}
+
+pub(crate) struct FileTreeOpJob {
+    pub(crate) window_key: String,
+    pub(crate) request: FileTreeOpRequest,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) enum FileTreeOpOutcome {
+    Duplicated {
+        source: PathBuf,
+        created: PathBuf,
+    },
+    Deleted {
+        path: PathBuf,
+        canonical: Option<PathBuf>,
+    },
+    TrashUnavailable {
+        path: PathBuf,
+        is_dir: bool,
+        reason: String,
+        trigger_key: String,
+    },
+    Revealed,
+    Failed {
+        op: FileTreeOpKind,
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+        detail: String,
+    },
+}
+
+pub(crate) struct FileTreeOpResult {
+    pub(crate) window_key: String,
+    pub(crate) outcome: FileTreeOpOutcome,
+}
+
+struct FileTreeOpWorkerInner {
+    pending: VecDeque<FileTreeOpJob>,
+    completed: VecDeque<FileTreeOpResult>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    last_worker_thread_id: Option<std::thread::ThreadId>,
+}
+
+pub(crate) struct FileTreeOpWorker {
+    shared: Arc<(Mutex<FileTreeOpWorkerInner>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for FileTreeOpWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileTreeOpWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(FileTreeOpWorkerInner {
+                    pending: VecDeque::new(),
+                    completed: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    last_worker_thread_id: None,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enqueue(&mut self, job: FileTreeOpJob) {
+        let mut fallback = None;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending.push_back(job);
+            if self.worker.is_none() {
+                let shared = Arc::clone(&self.shared);
+                match std::thread::Builder::new()
+                    .name("mdx-file-tree-op".to_owned())
+                    .spawn(move || file_tree_op_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        self.worker = Some(handle);
+                    }
+                    Err(_) => {
+                        fallback = inner.pending.pop_front();
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+        if let Some(job) = fallback {
+            let (result, wake_handle) = execute_file_tree_op_job(job);
+            {
+                let (lock, cvar) = &*self.shared;
+                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+                inner.completed.push_back(result);
+                #[cfg(test)]
+                {
+                    inner.last_worker_thread_id = Some(std::thread::current().id());
+                }
+                cvar.notify_all();
+            }
+            if let Some(handle) = wake_handle {
+                handle.update_if(|s, _| s.apply_completed_file_tree_ops());
+            }
+        }
+    }
+
+    pub(crate) fn drain_completed(&self) -> Vec<FileTreeOpResult> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.completed.drain(..).collect()
+    }
+
+    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.in_flight || !inner.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.in_flight || !inner.pending.is_empty() {
+            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread_id
+    }
+}
+
+fn execute_file_tree_op_job(
+    job: FileTreeOpJob,
+) -> (FileTreeOpResult, Option<rune::AppHandle<State>>) {
+    let outcome = match job.request {
+        FileTreeOpRequest::Duplicate { source } => match duplicate_entry(&source) {
+            Ok(created) => FileTreeOpOutcome::Duplicated { source, created },
+            Err(e) => FileTreeOpOutcome::Failed {
+                op: FileTreeOpKind::Duplicate,
+                path: source,
+                kind: e.kind(),
+                detail: e.to_string(),
+            },
+        },
+        FileTreeOpRequest::Trash {
+            path,
+            is_dir,
+            canonical,
+            trigger_key,
+        } => match trash_entry(&path) {
+            Ok(()) => FileTreeOpOutcome::Deleted { path, canonical },
+            Err(TrashError::Unavailable(reason)) => FileTreeOpOutcome::TrashUnavailable {
+                path,
+                is_dir,
+                reason,
+                trigger_key,
+            },
+            Err(TrashError::Failed(e)) => FileTreeOpOutcome::Failed {
+                op: FileTreeOpKind::Trash,
+                path,
+                kind: e.kind(),
+                detail: e.to_string(),
+            },
+        },
+        FileTreeOpRequest::PermanentDelete { path, canonical } => {
+            match delete_entry_permanently(&path) {
+                Ok(()) => FileTreeOpOutcome::Deleted { path, canonical },
+                Err(e) => FileTreeOpOutcome::Failed {
+                    op: FileTreeOpKind::PermanentDelete,
+                    path,
+                    kind: e.kind(),
+                    detail: e.to_string(),
+                },
+            }
+        }
+        FileTreeOpRequest::Reveal { path } => match reveal_in_file_manager(&path) {
+            Ok(()) => FileTreeOpOutcome::Revealed,
+            Err(detail) => FileTreeOpOutcome::Failed {
+                op: FileTreeOpKind::Reveal,
+                path,
+                kind: std::io::ErrorKind::Other,
+                detail,
+            },
+        },
+    };
+    (
+        FileTreeOpResult {
+            window_key: job.window_key,
+            outcome,
+        },
+        job.wake_handle,
+    )
+}
+
+fn file_tree_op_worker_loop(shared: Arc<(Mutex<FileTreeOpWorkerInner>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.pending.is_empty() && !inner.shutdown {
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            if inner.shutdown {
+                break;
+            }
+            let job = inner.pending.pop_front().expect("pending non-empty");
+            inner.in_flight = true;
+            job
+        };
+
+        let (result, wake_handle) = execute_file_tree_op_job(job);
+
+        {
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight = false;
+            inner.completed.push_back(result);
+            #[cfg(test)]
+            {
+                inner.last_worker_thread_id = Some(std::thread::current().id());
+            }
+            cvar.notify_all();
+        }
+
+        if let Some(handle) = wake_handle {
+            handle.update_if(|s, _| s.apply_completed_file_tree_ops());
+        }
+    }
+}
+
+impl Drop for FileTreeOpWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shutdown = true;
+            inner.pending.clear();
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,6 +2344,185 @@ mod tests {
                 "symlink pointing to regular ancestor subdirectory must be flagged as a cycle"
             );
         }
+    }
+
+    #[test]
+    fn validate_entry_name_rejects_invalid_names_collisions_and_root_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let root_canon = std::fs::canonicalize(root).ok();
+        let existing = root.join("existing.md");
+        std::fs::write(&existing, "# Existing\n").unwrap();
+
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "   ", None),
+            Err(FileNameValidationError::Empty)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, ".", None),
+            Err(FileNameValidationError::DotSegment)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "..", None),
+            Err(FileNameValidationError::DotSegment)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "a/b.md", None),
+            Err(FileNameValidationError::PathSeparator)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, r"a\b.md", None),
+            Err(FileNameValidationError::PathSeparator)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "bad:name.md", None),
+            Err(FileNameValidationError::IllegalChar)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "CON.md", None),
+            Err(FileNameValidationError::ReservedName)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "trailing.", None),
+            Err(FileNameValidationError::TrailingDotOrSpace)
+        );
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "existing.md", None),
+            Err(FileNameValidationError::AlreadyExists)
+        );
+        // No-op rename to same path is allowed.
+        assert_eq!(
+            validate_entry_name(
+                root,
+                root_canon.as_deref(),
+                root,
+                "existing.md",
+                Some(&existing)
+            ),
+            Ok("existing.md".to_owned())
+        );
+        // Outside root is rejected.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), other.path(), "ok.md", None),
+            Err(FileNameValidationError::OutsideRoot)
+        );
+        // Valid new name passes.
+        assert_eq!(
+            validate_entry_name(root, root_canon.as_deref(), root, "notes.md", None),
+            Ok("notes.md".to_owned())
+        );
+    }
+
+    #[test]
+    fn filename_stem_byte_len_handles_extensions_dotfiles_and_dirs() {
+        assert_eq!(filename_stem_byte_len("notes.md", false), 5);
+        assert_eq!(filename_stem_byte_len("archive.tar.gz", false), 11);
+        assert_eq!(filename_stem_byte_len(".gitignore", false), 10);
+        assert_eq!(filename_stem_byte_len("README", false), 6);
+        assert_eq!(filename_stem_byte_len("v1.0", true), 4);
+    }
+
+    #[test]
+    fn crud_helpers_create_rename_duplicate_and_delete_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let sub = create_named_subfolder(root, "guides").unwrap();
+        assert!(sub.is_dir());
+
+        let file = create_named_file(&sub, "intro.md").unwrap();
+        std::fs::write(&file, "# Intro\n").unwrap();
+
+        let dup1 = duplicate_entry(&file).unwrap();
+        let dup2 = duplicate_entry(&file).unwrap();
+        assert_eq!(dup1.file_name().unwrap(), "intro-copy.md");
+        assert_eq!(dup2.file_name().unwrap(), "intro-copy-2.md");
+        assert_eq!(std::fs::read_to_string(&dup1).unwrap(), "# Intro\n");
+
+        let dir_dup = duplicate_entry(&sub).unwrap();
+        assert_eq!(dir_dup.file_name().unwrap(), "guides-copy");
+        assert!(dir_dup.join("intro.md").is_file());
+
+        let renamed = root.join("docs");
+        rename_entry(&sub, &renamed).unwrap();
+        assert!(!sub.exists());
+        assert!(renamed.join("intro.md").is_file());
+
+        delete_entry_permanently(&dir_dup).unwrap();
+        assert!(!dir_dup.exists());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn freedesktop_trash_moves_file_and_writes_trashinfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let trash_dir = tmp.path().join("Trash");
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("remove me.md");
+        std::fs::write(&note, "# Bye\n").unwrap();
+
+        trash_entry_in_dir(&note, &trash_dir).unwrap();
+        assert!(!note.exists());
+        assert!(trash_dir.join("files").join("remove me.md").is_file());
+        let info =
+            std::fs::read_to_string(trash_dir.join("info").join("remove me.md.trashinfo")).unwrap();
+        assert!(info.contains("[Trash Info]"));
+        assert!(info.contains("remove%20me.md"));
+    }
+
+    #[test]
+    fn file_tree_op_worker_runs_duplicate_off_ui_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("doc.md");
+        std::fs::write(&src, "# Doc\n").unwrap();
+
+        let main_thread = std::thread::current().id();
+        let mut worker = FileTreeOpWorker::new();
+        worker.enqueue(FileTreeOpJob {
+            window_key: "main".to_owned(),
+            request: FileTreeOpRequest::Duplicate {
+                source: src.clone(),
+            },
+            wake_handle: None,
+        });
+        worker.flush();
+
+        assert_ne!(worker.last_worker_thread_id(), Some(main_thread));
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 1);
+        assert!(matches!(
+            results[0].outcome,
+            FileTreeOpOutcome::Duplicated { .. }
+        ));
+        assert!(tmp.path().join("doc-copy.md").is_file());
+    }
+
+    #[test]
+    fn folder_tree_state_updates_expanded_keys_on_rename_and_prunes_on_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old_dir = root.join("alpha");
+        let nested = old_dir.join("child");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.md"), "# A\n").unwrap();
+
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.to_path_buf(), true);
+        tree.expanded.insert(old_dir.clone());
+        tree.expanded.insert(nested.clone());
+
+        let new_dir = root.join("beta");
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        tree.update_paths_for_rename(&old_dir, &new_dir);
+        assert!(tree.expanded.contains(&new_dir));
+        assert!(tree.expanded.contains(&new_dir.join("child")));
+        assert!(!tree.expanded.contains(&old_dir));
+
+        tree.prune_deleted_path(&new_dir);
+        assert!(!tree.expanded.contains(&new_dir));
+        assert!(!tree.expanded.contains(&new_dir.join("child")));
     }
 
     #[test]
