@@ -261,6 +261,37 @@ pub(crate) fn resolve_link_target(
     resolve_link_target_result(raw_url, active_doc_path).ok()
 }
 
+fn deepest_existing_ancestor_within_root(path: &Path, allowed_root: &Path) -> bool {
+    let mut cursor = Some(path);
+    while let Some(dir) = cursor {
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => {
+                return crate::windows::canonicalize_path(dir)
+                    .is_some_and(|canon| canon.starts_with(allowed_root));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cursor = dir.parent().filter(|p| !p.as_os_str().is_empty());
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn resolve_wikilink_containment_root(
+    base_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    workspace_root_canonical: Option<&Path>,
+) -> Option<PathBuf> {
+    if workspace_root_canonical.is_some() || workspace_root.is_some() {
+        workspace_root_canonical
+            .map(Path::to_path_buf)
+            .or_else(|| workspace_root.and_then(crate::windows::canonicalize_path))
+    } else {
+        base_dir.and_then(crate::windows::canonicalize_path)
+    }
+}
+
 fn resolve_wikilink_target_result(
     wiki_raw: &str,
     active_doc_path: Option<&Path>,
@@ -326,15 +357,26 @@ fn resolve_wikilink_target_result(
         format!("{target_part}.md")
     };
     let candidate = base_dir.join(rel_with_ext);
-    let root_canon = workspace_root_canonical
-        .map(Path::to_path_buf)
-        .or_else(|| workspace_root.and_then(crate::windows::canonicalize_path));
-    if let Some(root_c) = root_canon.as_deref() {
-        let base_c =
-            crate::windows::canonicalize_path(base_dir).unwrap_or_else(|| base_dir.to_path_buf());
-        if !base_c.starts_with(root_c) {
+    let Some(allowed_root) =
+        resolve_wikilink_containment_root(Some(base_dir), workspace_root, workspace_root_canonical)
+    else {
+        return Err(LinkTargetError::UnsupportedTarget);
+    };
+    if workspace_root_canonical.is_some() || workspace_root.is_some() {
+        let Some(base_c) = crate::windows::canonicalize_path(base_dir) else {
+            return Err(LinkTargetError::UnsupportedTarget);
+        };
+        if !base_c.starts_with(&allowed_root) {
             return Err(LinkTargetError::UnsupportedTarget);
         }
+    }
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(_) => return Err(LinkTargetError::UnsupportedTarget),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(LinkTargetError::UnsupportedTarget),
+    }
+    if !deepest_existing_ancestor_within_root(&candidate, &allowed_root) {
+        return Err(LinkTargetError::UnsupportedTarget);
     }
     Ok(LinkTarget::CreateMarkdown { path: candidate })
 }
@@ -387,11 +429,42 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
             true
         }
         LinkTarget::CreateMarkdown { path } => {
+            let set_failed_notice = |s: &mut State| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.notice = Some(DocumentNotice::LinkOpenFailed {
+                        url: raw_url.trim().to_owned(),
+                        reason: LinkTargetError::UnsupportedTarget,
+                    });
+                }
+            };
+            let base_dir = active_path
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty());
+            let Some(allowed_root) = resolve_wikilink_containment_root(
+                base_dir,
+                workspace_root.as_deref(),
+                workspace_root_canon.as_deref(),
+            ) else {
+                set_failed_notice(s);
+                return false;
+            };
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
-                && std::fs::create_dir_all(parent).is_err()
             {
-                return false;
+                if !deepest_existing_ancestor_within_root(parent, &allowed_root) {
+                    set_failed_notice(s);
+                    return false;
+                }
+                if std::fs::create_dir_all(parent).is_err() {
+                    return false;
+                }
+                if !crate::windows::canonicalize_path(parent)
+                    .is_some_and(|parent_c| parent_c.starts_with(&allowed_root))
+                {
+                    set_failed_notice(s);
+                    return false;
+                }
             }
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -399,7 +472,14 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
                 .open(&path)
             {
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !crate::windows::canonicalize_path(&path)
+                        .is_some_and(|canon| canon.starts_with(&allowed_root))
+                    {
+                        set_failed_notice(s);
+                        return false;
+                    }
+                }
                 Err(_) => return false,
             }
             s.refresh_folder_tree();

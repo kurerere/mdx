@@ -45346,6 +45346,139 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn wikilink_open_link_rejects_symlink_escape_without_creating_external_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws_dir = tmp.path().join("ws");
+        let outside_dir = tmp.path().join("outside");
+        let real_sub = ws_dir.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let index_path = ws_dir.join("Index.md");
+        std::fs::write(&index_path, "# Index\n").unwrap();
+        let outside_existing = outside_dir.join("existing.md");
+        std::fs::write(&outside_existing, "# Outside Secret\n").unwrap();
+
+        let ext_link = ws_dir.join("ext_link");
+        symlink(&outside_dir, &ext_link).expect("symlink to outside dir");
+
+        let dangling = ws_dir.join("dangling.md");
+        symlink(outside_dir.join("pwn.md"), &dangling).expect("dangling file symlink");
+
+        let in_ws_link = ws_dir.join("alias");
+        symlink(&real_sub, &in_ws_link).expect("in-workspace symlink");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[ws_dir.clone(), index_path.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Escaping directory symlink with non-existent nested target is rejected
+        //    and creates neither directories nor files outside the workspace.
+        let url_nested = crate::rich_md::encode_wikilink_url("ext_link/subdir/mdx-canary");
+        rt.update(|s, tx| {
+            let active_path = s
+                .active_document()
+                .and_then(OpenDocument::path)
+                .map(std::path::Path::to_path_buf);
+            let ws_root = s.folder_tree.root.clone();
+            let ws_root_canon = s.folder_tree.root_canonical.clone();
+            let resolved = crate::document::resolve_link_target_in_workspace_result(
+                &url_nested,
+                active_path.as_deref(),
+                ws_root.as_deref(),
+                ws_root_canon.as_deref(),
+                &s.folder_tree.link_index.notes,
+            );
+            assert_eq!(
+                resolved,
+                Err(crate::document::LinkTargetError::UnsupportedTarget)
+            );
+            assert!(!crate::document::open_link(s, &url_nested, tx));
+            assert!(matches!(
+                s.active_document().and_then(|d| d.notice.as_ref()),
+                Some(crate::document::DocumentNotice::LinkOpenFailed {
+                    reason: crate::document::LinkTargetError::UnsupportedTarget,
+                    ..
+                })
+            ));
+        });
+        assert!(!outside_dir.join("subdir").exists());
+        assert!(!outside_dir.join("subdir").join("mdx-canary.md").exists());
+
+        // 2. Escaping directory symlink targeting an existing external file is rejected
+        //    and does not open the external file.
+        let url_existing = crate::rich_md::encode_wikilink_url("ext_link/existing");
+        rt.update(|s, tx| {
+            let active_path = s
+                .active_document()
+                .and_then(OpenDocument::path)
+                .map(std::path::Path::to_path_buf);
+            let ws_root = s.folder_tree.root.clone();
+            let ws_root_canon = s.folder_tree.root_canonical.clone();
+            let resolved = crate::document::resolve_link_target_in_workspace_result(
+                &url_existing,
+                active_path.as_deref(),
+                ws_root.as_deref(),
+                ws_root_canon.as_deref(),
+                &s.folder_tree.link_index.notes,
+            );
+            assert_eq!(
+                resolved,
+                Err(crate::document::LinkTargetError::UnsupportedTarget)
+            );
+            assert!(!crate::document::open_link(s, &url_existing, tx));
+        });
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("Index.md"))
+        );
+
+        // 3. Dangling file symlink pointing outside workspace is rejected
+        //    and does not create the external target file.
+        let url_dangling = crate::rich_md::encode_wikilink_url("dangling");
+        rt.update(|s, tx| {
+            let active_path = s
+                .active_document()
+                .and_then(OpenDocument::path)
+                .map(std::path::Path::to_path_buf);
+            let ws_root = s.folder_tree.root.clone();
+            let ws_root_canon = s.folder_tree.root_canonical.clone();
+            let resolved = crate::document::resolve_link_target_in_workspace_result(
+                &url_dangling,
+                active_path.as_deref(),
+                ws_root.as_deref(),
+                ws_root_canon.as_deref(),
+                &s.folder_tree.link_index.notes,
+            );
+            assert_eq!(
+                resolved,
+                Err(crate::document::LinkTargetError::UnsupportedTarget)
+            );
+            assert!(!crate::document::open_link(s, &url_dangling, tx));
+        });
+        assert!(!outside_dir.join("pwn.md").exists());
+
+        // 4. Valid in-workspace directory symlink and normal nested subdirectories still work.
+        let url_in_ws = crate::rich_md::encode_wikilink_url("alias/nested/safe-note");
+        rt.update(|s, tx| {
+            assert!(crate::document::open_link(s, &url_in_ws, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(real_sub.join("nested").join("safe-note.md").is_file());
+    }
+
     #[test]
     fn wikilink_autocomplete_popover_works_in_preview_and_source_modes() {
         let tmp = tempfile::tempdir().expect("tempdir");

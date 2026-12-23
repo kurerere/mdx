@@ -311,7 +311,9 @@ fn try_existing_markdown_in_dir(
     }
     for cand in candidates {
         if cand.is_file() && is_markdown_file(&cand) {
-            let canon = crate::windows::canonicalize_path(&cand).unwrap_or(cand);
+            let Some(canon) = crate::windows::canonicalize_path(&cand) else {
+                continue;
+            };
             if is_within_root(&canon, root_canonical) {
                 return Some(canon);
             }
@@ -733,10 +735,19 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                     if !file.is_markdown {
                         continue;
                     }
-                    let canon = file
-                        .canonical_path
-                        .or_else(|| crate::windows::canonicalize_path(&file.path))
-                        .unwrap_or_else(|| file.path.clone());
+                    let is_symlink = std::fs::symlink_metadata(&file.path)
+                        .is_ok_and(|meta| meta.file_type().is_symlink());
+                    let Some(canon) = (if is_symlink {
+                        crate::windows::canonicalize_path(&file.path)
+                    } else {
+                        file.canonical_path
+                            .or_else(|| crate::windows::canonicalize_path(&file.path))
+                    }) else {
+                        continue;
+                    };
+                    if !is_within_root(&canon, root_canonical.as_deref()) {
+                        continue;
+                    }
                     let links = read_markdown_capped(&file.path, scan.max_file_bytes)
                         .map(|content| extract_links_from_markdown(&content))
                         .unwrap_or_default();
@@ -778,8 +789,19 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                 );
             }
 
-            let canon = crate::windows::canonicalize_path(&rf.file_path)
-                .unwrap_or_else(|| rf.file_path.clone());
+            let Some(canon) = crate::windows::canonicalize_path(&rf.file_path) else {
+                return (
+                    LinkIndexResult::FileRefresh {
+                        window_key: rf.window_key,
+                        root: rf.root,
+                        index_gen: rf.index_gen,
+                        note: None,
+                        removed_canonical: None,
+                        links: Vec::new(),
+                    },
+                    rf.wake_handle,
+                );
+            };
             if !is_within_root(&canon, root_canonical.as_deref()) {
                 return (
                     LinkIndexResult::FileRefresh {
@@ -1328,6 +1350,127 @@ mod tests {
                 "expected {bad} to be rejected"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wikilink_click_to_create_rejects_escaping_symlinks_and_allows_in_workspace_symlinks() {
+        use crate::document::{LinkTargetError, resolve_link_target_in_workspace_result};
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        let real_sub = ws.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let active = ws.join("Index.md");
+        std::fs::write(&active, "# Index\n").unwrap();
+        let outside_existing = outside.join("existing.md");
+        std::fs::write(&outside_existing, "# Secret\n").unwrap();
+
+        let ext_link = ws.join("ext_link");
+        symlink(&outside, &ext_link).expect("directory symlink outside workspace");
+
+        let dangling_file = ws.join("dangling.md");
+        symlink(outside.join("pwn.md"), &dangling_file).expect("dangling file symlink");
+
+        let dangling_dir = ws.join("dangling_dir");
+        symlink(outside.join("nonexistent_dir"), &dangling_dir).expect("dangling dir symlink");
+
+        let in_ws_link = ws.join("alias");
+        symlink(&real_sub, &in_ws_link).expect("in-workspace directory symlink");
+
+        let ws_canon = crate::windows::canonicalize_path(&ws);
+        let notes: Vec<WorkspaceNote> = Vec::new();
+
+        // Escaping directory symlink with non-existent nested target is rejected.
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("ext_link/subdir/mdx-canary"),
+                Some(&active),
+                Some(&ws),
+                ws_canon.as_deref(),
+                &notes,
+            ),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+
+        // Escaping directory symlink pointing to an existing external file is rejected
+        // rather than falling through to CreateMarkdown.
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("ext_link/existing"),
+                Some(&active),
+                Some(&ws),
+                ws_canon.as_deref(),
+                &notes,
+            ),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+
+        // Dangling file symlink pointing outside the workspace is rejected.
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("dangling"),
+                Some(&active),
+                Some(&ws),
+                ws_canon.as_deref(),
+                &notes,
+            ),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+
+        // Dangling directory symlink is rejected because canonicalization fails.
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("dangling_dir/note"),
+                Some(&active),
+                Some(&ws),
+                ws_canon.as_deref(),
+                &notes,
+            ),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+
+        // Valid in-workspace directory symlink continues to resolve to CreateMarkdown.
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("alias/nested/new-note"),
+                Some(&active),
+                Some(&ws),
+                ws_canon.as_deref(),
+                &notes,
+            ),
+            Ok(LinkTarget::CreateMarkdown {
+                path: ws.join("alias/nested/new-note.md"),
+            })
+        );
+
+        // Without an open workspace folder, containment falls back to canonicalized base_dir.
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("ext_link/subdir/mdx-canary"),
+                Some(&active),
+                None,
+                None,
+                &notes,
+            ),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+        assert_eq!(
+            resolve_link_target_in_workspace_result(
+                &encode_wikilink_url("fresh_sub/new-note"),
+                Some(&active),
+                None,
+                None,
+                &notes,
+            ),
+            Ok(LinkTarget::CreateMarkdown {
+                path: ws.join("fresh_sub/new-note.md"),
+            })
+        );
     }
 
     #[test]
