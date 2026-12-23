@@ -11,10 +11,11 @@ use rune::{
 };
 use rune_kit::{Kit, ScrollBar};
 
-use crate::app::OverlayKind;
+use crate::app::{ImageSaveTarget, OverlayKind, PendingImageSave};
 use crate::doc_store::BlockStore;
+use crate::document::OpenDocument;
 use crate::i18n::{Language, strings};
-use crate::rich_md::{EditorBlock, RichBlockKind};
+use crate::rich_md::{EditorBlock, RichBlockKind, apply_block_input_rule};
 use crate::table::cell_key;
 use crate::{DocumentMode, State};
 
@@ -918,9 +919,14 @@ struct FormatToolbarSnapshot {
     has_link: bool,
 }
 
-fn rich_target_edit(block: &EditorBlock, table_cell: Option<(usize, usize)>) -> Option<&TextEdit> {
+pub(crate) fn rich_target_edit(
+    block: &EditorBlock,
+    table_cell: Option<(usize, usize)>,
+) -> Option<&TextEdit> {
     match (block, table_cell) {
-        (EditorBlock::Rich { edit, .. }, None) => Some(edit),
+        (EditorBlock::Rich { edit, .. } | EditorBlock::FootnoteDef { edit, .. }, None) => {
+            Some(edit)
+        }
         (EditorBlock::Table { table, .. }, Some((r, c))) => table.cell(r, c),
         _ => None,
     }
@@ -933,7 +939,9 @@ pub(crate) fn rich_target_edit_mut(
 ) -> Option<&mut TextEdit> {
     let block = blocks.materialize_by_id_mut(block_id)?;
     match (block, table_cell) {
-        (EditorBlock::Rich { edit, .. }, None) => Some(edit),
+        (EditorBlock::Rich { edit, .. } | EditorBlock::FootnoteDef { edit, .. }, None) => {
+            Some(edit)
+        }
         (EditorBlock::Table { table, .. }, Some((r, c))) => {
             table.mark_cell_dirty(r, c);
             table.cell_mut(r, c)
@@ -942,10 +950,134 @@ pub(crate) fn rich_target_edit_mut(
     }
 }
 
-pub(crate) fn target_widget_key(block_id: u64, table_cell: Option<(usize, usize)>) -> String {
+pub(crate) fn target_widget_key(
+    blocks: &BlockStore,
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+) -> String {
     match table_cell {
         Some((r, c)) => cell_key(block_id, r, c),
+        None if blocks.is_footnote_def_id(block_id) => format!("footnote-block-{block_id}"),
         None => format!("rich-block-{block_id}"),
+    }
+}
+
+pub(crate) fn copy_rich_target(
+    s: &State,
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+) -> Option<ClipboardContent> {
+    let doc = s.active_document()?;
+    doc.blocks
+        .with_block_by_id(block_id, doc.focused_block, |b| {
+            let edit = rich_target_edit(b, table_cell)?;
+            crate::selection::rich_selection_clipboard(edit, edit.anchor, edit.focus)
+        })
+        .flatten()
+}
+
+pub(crate) fn handle_rich_format_shortcut(
+    doc: &mut OpenDocument,
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let Some(fmt) = format_shortcut_for_key(ev) else {
+        return false;
+    };
+    if matches!(fmt, InlineFormat::Link) {
+        doc.open_link_popover(block_id, table_cell, tx);
+        return true;
+    }
+    doc.ensure_edit_snapshot(block_id, table_cell);
+    let applied = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
+        .is_some_and(|edit| apply_rich_format(edit, fmt));
+    if applied {
+        doc.bump_block_rev(block_id);
+        doc.refresh_single_block_metadata(block_id);
+        doc.mark_block_modified(block_id);
+        doc.commit_edit_snapshot(block_id, table_cell, false);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn handle_rich_target_paste(
+    s: &mut State,
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+    content: &ClipboardContent,
+    tx: &mut Tx,
+) -> bool {
+    let lang = s.appearance.language;
+    let tab_id = s.active_tab().id;
+    let doc_path = s
+        .active_document()
+        .and_then(|d| d.path().map(ToOwned::to_owned));
+    let Some(doc) = s.active_document_mut() else {
+        return false;
+    };
+    let is_footnote_def = table_cell.is_none() && doc.blocks.is_footnote_def_id(block_id);
+    doc.ensure_edit_snapshot(block_id, table_cell);
+    let (outcome, insert_offset) = {
+        let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell) else {
+            return false;
+        };
+        let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
+        (
+            handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+            insert_offset,
+        )
+    };
+    match outcome {
+        SmartPasteOutcome::NotHandled => false,
+        SmartPasteOutcome::Applied => {
+            let mut full_refresh = false;
+            if table_cell.is_none()
+                && !is_footnote_def
+                && let Some(EditorBlock::Rich { kind, edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(block_id)
+            {
+                let prev_kind = *kind;
+                apply_block_input_rule(kind, edit);
+                full_refresh = *kind != prev_kind;
+            }
+            doc.bump_block_rev(block_id);
+            if full_refresh {
+                doc.refresh_block_metadata();
+            } else {
+                doc.refresh_single_block_metadata(block_id);
+            }
+            doc.mark_block_modified(block_id);
+            doc.commit_edit_snapshot(block_id, table_cell, false);
+            s.errors.clear_for_clipboard_image(tab_id);
+            true
+        }
+        SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
+            let target = match table_cell {
+                Some(cell) => ImageSaveTarget::TableCell { block_id, cell },
+                None if is_footnote_def => ImageSaveTarget::FootnoteDef { block_id },
+                None => ImageSaveTarget::RichBlock { block_id },
+            };
+            s.enqueue_pasted_image_save(
+                PendingImageSave {
+                    tab_id,
+                    target,
+                    insert_offset,
+                    doc_path,
+                    image,
+                },
+                tx,
+            );
+            true
+        }
+        SmartPasteOutcome::RequiresSavedDocument => {
+            s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
+                tab_id,
+            ));
+            true
+        }
     }
 }
 
@@ -1076,6 +1208,20 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                             },
                         ))
                     }
+                    EditorBlock::FootnoteDef { edit, .. } => {
+                        selection_range(edit)?;
+                        Some((
+                            None,
+                            FormatToolbarSnapshot {
+                                rich_kind: None,
+                                has_bold: edit.has_mark(&Mark::Bold),
+                                has_italic: edit.has_mark(&Mark::Italic),
+                                has_strike: edit.has_mark(&Mark::Strike),
+                                has_code: edit.has_mark(&Mark::Code),
+                                has_link: edit.active_link().is_some(),
+                            },
+                        ))
+                    }
                     _ => None,
                 })
         else {
@@ -1087,7 +1233,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     };
 
     let rich_kind = snapshot.rich_kind;
-    let anchor_key = target_widget_key(block_id, table_cell);
+    let anchor_key = target_widget_key(&doc.blocks, block_id, table_cell);
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
     let divider_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.10 });
@@ -1231,7 +1377,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     if doc.link_popover.is_some() {
                         s.dismiss_link_popover(tx);
                     } else {
-                        let return_key = target_widget_key(block_id, table_cell);
+                        let return_key = target_widget_key(&doc.blocks, block_id, table_cell);
                         doc.open_link_popover(block_id, table_cell, tx);
                         s.push_overlay_focus(OverlayKind::LinkPopover, return_key, false);
                     }
@@ -1243,12 +1389,13 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     && apply_rich_format(edit, fmt)
                 {
                     edit.focused = true;
+                    let focus_key = target_widget_key(&doc.blocks, block_id, table_cell);
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
                     doc.mark_blocks_modified();
                     doc.record_block_history(snap, false);
                     s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
-                    tx.focus(target_widget_key(block_id, table_cell), false);
+                    tx.focus(focus_key, false);
                 }
             },
         );
@@ -1317,9 +1464,10 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                         doc.bump_block_rev(block_id);
                         doc.refresh_block_metadata();
                         doc.mark_blocks_modified();
+                        let focus_key = target_widget_key(&doc.blocks, block_id, None);
                         doc.record_block_history(snap, false);
                         s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
-                        tx.focus(target_widget_key(block_id, None), false);
+                        tx.focus(focus_key, false);
                     }
                 },
             ));

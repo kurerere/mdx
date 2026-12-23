@@ -38965,6 +38965,416 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn footnote_def_supports_floating_toolbar_shortcuts_copy_paste_and_link_popover() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Body with ref[^1].\n\n[^1]: See citation here.\n".to_owned(),
+                PathBuf::from("footnote-editing.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let fn_id = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    matches!(
+                        doc.blocks.kind_tag_at(i),
+                        Some(crate::rich_md::BlockKindTag::FootnoteDef)
+                    )
+                    .then(|| doc.blocks.id_at(i).unwrap())
+                })
+                .expect("footnote def block")
+        };
+
+        // Verify target_widget_key routes FootnoteDef to footnote-block-{id}.
+        assert_eq!(
+            crate::format::target_widget_key(&open_document(&rt.state).blocks, fn_id, None),
+            format!("footnote-block-{fn_id}")
+        );
+
+        // Focus footnote definition and select "citation".
+        let fn_key = format!("footnote-block-{fn_id}");
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                let start = edit.text.find("citation").unwrap();
+                let end = start + "citation".len();
+                edit.set_selection(start, end);
+                edit.focused = true;
+            }
+            doc.focused_block = Some(fn_id);
+            doc.bump_block_rev(fn_id);
+            tx.focus(fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Floating format toolbar appears, without block-type conversion picker.
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("format-toolbar")),
+            "floating format toolbar should open for selected text in FootnoteDef"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("format-block-type")),
+            "FootnoteDef must not expose block-type conversion controls"
+        );
+
+        // Formatting shortcut (Cmd/Ctrl+B) applies Bold inside FootnoteDef.
+        let bold_ev = KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let mut handled = false;
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            handled = crate::format::handle_rich_format_shortcut(doc, fn_id, None, &bold_ev, tx);
+        });
+        assert!(handled, "Cmd/Ctrl+B should be handled in FootnoteDef");
+        rt.frame(1.0 / 60.0);
+
+        // Rich copy exports formatted selection.
+        let copied = crate::format::copy_rich_target(&rt.state, fn_id, None)
+            .expect("rich copy should return clipboard content for FootnoteDef selection");
+        assert!(
+            copied
+                .html()
+                .is_some_and(|h| h.contains("<strong>citation</strong>")),
+            "copied HTML should preserve bold mark, got {:?}",
+            copied.html()
+        );
+
+        // Smart paste URL over selection converts selected text to a link.
+        let url_clip = rune::ClipboardContent::new("https://example.com");
+        let mut pasted = false;
+        rt.update(|s, tx| {
+            pasted = crate::format::handle_rich_target_paste(s, fn_id, None, &url_clip, tx);
+        });
+        assert!(pasted, "URL smart paste should apply inside FootnoteDef");
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            let active_link = doc
+                .blocks
+                .with_block_by_id(fn_id, doc.focused_block, |b| {
+                    crate::format::rich_target_edit(b, None)
+                        .and_then(|e| e.active_link().map(str::to_owned))
+                })
+                .flatten();
+            assert_eq!(active_link.as_deref(), Some("https://example.com"));
+        }
+
+        // Open link popover via Cmd/Ctrl+K shortcut, apply a link, and verify focus returns to footnote-block-{fn_id}.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                let start = edit.text.find("citation").unwrap();
+                let end = start + "citation".len();
+                edit.set_selection(start, end);
+            }
+            doc.open_link_popover(fn_id, None, tx);
+            s.push_overlay_focus(crate::app::OverlayKind::LinkPopover, fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).link_popover.is_some(),
+            "link popover should open for FootnoteDef"
+        );
+        rt.update(|s, tx| {
+            assert!(s.dismiss_link_popover(tx));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).link_popover.is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(fn_id));
+        let fn_el = element_info(&rt, &fn_key);
+        assert!(
+            fn_el.focused || fn_el.caret.is_some(),
+            "dismiss_link_popover should return focus to {fn_key}, focused_key={:?}",
+            focused_key(&rt)
+        );
+    }
+
+    #[test]
+    fn footnote_def_deferred_image_paste_inserts_markdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("notes.md");
+        std::fs::write(&doc_path, "Text[^1].\n\n[^1]: Note body.\n").expect("seed");
+
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        load_file(&mut s, &doc_path);
+
+        let fn_id = {
+            let doc = open_document(&s);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    matches!(
+                        doc.blocks.kind_tag_at(i),
+                        Some(crate::rich_md::BlockKindTag::FootnoteDef)
+                    )
+                    .then(|| doc.blocks.id_at(i).unwrap())
+                })
+                .expect("footnote def block")
+        };
+
+        let mut tx = Tx::default();
+        let png = [
+            &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+            &[0x1f, 0x15, 0xc4, 0x89],
+        ]
+        .concat();
+        let img = rune::clipboard::ClipboardImage::from_png(png).unwrap();
+        let clip = rune::ClipboardContent::new("").with_image(img);
+        assert!(crate::format::handle_rich_target_paste(
+            &mut s, fn_id, None, &clip, &mut tx
+        ));
+
+        s.image_save_worker.flush();
+        poll_app(&mut s, 0.1, &mut tx);
+
+        let text = open_document(&s)
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => Some(edit.text.clone()),
+                _ => None,
+            })
+            .flatten()
+            .expect("footnote text");
+        assert!(
+            text.contains("](assets/"),
+            "deferred image paste should insert image markdown into FootnoteDef, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn footnote_status_index_tracks_dangling_refs_and_unreferenced_defs_with_notices() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Resolved[^ok], dangling[^missing], and code `[^ignored]`.\n\n[^ok]: Defined note.\n\n[^unused]: Orphan note.\n".to_owned(),
+                PathBuf::from("footnote-status.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.has_footnote_def("ok"));
+            assert!(doc.blocks.has_footnote_ref("ok"));
+            assert!(!doc.blocks.has_footnote_def("missing"));
+            assert!(doc.blocks.has_footnote_ref("missing"));
+            assert!(doc.blocks.has_footnote_def("unused"));
+            assert!(!doc.blocks.has_footnote_ref("unused"));
+            assert!(!doc.blocks.has_footnote_ref("ignored"));
+        }
+
+        // Accessibility tree exposes distinct unresolved labels for dangling ref and unreferenced backref.
+        let tree = rt.accessibility_json();
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+        let missing_label = crate::i18n::footnote_missing_def_tooltip(Language::En, "missing");
+        let unused_label = crate::i18n::footnote_unreferenced_label(Language::En, "unused");
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == missing_label.as_str()),
+            "dangling footnote badge should expose unresolved tooltip/label"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == unused_label.as_str()),
+            "unreferenced footnote backref should expose unreferenced tooltip/label"
+        );
+
+        // Clicking/jumping to missing definition sets non-blocking notice and returns false.
+        let mut jumped_missing = true;
+        rt.update(|s, tx| {
+            jumped_missing = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_def("missing", tx);
+        });
+        assert!(!jumped_missing);
+        assert_eq!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::FootnoteDefNotFound {
+                label: "missing".to_owned()
+            })
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("document-notice-bar")),
+            "missing footnote def notice should render document-notice-bar"
+        );
+
+        // Jumping to unreferenced footnote's inline ref returns false and sets FootnoteRefNotFound.
+        let mut jumped_unused = true;
+        rt.update(|s, tx| {
+            jumped_unused = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_ref("unused", tx);
+        });
+        assert!(!jumped_unused);
+        assert_eq!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::FootnoteRefNotFound {
+                label: "unused".to_owned()
+            })
+        );
+
+        // Successful jump clears the footnote notice.
+        let mut jumped_ok = false;
+        rt.update(|s, tx| {
+            jumped_ok = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_def("ok", tx);
+        });
+        assert!(jumped_ok);
+        assert_eq!(open_document(&rt.state).notice, None);
+
+        // Removing the paragraph block updates the footnote index revision and membership.
+        let prev_rev = open_document(&rt.state).blocks.footnote_index_rev();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.blocks.remove_block(0);
+            doc.refresh_block_metadata();
+        });
+        let doc = open_document(&rt.state);
+        assert!(!doc.blocks.has_footnote_ref("ok"));
+        assert!(!doc.blocks.has_footnote_ref("missing"));
+        assert_ne!(doc.blocks.footnote_index_rev(), prev_rev);
+    }
+
+    #[test]
+    fn find_highlights_preserve_inline_math_and_footnote_chips_with_utf8_safety() {
+        // 1. Unit-test UTF-8 safety and single active-key emission across chunks.
+        let k = rune_kit::Kit::neutral(false);
+        let seg = "中文公式测试";
+        let mut active_emitted = false;
+        // Intentionally pass unaligned byte offsets inside multi-byte UTF-8 characters.
+        let hls = crate::ui::preview::slice_segment_highlights(
+            seg,
+            10,
+            None,
+            &[(11, 17, true), (18, 25, false)],
+            &mut active_emitted,
+            &k,
+        );
+        assert_eq!(hls.len(), 2);
+        assert!(active_emitted);
+        let hls2 = crate::ui::preview::slice_segment_highlights(
+            seg,
+            10,
+            None,
+            &[(10, 16, true)],
+            &mut active_emitted,
+            &k,
+        );
+        assert_eq!(hls2.len(), 1);
+
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, None, &[(8, 10, true)]),
+            crate::ui::preview::ChipHighlight::FindActive
+        );
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, None, &[(8, 10, false)]),
+            crate::ui::preview::ChipHighlight::FindInactive
+        );
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, Some((0, 6)), &[]),
+            crate::ui::preview::ChipHighlight::Selection
+        );
+
+        // 2. End-to-end headless UI test: active find preserves inline math & footnote chips
+        // in both rich paragraphs and footnote definitions.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Match here $a^2 + b^2$ and note[^1] 中文.\n\n[^1]: Footnote match $x + y$ 中文.\n"
+                    .to_owned(),
+                PathBuf::from("find-inline-flow.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Trigger document find for "match" (matches both paragraph and footnote def).
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query.text = "match".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "a^2 + b^2"),
+            "inline math in rich paragraph must stay rendered while find highlights are active"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "x + y"),
+            "inline math in footnote definition must stay rendered while find highlights are active"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == "Footnote 1"),
+            "footnote badge must stay rendered while find highlights are active"
+        );
+
+        // Search overlapping the inline math token itself ("a^2") -> still rendered and highlighted.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.query.text = "a^2".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_math = rt.accessibility_json();
+        let mut nodes_math = Vec::new();
+        collect_a11y_nodes(&tree_math, &mut nodes_math);
+        assert!(
+            nodes_math
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "a^2 + b^2"),
+            "inline math must stay rendered when active match overlaps the math token"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("find-active-match")),
+            "overlapping inline math chip should emit find-active-match highlight cue"
+        );
+    }
+
+    #[test]
     fn settings_theme_system_shows_active_indicator_on_matching_card() {
         for system_dark in [true, false] {
             let env = Env {
