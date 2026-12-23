@@ -2123,12 +2123,6 @@ pub fn default_editor_error_message(lang: Language, error: &DefaultEditorError) 
             "Could not set as default editor: macOS could not update Markdown file associations."
                 .to_owned()
         }
-        (Language::Zh, DefaultEditorError::Other { .. }) => {
-            "无法设为默认编辑器，请稍后重试。".to_owned()
-        }
-        (Language::En, DefaultEditorError::Other { .. }) => {
-            "Could not set as default editor. Please try again.".to_owned()
-        }
     }
 }
 
