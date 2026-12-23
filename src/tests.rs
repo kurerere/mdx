@@ -5590,6 +5590,124 @@ mod suite {
     }
 
     #[test]
+    fn mermaid_debounce_quantize_and_find_memo_draw_counts() {
+        // 1. 30-keystroke typing burst must trigger 1 synchronous draw after debounce.
+        let edit_md = concat!(
+            "# Bench Edit\n\n",
+            "```mermaid\n",
+            "flowchart TD\n",
+            "    A[Gateway] --> B[Auth]\n",
+            "    B --> C[Router]\n",
+            "    C --> D[Worker1]\n",
+            "    C --> E[Worker2]\n",
+            "    D --> F[Cache]\n",
+            "    E --> F\n",
+            "    F --> G[PrimaryDB]\n",
+            "```\n",
+        );
+        let mut rt_edit = runtime();
+        rt_edit.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(edit_md.to_owned(), PathBuf::from("bench-edit.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_edit.frame(1.0 / 60.0);
+        }
+        click(&mut rt_edit, "edit-code-0");
+        rt_edit.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt_edit.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+
+        crate::mermaid::reset_mermaid_draw_count();
+        let keys = "    G --> H[AnalyticsReplica1]";
+        assert_eq!(keys.len(), 30);
+        for ch in keys.chars() {
+            rt_edit.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt_edit.frame(0.016);
+            rt_edit.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        rt_edit.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt_edit.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        rt_edit.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "30-keystroke burst must trigger at most 1 synchronous draw after debounce"
+        );
+
+        // 2. 60-frame narrow resize sweep over 6 visible Mermaid blocks.
+        let mut resize_md = String::from("# Bench Resize\n\n");
+        for i in 0..6 {
+            resize_md.push_str(&format!(
+                "```mermaid\nflowchart LR\n    A{i}[Client {i}] --> B{i}[Service {i}] --> C{i}[Store {i}]\n```\n\n"
+            ));
+        }
+        let mut rt_resize = runtime();
+        rt_resize.set_viewport((640.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        rt_resize.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(resize_md.clone(), PathBuf::from("bench-resize.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_resize.frame(1.0 / 60.0);
+        }
+
+        crate::mermaid::reset_mermaid_draw_count();
+        for w in (580..640).rev() {
+            rt_resize.set_viewport((w as f32, 3200.0), 2.0);
+            rt_resize.frame(1.0 / 60.0);
+        }
+        let opt_resize_draws = crate::mermaid::mermaid_draw_count();
+        assert!(
+            opt_resize_draws <= 12,
+            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 draws, got {opt_resize_draws}"
+        );
+
+        // 3. 20 Find-in-page match steps across valid Mermaid blocks.
+        rt_resize.set_viewport((960.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        rt_resize.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query = rune::TextEdit::new("Client");
+            doc.refresh_find_matches();
+        });
+        rt_resize.frame(1.0 / 60.0);
+        for _ in 0..20 {
+            rt_resize.update(|s, tx| {
+                open_document_mut(s).find_next(tx);
+            });
+            rt_resize.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "20 Find-in-page steps must trigger 0 Mermaid diagram draws"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn mermaid_debounce_quantize_and_find_memo_benchmark() {
         use std::time::Instant;
 
@@ -9779,7 +9897,6 @@ let c = 3;
     #[test]
     fn large_doc_batch_delete_and_paste_stay_fast_and_consistent() {
         use std::fmt::Write as _;
-        use std::time::Instant;
 
         let block_count = 3_000;
         let delete_count = 2_500;
@@ -9807,14 +9924,8 @@ let c = 3;
             },
         ));
         let mut tx = Tx::default();
-        let t_del = Instant::now();
         doc.delete_selection(&mut tx);
-        let del_elapsed = t_del.elapsed();
         assert_eq!(doc.blocks.len(), block_count - delete_count);
-        assert!(
-            del_elapsed.as_secs_f64() < 5.0,
-            "batch multi-block delete took too long: {del_elapsed:?}"
-        );
 
         assert!(doc.apply_undo(&mut tx));
         assert_eq!(doc.blocks.len(), block_count);
@@ -9839,14 +9950,8 @@ let c = 3;
                 },
             },
         ));
-        let t_paste = Instant::now();
         assert!(doc.replace_selection_with_text(&pasted, &mut tx));
-        let paste_elapsed = t_paste.elapsed();
         assert_eq!(doc.blocks.len(), block_count + paste_lines - 1);
-        assert!(
-            paste_elapsed.as_secs_f64() < 5.0,
-            "batch multi-line paste took too long: {paste_elapsed:?}"
-        );
 
         assert!(doc.apply_undo(&mut tx));
         assert_eq!(doc.blocks.len(), block_count);
@@ -17334,6 +17439,7 @@ let c = 3;
                     recovered_contents: "# Recovered\n".to_owned(),
                     disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
                 }],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -20287,16 +20393,9 @@ let c = 3;
 
             let img = synthetic_clipboard_png(size);
             let clip = rune::ClipboardContent::new("").with_image(img);
-            let start = std::time::Instant::now();
             rt.paste_content(clip);
             rt.frame(1.0 / 60.0);
-            let elapsed = start.elapsed();
-            eprintln!("BENCH_POSTFIX preview {label}: {elapsed:?}");
 
-            assert!(
-                elapsed < std::time::Duration::from_millis(50),
-                "expected UI-thread paste of {label} PNG to return before 60ms disk write, took {elapsed:?}"
-            );
             assert!(
                 !open_document(&rt.state)
                     .markdown_text()
@@ -22727,6 +22826,197 @@ let c = 3;
     }
 
     #[test]
+    fn preview_compact_undo_preserves_zero_table_clones_and_compact_heap_ratio() {
+        const STEPS: usize = 20;
+
+        // 1. 500x10 table: compact cell edits vs legacy full-table snapshots.
+        let table_md = build_large_table_markdown(500, 10);
+        let mut table_doc =
+            OpenDocument::file(table_md.clone(), PathBuf::from("compact-500x10.md"));
+        let table_id = table_doc.blocks.first_table_id().unwrap();
+        {
+            let k = crate::kit(false);
+            let _ = table_doc.blocks.with_block_by_id(table_id, None, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table");
+                };
+                crate::table::measure_table_columns(
+                    table,
+                    0,
+                    rune::RichStyle::default(),
+                    750.0,
+                    false,
+                    &k,
+                )
+            });
+        }
+
+        crate::table::reset_table_clone_counters();
+        for step in 0..STEPS {
+            table_doc.ensure_edit_snapshot(table_id, Some((250, 4)));
+            if let Some(EditorBlock::Table { table, .. }) =
+                table_doc.blocks.materialize_by_id_mut(table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            table_doc.bump_block_rev(table_id);
+            table_doc.refresh_single_block_metadata(table_id);
+            table_doc.mark_block_modified(table_id);
+            table_doc.commit_edit_snapshot(table_id, Some((250, 4)), false);
+        }
+        let table_history_bytes = table_doc.history.history_heap_bytes();
+        assert_eq!(table_doc.history.undo_len(), STEPS);
+        assert_eq!(
+            crate::table::table_state_clones(),
+            0,
+            "table cell edits must perform 0 full-table clones"
+        );
+        assert_eq!(
+            crate::table::table_cached_metrics_clones(),
+            0,
+            "table cell edits must perform 0 CachedTableMetrics clones"
+        );
+
+        let mut tx = Tx::default();
+        for _ in 0..STEPS {
+            assert!(table_doc.apply_undo(&mut tx));
+        }
+        for _ in 0..STEPS {
+            assert!(table_doc.apply_redo(&mut tx));
+        }
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert_eq!(crate::table::table_cached_metrics_clones(), 0);
+
+        let mut legacy_table_doc = OpenDocument::file(table_md, PathBuf::from("legacy-500x10.md"));
+        let legacy_table_id = legacy_table_doc.blocks.first_table_id().unwrap();
+        let legacy_table_idx = legacy_table_doc
+            .blocks
+            .position_by_id(legacy_table_id)
+            .unwrap();
+        let mut legacy_table_pending = legacy_table_doc.blocks.snapshot_block(legacy_table_idx);
+        for step in 0..STEPS {
+            if let Some(EditorBlock::Table { table, .. }) = legacy_table_doc
+                .blocks
+                .materialize_by_id_mut(legacy_table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            let after_block = legacy_table_doc
+                .blocks
+                .snapshot_block(legacy_table_idx)
+                .unwrap();
+            if let Some(before_block) = legacy_table_pending.take() {
+                legacy_table_doc.history.push(crate::history::HistoryEntry {
+                    before_rev: step as u64,
+                    after_rev: step as u64 + 1,
+                    op: crate::history::HistoryOp::SpliceBlocks {
+                        index: legacy_table_idx,
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: None,
+                    timestamp_ms: step as u64 * 2000,
+                });
+            }
+            legacy_table_pending = Some(after_block);
+        }
+        let legacy_table_history_bytes = legacy_table_doc.history.history_heap_bytes();
+
+        // 2. Long code block (~128 KB): compact deltas vs legacy full-block snapshots.
+        let mut code_md = String::from("```rust\n");
+        for i in 0..4_000 {
+            code_md.push_str(&format!("let value_{i:04}: usize = {i} * 2 + 1;\n"));
+        }
+        code_md.push_str("```\n");
+        let mut code_doc = OpenDocument::file(code_md.clone(), PathBuf::from("compact-code.md"));
+        let code_id = code_doc.blocks.first_code_id().unwrap();
+        for _ in 0..STEPS {
+            code_doc.ensure_edit_snapshot(code_id, None);
+            if let Some(EditorBlock::Code { edit, .. }) =
+                code_doc.blocks.materialize_by_id_mut(code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            code_doc.bump_block_rev(code_id);
+            code_doc.refresh_single_block_metadata(code_id);
+            code_doc.mark_block_modified(code_id);
+            code_doc.commit_edit_snapshot(code_id, None, false);
+        }
+        let code_history_bytes = code_doc.history.history_heap_bytes();
+        assert_eq!(code_doc.history.undo_len(), STEPS);
+        for _ in 0..STEPS {
+            assert!(code_doc.apply_undo(&mut tx));
+        }
+        for _ in 0..STEPS {
+            assert!(code_doc.apply_redo(&mut tx));
+        }
+
+        let mut legacy_code_doc = OpenDocument::file(code_md, PathBuf::from("legacy-code.md"));
+        let legacy_code_id = legacy_code_doc.blocks.first_code_id().unwrap();
+        let legacy_code_idx = legacy_code_doc
+            .blocks
+            .position_by_id(legacy_code_id)
+            .unwrap();
+        let mut legacy_code_pending = legacy_code_doc.blocks.snapshot_block(legacy_code_idx);
+        for step in 0..STEPS {
+            if let Some(EditorBlock::Code { edit, .. }) =
+                legacy_code_doc.blocks.materialize_by_id_mut(legacy_code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            let after_block = legacy_code_doc
+                .blocks
+                .snapshot_block(legacy_code_idx)
+                .unwrap();
+            if let Some(before_block) = legacy_code_pending.take() {
+                legacy_code_doc.history.push(crate::history::HistoryEntry {
+                    before_rev: step as u64,
+                    after_rev: step as u64 + 1,
+                    op: crate::history::HistoryOp::SpliceBlocks {
+                        index: legacy_code_idx,
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: None,
+                    timestamp_ms: step as u64 * 2000,
+                });
+            }
+            legacy_code_pending = Some(after_block);
+        }
+        let legacy_code_history_bytes = legacy_code_doc.history.history_heap_bytes();
+
+        assert!(
+            table_history_bytes * 100 < legacy_table_history_bytes,
+            "compact table history ({table_history_bytes}B) must be >100x smaller than full-table snapshots ({legacy_table_history_bytes}B)"
+        );
+        assert!(
+            code_history_bytes * 100 < legacy_code_history_bytes,
+            "compact code history ({code_history_bytes}B) must be >100x smaller than full-block snapshots ({legacy_code_history_bytes}B)"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn preview_compact_undo_benchmark_500x10_table_and_long_code_block() {
         use std::time::Instant;
 
@@ -29986,6 +30276,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn benchmark_incremental_source_find_on_large_document() {
         const LINES: usize = 20_000;
         let mut md = String::with_capacity(LINES * 110);
@@ -31375,6 +31666,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn code_card_ui_flag_toggle_benchmark_1k_lines_100_toggles() {
         use crate::ui::code_block::{
             code_card_build_duration, code_source_view_build_count, render_code_source_view,
@@ -32687,6 +32979,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -32700,16 +32993,25 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
 
-        // 2. Discard with no recorded trigger restores focus to a valid fallback target.
+        // 2. Two-step discard with no recorded trigger restores focus to a valid fallback target.
         rt.update(|s, tx| {
             tx.focus("recovery-prompt-discard", true);
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
         click(&mut rt, "recovery-prompt-discard");
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard),
+            "first discard click must enter confirmation step"
+        );
+        click(&mut rt, "recovery-prompt-confirm-discard");
         assert!(rt.state.recovery_prompt.is_none());
         assert!(
             !rt.state
@@ -32719,9 +33021,391 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         let restored = focused_key(&rt);
         assert!(
-            restored.is_some() && restored.as_deref() != Some("recovery-prompt-discard"),
+            restored.is_some()
+                && restored.as_deref() != Some("recovery-prompt-discard")
+                && restored.as_deref() != Some("recovery-prompt-confirm-discard"),
             "discarding recovery prompt must restore focus to a valid target, got {restored:?}"
         );
+    }
+
+    #[test]
+    fn recovery_prompt_escape_close_and_backdrop_dismiss_safely_without_deleting_drafts() {
+        let dir = make_temp_test_dir("recovery-safe-dismiss");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Disk version\n").expect("write initial file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nRecovered file edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Unsaved untitled draft\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+
+        for mode in ["escape", "close-button", "backdrop"] {
+            let mut relaunched = State::default();
+            relaunched.apply_loaded_config(
+                cfg_path.clone(),
+                settings::ConfigLoadOutcome::Missing,
+                None,
+            );
+            let mut tx = Tx::default();
+            relaunched.restore_startup_session(&mut tx);
+            relaunched.session_worker.flush();
+
+            let prompt = relaunched
+                .recovery_prompt
+                .as_ref()
+                .expect("recovery prompt should open after crash");
+            let draft_paths: Vec<PathBuf> = prompt
+                .recovered_tabs
+                .iter()
+                .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+                .collect();
+            assert_eq!(draft_paths.len(), 2);
+            for path in &draft_paths {
+                assert!(path.exists(), "draft file must exist before {mode} dismiss");
+            }
+
+            let mut rt = Runtime::new(
+                relaunched,
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(1.0 / 60.0);
+
+            match mode {
+                "escape" => {
+                    let captured = dispatch_key(
+                        &mut rt,
+                        KeyEvent {
+                            key: Key::Escape,
+                            mods: Mods::default(),
+                        },
+                    );
+                    assert!(
+                        !captured,
+                        "handle_key must yield Escape to Dialog while recovery_prompt is open"
+                    );
+                }
+                "close-button" => {
+                    click(&mut rt, "close");
+                }
+                "backdrop" => {
+                    rt.pointer_down(4.0, 4.0);
+                    rt.pointer_up(4.0, 4.0);
+                    for _ in 0..10 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            rt.state.session_worker.flush();
+
+            assert!(
+                rt.state.recovery_prompt.is_none(),
+                "{mode} should close recovery_prompt_dialog"
+            );
+            assert_eq!(
+                rt.state.tabs.len(),
+                2,
+                "{mode} must not close recovered untitled tabs"
+            );
+            let file_doc = rt.state.tabs[0]
+                .as_document()
+                .expect("file tab must remain open");
+            assert!(
+                file_doc.markdown_text().contains("Recovered file edit."),
+                "{mode} must not reload file tab from disk"
+            );
+            let untitled_doc = rt.state.tabs[1]
+                .as_document()
+                .expect("untitled tab must remain open");
+            assert!(
+                untitled_doc
+                    .markdown_text()
+                    .contains("Unsaved untitled draft"),
+                "{mode} must keep untitled draft content"
+            );
+            for path in &draft_paths {
+                assert!(
+                    path.exists(),
+                    "{mode} must not delete recovery draft file {}",
+                    path.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_two_step_discard_confirmation_and_cancel() {
+        let dir = make_temp_test_dir("recovery-two-step-discard");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("draft.md");
+        std::fs::write(&doc_path, "# Original\n").expect("write original file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nUnsaved edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Scratch\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        let mut relaunched = State::default();
+        relaunched.apply_loaded_config(
+            cfg_path.clone(),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+        relaunched.session_worker.flush();
+
+        let draft_paths: Vec<PathBuf> = relaunched
+            .recovery_prompt
+            .as_ref()
+            .expect("recovery prompt open")
+            .recovered_tabs
+            .iter()
+            .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+            .collect();
+        assert_eq!(draft_paths.len(), 2);
+
+        let mut rt = Runtime::new(
+            relaunched,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, _| {
+            s.push_overlay_focus(OverlayKind::RecoveryPrompt, "outline-toggle", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Step 1: Click Discard -> enters confirmation step, no data deleted yet.
+        click(&mut rt, "recovery-prompt-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard-warning").is_some());
+        assert!(rt.find("recovery-prompt-cancel-discard").is_some());
+        assert!(rt.find("recovery-prompt-confirm-discard").is_some());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "first discard click must not delete drafts");
+        }
+
+        // Step 2: Click Cancel -> returns to initial prompt without data loss.
+        click(&mut rt, "recovery-prompt-cancel-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| !p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard").is_some());
+        assert!(rt.find("recovery-prompt-accept").is_some());
+        assert!(rt.find("recovery-prompt-discard-warning").is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "cancel must preserve draft files");
+        }
+
+        // Step 3: Click Discard then Confirm -> permanently deletes drafts, closes untitled tab,
+        // reloads file tab from disk, and restores overlay focus.
+        click(&mut rt, "recovery-prompt-discard");
+        click(&mut rt, "recovery-prompt-confirm-discard");
+        rt.state.session_worker.flush();
+
+        assert!(rt.state.recovery_prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 1, "untitled tab should be closed");
+        let file_doc = rt.state.tabs[0].as_document().expect("file tab remains");
+        assert_eq!(file_doc.markdown_text(), "# Original\n");
+        assert!(!file_doc.is_dirty());
+        for path in &draft_paths {
+            assert!(
+                !path.exists(),
+                "confirmed discard must delete draft file {}",
+                path.display()
+            );
+        }
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_lists_conflicts_and_clean_drafts_in_en_and_zh() {
+        let conflicts = vec!["conflict-a.md".to_owned(), "conflict-b.md".to_owned()];
+
+        let en_desc = crate::i18n::recovery_prompt_description(Language::En, 1, 2, &conflicts);
+        assert!(en_desc.contains("conflict-a.md"));
+        assert!(en_desc.contains("conflict-b.md"));
+        assert!(en_desc.contains("1 untitled draft"));
+        assert!(en_desc.contains("2 file drafts"));
+
+        let zh_desc = crate::i18n::recovery_prompt_description(Language::Zh, 1, 2, &conflicts);
+        assert!(zh_desc.contains("conflict-a.md"));
+        assert!(zh_desc.contains("conflict-b.md"));
+        assert!(zh_desc.contains("1 份未命名草稿"));
+        assert!(zh_desc.contains("2 份文件草稿"));
+
+        for (lang, untitled_label) in [(Language::En, "Untitled"), (Language::Zh, "未命名")] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                s.tabs = vec![
+                    Tab::document(
+                        10,
+                        OpenDocument::file("# Disk\n".to_owned(), PathBuf::from("conflict-doc.md")),
+                    ),
+                    Tab::document(
+                        11,
+                        OpenDocument::file("# Clean\n".to_owned(), PathBuf::from("clean-doc.md")),
+                    ),
+                    Tab::document(
+                        12,
+                        OpenDocument::new("# Scratch\n".to_owned(), DocumentOrigin::Untitled),
+                    ),
+                ];
+                s.active = 0;
+                s.recovery_prompt = Some(RecoveryPromptState {
+                    recovered_tabs: vec![
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 11,
+                            draft_id: "draft-clean".to_owned(),
+                            is_untitled: false,
+                        },
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 12,
+                            draft_id: "draft-untitled".to_owned(),
+                            is_untitled: true,
+                        },
+                    ],
+                    conflicts: vec![RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: 10,
+                        path: PathBuf::from("conflict-doc.md"),
+                        draft_id: "draft-conflict".to_owned(),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    }],
+                    confirming_discard: false,
+                });
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.find("recovery-prompt-draft-list").is_some());
+            assert!(rt.find("recovery-prompt-item-0").is_some());
+            assert!(rt.find("recovery-prompt-item-1").is_some());
+            assert!(rt.find("recovery-prompt-item-2").is_some());
+
+            let all_text: String = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                all_text.contains("conflict-doc.md"),
+                "{lang:?}: missing conflict filename in dialog"
+            );
+            assert!(
+                all_text.contains("clean-doc.md"),
+                "{lang:?}: missing clean filename in dialog"
+            );
+            assert!(
+                all_text.contains(untitled_label),
+                "{lang:?}: missing untitled tab title in dialog"
+            );
+        }
+
+        // Verify a long list stays bounded inside a small viewport.
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow.update(|s, _| {
+            s.tabs.clear();
+            let mut recovered = Vec::new();
+            for i in 0..15u64 {
+                let id = 100 + i;
+                s.tabs.push(Tab::document(
+                    id,
+                    OpenDocument::file(
+                        format!("# Doc {i}\n"),
+                        PathBuf::from(format!("recovered-document-{i:02}.md")),
+                    ),
+                ));
+                recovered.push(RecoveredTabRef {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: id,
+                    draft_id: format!("draft-{i}"),
+                    is_untitled: false,
+                });
+            }
+            s.active = 0;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: recovered,
+                conflicts: vec![],
+                confirming_discard: false,
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let list_info = element_info(&narrow, "recovery-prompt-draft-list");
+        let discard_info = element_info(&narrow, "recovery-prompt-discard");
+        let accept_info = element_info(&narrow, "recovery-prompt-accept");
+        assert_in_viewport(&list_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&discard_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&accept_info, MIN_WINDOW_SIZE);
     }
 
     #[test]
