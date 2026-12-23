@@ -514,6 +514,7 @@ pub struct Strings {
     pub recovery_confirm_discard_conflicts: &'static str,
     pub recovery_confirm_discard_drafts_warning: &'static str,
     pub recovery_confirm_discard_conflicts_warning: &'static str,
+    pub recovery_prompt_draft_list_label: &'static str,
 
     pub find_placeholder: &'static str,
     pub replace_placeholder: &'static str,
@@ -542,6 +543,7 @@ pub struct Strings {
     pub save_conflict_diff_non_utf8: &'static str,
     pub save_conflict_diff_unreadable: &'static str,
     pub save_conflict_diff_identical: &'static str,
+    pub save_conflict_diff_label: &'static str,
     pub external_change_notice: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
@@ -946,6 +948,7 @@ pub static ZH: Strings = Strings {
     recovery_confirm_discard_conflicts: "永久删除冲突草稿",
     recovery_confirm_discard_drafts_warning: "确定要永久删除这些未保存草稿吗？此操作无法撤销。",
     recovery_confirm_discard_conflicts_warning: "确定要永久删除冲突文件的恢复草稿并保留磁盘版本吗？此操作无法撤销。",
+    recovery_prompt_draft_list_label: "已恢复的草稿列表",
 
     find_placeholder: "查找",
     replace_placeholder: "替换",
@@ -974,6 +977,7 @@ pub static ZH: Strings = Strings {
     save_conflict_diff_non_utf8: "磁盘文件包含非 UTF-8 内容，无法显示文本差异预览。",
     save_conflict_diff_unreadable: "无法读取磁盘文件内容以生成差异预览。",
     save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
+    save_conflict_diff_label: "文件差异预览",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
@@ -1380,6 +1384,7 @@ pub static EN: Strings = Strings {
     recovery_confirm_discard_conflicts: "Delete Conflicted Drafts",
     recovery_confirm_discard_drafts_warning: "Permanently delete these unsaved drafts? This cannot be undone.",
     recovery_confirm_discard_conflicts_warning: "Permanently delete the conflicted recovery drafts and keep the disk versions? This cannot be undone.",
+    recovery_prompt_draft_list_label: "Recovered drafts",
 
     find_placeholder: "Find",
     replace_placeholder: "Replace",
@@ -1408,6 +1413,7 @@ pub static EN: Strings = Strings {
     save_conflict_diff_non_utf8: "Disk file is not valid UTF-8; text diff preview is unavailable.",
     save_conflict_diff_unreadable: "Unable to read disk file for diff preview.",
     save_conflict_diff_identical: "No line differences between disk and editor content.",
+    save_conflict_diff_label: "File differences",
     external_change_notice: "This file changed on disk outside mdx.",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",

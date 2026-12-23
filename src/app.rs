@@ -888,6 +888,7 @@ pub(crate) struct State {
     pub(crate) config_writer: settings::ConfigWriter,
     pub(crate) config_alert: Option<ConfigAlert>,
     pub(crate) config_alert_details_expanded: bool,
+    pub(crate) copy_status: crate::ui::CopyStatusTracker,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -2295,6 +2296,7 @@ impl Default for State {
             config_writer: settings::ConfigWriter::new(),
             config_alert: None,
             config_alert_details_expanded: false,
+            copy_status: crate::ui::CopyStatusTracker::default(),
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -6855,15 +6857,17 @@ impl State {
         }
     }
 
-    pub(crate) fn begin_discard_recovery_prompt(&mut self) {
+    pub(crate) fn begin_discard_recovery_prompt(&mut self, tx: &mut Tx) {
         if let Some(prompt) = &mut self.recovery_prompt {
             prompt.confirming_discard = true;
+            crate::ui::focus_after_action(tx, "recovery-prompt-cancel-discard");
         }
     }
 
-    pub(crate) fn cancel_discard_recovery_prompt(&mut self) {
+    pub(crate) fn cancel_discard_recovery_prompt(&mut self, tx: &mut Tx) {
         if let Some(prompt) = &mut self.recovery_prompt {
             prompt.confirming_discard = false;
+            crate::ui::focus_after_action(tx, "recovery-prompt-discard");
         }
     }
 
