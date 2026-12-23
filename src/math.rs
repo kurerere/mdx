@@ -1530,12 +1530,18 @@ pub(crate) fn math_draw_count() -> usize {
     MATH_DRAW_COUNT.with(std::cell::Cell::get)
 }
 
+pub(crate) fn math_error_position(source: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(source.len());
+    let boundary = source.floor_char_boundary(clamped);
+    source[..boundary].chars().count() + 1
+}
+
 pub(crate) fn render_math_block_drawing(
     block_id: u64,
     body: &str,
     lang: Language,
     k: &Kit,
-) -> Result<El, String> {
+) -> Result<El, MathError> {
     #[cfg(test)]
     MATH_DRAW_COUNT.with(|c| c.set(c.get() + 1));
     let trimmed = body.trim();
@@ -1554,7 +1560,7 @@ pub(crate) fn render_math_block_drawing(
             ));
     }
 
-    let nodes = parse_tex(trimmed).map_err(|err| err.message)?;
+    let nodes = parse_tex(trimmed)?;
     let normalized = normalize_tex_label(trimmed);
     let ctx = RenderCtx {
         font_size: k.text_size(17.5),
@@ -1593,53 +1599,74 @@ pub(crate) fn render_math_memo<V: Hash>(
         (body, k.dark, k.text_scale().to_bits(), lang, extra_version),
         || match render_math_block_drawing(block_id, body, lang, k) {
             Ok(math_el) => col().w_full().child(math_el),
-            Err(err_msg) => render_math_error_fallback(block_id, body, &err_msg, k),
+            Err(err) => render_math_error_fallback(block_id, body, &err, lang, k),
         },
     )
 }
 
-pub(crate) fn render_math_error_fallback(block_id: u64, body: &str, message: &str, k: &Kit) -> El {
+pub(crate) fn render_math_error_fallback(
+    block_id: u64,
+    body: &str,
+    err: &MathError,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
     let c = &k.c;
     let border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
     let bg = k.alpha(c.danger.bg, if k.dark { 0.45 } else { 0.75 });
-    col()
+    let pos = math_error_position(body.trim(), err.offset);
+    let summary = crate::i18n::math_error_summary(lang, pos);
+    let a11y_label = crate::i18n::inline_math_error_description(lang, pos, &err.message);
+    let mut banner = col()
+        .key(format!("math-error-{block_id}"))
+        .label(a11y_label)
         .w_full()
-        .child(crate::ui::alert_banner(
-            row()
-                .key(format!("math-error-{block_id}"))
-                .label(message.to_owned())
-                .w_full()
-                .px(12.0)
-                .py(6.0)
-                .fill(bg)
-                .border_sides([0.0, 0.0, 0.5, 0.0], border)
-                .child(
-                    text(message.to_owned())
-                        .font(TextStyle {
-                            size: k.text_size(12.0),
-                            line_height: k.text_size(16.0),
-                            ..k.ty.ui_compact
-                        })
-                        .color(c.danger.fg)
-                        .wrap()
-                        .wrap_anywhere()
-                        .w_full(),
-                ),
-        ))
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .fill(bg)
+        .border_sides([0.0, 0.0, 0.5, 0.0], border)
         .child(
-            row().w_full().px(14.0).py(12.0).child(
-                text(body.to_owned())
-                    .font(TextStyle {
-                        size: k.text_size(13.0),
-                        line_height: k.text_size(20.0),
-                        ..k.ty.mono
-                    })
-                    .color(c.text_muted)
-                    .wrap()
-                    .wrap_anywhere()
-                    .w_full(),
-            ),
+            text(summary)
+                .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 17.0))
+                .color(c.danger.fg)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
         )
+        .child(
+            text(t.math_error_hint.to_owned())
+                .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        );
+    if !err.message.trim().is_empty() {
+        banner = banner.child(
+            text(err.message.clone())
+                .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
+                .color(c.text_faint)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        );
+    }
+    col().w_full().child(crate::ui::alert_banner(banner)).child(
+        row().w_full().px(14.0).py(12.0).child(
+            text(body.to_owned())
+                .font(TextStyle {
+                    size: k.text_size(13.0),
+                    line_height: k.text_size(20.0),
+                    ..k.ty.mono
+                })
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        ),
+    )
 }
 
 const INLINE_TEX_PARSE_CACHE_CAP: usize = 512;
@@ -1722,6 +1749,7 @@ pub(crate) fn render_inline_math_memo(
     tex: &str,
     font_size: f32,
     text_color: Color,
+    lang: Language,
     k: &Kit,
 ) -> El {
     memo(
@@ -1732,13 +1760,20 @@ pub(crate) fn render_inline_math_memo(
             color_bits(text_color),
             k.dark,
             k.text_scale().to_bits(),
+            lang,
             rune::text::font_epoch(),
         ),
-        || render_inline_math(tex, font_size, text_color, k),
+        || render_inline_math(tex, font_size, text_color, lang, k),
     )
 }
 
-pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k: &Kit) -> El {
+pub(crate) fn render_inline_math(
+    tex: &str,
+    font_size: f32,
+    text_color: Color,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let trimmed = tex.trim();
     let parsed = parse_tex_cached(trimmed);
     match parsed.as_ref() {
@@ -1764,7 +1799,10 @@ pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k
             let bg = k.alpha(c.danger.bg, if k.dark { 0.50 } else { 0.80 });
             let border = k.alpha(c.danger.icon, if k.dark { 0.45 } else { 0.35 });
             let raw = format!("${tex}$");
-            let a11y_label = format!("{raw}: {}", err.message);
+            let pos = math_error_position(trimmed, err.offset);
+            let localized_desc =
+                crate::i18n::inline_math_error_description(lang, pos, &err.message);
+            let a11y_label = format!("{raw}: {localized_desc}");
             let chip = row()
                 .px(4.0)
                 .py(1.0)
@@ -1774,8 +1812,8 @@ pub(crate) fn render_inline_math(tex: &str, font_size: f32, text_color: Color, k
                 .focusable(true)
                 .role("status")
                 .label(a11y_label)
-                .description(err.message.clone())
-                .help(err.message.clone())
+                .description(localized_desc.clone())
+                .help(localized_desc)
                 .child(
                     text(raw)
                         .font(TextStyle {

@@ -3,15 +3,19 @@ use std::time::Duration;
 
 use crate::app::*;
 use crate::document::*;
+use crate::find_replace::{WHOLE_WORD_ICON, option_toggle_button};
 use crate::folder_tree::{FlatRowKind, SidebarMode};
 use crate::i18n::{
-    Language, error_read_folder, file_row_label, folder_row_label, jump_to_heading,
-    recent_folder_label, strings,
+    Language, error_read_folder, file_row_label, find_regex_error, folder_row_label,
+    jump_to_heading, recent_folder_label, strings, workspace_search_summary,
+    workspace_search_truncated_notice,
 };
 use crate::templates::StarterTemplate;
+use crate::workspace_search::{FlatSearchRowKind, MAX_TOTAL_MATCHES};
 use rune::{
     Color, Current, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
-    Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, memo, row, text,
+    Spring, SpringPair, TextHighlight, TextStyle, Transition, Tx, Vec2, col, el, icon, memo, row,
+    text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
@@ -636,6 +640,443 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         )
 }
 
+fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let dark = k.dark;
+    let text_scale_bits = k.text_scale().to_bits();
+    let has_root = s.folder_tree.root.is_some();
+
+    if !has_root {
+        return col()
+            .key("search-no-root")
+            .w_full()
+            .grow(1.0)
+            .gap(10.0)
+            .padding(14.0)
+            .child(crate::ui::status_region(row().w_full().child(
+                text(t.no_folder_open).font(k.ty.small).color(c.text_faint),
+            )))
+            .child(
+                Button::new(t.open_folder)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(request_open_folder)
+                    .build(k)
+                    .key("search-empty-open-folder"),
+            );
+    }
+
+    let ws = &s.workspace_search;
+    let hairline = crate::ui::control_border(k);
+    let input_bg = k.alpha(c.text_base, if dark { 0.08 } else { 0.04 });
+    let input_border = if ws.regex_error.is_some() {
+        c.danger.fg
+    } else if ws.query.focused {
+        c.border_focus
+    } else {
+        hairline
+    };
+
+    let search_input = text_input(&ws.query, k.ty.ui_compact)
+        .single_line()
+        .key("workspace-search-input")
+        .label(t.search_in_folder_placeholder)
+        .grow(1.0)
+        .min_w(0.0)
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .placeholder(t.search_in_folder_placeholder, c.text_faint)
+        .on_edit(|s: &mut State| &mut s.workspace_search.query)
+        .on_focus_change(|s: &mut State, focused, _| {
+            s.workspace_search.query.focused = focused;
+        })
+        .on_input_change(|s: &mut State, tx| {
+            s.schedule_workspace_search(tx);
+        })
+        .on_input_key(|s: &mut State, ev, _tx| {
+            if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                s.dispatch_workspace_search_now();
+                return true;
+            }
+            false
+        });
+
+    let mut input_shell = row()
+        .w_full()
+        .min_h(k.text_size(28.0).round())
+        .pl(8.0)
+        .pr(4.0)
+        .py(2.0)
+        .gap(4.0)
+        .center_y()
+        .radius(6.0)
+        .fill(input_bg)
+        .border(1.0, input_border)
+        .child(search_input);
+
+    if !ws.query.text.is_empty() {
+        input_shell = input_shell.child(
+            IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(t.search_clear)
+                .help(t.search_clear)
+                .on_press(State::clear_workspace_search_query)
+                .build(k)
+                .key("workspace-search-clear"),
+        );
+    }
+
+    let case_btn = option_toggle_button(
+        "workspace-search-case-toggle",
+        t.match_case,
+        ws.case_sensitive,
+        text("Aa")
+            .font(k.text(TextStyle::new(11.0, 600.0).lh(13.0)))
+            .color(if ws.case_sensitive {
+                c.text_base
+            } else {
+                c.text_muted
+            })
+            .a11y_hidden(),
+        k,
+        |s, _| s.toggle_workspace_search_case(),
+    );
+
+    let word_btn = option_toggle_button(
+        "workspace-search-word-toggle",
+        t.whole_word,
+        ws.whole_word,
+        icon(&WHOLE_WORD_ICON, k.text_size(14.0).min(18.0))
+            .color(if ws.whole_word {
+                c.text_base
+            } else {
+                c.text_muted
+            })
+            .a11y_hidden(),
+        k,
+        |s, _| s.toggle_workspace_search_whole_word(),
+    );
+
+    let regex_btn = option_toggle_button(
+        "workspace-search-regex-toggle",
+        t.use_regex,
+        ws.use_regex,
+        text(".*")
+            .font(k.text(TextStyle::new(11.0, 600.0).lh(13.0)))
+            .color(if ws.use_regex {
+                c.text_base
+            } else {
+                c.text_muted
+            })
+            .a11y_hidden(),
+        k,
+        |s, _| s.toggle_workspace_search_regex(),
+    );
+
+    let options_row = row()
+        .key("workspace-search-options")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(case_btn)
+        .child(word_btn)
+        .child(regex_btn);
+
+    let mut header = col()
+        .key("workspace-search-header")
+        .w_full()
+        .px(8.0)
+        .py(8.0)
+        .gap(6.0)
+        .child(input_shell)
+        .child(options_row);
+
+    if let Some(err) = ws.regex_error.as_ref() {
+        let err_msg = find_regex_error(lang, err);
+        let err_border = k.alpha(c.danger.icon, if dark { 0.35 } else { 0.25 });
+        header = header.child(crate::ui::alert_banner(
+            row()
+                .key("workspace-search-regex-error")
+                .label(err_msg.clone())
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(c.danger.bg)
+                .border(1.0, err_border)
+                .child(
+                    text(err_msg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
+                ),
+        ));
+    } else if !ws.query.text.is_empty() && (!ws.groups.is_empty() || ws.scanning) {
+        let summary =
+            workspace_search_summary(lang, ws.total_matches, ws.total_files_matched, ws.scanning);
+        header = header.child(crate::ui::status_region(
+            row()
+                .key("workspace-search-summary")
+                .w_full()
+                .px(2.0)
+                .child(
+                    text(summary)
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        ));
+    }
+
+    if ws.truncated {
+        let notice = workspace_search_truncated_notice(lang, MAX_TOTAL_MATCHES);
+        let warn_bg = k.alpha(c.text_base, if dark { 0.08 } else { 0.05 });
+        header = header.child(crate::ui::status_region(
+            row()
+                .key("workspace-search-truncated")
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(warn_bg)
+                .child(
+                    text(notice)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        ));
+    }
+
+    let list = if ws.query.text.is_empty() {
+        col()
+            .key("search-empty-prompt")
+            .w_full()
+            .padding(12.0)
+            .child(
+                text(t.search_prompt)
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            )
+    } else if ws.regex_error.is_some() {
+        col().key("search-regex-error-empty").w_full()
+    } else if ws.flat_rows.is_empty() && ws.scanning {
+        col()
+            .key("search-scanning")
+            .w_full()
+            .padding(12.0)
+            .child(crate::ui::status_region(row().w_full().px(4.0).child(
+                text(t.search_scanning).font(k.ty.small).color(c.text_faint),
+            )))
+    } else if ws.flat_rows.is_empty() {
+        col()
+            .key("search-no-results")
+            .w_full()
+            .padding(12.0)
+            .child(crate::ui::status_region(
+                row().w_full().px(4.0).child(
+                    text(t.search_no_results)
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                ),
+            ))
+    } else {
+        let panel_kit = k.clone();
+        let row_height = k.text_size(28.0).round();
+        let results_rev = ws.results_rev;
+        let scanning = ws.scanning;
+        col()
+            .key("search-results-list")
+            .role("tree")
+            .w_full()
+            .gap(1.0)
+            .padding(6.0)
+            .pb(48.0)
+            .growth(GrowthSpec::default())
+            .virtual_overscan(0.5, 0.5)
+            .virtual_rows_version((results_rev, scanning, lang, dark, text_scale_bits))
+            .virtual_rows(
+                ws.flat_rows.len(),
+                row_height,
+                |s: &State, i: usize| -> Cow<'_, str> {
+                    if let Some(r) = s.workspace_search.flat_rows.get(i) {
+                        Cow::Owned(r.key.clone())
+                    } else {
+                        Cow::Borrowed("empty-search-row")
+                    }
+                },
+                move |s: &State, idx: usize| -> El {
+                    let Some(item) = s.workspace_search.flat_rows.get(idx) else {
+                        return el().key("empty-search-row");
+                    };
+                    let c = &panel_kit.c;
+                    match item.kind {
+                        FlatSearchRowKind::FileHeader { group_idx } => {
+                            let Some(group) = s.workspace_search.groups.get(group_idx) else {
+                                return el().key("empty-search-row");
+                            };
+                            let collapsed = s.workspace_search.is_file_collapsed(&group.path);
+                            let expanded = !collapsed;
+                            let file_path = group.path.clone();
+                            let chevron = if expanded {
+                                &glyphs::CHEVRON_DOWN
+                            } else {
+                                &glyphs::CHEVRON_RIGHT
+                            };
+                            let badge_bg =
+                                panel_kit.alpha(c.text_base, if dark { 0.12 } else { 0.08 });
+                            let badge_text = group.matches.len().to_string();
+                            let label = format!("{} ({})", group.display_path, badge_text);
+                            crate::ui::accessible_tree_row(
+                                row()
+                                    .key(item.key.clone())
+                                    .w_full()
+                                    .min_h(row_height)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .radius(5.0)
+                                    .hover(c.hover)
+                                    .press(c.pressed)
+                                    .child(icon(chevron, 12.0).color(c.icon_muted).a11y_hidden())
+                                    .child(
+                                        icon(&glyphs::FILE_TEXT, 13.0)
+                                            .color(c.icon_muted)
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        text(group.display_path.clone())
+                                            .font(panel_kit.ty.ui_medium)
+                                            .color(c.text_base)
+                                            .truncate()
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        row()
+                                            .px(6.0)
+                                            .py(1.0)
+                                            .radius(10.0)
+                                            .fill(badge_bg)
+                                            .center()
+                                            .child(
+                                                text(badge_text)
+                                                    .font(panel_kit.ty.small)
+                                                    .color(c.text_muted)
+                                                    .a11y_hidden(),
+                                            ),
+                                    ),
+                                label,
+                                crate::ui::TreeRowA11y {
+                                    depth: 0,
+                                    expanded: Some(expanded),
+                                    loading: false,
+                                    selected: false,
+                                    enabled: true,
+                                },
+                                &panel_kit,
+                                move |s: &mut State| s.toggle_workspace_search_file(&file_path),
+                            )
+                        }
+                        FlatSearchRowKind::Match {
+                            group_idx,
+                            match_idx,
+                        } => {
+                            let Some(group) = s.workspace_search.groups.get(group_idx) else {
+                                return el().key("empty-search-row");
+                            };
+                            let Some(m) = group.matches.get(match_idx) else {
+                                return el().key("empty-search-row");
+                            };
+                            let match_bg =
+                                rune::oklch(0.84, 0.14, 85.0).alpha(if dark { 0.34 } else { 0.40 });
+                            let mut snippet_el = text(m.snippet.clone())
+                                .font(panel_kit.ty.small)
+                                .color(c.text_muted)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .a11y_hidden();
+                            let r = &m.snippet_match_range;
+                            if r.start < r.end
+                                && r.end <= m.snippet.len()
+                                && m.snippet.is_char_boundary(r.start)
+                                && m.snippet.is_char_boundary(r.end)
+                            {
+                                snippet_el = snippet_el.text_highlights(vec![
+                                    TextHighlight::new(r.clone(), match_bg).pad(1.0).radius(2.0),
+                                ]);
+                            }
+                            let line_str = m.line_number.to_string();
+                            let label =
+                                format!("{}:{} {}", group.display_path, m.line_number, m.snippet);
+                            crate::ui::accessible_option_button(
+                                row()
+                                    .key(item.key.clone())
+                                    .w_full()
+                                    .min_h(row_height)
+                                    .pl(22.0)
+                                    .pr(8.0)
+                                    .py(2.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .radius(5.0)
+                                    .hover(c.hover)
+                                    .press(c.pressed)
+                                    .child(
+                                        text(line_str)
+                                            .font(panel_kit.ty.small)
+                                            .color(c.text_faint)
+                                            .min_w(22.0)
+                                            .a11y_hidden(),
+                                    )
+                                    .child(snippet_el),
+                                label,
+                                false,
+                                true,
+                                &panel_kit,
+                                move |s: &mut State, tx: &mut Tx| {
+                                    s.open_workspace_search_match(group_idx, match_idx, tx);
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+    };
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(header)
+        .child(crate::ui::horizontal_rule(k))
+        .child(
+            col()
+                .key("search-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar(k),
+        )
+}
+
 fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
@@ -847,6 +1288,14 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             k,
         ))
         .child(sidebar_mode_tab(
+            "sidebar-tab-search",
+            t.search,
+            mode == SidebarMode::Search,
+            Some("search-scroll"),
+            SidebarMode::Search,
+            k,
+        ))
+        .child(sidebar_mode_tab(
             "sidebar-tab-backlinks",
             t.backlinks,
             mode == SidebarMode::Backlinks,
@@ -857,6 +1306,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
 
     let body = match mode {
         SidebarMode::Files => files_panel_body(s, lang, k),
+        SidebarMode::Search => search_panel_body(s, lang, k),
         SidebarMode::Backlinks => backlinks_panel_body(s, lang, k),
         SidebarMode::Outline => {
             let tab_id = s.active_tab().id;

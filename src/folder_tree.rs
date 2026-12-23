@@ -15,6 +15,7 @@ pub enum SidebarMode {
     #[default]
     Outline,
     Files,
+    Search,
     Backlinks,
 }
 
