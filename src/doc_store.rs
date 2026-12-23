@@ -31,6 +31,7 @@ pub(crate) const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 thread_local! {
     static RECORD_PARSE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
     static RECORD_ALL_ROW_HEIGHTS_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+    static RECORD_CANONICAL_SERIALIZE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -41,6 +42,11 @@ pub(crate) fn block_store_parse_count_on_current_thread() -> usize {
 #[cfg(test)]
 pub(crate) fn block_store_all_row_heights_count_on_current_thread() -> usize {
     RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn block_store_canonical_serialize_count_on_current_thread() -> usize {
+    RECORD_CANONICAL_SERIALIZE_ON_THREAD.with(Cell::get)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2278,6 +2284,10 @@ impl BlockStore {
         }
     }
 
+    pub(crate) fn raw_source_arc(&self) -> Arc<str> {
+        Arc::clone(&self.raw_source)
+    }
+
     fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
         match &mut self.pending_metadata_delta {
             PendingMetadataDelta::Full => {}
@@ -3394,8 +3404,9 @@ impl BlockStore {
         self.write_markdown_tracking(out, None, false).map(|_| ())
     }
 
+    #[cfg(test)]
     pub(crate) fn to_canonical_markdown(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.raw_source.len());
         let _ = self.write_markdown_tracking(&mut out, None, true);
         out
     }
@@ -3406,6 +3417,10 @@ impl BlockStore {
         track_idx: Option<usize>,
         force_serialize: bool,
     ) -> Result<Option<Range<usize>>, fmt::Error> {
+        #[cfg(test)]
+        if force_serialize {
+            RECORD_CANONICAL_SERIALIZE_ON_THREAD.with(|c| c.set(c.get() + 1));
+        }
         if !self.touched && !force_serialize {
             out.write_str(&self.raw_source)?;
             let tracked = track_idx.and_then(|idx| self.untouched_raw_range_for_slot(idx));
@@ -3454,7 +3469,7 @@ impl BlockStore {
         if !self.touched {
             return self.raw_source.as_ref().to_owned();
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.raw_source.len());
         let _ = self.write_markdown(&mut out);
         out
     }
@@ -3501,14 +3516,14 @@ impl BlockStore {
         target_idx: Option<usize>,
         anchor: Option<crate::history::FocusAnchor>,
     ) -> (String, Option<usize>) {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.raw_source.len());
         let tracked = if !self.touched {
             out.push_str(&self.raw_source);
             let raw_range = target_idx.and_then(|idx| self.untouched_raw_range_for_slot(idx));
             if raw_range.is_some() || target_idx.is_none() {
                 raw_range
             } else {
-                let mut serialized = String::new();
+                let mut serialized = String::with_capacity(self.raw_source.len());
                 self.write_markdown_tracking(&mut serialized, target_idx, true)
                     .ok()
                     .flatten()

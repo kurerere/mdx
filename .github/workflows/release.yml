@@ -48,11 +48,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             package: windows
           - id: macos-aarch64
-            os: macos-latest
+            os: ${{ vars.MACOS_RUNNER || 'macos-15' }}
             target: aarch64-apple-darwin
             package: macos
           - id: macos-x86_64
-            os: macos-latest
+            os: ${{ vars.MACOS_RUNNER || 'macos-15' }}
             target: x86_64-apple-darwin
             package: macos
           - id: linux-x86_64
