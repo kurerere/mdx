@@ -491,6 +491,188 @@ pub(crate) struct PendingEditSnapshot {
     pub(crate) target: PendingEditTarget,
 }
 
+#[derive(Clone, Copy)]
+struct EditCommitContext {
+    index: usize,
+    block_id: u64,
+    before_rev: u64,
+    after_rev: u64,
+    coalesce: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlainEditBlockKind {
+    Code,
+    Frontmatter,
+    MathBlock,
+}
+
+impl PlainEditBlockKind {
+    fn focus_anchor(self, block_id: u64, caret: usize) -> history::FocusAnchor {
+        match self {
+            Self::Code => history::FocusAnchor::Code { block_id, caret },
+            Self::Frontmatter => history::FocusAnchor::Frontmatter { block_id, caret },
+            Self::MathBlock => history::FocusAnchor::MathBlock { block_id, caret },
+        }
+    }
+
+    fn pending_target(self, text: String, caret: usize) -> PendingEditTarget {
+        match self {
+            Self::Code => PendingEditTarget::Code { text, caret },
+            Self::Frontmatter => PendingEditTarget::Frontmatter { text, caret },
+            Self::MathBlock => PendingEditTarget::MathBlock { text, caret },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RichEditBlockKind {
+    Rich,
+    FootnoteDef,
+}
+
+impl RichEditBlockKind {
+    fn focus_anchor(self, block_id: u64, caret: usize) -> history::FocusAnchor {
+        match self {
+            Self::Rich => history::FocusAnchor::Rich { block_id, caret },
+            Self::FootnoteDef => history::FocusAnchor::FootnoteDef { block_id, caret },
+        }
+    }
+}
+
+struct RichEditSnapshotState<'a> {
+    text: &'a mut String,
+    marks: &'a mut Vec<MarkRange>,
+    caret: &'a mut usize,
+}
+
+fn clamped_caret_and_focus(
+    edit: &TextEdit,
+    build_focus: impl FnOnce(usize) -> history::FocusAnchor,
+) -> (usize, Option<history::FocusAnchor>) {
+    let caret = edit.focus.min(edit.text.len());
+    (caret, Some(build_focus(caret)))
+}
+
+fn reset_pending_edit_snapshot(
+    pending: &mut Option<PendingEditSnapshot>,
+    next: Option<(u64, PendingEditTarget)>,
+) {
+    *pending = next.map(|(block_id, target)| PendingEditSnapshot { block_id, target });
+}
+
+fn commit_plain_block_edit(
+    ctx: EditCommitContext,
+    kind: PlainEditBlockKind,
+    edit: &TextEdit,
+    pending: &mut Option<PendingEditSnapshot>,
+    history: &mut history::DocumentHistory,
+) {
+    let (after_caret, after_focus) =
+        clamped_caret_and_focus(edit, |caret| kind.focus_anchor(ctx.block_id, caret));
+    let matched = match pending {
+        Some(PendingEditSnapshot {
+            block_id: snap_id,
+            target,
+        }) if *snap_id == ctx.block_id => match (kind, target) {
+            (
+                PlainEditBlockKind::Code,
+                PendingEditTarget::Code {
+                    text: before_text,
+                    caret: before_caret,
+                },
+            )
+            | (
+                PlainEditBlockKind::Frontmatter,
+                PendingEditTarget::Frontmatter {
+                    text: before_text,
+                    caret: before_caret,
+                },
+            )
+            | (
+                PlainEditBlockKind::MathBlock,
+                PendingEditTarget::MathBlock {
+                    text: before_text,
+                    caret: before_caret,
+                },
+            ) => Some((before_text, before_caret)),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Some((before_text, before_caret)) = matched {
+        let (start, removed, inserted) = history::diff_source_text(before_text, &edit.text);
+        if !removed.is_empty() || !inserted.is_empty() {
+            before_text.replace_range(start..start + removed.len(), &inserted);
+            history.push(history::HistoryEntry {
+                before_rev: ctx.before_rev,
+                after_rev: ctx.after_rev,
+                op: history::HistoryOp::CodeText {
+                    index: ctx.index,
+                    block_id: ctx.block_id,
+                    start,
+                    removed,
+                    inserted,
+                },
+                before_focus: Some(kind.focus_anchor(ctx.block_id, *before_caret)),
+                after_focus,
+                coalesce_key: ctx.coalesce.then_some(ctx.block_id),
+                timestamp_ms: now_ms(),
+            });
+        }
+        *before_caret = after_caret;
+    } else {
+        reset_pending_edit_snapshot(
+            pending,
+            Some((
+                ctx.block_id,
+                kind.pending_target(edit.text.clone(), after_caret),
+            )),
+        );
+    }
+}
+
+fn commit_rich_text_edit(
+    ctx: EditCommitContext,
+    kind: RichEditBlockKind,
+    edit: &TextEdit,
+    before: RichEditSnapshotState<'_>,
+    after_caret: usize,
+    history: &mut history::DocumentHistory,
+) {
+    let (start, removed, inserted) = history::diff_source_text(before.text, &edit.text);
+    let marks_changed = before.marks.as_slice() != edit.marks();
+    if !removed.is_empty() || !inserted.is_empty() || marks_changed {
+        before
+            .text
+            .replace_range(start..start + removed.len(), &inserted);
+        let marks = if marks_changed {
+            let prev = std::mem::replace(before.marks, edit.marks().to_vec());
+            Some((prev, before.marks.clone()))
+        } else {
+            None
+        };
+        history.push(history::HistoryEntry {
+            before_rev: ctx.before_rev,
+            after_rev: ctx.after_rev,
+            op: history::HistoryOp::RichText {
+                index: ctx.index,
+                block_id: ctx.block_id,
+                start,
+                removed,
+                inserted,
+                marks,
+            },
+            before_focus: Some(kind.focus_anchor(ctx.block_id, *before.caret)),
+            after_focus: Some(kind.focus_anchor(ctx.block_id, after_caret)),
+            coalesce_key: ctx.coalesce.then_some(ctx.block_id),
+            timestamp_ms: now_ms(),
+        });
+    }
+    *before.caret = after_caret;
+}
+
 pub(crate) struct BlockMetadata {
     pub(crate) headings: Vec<Heading>,
     pub(crate) heading_keys: HashSet<String>,
@@ -2561,20 +2743,24 @@ impl OpenDocument {
     ) {
         let before_rev = self.edit_rev.saturating_sub(1);
         let Some(idx) = self.blocks.position_by_id(block_id) else {
-            self.pending_edit_snapshot = None;
+            reset_pending_edit_snapshot(&mut self.pending_edit_snapshot, None);
             return;
         };
         let blocks = &self.blocks;
         let focused_block = self.focused_block;
-        let edit_rev = self.edit_rev;
+        let ctx = EditCommitContext {
+            index: idx,
+            block_id,
+            before_rev,
+            after_rev: self.edit_rev,
+            coalesce,
+        };
         let pending = &mut self.pending_edit_snapshot;
         let history = &mut self.history;
         let found = blocks.with_block(idx, focused_block, |block| match (block, table_cell) {
             (EditorBlock::Rich { kind, edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Rich {
-                    block_id,
-                    caret: after_caret,
+                let (after_caret, after_focus) = clamped_caret_and_focus(edit, |caret| {
+                    RichEditBlockKind::Rich.focus_anchor(block_id, caret)
                 });
                 if let Some(PendingEditSnapshot {
                     block_id: snap_id,
@@ -2589,38 +2775,18 @@ impl OpenDocument {
                     && *snap_id == block_id
                 {
                     if *before_kind == *kind {
-                        let (start, removed, inserted) =
-                            history::diff_source_text(before_text, &edit.text);
-                        let marks_changed = before_marks.as_slice() != edit.marks();
-                        if !removed.is_empty() || !inserted.is_empty() || marks_changed {
-                            before_text.replace_range(start..start + removed.len(), &inserted);
-                            let marks = if marks_changed {
-                                let prev = std::mem::replace(before_marks, edit.marks().to_vec());
-                                Some((prev, before_marks.clone()))
-                            } else {
-                                None
-                            };
-                            history.push(history::HistoryEntry {
-                                before_rev,
-                                after_rev: edit_rev,
-                                op: history::HistoryOp::RichText {
-                                    index: idx,
-                                    block_id,
-                                    start,
-                                    removed,
-                                    inserted,
-                                    marks,
-                                },
-                                before_focus: Some(history::FocusAnchor::Rich {
-                                    block_id,
-                                    caret: *before_caret,
-                                }),
-                                after_focus,
-                                coalesce_key: coalesce.then_some(block_id),
-                                timestamp_ms: now_ms(),
-                            });
-                        }
-                        *before_caret = after_caret;
+                        commit_rich_text_edit(
+                            ctx,
+                            RichEditBlockKind::Rich,
+                            edit,
+                            RichEditSnapshotState {
+                                text: before_text,
+                                marks: before_marks,
+                                caret: before_caret,
+                            },
+                            after_caret,
+                            history,
+                        );
                     } else {
                         let prev_kind = *before_kind;
                         let prev_caret = *before_caret;
@@ -2639,189 +2805,54 @@ impl OpenDocument {
                             edit: edit.clone(),
                         };
                         history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
+                            before_rev: ctx.before_rev,
+                            after_rev: ctx.after_rev,
                             op: history::HistoryOp::SpliceBlocks {
                                 index: idx,
                                 before: vec![BlockSlotSnapshot::Edited(before_block)],
                                 after: vec![BlockSlotSnapshot::Edited(after_block)],
                             },
-                            before_focus: Some(history::FocusAnchor::Rich {
-                                block_id,
-                                caret: prev_caret,
-                            }),
+                            before_focus: Some(
+                                RichEditBlockKind::Rich.focus_anchor(block_id, prev_caret),
+                            ),
                             after_focus,
                             coalesce_key: None,
                             timestamp_ms: now_ms(),
                         });
                     }
                 } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::Rich {
-                            kind: *kind,
-                            text: edit.text.clone(),
-                            marks: edit.marks().to_vec(),
-                            caret: after_caret,
-                        },
-                    });
+                    reset_pending_edit_snapshot(
+                        pending,
+                        Some((
+                            block_id,
+                            PendingEditTarget::Rich {
+                                kind: *kind,
+                                text: edit.text.clone(),
+                                marks: edit.marks().to_vec(),
+                                caret: after_caret,
+                            },
+                        )),
+                    );
                 }
             }
             (EditorBlock::Code { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Code {
-                    block_id,
-                    caret: after_caret,
-                });
-                if let Some(PendingEditSnapshot {
-                    block_id: snap_id,
-                    target:
-                        PendingEditTarget::Code {
-                            text: before_text,
-                            caret: before_caret,
-                        },
-                }) = pending
-                    && *snap_id == block_id
-                {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    if !removed.is_empty() || !inserted.is_empty() {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::CodeText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                            },
-                            before_focus: Some(history::FocusAnchor::Code {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::Code {
-                            text: edit.text.clone(),
-                            caret: after_caret,
-                        },
-                    });
-                }
+                commit_plain_block_edit(ctx, PlainEditBlockKind::Code, edit, pending, history);
             }
             (EditorBlock::Frontmatter { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Frontmatter {
-                    block_id,
-                    caret: after_caret,
-                });
-                if let Some(PendingEditSnapshot {
-                    block_id: snap_id,
-                    target:
-                        PendingEditTarget::Frontmatter {
-                            text: before_text,
-                            caret: before_caret,
-                        },
-                }) = pending
-                    && *snap_id == block_id
-                {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    if !removed.is_empty() || !inserted.is_empty() {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::CodeText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                            },
-                            before_focus: Some(history::FocusAnchor::Frontmatter {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::Frontmatter {
-                            text: edit.text.clone(),
-                            caret: after_caret,
-                        },
-                    });
-                }
+                commit_plain_block_edit(
+                    ctx,
+                    PlainEditBlockKind::Frontmatter,
+                    edit,
+                    pending,
+                    history,
+                );
             }
             (EditorBlock::MathBlock { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::MathBlock {
-                    block_id,
-                    caret: after_caret,
-                });
-                if let Some(PendingEditSnapshot {
-                    block_id: snap_id,
-                    target:
-                        PendingEditTarget::MathBlock {
-                            text: before_text,
-                            caret: before_caret,
-                        },
-                }) = pending
-                    && *snap_id == block_id
-                {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    if !removed.is_empty() || !inserted.is_empty() {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::CodeText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                            },
-                            before_focus: Some(history::FocusAnchor::MathBlock {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::MathBlock {
-                            text: edit.text.clone(),
-                            caret: after_caret,
-                        },
-                    });
-                }
+                commit_plain_block_edit(ctx, PlainEditBlockKind::MathBlock, edit, pending, history);
             }
             (EditorBlock::FootnoteDef { edit, .. }, None) => {
-                let after_caret = edit.focus.min(edit.text.len());
-                let after_focus = Some(history::FocusAnchor::FootnoteDef {
-                    block_id,
-                    caret: after_caret,
+                let (after_caret, _) = clamped_caret_and_focus(edit, |caret| {
+                    RichEditBlockKind::FootnoteDef.focus_anchor(block_id, caret)
                 });
                 if let Some(PendingEditSnapshot {
                     block_id: snap_id,
@@ -2834,60 +2865,43 @@ impl OpenDocument {
                 }) = pending
                     && *snap_id == block_id
                 {
-                    let (start, removed, inserted) =
-                        history::diff_source_text(before_text, &edit.text);
-                    let marks_changed = before_marks.as_slice() != edit.marks();
-                    if !removed.is_empty() || !inserted.is_empty() || marks_changed {
-                        before_text.replace_range(start..start + removed.len(), &inserted);
-                        let marks = if marks_changed {
-                            let prev = std::mem::replace(before_marks, edit.marks().to_vec());
-                            Some((prev, before_marks.clone()))
-                        } else {
-                            None
-                        };
-                        history.push(history::HistoryEntry {
-                            before_rev,
-                            after_rev: edit_rev,
-                            op: history::HistoryOp::RichText {
-                                index: idx,
-                                block_id,
-                                start,
-                                removed,
-                                inserted,
-                                marks,
-                            },
-                            before_focus: Some(history::FocusAnchor::FootnoteDef {
-                                block_id,
-                                caret: *before_caret,
-                            }),
-                            after_focus,
-                            coalesce_key: coalesce.then_some(block_id),
-                            timestamp_ms: now_ms(),
-                        });
-                    }
-                    *before_caret = after_caret;
-                } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::FootnoteDef {
-                            text: edit.text.clone(),
-                            marks: edit.marks().to_vec(),
-                            caret: after_caret,
+                    commit_rich_text_edit(
+                        ctx,
+                        RichEditBlockKind::FootnoteDef,
+                        edit,
+                        RichEditSnapshotState {
+                            text: before_text,
+                            marks: before_marks,
+                            caret: before_caret,
                         },
-                    });
+                        after_caret,
+                        history,
+                    );
+                } else {
+                    reset_pending_edit_snapshot(
+                        pending,
+                        Some((
+                            block_id,
+                            PendingEditTarget::FootnoteDef {
+                                text: edit.text.clone(),
+                                marks: edit.marks().to_vec(),
+                                caret: after_caret,
+                            },
+                        )),
+                    );
                 }
             }
             (EditorBlock::Table { table, .. }, Some((r, c))) => {
                 let Some(cell_edit) = table.cell(r, c) else {
-                    *pending = None;
+                    reset_pending_edit_snapshot(pending, None);
                     return;
                 };
-                let after_caret = cell_edit.focus.min(cell_edit.text.len());
-                let after_focus = Some(history::FocusAnchor::Table {
-                    block_id,
-                    cell: (r, c),
-                    caret: after_caret,
-                });
+                let (after_caret, after_focus) =
+                    clamped_caret_and_focus(cell_edit, |caret| history::FocusAnchor::Table {
+                        block_id,
+                        cell: (r, c),
+                        caret,
+                    });
                 let after_cell = Box::new(cell_edit.clone());
                 if let Some(PendingEditSnapshot {
                     block_id: snap_id,
@@ -2905,8 +2919,8 @@ impl OpenDocument {
                     let prev_caret = *before_caret;
                     *before_caret = after_caret;
                     history.push(history::HistoryEntry {
-                        before_rev,
-                        after_rev: edit_rev,
+                        before_rev: ctx.before_rev,
+                        after_rev: ctx.after_rev,
                         op: history::HistoryOp::TableCell {
                             index: idx,
                             block_id,
@@ -2924,22 +2938,25 @@ impl OpenDocument {
                         timestamp_ms: now_ms(),
                     });
                 } else {
-                    *pending = Some(PendingEditSnapshot {
-                        block_id,
-                        target: PendingEditTarget::TableCell {
-                            cell: (r, c),
-                            edit: after_cell,
-                            caret: after_caret,
-                        },
-                    });
+                    reset_pending_edit_snapshot(
+                        pending,
+                        Some((
+                            block_id,
+                            PendingEditTarget::TableCell {
+                                cell: (r, c),
+                                edit: after_cell,
+                                caret: after_caret,
+                            },
+                        )),
+                    );
                 }
             }
             _ => {
-                *pending = None;
+                reset_pending_edit_snapshot(pending, None);
             }
         });
         if found.is_none() {
-            self.pending_edit_snapshot = None;
+            reset_pending_edit_snapshot(&mut self.pending_edit_snapshot, None);
         }
     }
 

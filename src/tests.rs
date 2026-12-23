@@ -40445,4 +40445,306 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(rt.find("wikilink-menu").is_none());
         assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
     }
+
+    #[test]
+    fn commit_edit_snapshot_frontmatter_math_and_footnote_undo_redo_and_focus() {
+        let md = "---\ntitle: Demo\n---\n\n$$\nx^2 + y^2\n$$\n\n[^1]: Original **note**.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("commit-helpers.md"));
+
+        let mut fm_id = None;
+        let mut math_id = None;
+        let mut fn_id = None;
+        for idx in 0..doc.blocks.len() {
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Frontmatter { id, .. } => fm_id = Some(*id),
+                EditorBlock::MathBlock { id, .. } => math_id = Some(*id),
+                EditorBlock::FootnoteDef { id, .. } => fn_id = Some(*id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let math_id = math_id.expect("math block");
+        let fn_id = fn_id.expect("footnote def block");
+        let mut tx = Tx::default();
+
+        // 1. Frontmatter commit + undo/redo + focus restoration.
+        let fm_orig = doc
+            .blocks
+            .with_block_by_id(fm_id, None, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let fm_before_caret = fm_orig.len();
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(fm_before_caret);
+        }
+        doc.ensure_edit_snapshot(fm_id, None);
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.insert("\nauthor: Ada");
+        }
+        let fm_after_caret = fm_before_caret + "\nauthor: Ada".len();
+        doc.bump_block_rev(fm_id);
+        doc.refresh_single_block_metadata(fm_id);
+        doc.mark_block_modified(fm_id);
+        doc.commit_edit_snapshot(fm_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fm_id));
+        let (fm_undone, fm_undone_caret) = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fm_undone, fm_orig);
+        assert_eq!(fm_undone_caret, fm_before_caret);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fm_id));
+        let (fm_redone, fm_redone_caret) = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fm_redone, format!("{fm_orig}\nauthor: Ada"));
+        assert_eq!(fm_redone_caret, fm_after_caret);
+
+        // 2. MathBlock commit + undo/redo + focus restoration.
+        let math_orig = doc
+            .blocks
+            .with_block_by_id(math_id, None, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let math_before_caret = math_orig.len();
+        if let Some(EditorBlock::MathBlock { edit, .. }) = doc.blocks.materialize_by_id_mut(math_id)
+        {
+            edit.set_caret(math_before_caret);
+        }
+        doc.ensure_edit_snapshot(math_id, None);
+        if let Some(EditorBlock::MathBlock { edit, .. }) = doc.blocks.materialize_by_id_mut(math_id)
+        {
+            edit.insert(" = z^2");
+        }
+        let math_after_caret = math_before_caret + " = z^2".len();
+        doc.bump_block_rev(math_id);
+        doc.refresh_single_block_metadata(math_id);
+        doc.mark_block_modified(math_id);
+        doc.commit_edit_snapshot(math_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(math_id));
+        let (math_undone, math_undone_caret) = doc
+            .blocks
+            .with_block_by_id(math_id, doc.focused_block, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(math_undone, math_orig);
+        assert_eq!(math_undone_caret, math_before_caret);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(math_id));
+        let (math_redone, math_redone_caret) = doc
+            .blocks
+            .with_block_by_id(math_id, doc.focused_block, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(math_redone, format!("{math_orig} = z^2"));
+        assert_eq!(math_redone_caret, math_after_caret);
+
+        // 3. FootnoteDef commit (text + shifted marks) + undo/redo + focus restoration.
+        let (fn_orig_text, fn_orig_marks) = doc
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert!(!fn_orig_marks.is_empty());
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fn_id, None);
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.insert("Updated: ");
+        }
+        let fn_after_caret = "Updated: ".len();
+        doc.bump_block_rev(fn_id);
+        doc.refresh_single_block_metadata(fn_id);
+        doc.mark_block_modified(fn_id);
+        doc.commit_edit_snapshot(fn_id, None, false);
+
+        let (fn_edited_text, fn_edited_marks) = doc
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_edited_text, format!("Updated: {fn_orig_text}"));
+        assert_ne!(fn_edited_marks, fn_orig_marks);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fn_id));
+        let (fn_undone_text, fn_undone_marks, fn_undone_caret) = doc
+            .blocks
+            .with_block_by_id(fn_id, doc.focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => {
+                    (edit.text.clone(), edit.marks().to_vec(), edit.focus)
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_undone_text, fn_orig_text);
+        assert_eq!(fn_undone_marks, fn_orig_marks);
+        assert_eq!(fn_undone_caret, 0);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fn_id));
+        let (fn_redone_text, fn_redone_marks, fn_redone_caret) = doc
+            .blocks
+            .with_block_by_id(fn_id, doc.focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => {
+                    (edit.text.clone(), edit.marks().to_vec(), edit.focus)
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_redone_text, fn_edited_text);
+        assert_eq!(fn_redone_marks, fn_edited_marks);
+        assert_eq!(fn_redone_caret, fn_after_caret);
+    }
+
+    #[test]
+    fn commit_edit_snapshot_noop_caret_and_mismatch_handling() {
+        let md = "---\ntitle: Demo\n---\n\n$$\nx^2\n$$\n\n[^1]: Note text.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("commit-edges.md"));
+
+        let mut fm_id = None;
+        let mut math_id = None;
+        let mut fn_id = None;
+        for idx in 0..doc.blocks.len() {
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Frontmatter { id, .. } => fm_id = Some(*id),
+                EditorBlock::MathBlock { id, .. } => math_id = Some(*id),
+                EditorBlock::FootnoteDef { id, .. } => fn_id = Some(*id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let math_id = math_id.expect("math block");
+        let fn_id = fn_id.expect("footnote def block");
+        let mut tx = Tx::default();
+
+        // 1. No-op commit on Frontmatter pushes no history entry but updates pending caret.
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fm_id, None);
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(5);
+        }
+        doc.commit_edit_snapshot(fm_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::Frontmatter { caret: 5, .. },
+            }) if block_id == fm_id
+        ));
+
+        // Subsequent edit records caret 5 as before_focus.
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.insert("X");
+        }
+        doc.mark_block_modified(fm_id);
+        doc.commit_edit_snapshot(fm_id, None, false);
+        assert!(doc.apply_undo(&mut tx));
+        let restored_fm_caret = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => edit.focus,
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(restored_fm_caret, 5);
+        doc.clear_history();
+
+        // 2. No-op commit on FootnoteDef pushes no history entry but updates pending caret.
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fn_id, None);
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(4);
+        }
+        doc.commit_edit_snapshot(fn_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::FootnoteDef { caret: 4, .. },
+            }) if block_id == fn_id
+        ));
+
+        // 3. Snapshot mismatch (pending holds FootnoteDef, commit targets MathBlock) resets
+        //    pending_edit_snapshot to MathBlock without pushing history.
+        doc.commit_edit_snapshot(math_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::MathBlock { .. },
+            }) if block_id == math_id
+        ));
+
+        // 4. Snapshot target-variant mismatch with same block_id resets to the matching variant.
+        doc.pending_edit_snapshot = Some(PendingEditSnapshot {
+            block_id: math_id,
+            target: PendingEditTarget::Code {
+                text: "stale".to_owned(),
+                caret: 0,
+            },
+        });
+        doc.commit_edit_snapshot(math_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::MathBlock { .. },
+            }) if block_id == math_id
+        ));
+
+        // 5. Mismatched table_cell on non-table block clears pending_edit_snapshot.
+        doc.commit_edit_snapshot(math_id, Some((0, 0)), false);
+        assert!(doc.pending_edit_snapshot.is_none());
+
+        // 6. Missing block_id clears pending_edit_snapshot.
+        doc.ensure_edit_snapshot(math_id, None);
+        assert!(doc.pending_edit_snapshot.is_some());
+        doc.commit_edit_snapshot(u64::MAX, None, false);
+        assert!(doc.pending_edit_snapshot.is_none());
+    }
 }
