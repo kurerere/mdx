@@ -566,6 +566,9 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                         | ShortcutAction::Save
                         | ShortcutAction::ExportHtml
                         | ShortcutAction::ExportPdf
+                        | ShortcutAction::Print
+                        | ShortcutAction::CopyAsHtml
+                        | ShortcutAction::CopyAsMarkdown
                         | ShortcutAction::Reload
                 );
                 if preserves_previous_focus

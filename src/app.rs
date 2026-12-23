@@ -9,15 +9,18 @@ use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
-    ExportFormat, ExportJob, ExportNotice, ExportOutcome, ExportWorker, HtmlExportOptions,
-    default_export_file_name,
+    ExportFormat, ExportJob, ExportJobKind, ExportNotice, ExportOutcome, ExportWorker,
+    HtmlExportOptions, default_export_file_name, file_path_to_uri,
+    render_markdown_to_html_fragment, temp_print_html_path,
 };
 use crate::file_watcher::FileWatcher;
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
     SidebarMode, create_new_markdown_file,
 };
-use crate::i18n::{Language, export_pdf_fallback_message, export_succeeded_message, strings};
+use crate::i18n::{
+    Language, export_pdf_fallback_message, export_succeeded_message, print_ready_message, strings,
+};
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
     self, PersistedDocumentMode, PersistedFingerprint, PersistedTab, PersistedTabKind,
@@ -4549,7 +4552,7 @@ impl State {
         changed
     }
 
-    pub(crate) fn apply_completed_exports(&mut self, _tx: &mut Tx) -> bool {
+    pub(crate) fn apply_completed_exports(&mut self, tx: &mut Tx) -> bool {
         let results = self.export_worker.drain_completed();
         if results.is_empty() {
             return false;
@@ -4559,6 +4562,10 @@ impl State {
             let target_window = self
                 .find_window_for_tab(res.tab_id)
                 .unwrap_or_else(|| res.window_key.clone());
+            let open_print_uri = match &res.outcome {
+                ExportOutcome::PrintReady { html_path } => Some(file_path_to_uri(html_path)),
+                _ => None,
+            };
             let apply_to = |s: &mut State| match &res.outcome {
                 ExportOutcome::Exported { path, .. } => {
                     s.errors.clear_for_export(res.tab_id);
@@ -4571,6 +4578,13 @@ impl State {
                     s.errors.clear_for_export(res.tab_id);
                     s.export_notice = Some(ExportNotice {
                         message: export_pdf_fallback_message(lang, &file_name(html_path)),
+                        open_path: Some(html_path.clone()),
+                    });
+                }
+                ExportOutcome::PrintReady { html_path } => {
+                    s.errors.clear_for_export(res.tab_id);
+                    s.export_notice = Some(ExportNotice {
+                        message: print_ready_message(lang, &file_name(html_path)),
                         open_path: Some(html_path.clone()),
                     });
                 }
@@ -4589,6 +4603,9 @@ impl State {
                 self.with_window_slot(&target_window, apply_to);
             } else {
                 apply_to(self);
+            }
+            if let Some(uri) = open_print_uri {
+                let _ = tx.open_url(&uri);
             }
         }
         true
@@ -7098,13 +7115,65 @@ pub(crate) fn enqueue_export_for_tab(
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
-        format,
+        kind: ExportJobKind::Export(format),
         path,
         snapshot,
         options,
         wake_handle,
         #[cfg(test)]
         browser_override,
+    });
+    true
+}
+
+pub(crate) fn enqueue_print_for_tab(
+    s: &mut State,
+    tab_id: u64,
+    path_override: Option<PathBuf>,
+) -> bool {
+    let lang = s.appearance.language;
+    let dark = s.is_effective_dark();
+    let base_font = s.appearance.base_font.clone();
+    let code_font = s.appearance.code_font.clone();
+    let wake_handle = s.primary_handle.clone();
+    let window_key = s
+        .find_window_for_tab(tab_id)
+        .unwrap_or_else(|| s.loaded_window.clone());
+    let Some((title, snapshot)) = s
+        .find_tab_any_window_mut(tab_id)
+        .and_then(Tab::as_document_mut)
+        .map(|doc| {
+            let doc_title = doc.title(lang);
+            let stem = Path::new(&doc_title)
+                .file_stem()
+                .and_then(|st| st.to_str())
+                .filter(|st| !st.is_empty())
+                .unwrap_or(&doc_title)
+                .to_owned();
+            (stem, doc.fingerprint_snapshot())
+        })
+    else {
+        return false;
+    };
+    let path = path_override.unwrap_or_else(|| temp_print_html_path(&title));
+    let mut options = HtmlExportOptions::new(
+        title,
+        dark,
+        lang,
+        base_font.as_deref(),
+        code_font.as_deref(),
+    );
+    options.auto_print = true;
+    s.export_worker.enqueue(ExportJob {
+        tab_id,
+        window_key,
+        kind: ExportJobKind::Print,
+        path,
+        snapshot,
+        options,
+        wake_handle,
+        #[cfg(test)]
+        browser_override: None,
     });
     true
 }
@@ -7179,6 +7248,110 @@ pub(crate) fn request_export_for_tab(
 pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat, tx: &mut Tx) {
     let tab_id = s.active_tab().id;
     request_export_for_tab(s, tab_id, format, tx);
+}
+
+pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64, _tx: &mut Tx) -> bool {
+    s.errors.clear_for_export(tab_id);
+    s.export_notice = None;
+    enqueue_print_for_tab(s, tab_id, None)
+}
+
+pub(crate) fn request_print_active_document(s: &mut State, tx: &mut Tx) -> bool {
+    let tab_id = s.active_tab().id;
+    request_print_for_tab(s, tab_id, tx)
+}
+
+fn read_snapshot_markdown(snapshot: &FingerprintSnapshot) -> Option<String> {
+    let (bytes, _) = snapshot.write_io(Vec::new()).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn copy_tab_as_markdown(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    let lang = s.appearance.language;
+    let markdown = {
+        let Some(doc) = s
+            .find_tab_any_window_mut(tab_id)
+            .and_then(Tab::as_document_mut)
+        else {
+            return false;
+        };
+        if doc.mode == DocumentMode::Preview
+            && let Some(sel) = doc.selection
+            && let Some(clip) =
+                crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel)
+            && !clip.text().is_empty()
+        {
+            clip.text().to_owned()
+        } else {
+            let snapshot = doc.fingerprint_snapshot();
+            let Some(md) = read_snapshot_markdown(&snapshot) else {
+                return false;
+            };
+            md
+        }
+    };
+    if markdown.is_empty() {
+        return false;
+    }
+    tx.copy(markdown);
+    s.export_notice = Some(ExportNotice {
+        message: strings(lang).copied_as_markdown.to_owned(),
+        open_path: None,
+    });
+    true
+}
+
+pub(crate) fn copy_active_as_markdown(s: &mut State, tx: &mut Tx) -> bool {
+    let tab_id = s.active_tab().id;
+    copy_tab_as_markdown(s, tab_id, tx)
+}
+
+pub(crate) fn copy_tab_as_html(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    let lang = s.appearance.language;
+    let html = {
+        let Some(doc) = s
+            .find_tab_any_window_mut(tab_id)
+            .and_then(Tab::as_document_mut)
+        else {
+            return false;
+        };
+        if doc.mode == DocumentMode::Preview
+            && let Some(sel) = doc.selection
+            && let Some(clip) =
+                crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel)
+        {
+            if let Some(selected_html) = clip.html().filter(|h| !h.is_empty()) {
+                selected_html.to_owned()
+            } else if !clip.text().is_empty() {
+                render_markdown_to_html_fragment(clip.text())
+            } else {
+                String::new()
+            }
+        } else {
+            let snapshot = doc.fingerprint_snapshot();
+            let Some(md) = read_snapshot_markdown(&snapshot) else {
+                return false;
+            };
+            if md.is_empty() {
+                return false;
+            }
+            render_markdown_to_html_fragment(&md)
+        }
+    };
+    if html.is_empty() {
+        return false;
+    }
+    tx.copy(html);
+    s.export_notice = Some(ExportNotice {
+        message: strings(lang).copied_as_html.to_owned(),
+        open_path: None,
+    });
+    true
+}
+
+pub(crate) fn copy_active_as_html(s: &mut State, tx: &mut Tx) -> bool {
+    let tab_id = s.active_tab().id;
+    copy_tab_as_html(s, tab_id, tx)
 }
 
 pub(crate) fn save_active_document(s: &mut State, tx: &mut Tx) {

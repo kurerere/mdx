@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,12 @@ impl ExportFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportJobKind {
+    Export(ExportFormat),
+    Print,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExportNotice {
     pub(crate) message: String,
@@ -51,6 +58,7 @@ pub(crate) struct HtmlExportOptions {
     pub(crate) base_font: String,
     pub(crate) code_font: String,
     pub(crate) include_outline: bool,
+    pub(crate) auto_print: bool,
 }
 
 fn sanitize_css_font_family(font: &str) -> String {
@@ -89,6 +97,7 @@ impl HtmlExportOptions {
                 .map(|f| format!("\"{f}\", {DEFAULT_CODE_FONT}"))
                 .unwrap_or_else(|| DEFAULT_CODE_FONT.to_owned()),
             include_outline: true,
+            auto_print: false,
         }
     }
 }
@@ -134,7 +143,44 @@ impl ExportError {
 pub(crate) enum ExportOutcome {
     Exported { path: PathBuf, format: ExportFormat },
     PdfFallbackReady { html_path: PathBuf },
+    PrintReady { html_path: PathBuf },
     Failed(ExportError),
+}
+
+static PRINT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn temp_print_html_path(doc_title: &str) -> PathBuf {
+    let trimmed = doc_title.trim();
+    let stem = Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let sanitized: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe_stem = sanitized.trim_matches('-');
+    let safe_stem = if safe_stem.is_empty() {
+        "document"
+    } else {
+        safe_stem
+    };
+    let pid = std::process::id();
+    let seq = PRINT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("mdx-print-{safe_stem}-{pid}-{seq}.print.html"))
+}
+
+pub(crate) fn render_markdown_to_html_fragment(markdown: &str) -> String {
+    let parser = Parser::new_ext(markdown, markdown_options());
+    let mut out = String::new();
+    html::push_html(&mut out, parser);
+    out
 }
 
 pub(crate) fn default_export_file_name(doc_title: &str, format: ExportFormat) -> String {
@@ -309,6 +355,16 @@ pub(crate) fn render_markdown_to_html_document(
     };
     let escaped_title = escape_html(&options.title);
     let css = build_export_css(options);
+    let csp = if options.auto_print {
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' https: http:; font-src 'self'; base-uri 'none'; form-action 'none'"
+    } else {
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: http:; font-src 'self'; base-uri 'none'; form-action 'none'"
+    };
+    let print_script = if options.auto_print {
+        "  <script>window.addEventListener('load', function () { window.print(); });</script>\n"
+    } else {
+        ""
+    };
 
     let full_html = format!(
         concat!(
@@ -317,7 +373,7 @@ pub(crate) fn render_markdown_to_html_document(
             "<head>\n",
             "  <meta charset=\"utf-8\">\n",
             "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
-            "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: http:; font-src 'self'; base-uri 'none'; form-action 'none'\">\n",
+            "  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n",
             "  <title>{title}</title>\n",
             "  <style>\n{css}\n  </style>\n",
             "</head>\n",
@@ -328,15 +384,18 @@ pub(crate) fn render_markdown_to_html_document(
             "{body}",
             "    </article>\n",
             "  </main>\n",
+            "{print_script}",
             "</body>\n",
             "</html>\n",
         ),
         lang = html_lang,
         theme = if options.dark { "dark" } else { "light" },
+        csp = csp,
         title = escaped_title,
         css = css,
         outline = outline_html,
         body = body_html,
+        print_script = print_script,
     );
 
     RenderedHtml {
@@ -1044,7 +1103,7 @@ pub(crate) fn render_pdf_with_browser(
 pub(crate) struct ExportJob {
     pub(crate) tab_id: u64,
     pub(crate) window_key: String,
-    pub(crate) format: ExportFormat,
+    pub(crate) kind: ExportJobKind,
     pub(crate) path: PathBuf,
     pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) options: HtmlExportOptions,
@@ -1193,7 +1252,7 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
     let ExportJob {
         tab_id,
         window_key,
-        format,
+        kind,
         path,
         snapshot,
         options,
@@ -1210,15 +1269,23 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
         let markdown = String::from_utf8_lossy(&markdown_bytes);
         let rendered = render_markdown_to_html_document(&markdown, &options);
 
-        match format {
-            ExportFormat::Html => match write_atomic_bytes(&path, rendered.html.as_bytes()) {
-                Ok(()) => ExportOutcome::Exported {
-                    path: path.clone(),
-                    format,
+        match kind {
+            ExportJobKind::Print => match write_atomic_bytes(&path, rendered.html.as_bytes()) {
+                Ok(()) => ExportOutcome::PrintReady {
+                    html_path: path.clone(),
                 },
                 Err(e) => ExportOutcome::Failed(ExportError::Io(e.to_string())),
             },
-            ExportFormat::Pdf => {
+            ExportJobKind::Export(ExportFormat::Html) => {
+                match write_atomic_bytes(&path, rendered.html.as_bytes()) {
+                    Ok(()) => ExportOutcome::Exported {
+                        path: path.clone(),
+                        format: ExportFormat::Html,
+                    },
+                    Err(e) => ExportOutcome::Failed(ExportError::Io(e.to_string())),
+                }
+            }
+            ExportJobKind::Export(ExportFormat::Pdf) => {
                 #[cfg(test)]
                 let browser = match browser_override {
                     Some(overridden) => overridden,
@@ -1237,7 +1304,7 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
                         ) {
                             Ok(()) => ExportOutcome::Exported {
                                 path: path.clone(),
-                                format,
+                                format: ExportFormat::Pdf,
                             },
                             Err(err) => ExportOutcome::Failed(err),
                         }

@@ -164,6 +164,16 @@ pub(crate) static EXPORT_PDF_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static PRINT_ICON: Icon = Icon {
+    name: "mdx-print",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M7 8.5V4.5h10v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M6 16.5H4.5a1.5 1.5 0 0 1-1.5-1.5v-5a1.5 1.5 0 0 1 1.5-1.5h15A1.5 1.5 0 0 1 21 10v5a1.5 1.5 0 0 1-1.5 1.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M7 13.5h10v6.5H7z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+    ),
+};
+
 pub(crate) fn vertical_rule(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }

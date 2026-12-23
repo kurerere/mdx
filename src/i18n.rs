@@ -245,6 +245,11 @@ pub struct Strings {
     pub export_pdf_title: &'static str,
     pub export_html: &'static str,
     pub export_pdf: &'static str,
+    pub print_document: &'static str,
+    pub copy_as_html: &'static str,
+    pub copy_as_markdown: &'static str,
+    pub copied_as_html: &'static str,
+    pub copied_as_markdown: &'static str,
     pub open_in_browser: &'static str,
     pub dismiss_notice: &'static str,
     pub all_files_filter: &'static str,
@@ -558,6 +563,11 @@ pub static ZH: Strings = Strings {
     export_pdf_title: "导出 PDF",
     export_html: "导出 HTML",
     export_pdf: "导出 PDF",
+    print_document: "打印",
+    copy_as_html: "复制为 HTML",
+    copy_as_markdown: "复制为 Markdown",
+    copied_as_html: "已复制 HTML 到剪贴板",
+    copied_as_markdown: "已复制 Markdown 到剪贴板",
     open_in_browser: "在浏览器中打开",
     dismiss_notice: "关闭提示",
     all_files_filter: "所有文件",
@@ -871,6 +881,11 @@ pub static EN: Strings = Strings {
     export_pdf_title: "Export PDF",
     export_html: "Export HTML",
     export_pdf: "Export PDF",
+    print_document: "Print",
+    copy_as_html: "Copy as HTML",
+    copy_as_markdown: "Copy as Markdown",
+    copied_as_html: "Copied HTML to clipboard",
+    copied_as_markdown: "Copied Markdown to clipboard",
     open_in_browser: "Open in Browser",
     dismiss_notice: "Dismiss notice",
     all_files_filter: "All Files",
@@ -1508,6 +1523,17 @@ pub fn export_pdf_fallback_message(lang: Language, name: &str) -> String {
         ),
         Language::En => format!(
             "No Chrome, Edge, or Chromium browser found. Generated print-ready HTML ({name}) — open it in your browser to save as PDF."
+        ),
+    }
+}
+
+pub fn print_ready_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => {
+            format!("已在浏览器中打开打印视图（{name}）。如未自动打开，可点击“在浏览器中打开”。")
+        }
+        Language::En => format!(
+            "Opened print view ({name}) in your browser. Click \"Open in Browser\" if it did not open automatically."
         ),
     }
 }

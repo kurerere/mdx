@@ -17,6 +17,9 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::SaveAs
         | ShortcutAction::ExportHtml
         | ShortcutAction::ExportPdf
+        | ShortcutAction::Print
+        | ShortcutAction::CopyAsHtml
+        | ShortcutAction::CopyAsMarkdown
         | ShortcutAction::ToggleMode
         | ShortcutAction::ToggleOutline => s.active_document().is_some(),
         ShortcutAction::Reload => s.active_document().is_some_and(|d| d.path().is_some()),
@@ -118,6 +121,27 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             if s.active_document().is_some() {
                 request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
                 true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::Print => {
+            if s.active_document().is_some() {
+                request_print_active_document(s, tx)
+            } else {
+                false
+            }
+        }
+        ShortcutAction::CopyAsHtml => {
+            if s.active_document().is_some() {
+                copy_active_as_html(s, tx)
+            } else {
+                false
+            }
+        }
+        ShortcutAction::CopyAsMarkdown => {
+            if s.active_document().is_some() {
+                copy_active_as_markdown(s, tx)
             } else {
                 false
             }
@@ -591,6 +615,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::SaveAs,
         ShortcutAction::ExportHtml,
         ShortcutAction::ExportPdf,
+        ShortcutAction::Print,
+        ShortcutAction::CopyAsHtml,
+        ShortcutAction::CopyAsMarkdown,
         ShortcutAction::Save,
         ShortcutAction::OpenFile,
         ShortcutAction::OpenFolder,
