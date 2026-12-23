@@ -211,9 +211,8 @@ fn ordered_covers_non_rich(
 }
 
 pub(crate) fn slice_rich_edit(edit: &TextEdit, start: usize, end: usize) -> TextEdit {
-    let len = edit.text.len();
-    let s = edit.text.floor_char_boundary(start.min(len));
-    let e = edit.text.floor_char_boundary(end.min(len));
+    let s = edit.text.floor_char_boundary(start);
+    let e = edit.text.floor_char_boundary(end);
     if s >= e {
         return new_rich_edit("", Vec::new());
     }
@@ -363,9 +362,8 @@ pub(crate) fn rich_selection_clipboard(
     start: usize,
     end: usize,
 ) -> Option<ClipboardContent> {
-    let len = edit.text.len();
-    let sa = edit.text.floor_char_boundary(start.min(len));
-    let sb = edit.text.floor_char_boundary(end.min(len));
+    let sa = edit.text.floor_char_boundary(start);
+    let sb = edit.text.floor_char_boundary(end);
     let (a, b) = if sa <= sb { (sa, sb) } else { (sb, sa) };
     if a >= b {
         return None;
@@ -584,12 +582,12 @@ pub(crate) fn extract_selected_markdown(
             EditorBlock::Rich { kind, edit, .. } => {
                 let len = edit.text.len();
                 let sa = if idx == start_idx {
-                    edit.text.floor_char_boundary(start_pt.offset.min(len))
+                    edit.text.floor_char_boundary(start_pt.offset)
                 } else {
                     0
                 };
                 let sb = if idx == end_idx {
-                    edit.text.floor_char_boundary(end_pt.offset.min(len))
+                    edit.text.floor_char_boundary(end_pt.offset)
                 } else {
                     len
                 };
@@ -725,12 +723,12 @@ pub(crate) fn extract_preview_selection_clipboard(
                     EditorBlock::Rich { kind, edit, .. } => {
                         let len = edit.text.len();
                         let sa = if idx == start_idx {
-                            edit.text.floor_char_boundary(start_pt.offset.min(len))
+                            edit.text.floor_char_boundary(start_pt.offset)
                         } else {
                             0
                         };
                         let sb = if idx == end_idx {
-                            edit.text.floor_char_boundary(end_pt.offset.min(len))
+                            edit.text.floor_char_boundary(end_pt.offset)
                         } else {
                             len
                         };
@@ -1525,8 +1523,8 @@ mod tests {
         boundaries.push(0);
         boundaries.push(len);
         for m in marks {
-            let s = edit.text.floor_char_boundary(m.start.min(len));
-            let e = edit.text.floor_char_boundary(m.end.min(len));
+            let s = edit.text.floor_char_boundary(m.start);
+            let e = edit.text.floor_char_boundary(m.end);
             if s < e {
                 boundaries.push(s);
                 boundaries.push(e);
@@ -1568,8 +1566,8 @@ mod tests {
             }
             let mut next = ActiveSpanFlags::default();
             for m in marks {
-                let ms = edit.text.floor_char_boundary(m.start.min(len));
-                let me = edit.text.floor_char_boundary(m.end.min(len));
+                let ms = edit.text.floor_char_boundary(m.start);
+                let me = edit.text.floor_char_boundary(m.end);
                 if ms < me && ms <= s && me >= e {
                     match &m.mark {
                         Mark::Link(url) => next.link = sanitize_html_link_href(url.as_str()),

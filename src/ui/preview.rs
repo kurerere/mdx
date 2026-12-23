@@ -202,10 +202,8 @@ fn rich_unfocused_field(
                 if let Some(EditorBlock::Rich { edit, .. }) =
                     doc.blocks.materialize_by_id_mut(block_id)
                 {
-                    let a = edit
-                        .text
-                        .floor_char_boundary(anchor.offset.min(edit.text.len()));
-                    let f = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let a = edit.text.floor_char_boundary(anchor.offset);
+                    let f = edit.text.floor_char_boundary(caret);
                     edit.set_selection(a, f);
                     edit.focused = true;
                 }
@@ -231,9 +229,8 @@ fn rich_unfocused_field(
             tx.focus(format!("rich-block-{block_id}"), false);
         });
     let valid_highlight = selection.and_then(|(sa, sb)| {
-        let len = edit.text.len();
-        let a = edit.text.floor_char_boundary(sa.min(len));
-        let b = edit.text.floor_char_boundary(sb.min(len));
+        let a = edit.text.floor_char_boundary(sa);
+        let b = edit.text.floor_char_boundary(sb);
         (a < b).then_some(TextHighlight::new(a..b, k.selection()))
     });
     let mut hls = Vec::new();
@@ -1411,7 +1408,7 @@ pub(crate) fn slice_segment_highlights(
         let ov_end = sb.min(abs_end);
         if ov_start < ov_end {
             let lo = seg.floor_char_boundary(ov_start - abs_start);
-            let hi = seg.ceil_char_boundary((ov_end - abs_start).min(seg.len()));
+            let hi = seg.ceil_char_boundary(ov_end - abs_start);
             if lo < hi {
                 out.push(TextHighlight::new(lo..hi, k.selection()));
             }
@@ -1427,7 +1424,7 @@ pub(crate) fn slice_segment_highlights(
             let ov_end = b.min(abs_end);
             if ov_start < ov_end {
                 let lo = seg.floor_char_boundary(ov_start - abs_start);
-                let hi = seg.ceil_char_boundary((ov_end - abs_start).min(seg.len()));
+                let hi = seg.ceil_char_boundary(ov_end - abs_start);
                 if lo < hi {
                     let mut hl = if active {
                         let mut h = TextHighlight::new(lo..hi, active_bg).ring(active_ring, 1.0);
@@ -4231,11 +4228,8 @@ pub(crate) fn preview_content_with_options(
                                     if let Some(EditorBlock::Rich { edit, .. }) =
                                         doc.blocks.materialize_by_id_mut(b.anchor.block_id)
                                     {
-                                        let len = edit.text.len();
-                                        let a =
-                                            edit.text.floor_char_boundary(b.anchor.offset.min(len));
-                                        let f =
-                                            edit.text.floor_char_boundary(b.focus.offset.min(len));
+                                        let a = edit.text.floor_char_boundary(b.anchor.offset);
+                                        let f = edit.text.floor_char_boundary(b.focus.offset);
                                         edit.set_selection(a, f);
                                         edit.focused = true;
                                     }
@@ -4317,9 +4311,8 @@ pub(crate) fn preview_content_with_options(
                                 if let Some(EditorBlock::Rich { edit, .. }) =
                                     doc.blocks.materialize_by_id_mut(anchor.block_id)
                                 {
-                                    let len = edit.text.len();
-                                    let a = edit.text.floor_char_boundary(anchor.offset.min(len));
-                                    let f = edit.text.floor_char_boundary(target.offset.min(len));
+                                    let a = edit.text.floor_char_boundary(anchor.offset);
+                                    let f = edit.text.floor_char_boundary(target.offset);
                                     if (edit.anchor, edit.focus) != (a, f) {
                                         edit.set_selection(a, f);
                                         edit.focused = true;
@@ -4422,10 +4415,8 @@ pub(crate) fn preview_content_with_options(
                                         doc.blocks.materialize_by_id_mut(block_id)
                                         && let Some(cell) = table.cell_mut(tr, tc)
                                     {
-                                        let len = cell.text.len();
-                                        let a =
-                                            cell.text.floor_char_boundary(anchor_offset.min(len));
-                                        let f = cell.text.floor_char_boundary(cur_off.min(len));
+                                        let a = cell.text.floor_char_boundary(anchor_offset);
+                                        let f = cell.text.floor_char_boundary(cur_off);
                                         if (cell.anchor, cell.focus) != (a, f) {
                                             cell.set_selection(a, f);
                                             cell.focused = true;

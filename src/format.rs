@@ -226,14 +226,9 @@ fn is_wrapped_inside(selected: &str, delim: &str) -> bool {
 }
 
 pub(crate) fn apply_source_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool {
-    let len = edit.text.len();
     let reversed = edit.anchor > edit.focus;
-    let lo = edit
-        .text
-        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
-    let hi = edit
-        .text
-        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+    let lo = edit.text.floor_char_boundary(edit.anchor.min(edit.focus));
+    let hi = edit.text.ceil_char_boundary(edit.anchor.max(edit.focus));
 
     if fmt == InlineFormat::Link {
         if lo < hi {
@@ -308,14 +303,13 @@ pub(crate) fn apply_source_format(edit: &mut TextEdit, fmt: InlineFormat) -> boo
 
 pub(crate) fn indent_source_lines(edit: &mut TextEdit, outdent: bool) -> bool {
     let len = edit.text.len();
-    let anchor_pos = edit.text.floor_char_boundary(edit.anchor.min(len));
-    let focus_pos = edit.text.floor_char_boundary(edit.focus.min(len));
+    let anchor_pos = edit.text.floor_char_boundary(edit.anchor);
+    let focus_pos = edit.text.floor_char_boundary(edit.focus);
     let lo = anchor_pos.min(focus_pos);
     let hi = if anchor_pos == focus_pos {
         lo
     } else {
-        edit.text
-            .ceil_char_boundary(edit.anchor.max(edit.focus).min(len))
+        edit.text.ceil_char_boundary(edit.anchor.max(edit.focus))
     };
 
     let block_start = edit.text[..lo].rfind('\n').map_or(0, |nl| nl + 1);
@@ -855,13 +849,8 @@ pub(crate) fn handle_source_smart_paste(
 
     let raw = content.text();
     if !raw.is_empty() {
-        let len = edit.text.len();
-        let lo = edit
-            .text
-            .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
-        let hi = edit
-            .text
-            .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+        let lo = edit.text.floor_char_boundary(edit.anchor.min(edit.focus));
+        let hi = edit.text.ceil_char_boundary(edit.anchor.max(edit.focus));
         if lo < hi && is_http_url(raw) {
             let trimmed = raw.trim();
             let selected = &edit.text[lo..hi];

@@ -1531,8 +1531,7 @@ pub(crate) fn math_draw_count() -> usize {
 }
 
 pub(crate) fn math_error_position(source: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(source.len());
-    let boundary = source.floor_char_boundary(clamped);
+    let boundary = source.floor_char_boundary(byte_offset);
     source[..boundary].chars().count() + 1
 }
 
@@ -1939,7 +1938,7 @@ pub(crate) fn scan_rich_inline_tokens(
 
     while i < len {
         if let Some(code_end) = advance_code_cursor(&code_intervals, &mut code_cursor, i) {
-            let next = text.ceil_char_boundary(code_end.min(len));
+            let next = text.ceil_char_boundary(code_end);
             i = if next > i {
                 next
             } else {

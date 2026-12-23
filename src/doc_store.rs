@@ -4428,7 +4428,7 @@ fn markdown_rich_prefix_len(slice: &str) -> usize {
 }
 
 fn map_table_slice_offset(slice: &str, rel: usize) -> ((usize, usize), usize) {
-    let clamped_rel = slice.floor_char_boundary(rel.min(slice.len()));
+    let clamped_rel = slice.floor_char_boundary(rel);
     let mut line_idx = 0usize;
     let mut line_start = 0usize;
     for (idx, b) in slice.bytes().enumerate().take(clamped_rel) {
@@ -4570,7 +4570,7 @@ fn map_block_anchor_to_markdown_offset(
                 .min(end)
         }
     };
-    markdown.floor_char_boundary(raw_offset.min(markdown.len()))
+    markdown.floor_char_boundary(raw_offset)
 }
 
 fn is_focusable_block(block: &EditorBlock) -> bool {

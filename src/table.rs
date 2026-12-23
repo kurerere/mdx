@@ -910,9 +910,7 @@ impl TableEditState {
         let col_idx = c.min(self.col_count() - 1);
         self.clear_focus();
         if let Some(target) = self.cell_mut(row_idx, col_idx) {
-            let clamped = target
-                .text
-                .floor_char_boundary(caret.min(target.text.len()));
+            let clamped = target.text.floor_char_boundary(caret);
             target.set_caret(clamped);
             target.focused = true;
         }
