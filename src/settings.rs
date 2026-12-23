@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
 use rune::{
-    Chord, Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, rich, row, text,
+    Chord, Color, El, Family, Icon, Orientation, ScrollSpec, TextStyle, Tx, col, el, icon, rich,
+    row, text,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
@@ -1757,6 +1758,8 @@ pub fn settings_dialog(
 
     let sidebar = col()
         .key("settings-sidebar")
+        .role("tablist")
+        .orientation(Orientation::Vertical)
         .w(sidebar_w)
         .h_full()
         .scroll(ScrollSpec {
@@ -1765,7 +1768,7 @@ pub fn settings_dialog(
         .px(10.0)
         .py(12.0)
         .gap(4.0)
-        .child(crate::ui::accessible_option_button(
+        .child(crate::ui::accessible_tab(
             row()
                 .key("settings-nav-appearance")
                 .w_full()
@@ -1795,6 +1798,7 @@ pub fn settings_dialog(
                 ),
             t.appearance,
             dialog.section == SettingsSection::Appearance,
+            Some("settings-content"),
             true,
             k,
             |s: &mut State| {
@@ -1805,7 +1809,7 @@ pub fn settings_dialog(
                 }
             },
         ))
-        .child(crate::ui::accessible_option_button(
+        .child(crate::ui::accessible_tab(
             row()
                 .key("settings-nav-general")
                 .w_full()
@@ -1835,6 +1839,7 @@ pub fn settings_dialog(
                 ),
             t.general,
             dialog.section == SettingsSection::General,
+            Some("settings-content"),
             true,
             k,
             |s: &mut State| {
@@ -1847,7 +1852,7 @@ pub fn settings_dialog(
                 }
             },
         ))
-        .child(crate::ui::accessible_option_button(
+        .child(crate::ui::accessible_tab(
             row()
                 .key("settings-nav-shortcuts")
                 .w_full()
@@ -1877,6 +1882,7 @@ pub fn settings_dialog(
                 ),
             t.shortcuts,
             dialog.section == SettingsSection::Shortcuts,
+            Some("settings-content"),
             true,
             k,
             |s: &mut State| {
@@ -3071,6 +3077,7 @@ pub fn settings_dialog(
 
     let content = col()
         .key("settings-content")
+        .role("tabpanel")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
