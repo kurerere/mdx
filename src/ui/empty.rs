@@ -127,6 +127,86 @@ pub(crate) fn empty_secondary_button<M>(
     crate::ui::accessible_button(btn, label.to_owned(), true, k, on_press)
 }
 
+fn empty_section_header(label: &'static str, k: &Kit) -> El {
+    row()
+        .w_full()
+        .px(8.0)
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_faint))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn empty_recent_section(
+    section_key: &'static str,
+    row_key_prefix: &'static str,
+    title: &'static str,
+    glyph: &'static Icon,
+    paths: &[std::path::PathBuf],
+    lang: crate::i18n::Language,
+    k: &Kit,
+    label_fn: fn(crate::i18n::Language, &str, Option<&str>) -> String,
+    on_open: fn(&mut State, &std::path::Path),
+) -> El {
+    let c = &k.c;
+    let mut items = col().w_full().gap(2.0);
+    for (index, path) in paths.iter().enumerate() {
+        let name = file_name(path);
+        let parent = parent_name(path);
+        let accessible_label = label_fn(lang, &name, parent.as_deref());
+        let target = path.clone();
+        let mut item_row = scaled_row_height(
+            row().key(format!("{row_key_prefix}-{index}")).w_full(),
+            k,
+            30.0,
+            3.0,
+        )
+        .px(8.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .radius(6.0)
+        .hover(c.hover)
+        .press(c.pressed)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .a11y_hidden()
+                .child(icon(glyph, 14.0).color(c.icon_muted))
+                .child(
+                    text(name)
+                        .font(k.ty.ui_compact)
+                        .color(c.text_base)
+                        .truncate(),
+                ),
+        );
+        if let Some(dir) = parent {
+            item_row = item_row.child(
+                text(dir)
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .max_w(scaled_width(k, 120.0))
+                    .truncate()
+                    .a11y_hidden(),
+            );
+        }
+        items = items.child(crate::ui::accessible_button(
+            item_row,
+            accessible_label,
+            true,
+            k,
+            move |s: &mut State| on_open(s, &target),
+        ));
+    }
+    col()
+        .key(section_key)
+        .w_full()
+        .gap(4.0)
+        .child(empty_section_header(title, k))
+        .child(items)
+}
+
 pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
@@ -212,7 +292,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     let mut hero_group = col()
         .key("empty-hero")
         .items_center()
-        .gap(28.0)
+        .gap(24.0)
         .child(hero_logo)
         .child(action_group);
     if s.is_current_window_opening() {
@@ -244,155 +324,46 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         );
     }
 
-    let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0).max_h(96.0);
-    let mut bottom_slot = col()
+    let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0).max_h(112.0);
+    let mut secondary_sections = col()
         .w_full()
-        .grow(1.18)
-        .min_h(24.0)
-        .items_center()
-        .px(24.0);
+        .max_w(scaled_width(k, 320.0))
+        .pt(24.0)
+        .pb(28.0)
+        .gap(16.0)
+        .child(horizontal_rule(k));
 
     if !s.recent.is_empty() {
-        let mut recent_list = col()
-            .key("recent-files")
-            .w_full()
-            .max_w(scaled_width(k, 320.0))
-            .pt(24.0)
-            .pb(0.0)
-            .gap(6.0)
-            .child(horizontal_rule(k))
-            .child(
-                row().w_full().pt(6.0).px(8.0).child(
-                    text(t.recent_files)
-                        .font(k.ty.small_medium)
-                        .color(c.text_faint),
-                ),
-            );
-        for (index, path) in s.recent.iter().enumerate() {
-            let name = file_name(path);
-            let parent = parent_name(path);
-            let accessible_label =
-                crate::i18n::recent_file_label(s.appearance.language, &name, parent.as_deref());
-            let target = path.clone();
-            let mut item_row =
-                scaled_row_height(row().key(format!("recent-{index}")).w_full(), k, 34.0, 4.0)
-                    .px(8.0)
-                    .center_y()
-                    .justify_between()
-                    .gap(12.0)
-                    .radius(6.0)
-                    .hover(c.hover)
-                    .press(c.pressed)
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .center_y()
-                            .gap(8.0)
-                            .a11y_hidden()
-                            .child(icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_muted))
-                            .child(
-                                text(name)
-                                    .font(k.ty.ui_compact)
-                                    .color(c.text_base)
-                                    .truncate(),
-                            ),
-                    );
-            if let Some(dir) = parent {
-                item_row = item_row.child(
-                    text(dir)
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .max_w(scaled_width(k, 140.0))
-                        .truncate()
-                        .a11y_hidden(),
-                );
-            }
-            recent_list = recent_list.child(crate::ui::accessible_button(
-                item_row,
-                accessible_label,
-                true,
-                k,
-                move |s: &mut State| load_file(s, &target),
-            ));
-        }
-        bottom_slot = bottom_slot.child(recent_list);
+        secondary_sections = secondary_sections.child(empty_recent_section(
+            "recent-files",
+            "recent",
+            t.recent_files,
+            &glyphs::FILE_TEXT,
+            &s.recent,
+            s.appearance.language,
+            k,
+            crate::i18n::recent_file_label,
+            load_file,
+        ));
     }
 
     if !s.recent_folders.is_empty() {
-        let mut recent_folders_list = col()
-            .key("recent-folders")
-            .w_full()
-            .max_w(scaled_width(k, 320.0))
-            .pt(if s.recent.is_empty() { 24.0 } else { 14.0 })
-            .pb(0.0)
-            .gap(6.0)
-            .child(horizontal_rule(k))
-            .child(
-                row().w_full().pt(6.0).px(8.0).child(
-                    text(t.recent_folders)
-                        .font(k.ty.small_medium)
-                        .color(c.text_faint),
-                ),
-            );
-        for (index, path) in s.recent_folders.iter().enumerate() {
-            let name = file_name(path);
-            let parent = parent_name(path);
-            let accessible_label =
-                recent_folder_label(s.appearance.language, &name, parent.as_deref());
-            let target = path.clone();
-            let mut item_row = scaled_row_height(
-                row().key(format!("recent-folder-{index}")).w_full(),
-                k,
-                34.0,
-                4.0,
-            )
-            .px(8.0)
-            .center_y()
-            .justify_between()
-            .gap(12.0)
-            .radius(6.0)
-            .hover(c.hover)
-            .press(c.pressed)
-            .child(
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .center_y()
-                    .gap(8.0)
-                    .a11y_hidden()
-                    .child(icon(&glyphs::FOLDER, 14.0).color(c.icon_muted))
-                    .child(
-                        text(name)
-                            .font(k.ty.ui_compact)
-                            .color(c.text_base)
-                            .truncate(),
-                    ),
-            );
-            if let Some(dir) = parent {
-                item_row = item_row.child(
-                    text(dir)
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .max_w(scaled_width(k, 140.0))
-                        .truncate()
-                        .a11y_hidden(),
-                );
-            }
-            recent_folders_list = recent_folders_list.child(crate::ui::accessible_button(
-                item_row,
-                accessible_label,
-                true,
-                k,
-                move |s: &mut State| {
-                    s.open_recent_folder(&target);
-                },
-            ));
-        }
-        bottom_slot = bottom_slot.child(recent_folders_list);
+        secondary_sections = secondary_sections.child(empty_recent_section(
+            "recent-folders",
+            "recent-folder",
+            t.recent_folders,
+            &glyphs::FOLDER,
+            &s.recent_folders,
+            s.appearance.language,
+            k,
+            recent_folder_label,
+            |s, path| {
+                s.open_recent_folder(path);
+            },
+        ));
     }
 
-    let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
+    let chip_fill = k.alpha(c.text_base, if k.dark { 0.055 } else { 0.032 });
     let mut template_grid = col().w_full().gap(6.0);
     for pair in StarterTemplate::ALL.chunks(2) {
         let mut grid_row = row().w_full().gap(6.0);
@@ -400,45 +371,40 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
             let title = tmpl.title(s.appearance.language);
             let desc = tmpl.description(s.appearance.language);
             let accessible_label = starter_template_label(s.appearance.language, title, desc);
-            let card = col()
-                .key(format!("starter-template-{}", tmpl.id()))
-                .grow(1.0)
-                .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .gap(2.0)
-                .radius(8.0)
-                .fill(soft_surface)
-                .border(1.0, hairline)
-                .hover(c.hover)
-                .press(c.pressed)
-                .hover_border(hover_border)
-                .press_border(hover_border)
-                .help(desc)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .min_w(0.0)
-                        .a11y_hidden()
-                        .child(icon(&glyphs::FILE_TEXT, 13.0).color(c.icon_muted))
-                        .child(
-                            text(title)
-                                .font(k.ty.ui_compact)
-                                .color(c.text_base)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    text(desc)
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .truncate()
-                        .a11y_hidden(),
-                );
+            let chip = scaled_row_height(
+                row()
+                    .key(format!("starter-template-{}", tmpl.id()))
+                    .grow(1.0)
+                    .min_w(0.0),
+                k,
+                32.0,
+                4.0,
+            )
+            .px(10.0)
+            .center_y()
+            .gap(7.0)
+            .radius(7.0)
+            .fill(chip_fill)
+            .border(1.0, c.border_muted)
+            .hover(c.hover)
+            .press(c.pressed)
+            .hover_border(c.border_base)
+            .press_border(c.border_base)
+            .help(desc)
+            .child(
+                icon(&glyphs::FILE_TEXT, 13.0)
+                    .color(c.icon_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(title)
+                    .font(k.ty.ui_compact)
+                    .color(c.text_base)
+                    .truncate()
+                    .a11y_hidden(),
+            );
             grid_row = grid_row.child(crate::ui::accessible_button(
-                card,
+                chip,
                 accessible_label,
                 true,
                 k,
@@ -450,24 +416,18 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     let templates_section = col()
         .key("starter-templates")
         .w_full()
-        .max_w(scaled_width(k, 320.0))
-        .pt(if s.recent.is_empty() && s.recent_folders.is_empty() {
-            24.0
-        } else {
-            14.0
-        })
-        .pb(24.0)
-        .gap(8.0)
-        .child(horizontal_rule(k))
-        .child(
-            row().w_full().pt(4.0).px(8.0).child(
-                text(t.starter_templates)
-                    .font(k.ty.small_medium)
-                    .color(c.text_faint),
-            ),
-        )
+        .gap(6.0)
+        .child(empty_section_header(t.starter_templates, k))
         .child(template_grid);
-    bottom_slot = bottom_slot.child(templates_section);
+    secondary_sections = secondary_sections.child(templates_section);
+
+    let bottom_slot = col()
+        .w_full()
+        .grow(1.18)
+        .min_h(24.0)
+        .items_center()
+        .px(24.0)
+        .child(secondary_sections);
 
     let foreground = col()
         .w_full()
