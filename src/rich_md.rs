@@ -1,13 +1,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-#[cfg(test)]
 use std::ops::Range;
 
 use pulldown_cmark::{
-    BlockQuoteKind, BrokenLink, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
+    BlockQuoteKind, BrokenLink, CodeBlockKind, CowStr, Event, LinkType, MetadataBlockKind, Options,
+    Parser, Tag, TagEnd,
 };
-#[cfg(test)]
-use pulldown_cmark::{CodeBlockKind, MetadataBlockKind};
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 use crate::blocks::{FenceKind, serialize_code_block};
@@ -1460,7 +1458,6 @@ pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
     out
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ListLevelCtx {
     ordered: bool,
@@ -1479,154 +1476,132 @@ pub(crate) fn trim_trailing_line_breaks(s: &str, min_start: usize, mut end: usiz
     end
 }
 
-#[cfg(test)]
-pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<EditorBlock>, String) {
-    let mut alloc_id = || {
-        let id = *next_id;
-        *next_id += 1;
-        id
-    };
+pub(crate) trait MarkdownBlockSink {
+    fn has_pending_rich_content(&self) -> bool;
+    fn flush_rich(&mut self, kind: RichBlockKind, block_start: usize, end_hint: usize);
+    fn on_heading_start(&mut self, range: Range<usize>);
+    fn on_paragraph_start(&mut self);
+    fn try_finish_display_math(&mut self, block_start: usize, block_end: usize) -> bool;
+    fn emit_standalone_image(
+        &mut self,
+        alt: String,
+        url: String,
+        title: Option<String>,
+        block_start: usize,
+        block_end: usize,
+    );
+    fn emit_empty_alert(&mut self, alert: AlertKind, block_start: usize, block_end: usize);
+    fn clear_paragraph_math(&mut self);
+    fn on_frontmatter(&mut self, range: Range<usize>);
+    fn on_footnote_def(&mut self, label: CowStr<'_>, range: Range<usize>);
+    fn on_code_block(&mut self, is_fenced: bool, range: Range<usize>);
+    fn on_table(&mut self, range: Range<usize>);
+    fn on_inline_tag_start(&mut self, tag: Tag<'_>, range: &Range<usize>);
+    fn on_inline_tag_end(&mut self, tag_end: TagEnd, range: &Range<usize>);
+    fn on_image_start(&mut self, dest_url: CowStr<'_>, range: &Range<usize>);
+    fn on_image_end(&mut self, range: &Range<usize>);
+    fn on_text(&mut self, text: &str, range: &Range<usize>);
+    fn on_inline_math(&mut self, tex: &str, range: &Range<usize>);
+    fn on_display_math(&mut self, tex: &str, in_plain_paragraph: bool, range: &Range<usize>);
+    fn on_footnote_ref(&mut self, label: &str, range: &Range<usize>);
+    fn on_code(&mut self, code: &str, in_image: bool, range: &Range<usize>);
+    fn on_inline_html(&mut self, html: &str, range: &Range<usize>);
+    fn on_break(&mut self, range: &Range<usize>);
+    fn on_rule(&mut self, range: Range<usize>);
+    fn last_is_html(&self) -> bool;
+    fn extend_last_html(&mut self, range: Range<usize>);
+    fn on_html(&mut self, range: Range<usize>);
+}
 
-    let mut blocks: Vec<EditorBlock> = Vec::new();
+fn list_item_kind(ctx: ListLevelCtx, task_for_item: &mut Option<bool>) -> RichBlockKind {
+    if let Some(checked) = task_for_item.take() {
+        RichBlockKind::Task {
+            level: ctx.level,
+            checked,
+        }
+    } else if ctx.ordered {
+        RichBlockKind::Numbered {
+            level: ctx.level,
+            heading: None,
+        }
+    } else {
+        RichBlockKind::Bullet {
+            level: ctx.level,
+            heading: None,
+        }
+    }
+}
+
+pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
+    src: &str,
+    sink: &mut S,
+) -> Vec<Range<usize>> {
     let mut covered_ranges: Vec<Range<usize>> = Vec::new();
 
     let mut depth = 0usize;
     let mut top_start: Option<usize> = None;
-    let mut quote_stack: Vec<(Option<AlertKind>, bool)> = Vec::new();
+    let mut quote_stack: Vec<(Option<AlertKind>, Option<usize>, bool)> = Vec::new();
     let mut list_stack: Vec<ListLevelCtx> = Vec::new();
 
     let mut in_text_container: Option<RichBlockKind> = None;
+    let mut container_block_start: Option<usize> = None;
+    let mut item_line_start: Option<usize> = None;
     let mut item_emitted_primary: Vec<bool> = Vec::new();
     let mut task_for_item: Option<bool> = None;
-    let mut skip_code_depth = 0usize;
-    let mut skip_table_depth = 0usize;
-    let mut skip_meta_depth = 0usize;
-    let mut skip_footnote_depth = 0usize;
-    let mut para_display_math: Option<String> = None;
-    let mut para_has_non_display_math = false;
-
-    let mut cur_text = String::new();
-    let mut cur_marks: Vec<MarkRange> = Vec::new();
-    let mut inline_stack: Vec<InlineOpen> = Vec::new();
+    let mut skip_depth = 0usize;
     let mut img_depth = 0usize;
     let mut standalone_img = StandaloneImageState::Inactive;
 
-    let flush_rich = |blocks: &mut Vec<EditorBlock>,
-                      kind: RichBlockKind,
-                      text: &mut String,
-                      marks: &mut Vec<MarkRange>,
-                      stack: &mut Vec<InlineOpen>,
-                      alloc: &mut dyn FnMut() -> u64| {
-        stack.clear();
-        let edit = new_rich_edit(std::mem::take(text), std::mem::take(marks));
-        blocks.push(EditorBlock::Rich {
-            id: alloc(),
-            kind,
-            edit,
-        });
+    let flush_pending_rich = |in_text_container: &mut Option<RichBlockKind>,
+                              container_block_start: &mut Option<usize>,
+                              sink: &mut S,
+                              range_start: usize| {
+        if let Some(pending_kind) = in_text_container.take()
+            && sink.has_pending_rich_content()
+        {
+            let bs = container_block_start
+                .take()
+                .unwrap_or_else(|| line_start_at(src, range_start));
+            sink.flush_rich(pending_kind, bs, range_start);
+        }
     };
 
-    let ensure_list_container =
-        |in_text_container: &mut Option<RichBlockKind>,
-         list_stack: &[ListLevelCtx],
-         task_for_item: &mut Option<bool>,
-         item_emitted_primary: &mut [bool]| {
-            if in_text_container.is_none()
-                && let Some(ctx) = list_stack.last()
-            {
-                let kind = if let Some(checked) = task_for_item.take() {
-                    RichBlockKind::Task {
-                        level: ctx.level,
-                        checked,
-                    }
-                } else if ctx.ordered {
-                    RichBlockKind::Numbered {
-                        level: ctx.level,
-                        heading: None,
-                    }
-                } else {
-                    RichBlockKind::Bullet {
-                        level: ctx.level,
-                        heading: None,
-                    }
-                };
-                if let Some(emitted) = item_emitted_primary.last_mut() {
-                    *emitted = true;
-                }
-                *in_text_container = Some(kind);
+    let ensure_list_container = |in_text_container: &mut Option<RichBlockKind>,
+                                 container_block_start: &mut Option<usize>,
+                                 item_line_start: &mut Option<usize>,
+                                 list_stack: &[ListLevelCtx],
+                                 task_for_item: &mut Option<bool>,
+                                 item_emitted_primary: &mut [bool],
+                                 range_start: usize| {
+        if in_text_container.is_none()
+            && let Some(&ctx) = list_stack.last()
+        {
+            let kind = list_item_kind(ctx, task_for_item);
+            if let Some(emitted) = item_emitted_primary.last_mut() {
+                *emitted = true;
             }
-        };
+            *container_block_start = Some(
+                item_line_start
+                    .take()
+                    .unwrap_or_else(|| line_start_at(src, range_start)),
+            );
+            *in_text_container = Some(kind);
+        }
+    };
 
-    for (event, range) in Parser::new_ext(source, markdown_options()).into_offset_iter() {
-        if skip_code_depth > 0 {
+    for (event, range) in Parser::new_ext(src, markdown_options()).into_offset_iter() {
+        if skip_depth > 0 {
             match event {
-                Event::Start(_) => skip_code_depth += 1,
+                Event::Start(_) => skip_depth += 1,
                 Event::End(_) => {
-                    skip_code_depth -= 1;
-                    if skip_code_depth == 0 {
+                    skip_depth -= 1;
+                    if skip_depth == 0 {
                         depth = depth.saturating_sub(1);
                         if depth == 0
                             && let Some(start) = top_start.take()
                         {
                             covered_ranges
-                                .push(start..trim_trailing_line_breaks(source, start, range.end));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if skip_table_depth > 0 {
-            match event {
-                Event::Start(_) => skip_table_depth += 1,
-                Event::End(_) => {
-                    skip_table_depth -= 1;
-                    if skip_table_depth == 0 {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0
-                            && let Some(start) = top_start.take()
-                        {
-                            covered_ranges
-                                .push(start..trim_trailing_line_breaks(source, start, range.end));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if skip_meta_depth > 0 {
-            match event {
-                Event::Start(_) => skip_meta_depth += 1,
-                Event::End(_) => {
-                    skip_meta_depth -= 1;
-                    if skip_meta_depth == 0 {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0
-                            && let Some(start) = top_start.take()
-                        {
-                            covered_ranges
-                                .push(start..trim_trailing_line_breaks(source, start, range.end));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if skip_footnote_depth > 0 {
-            match event {
-                Event::Start(_) => skip_footnote_depth += 1,
-                Event::End(_) => {
-                    skip_footnote_depth -= 1;
-                    if skip_footnote_depth == 0 {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0
-                            && let Some(start) = top_start.take()
-                        {
-                            covered_ranges
-                                .push(start..trim_trailing_line_breaks(source, start, range.end));
+                                .push(start..trim_trailing_line_breaks(src, start, range.end));
                         }
                     }
                 }
@@ -1638,11 +1613,8 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
         match event {
             Event::Start(tag) => {
                 if depth == 0 {
-                    let ls = line_start_at(source, range.start);
-                    let start = if source[ls..range.start]
-                        .chars()
-                        .all(|c| c == ' ' || c == '\t')
-                    {
+                    let ls = line_start_at(src, range.start);
+                    let start = if src[ls..range.start].chars().all(|c| c == ' ' || c == '\t') {
                         ls
                     } else {
                         range.start
@@ -1653,33 +1625,23 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
 
                 match tag {
                     Tag::BlockQuote(bq_kind) => {
-                        if let Some(pending_kind) = in_text_container.take()
-                            && !cur_text.is_empty()
-                        {
-                            flush_rich(
-                                &mut blocks,
-                                pending_kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
-                        }
-                        quote_stack.push((bq_kind.map(AlertKind::from_cmark), false));
+                        flush_pending_rich(
+                            &mut in_text_container,
+                            &mut container_block_start,
+                            sink,
+                            range.start,
+                        );
+                        let alert = bq_kind.map(AlertKind::from_cmark);
+                        let quote_start = alert.map(|_| line_start_at(src, range.start));
+                        quote_stack.push((alert, quote_start, false));
                     }
                     Tag::List(first_num) => {
-                        if let Some(pending_kind) = in_text_container.take()
-                            && !cur_text.is_empty()
-                        {
-                            flush_rich(
-                                &mut blocks,
-                                pending_kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
-                        }
+                        flush_pending_rich(
+                            &mut in_text_container,
+                            &mut container_block_start,
+                            sink,
+                            range.start,
+                        );
                         let lvl = (list_stack.len() as u8).min(MAX_LIST_LEVEL);
                         list_stack.push(ListLevelCtx {
                             ordered: first_num.is_some(),
@@ -1688,20 +1650,19 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                     }
                     Tag::Item => {
                         task_for_item = None;
+                        item_line_start = Some(line_start_at(src, range.start));
                         item_emitted_primary.push(false);
                     }
                     Tag::Heading { level, .. } => {
-                        cur_text.clear();
-                        cur_marks.clear();
-                        inline_stack.clear();
+                        sink.on_heading_start(range.clone());
                         let h = (level as u8).clamp(1, 6);
-                        let kind = if let Some(ctx) = list_stack.last()
+                        let (kind, bs) = if let Some(&ctx) = list_stack.last()
                             && item_emitted_primary.last() != Some(&true)
                         {
                             if let Some(emitted) = item_emitted_primary.last_mut() {
                                 *emitted = true;
                             }
-                            if ctx.ordered {
+                            let kind = if ctx.ordered {
                                 RichBlockKind::Numbered {
                                     level: ctx.level,
                                     heading: Some(h),
@@ -1711,48 +1672,42 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                                     level: ctx.level,
                                     heading: Some(h),
                                 }
-                            }
-                        } else if let Some((alert, emitted)) = quote_stack.last_mut() {
+                            };
+                            let bs = item_line_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start));
+                            (kind, bs)
+                        } else if let Some((alert, quote_start, emitted)) = quote_stack.last_mut() {
                             *emitted = true;
-                            RichBlockKind::Quote {
-                                heading: Some(h),
-                                alert: *alert,
-                            }
+                            let bs = quote_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start));
+                            (
+                                RichBlockKind::Quote {
+                                    heading: Some(h),
+                                    alert: *alert,
+                                },
+                                bs,
+                            )
                         } else {
-                            RichBlockKind::Heading(h)
+                            (RichBlockKind::Heading(h), line_start_at(src, range.start))
                         };
+                        container_block_start = Some(bs);
                         in_text_container = Some(kind);
                     }
                     Tag::Paragraph => {
-                        cur_text.clear();
-                        cur_marks.clear();
-                        inline_stack.clear();
-                        para_display_math = None;
-                        para_has_non_display_math = false;
-                        let kind = if let Some(ctx) = list_stack.last()
-                            && item_emitted_primary.last() != Some(&true)
-                        {
+                        sink.on_paragraph_start();
+                        let is_primary_list_para =
+                            !list_stack.is_empty() && item_emitted_primary.last() != Some(&true);
+                        let mut alert_block_start = None;
+                        let kind = if is_primary_list_para && let Some(&ctx) = list_stack.last() {
                             if let Some(emitted) = item_emitted_primary.last_mut() {
                                 *emitted = true;
                             }
-                            if let Some(checked) = task_for_item.take() {
-                                RichBlockKind::Task {
-                                    level: ctx.level,
-                                    checked,
-                                }
-                            } else if ctx.ordered {
-                                RichBlockKind::Numbered {
-                                    level: ctx.level,
-                                    heading: None,
-                                }
-                            } else {
-                                RichBlockKind::Bullet {
-                                    level: ctx.level,
-                                    heading: None,
-                                }
-                            }
-                        } else if let Some((alert, emitted)) = quote_stack.last_mut() {
+                            list_item_kind(ctx, &mut task_for_item)
+                        } else if let Some((alert, quote_start, emitted)) = quote_stack.last_mut() {
                             *emitted = true;
+                            alert_block_start = quote_start.take();
                             RichBlockKind::Quote {
                                 heading: None,
                                 alert: *alert,
@@ -1760,314 +1715,156 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                         } else {
                             RichBlockKind::Paragraph
                         };
+                        let bs = if is_primary_list_para {
+                            item_line_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start))
+                        } else if let Some(abs) = alert_block_start {
+                            abs
+                        } else {
+                            line_start_at(src, range.start)
+                        };
+                        container_block_start = Some(bs);
                         in_text_container = Some(kind);
                         standalone_img.begin_paragraph(kind == RichBlockKind::Paragraph);
                     }
                     Tag::MetadataBlock(MetadataBlockKind::YamlStyle) => {
-                        let ls = line_start_at(source, range.start);
-                        let end = trim_trailing_line_breaks(source, ls, range.end);
-                        let raw = source.get(ls..end).unwrap_or("");
-                        let body = extract_frontmatter_body(raw);
-                        let mut edit = TextEdit::new(body);
-                        let len = edit.text.len();
-                        edit.anchor = len;
-                        edit.focus = len;
-                        blocks.push(EditorBlock::Frontmatter {
-                            id: alloc_id(),
-                            edit,
-                        });
-                        skip_meta_depth = 1;
+                        let ls = line_start_at(src, range.start);
+                        let end = trim_trailing_line_breaks(src, ls, range.end);
+                        sink.on_frontmatter(ls..end);
+                        skip_depth = 1;
                     }
                     Tag::FootnoteDefinition(label) => {
-                        let ls = line_start_at(source, range.start);
-                        let end = trim_trailing_line_breaks(source, ls, range.end);
-                        let raw = source.get(ls..end).unwrap_or("");
-                        let label_str = label.into_string();
-                        let body = extract_footnote_def_body(raw, &label_str);
-                        let edit = parse_inline_markdown(&body);
-                        blocks.push(EditorBlock::FootnoteDef {
-                            id: alloc_id(),
-                            label: label_str,
-                            edit,
-                        });
-                        skip_footnote_depth = 1;
+                        let ls = line_start_at(src, range.start);
+                        let end = trim_trailing_line_breaks(src, ls, range.end);
+                        sink.on_footnote_def(label, ls..end);
+                        skip_depth = 1;
                     }
                     Tag::CodeBlock(cb_kind) => {
-                        if let Some(pending_kind) = in_text_container.take()
-                            && !cur_text.is_empty()
-                        {
-                            flush_rich(
-                                &mut blocks,
-                                pending_kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
-                        }
+                        flush_pending_rich(
+                            &mut in_text_container,
+                            &mut container_block_start,
+                            sink,
+                            range.start,
+                        );
                         if let Some(emitted) = item_emitted_primary.last_mut() {
                             *emitted = true;
                         }
-                        let ls = line_start_at(source, range.start);
-                        let end = trim_trailing_line_breaks(source, ls, range.end);
-                        let raw = source.get(ls..end).unwrap_or("");
-                        let (fence, language) = detect_fence_with_kind(
-                            source,
-                            ls,
-                            matches!(cb_kind, CodeBlockKind::Fenced(_)),
-                        );
-                        let body = code_block_body(raw, &fence);
-                        let mut edit = TextEdit::new(body);
-                        let len = edit.text.len();
-                        edit.anchor = len;
-                        edit.focus = len;
-                        blocks.push(EditorBlock::Code {
-                            id: alloc_id(),
-                            language,
-                            fence,
-                            edit,
-                        });
-                        skip_code_depth = 1;
+                        let ls = line_start_at(src, range.start);
+                        let end = trim_trailing_line_breaks(src, ls, range.end);
+                        let is_fenced = matches!(cb_kind, CodeBlockKind::Fenced(_));
+                        sink.on_code_block(is_fenced, ls..end);
+                        skip_depth = 1;
                     }
                     Tag::Table(_) => {
-                        if let Some(pending_kind) = in_text_container.take()
-                            && !cur_text.is_empty()
-                        {
-                            flush_rich(
-                                &mut blocks,
-                                pending_kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
-                        }
+                        flush_pending_rich(
+                            &mut in_text_container,
+                            &mut container_block_start,
+                            sink,
+                            range.start,
+                        );
                         if let Some(emitted) = item_emitted_primary.last_mut() {
                             *emitted = true;
                         }
-                        let ls = line_start_at(source, range.start);
-                        let end = trim_trailing_line_breaks(source, ls, range.end);
-                        let raw = source.get(ls..end).unwrap_or("");
-                        if let Some(tbl) = parse_gfm_table(raw) {
-                            blocks.push(EditorBlock::Table {
-                                id: alloc_id(),
-                                table: Box::new(tbl),
-                            });
-                        } else {
-                            blocks.push(EditorBlock::Rich {
-                                id: alloc_id(),
-                                kind: RichBlockKind::Paragraph,
-                                edit: new_rich_edit(raw.to_owned(), Vec::new()),
-                            });
-                        }
-                        skip_table_depth = 1;
+                        let ls = line_start_at(src, range.start);
+                        let end = trim_trailing_line_breaks(src, ls, range.end);
+                        sink.on_table(ls..end);
+                        skip_depth = 1;
                     }
-                    Tag::Strong => {
+                    tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. }) => {
                         ensure_list_container(
                             &mut in_text_container,
+                            &mut container_block_start,
+                            &mut item_line_start,
                             &list_stack,
                             &mut task_for_item,
                             &mut item_emitted_primary,
+                            range.start,
                         );
                         standalone_img.on_other_inline_tag();
-                        inline_stack.push(InlineOpen::Bold(cur_text.len()));
-                    }
-                    Tag::Emphasis => {
-                        ensure_list_container(
-                            &mut in_text_container,
-                            &list_stack,
-                            &mut task_for_item,
-                            &mut item_emitted_primary,
-                        );
-                        standalone_img.on_other_inline_tag();
-                        inline_stack.push(InlineOpen::Italic(cur_text.len()));
-                    }
-                    Tag::Strikethrough => {
-                        ensure_list_container(
-                            &mut in_text_container,
-                            &list_stack,
-                            &mut task_for_item,
-                            &mut item_emitted_primary,
-                        );
-                        standalone_img.on_other_inline_tag();
-                        inline_stack.push(InlineOpen::Strike(cur_text.len()));
-                    }
-                    Tag::Link {
-                        link_type,
-                        dest_url,
-                        ..
-                    } => {
-                        ensure_list_container(
-                            &mut in_text_container,
-                            &list_stack,
-                            &mut task_for_item,
-                            &mut item_emitted_primary,
-                        );
-                        standalone_img.on_other_inline_tag();
-                        let url = match link_type {
-                            LinkType::WikiLink { .. } => encode_wikilink_url(dest_url.as_ref()),
-                            _ => dest_url.into_string(),
-                        };
-                        inline_stack.push(InlineOpen::Link(cur_text.len(), url));
+                        sink.on_inline_tag_start(tag, &range);
                     }
                     Tag::Image {
                         dest_url, title, ..
                     } => {
                         ensure_list_container(
                             &mut in_text_container,
+                            &mut container_block_start,
+                            &mut item_line_start,
                             &list_stack,
                             &mut task_for_item,
                             &mut item_emitted_primary,
+                            range.start,
                         );
                         standalone_img.on_image_start(dest_url.as_ref(), title.as_ref());
                         img_depth += 1;
-                        inline_stack
-                            .push(InlineOpen::Image(cur_text.len(), dest_url.into_string()));
+                        sink.on_image_start(dest_url, &range);
                     }
                     _ => {}
                 }
             }
             Event::End(tag_end) => {
                 match tag_end {
-                    TagEnd::Strong => {
-                        if let Some(InlineOpen::Bold(s)) = inline_stack.pop()
-                            && s < cur_text.len()
-                        {
-                            cur_marks.push(MarkRange::new(s..cur_text.len(), Mark::Bold));
-                        }
-                    }
-                    TagEnd::Emphasis => {
-                        if let Some(InlineOpen::Italic(s)) = inline_stack.pop()
-                            && s < cur_text.len()
-                        {
-                            cur_marks.push(MarkRange::new(s..cur_text.len(), Mark::Italic));
-                        }
-                    }
-                    TagEnd::Strikethrough => {
-                        if let Some(InlineOpen::Strike(s)) = inline_stack.pop()
-                            && s < cur_text.len()
-                        {
-                            cur_marks.push(MarkRange::new(s..cur_text.len(), Mark::Strike));
-                        }
-                    }
-                    TagEnd::Link => {
-                        if let Some(InlineOpen::Link(s, url)) = inline_stack.pop()
-                            && s < cur_text.len()
-                        {
-                            cur_marks.push(MarkRange::new(s..cur_text.len(), Mark::Link(url)));
-                        }
+                    TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link => {
+                        sink.on_inline_tag_end(tag_end, &range);
                     }
                     TagEnd::Image => {
                         img_depth = img_depth.saturating_sub(1);
                         standalone_img.on_image_end(img_depth);
-                        if let Some(InlineOpen::Image(s, url)) = inline_stack.pop() {
-                            let alt = cur_text[s..].to_owned();
-                            cur_text.truncate(s);
-                            cur_text.push_str(&format!("![{alt}]({url})"));
-                        }
+                        sink.on_image_end(&range);
                     }
                     TagEnd::Heading(_) | TagEnd::Paragraph => {
                         if let Some(kind) = in_text_container.take() {
+                            let bs = container_block_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start));
+                            let block_end = trim_trailing_line_breaks(src, bs, range.end);
                             if kind == RichBlockKind::Paragraph
-                                && !para_has_non_display_math
-                                && let Some(tex) = para_display_math.take()
+                                && sink.try_finish_display_math(bs, block_end)
                             {
                                 standalone_img.reset();
-                                cur_text.clear();
-                                cur_marks.clear();
-                                inline_stack.clear();
-                                let mut edit = TextEdit::new(tex);
-                                let len = edit.text.len();
-                                edit.anchor = len;
-                                edit.focus = len;
-                                blocks.push(EditorBlock::MathBlock {
-                                    id: alloc_id(),
-                                    edit,
-                                });
                             } else if kind == RichBlockKind::Paragraph
                                 && let Some((alt, url, title)) = standalone_img.take_complete()
                             {
-                                para_display_math = None;
-                                cur_text.clear();
-                                cur_marks.clear();
-                                inline_stack.clear();
-                                blocks.push(EditorBlock::Image {
-                                    id: alloc_id(),
-                                    alt,
-                                    url,
-                                    title,
-                                });
+                                sink.emit_standalone_image(alt, url, title, bs, block_end);
                             } else {
-                                para_display_math = None;
+                                sink.clear_paragraph_math();
                                 standalone_img.reset();
-                                flush_rich(
-                                    &mut blocks,
-                                    kind,
-                                    &mut cur_text,
-                                    &mut cur_marks,
-                                    &mut inline_stack,
-                                    &mut alloc_id,
-                                );
+                                sink.flush_rich(kind, bs, range.end);
                             }
                         } else {
-                            para_display_math = None;
+                            sink.clear_paragraph_math();
                             standalone_img.reset();
                         }
                     }
                     TagEnd::Item => {
                         if let Some(kind) = in_text_container.take() {
-                            flush_rich(
-                                &mut blocks,
-                                kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
-                        } else if !cur_text.is_empty()
-                            && let Some(ctx) = list_stack.last()
+                            let bs = container_block_start
+                                .take()
+                                .or_else(|| item_line_start.take())
+                                .unwrap_or_else(|| line_start_at(src, range.start));
+                            sink.flush_rich(kind, bs, range.end);
+                        } else if sink.has_pending_rich_content()
+                            && let Some(&ctx) = list_stack.last()
                         {
-                            let kind = if let Some(checked) = task_for_item.take() {
-                                RichBlockKind::Task {
-                                    level: ctx.level,
-                                    checked,
-                                }
-                            } else if ctx.ordered {
-                                RichBlockKind::Numbered {
-                                    level: ctx.level,
-                                    heading: None,
-                                }
-                            } else {
-                                RichBlockKind::Bullet {
-                                    level: ctx.level,
-                                    heading: None,
-                                }
-                            };
-                            flush_rich(
-                                &mut blocks,
-                                kind,
-                                &mut cur_text,
-                                &mut cur_marks,
-                                &mut inline_stack,
-                                &mut alloc_id,
-                            );
+                            let kind = list_item_kind(ctx, &mut task_for_item);
+                            let bs = item_line_start
+                                .take()
+                                .unwrap_or_else(|| line_start_at(src, range.start));
+                            sink.flush_rich(kind, bs, range.end);
                         }
                         item_emitted_primary.pop();
+                        item_line_start = None;
                         task_for_item = None;
                     }
                     TagEnd::List(_) => {
                         list_stack.pop();
                     }
                     TagEnd::BlockQuote(_) => {
-                        if let Some((Some(alert), false)) = quote_stack.pop() {
-                            blocks.push(EditorBlock::Rich {
-                                id: alloc_id(),
-                                kind: RichBlockKind::Quote {
-                                    heading: None,
-                                    alert: Some(alert),
-                                },
-                                edit: new_rich_edit("", Vec::new()),
-                            });
+                        if let Some((Some(alert), quote_start, false)) = quote_stack.pop() {
+                            let bs = quote_start.unwrap_or_else(|| line_start_at(src, range.start));
+                            let block_end = trim_trailing_line_breaks(src, bs, range.end);
+                            sink.emit_empty_alert(alert, bs, block_end);
                         }
                     }
                     _ => {}
@@ -2077,7 +1874,7 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
                 if depth == 0
                     && let Some(start) = top_start.take()
                 {
-                    let end = trim_trailing_line_breaks(source, start, range.end);
+                    let end = trim_trailing_line_breaks(src, start, range.end);
                     covered_ranges.push(start..end);
                 }
             }
@@ -2087,170 +1884,493 @@ pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<Editor
             Event::Text(t) => {
                 ensure_list_container(
                     &mut in_text_container,
+                    &mut container_block_start,
+                    &mut item_line_start,
                     &list_stack,
                     &mut task_for_item,
                     &mut item_emitted_primary,
+                    range.start,
                 );
-                if !t.trim().is_empty() {
-                    para_has_non_display_math = true;
-                }
                 standalone_img.on_text(&t);
-                cur_text.push_str(&t);
+                sink.on_text(&t, &range);
             }
             Event::InlineMath(tex) => {
                 ensure_list_container(
                     &mut in_text_container,
+                    &mut container_block_start,
+                    &mut item_line_start,
                     &list_stack,
                     &mut task_for_item,
                     &mut item_emitted_primary,
+                    range.start,
                 );
-                para_has_non_display_math = true;
                 standalone_img.on_other_inline_tag();
-                cur_text.push('$');
-                cur_text.push_str(&tex);
-                cur_text.push('$');
+                sink.on_inline_math(&tex, &range);
             }
             Event::DisplayMath(tex) => {
                 ensure_list_container(
                     &mut in_text_container,
+                    &mut container_block_start,
+                    &mut item_line_start,
                     &list_stack,
                     &mut task_for_item,
                     &mut item_emitted_primary,
+                    range.start,
                 );
                 standalone_img.on_other_inline_tag();
-                if in_text_container == Some(RichBlockKind::Paragraph)
-                    && !para_has_non_display_math
-                    && para_display_math.is_none()
-                {
-                    let inner = extract_display_math_body(
-                        source.get(range.clone()).unwrap_or(tex.as_ref()),
-                    );
-                    para_display_math = Some(inner);
-                } else {
-                    para_has_non_display_math = true;
-                    if let Some(prev) = para_display_math.take() {
-                        cur_text.push_str("$$");
-                        cur_text.push_str(&prev);
-                        cur_text.push_str("$$");
-                    }
-                    cur_text.push_str("$$");
-                    cur_text.push_str(&tex);
-                    cur_text.push_str("$$");
-                }
+                sink.on_display_math(
+                    &tex,
+                    in_text_container == Some(RichBlockKind::Paragraph),
+                    &range,
+                );
             }
             Event::FootnoteReference(label) => {
                 ensure_list_container(
                     &mut in_text_container,
+                    &mut container_block_start,
+                    &mut item_line_start,
                     &list_stack,
                     &mut task_for_item,
                     &mut item_emitted_primary,
+                    range.start,
                 );
-                para_has_non_display_math = true;
                 standalone_img.on_other_inline_tag();
-                cur_text.push_str("[^");
-                cur_text.push_str(&label);
-                cur_text.push(']');
+                sink.on_footnote_ref(&label, &range);
             }
             Event::Code(code) => {
                 ensure_list_container(
                     &mut in_text_container,
+                    &mut container_block_start,
+                    &mut item_line_start,
                     &list_stack,
                     &mut task_for_item,
                     &mut item_emitted_primary,
+                    range.start,
                 );
                 standalone_img.on_code(&code);
-                if img_depth > 0 {
-                    cur_text.push_str(&code);
-                } else {
-                    let start = cur_text.len();
-                    cur_text.push_str(&code);
-                    if start < cur_text.len() {
-                        cur_marks.push(MarkRange::new(start..cur_text.len(), Mark::Code));
-                    }
-                }
+                sink.on_code(&code, img_depth > 0, &range);
             }
             Event::InlineHtml(html) => {
                 ensure_list_container(
                     &mut in_text_container,
+                    &mut container_block_start,
+                    &mut item_line_start,
                     &list_stack,
                     &mut task_for_item,
                     &mut item_emitted_primary,
+                    range.start,
                 );
                 standalone_img.on_inline_html();
-                if is_html_br(&html) {
-                    if !cur_text.is_empty() {
-                        cur_text.push('\n');
-                    }
-                } else {
-                    cur_text.push_str(&html);
-                }
+                sink.on_inline_html(&html, &range);
             }
             Event::SoftBreak | Event::HardBreak => {
                 standalone_img.on_break();
-                if !cur_text.is_empty() {
-                    cur_text.push('\n');
-                }
+                sink.on_break(&range);
             }
             Event::Rule => {
-                if let Some(pending_kind) = in_text_container.take()
-                    && !cur_text.is_empty()
-                {
-                    flush_rich(
-                        &mut blocks,
-                        pending_kind,
-                        &mut cur_text,
-                        &mut cur_marks,
-                        &mut inline_stack,
-                        &mut alloc_id,
-                    );
-                }
+                flush_pending_rich(
+                    &mut in_text_container,
+                    &mut container_block_start,
+                    sink,
+                    range.start,
+                );
+                let start = line_start_at(src, range.start);
+                let end = trim_trailing_line_breaks(src, start, range.end);
                 if depth == 0 {
-                    let start = line_start_at(source, range.start);
-                    let end = trim_trailing_line_breaks(source, start, range.end);
                     covered_ranges.push(start..end);
                 }
-                blocks.push(EditorBlock::Rule { id: alloc_id() });
+                sink.on_rule(start..end);
             }
             Event::Html(_) => {
-                if let Some(pending_kind) = in_text_container.take()
-                    && !cur_text.is_empty()
-                {
-                    flush_rich(
-                        &mut blocks,
-                        pending_kind,
-                        &mut cur_text,
-                        &mut cur_marks,
-                        &mut inline_stack,
-                        &mut alloc_id,
-                    );
-                }
-                let start = line_start_at(source, range.start);
-                let end = trim_trailing_line_breaks(source, start, range.end);
-                let raw_chunk = source.get(start..end).unwrap_or("");
+                flush_pending_rich(
+                    &mut in_text_container,
+                    &mut container_block_start,
+                    sink,
+                    range.start,
+                );
+                let start = line_start_at(src, range.start);
+                let end = trim_trailing_line_breaks(src, start, range.end);
                 if depth == 0
                     && let Some(prev_range) = covered_ranges.last_mut()
-                    && let Some(EditorBlock::Html { raw, .. }) = blocks.last_mut()
+                    && sink.last_is_html()
                 {
-                    let gap = source.get(prev_range.end..start).unwrap_or("");
+                    let gap = src.get(prev_range.end..start).unwrap_or("");
                     if gap.lines().filter(|l| l.trim().is_empty()).count() == 0 {
                         prev_range.end = end;
-                        *raw = source.get(prev_range.clone()).unwrap_or("").to_owned();
+                        sink.extend_last_html(prev_range.clone());
                         continue;
                     }
                 }
                 if depth == 0 {
                     covered_ranges.push(start..end);
                 }
-                blocks.push(EditorBlock::Html {
-                    id: alloc_id(),
-                    raw: raw_chunk.to_owned(),
-                });
+                sink.on_html(start..end);
             }
         }
     }
 
+    covered_ranges
+}
+
+#[cfg(test)]
+struct EagerBlockSink<'a> {
+    source: &'a str,
+    next_id: &'a mut u64,
+    blocks: Vec<EditorBlock>,
+    cur_text: String,
+    cur_marks: Vec<MarkRange>,
+    inline_stack: Vec<InlineOpen>,
+    para_display_math: Option<String>,
+    para_has_non_display_math: bool,
+}
+
+#[cfg(test)]
+impl<'a> EagerBlockSink<'a> {
+    fn new(source: &'a str, next_id: &'a mut u64) -> Self {
+        Self {
+            source,
+            next_id,
+            blocks: Vec::new(),
+            cur_text: String::new(),
+            cur_marks: Vec::new(),
+            inline_stack: Vec::new(),
+            para_display_math: None,
+            para_has_non_display_math: false,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        id
+    }
+}
+
+#[cfg(test)]
+impl MarkdownBlockSink for EagerBlockSink<'_> {
+    fn has_pending_rich_content(&self) -> bool {
+        !self.cur_text.is_empty()
+    }
+
+    fn flush_rich(&mut self, kind: RichBlockKind, _block_start: usize, _end_hint: usize) {
+        self.inline_stack.clear();
+        let edit = new_rich_edit(
+            std::mem::take(&mut self.cur_text),
+            std::mem::take(&mut self.cur_marks),
+        );
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Rich { id, kind, edit });
+    }
+
+    fn on_heading_start(&mut self, _range: Range<usize>) {
+        self.cur_text.clear();
+        self.cur_marks.clear();
+        self.inline_stack.clear();
+    }
+
+    fn on_paragraph_start(&mut self) {
+        self.cur_text.clear();
+        self.cur_marks.clear();
+        self.inline_stack.clear();
+        self.para_display_math = None;
+        self.para_has_non_display_math = false;
+    }
+
+    fn try_finish_display_math(&mut self, _block_start: usize, _block_end: usize) -> bool {
+        if !self.para_has_non_display_math
+            && let Some(tex) = self.para_display_math.take()
+        {
+            self.cur_text.clear();
+            self.cur_marks.clear();
+            self.inline_stack.clear();
+            let mut edit = TextEdit::new(tex);
+            let len = edit.text.len();
+            edit.anchor = len;
+            edit.focus = len;
+            let id = self.alloc_id();
+            self.blocks.push(EditorBlock::MathBlock { id, edit });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_standalone_image(
+        &mut self,
+        alt: String,
+        url: String,
+        title: Option<String>,
+        _block_start: usize,
+        _block_end: usize,
+    ) {
+        self.para_display_math = None;
+        self.cur_text.clear();
+        self.cur_marks.clear();
+        self.inline_stack.clear();
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Image {
+            id,
+            alt,
+            url,
+            title,
+        });
+    }
+
+    fn emit_empty_alert(&mut self, alert: AlertKind, _block_start: usize, _block_end: usize) {
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Rich {
+            id,
+            kind: RichBlockKind::Quote {
+                heading: None,
+                alert: Some(alert),
+            },
+            edit: new_rich_edit("", Vec::new()),
+        });
+    }
+
+    fn clear_paragraph_math(&mut self) {
+        self.para_display_math = None;
+    }
+
+    fn on_frontmatter(&mut self, range: Range<usize>) {
+        let raw = self.source.get(range).unwrap_or("");
+        let body = extract_frontmatter_body(raw);
+        let mut edit = TextEdit::new(body);
+        let len = edit.text.len();
+        edit.anchor = len;
+        edit.focus = len;
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Frontmatter { id, edit });
+    }
+
+    fn on_footnote_def(&mut self, label: CowStr<'_>, range: Range<usize>) {
+        let raw = self.source.get(range).unwrap_or("");
+        let label_str = label.into_string();
+        let body = extract_footnote_def_body(raw, &label_str);
+        let edit = parse_inline_markdown(&body);
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::FootnoteDef {
+            id,
+            label: label_str,
+            edit,
+        });
+    }
+
+    fn on_code_block(&mut self, is_fenced: bool, range: Range<usize>) {
+        let ls = range.start;
+        let raw = self.source.get(range).unwrap_or("");
+        let (fence, language) = detect_fence_with_kind(self.source, ls, is_fenced);
+        let body = code_block_body(raw, &fence);
+        let mut edit = TextEdit::new(body);
+        let len = edit.text.len();
+        edit.anchor = len;
+        edit.focus = len;
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Code {
+            id,
+            language,
+            fence,
+            edit,
+        });
+    }
+
+    fn on_table(&mut self, range: Range<usize>) {
+        let raw = self.source.get(range).unwrap_or("");
+        if let Some(tbl) = parse_gfm_table(raw) {
+            let id = self.alloc_id();
+            self.blocks.push(EditorBlock::Table {
+                id,
+                table: Box::new(tbl),
+            });
+        } else {
+            let id = self.alloc_id();
+            self.blocks.push(EditorBlock::Rich {
+                id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit(raw.to_owned(), Vec::new()),
+            });
+        }
+    }
+
+    fn on_inline_tag_start(&mut self, tag: Tag<'_>, _range: &Range<usize>) {
+        match tag {
+            Tag::Strong => self
+                .inline_stack
+                .push(InlineOpen::Bold(self.cur_text.len())),
+            Tag::Emphasis => self
+                .inline_stack
+                .push(InlineOpen::Italic(self.cur_text.len())),
+            Tag::Strikethrough => self
+                .inline_stack
+                .push(InlineOpen::Strike(self.cur_text.len())),
+            Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            } => {
+                let url = match link_type {
+                    LinkType::WikiLink { .. } => encode_wikilink_url(dest_url.as_ref()),
+                    _ => dest_url.into_string(),
+                };
+                self.inline_stack
+                    .push(InlineOpen::Link(self.cur_text.len(), url));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_inline_tag_end(&mut self, tag_end: TagEnd, _range: &Range<usize>) {
+        match tag_end {
+            TagEnd::Strong => {
+                if let Some(InlineOpen::Bold(s)) = self.inline_stack.pop()
+                    && s < self.cur_text.len()
+                {
+                    self.cur_marks
+                        .push(MarkRange::new(s..self.cur_text.len(), Mark::Bold));
+                }
+            }
+            TagEnd::Emphasis => {
+                if let Some(InlineOpen::Italic(s)) = self.inline_stack.pop()
+                    && s < self.cur_text.len()
+                {
+                    self.cur_marks
+                        .push(MarkRange::new(s..self.cur_text.len(), Mark::Italic));
+                }
+            }
+            TagEnd::Strikethrough => {
+                if let Some(InlineOpen::Strike(s)) = self.inline_stack.pop()
+                    && s < self.cur_text.len()
+                {
+                    self.cur_marks
+                        .push(MarkRange::new(s..self.cur_text.len(), Mark::Strike));
+                }
+            }
+            TagEnd::Link => {
+                if let Some(InlineOpen::Link(s, url)) = self.inline_stack.pop()
+                    && s < self.cur_text.len()
+                {
+                    self.cur_marks
+                        .push(MarkRange::new(s..self.cur_text.len(), Mark::Link(url)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_image_start(&mut self, dest_url: CowStr<'_>, _range: &Range<usize>) {
+        self.inline_stack.push(InlineOpen::Image(
+            self.cur_text.len(),
+            dest_url.into_string(),
+        ));
+    }
+
+    fn on_image_end(&mut self, _range: &Range<usize>) {
+        if let Some(InlineOpen::Image(s, url)) = self.inline_stack.pop() {
+            let alt = self.cur_text[s..].to_owned();
+            self.cur_text.truncate(s);
+            self.cur_text.push_str(&format!("![{alt}]({url})"));
+        }
+    }
+
+    fn on_text(&mut self, text: &str, _range: &Range<usize>) {
+        if !text.trim().is_empty() {
+            self.para_has_non_display_math = true;
+        }
+        self.cur_text.push_str(text);
+    }
+
+    fn on_inline_math(&mut self, tex: &str, _range: &Range<usize>) {
+        self.para_has_non_display_math = true;
+        self.cur_text.push('$');
+        self.cur_text.push_str(tex);
+        self.cur_text.push('$');
+    }
+
+    fn on_display_math(&mut self, tex: &str, in_plain_paragraph: bool, range: &Range<usize>) {
+        if in_plain_paragraph && !self.para_has_non_display_math && self.para_display_math.is_none()
+        {
+            let inner = extract_display_math_body(self.source.get(range.clone()).unwrap_or(tex));
+            self.para_display_math = Some(inner);
+        } else {
+            self.para_has_non_display_math = true;
+            if let Some(prev) = self.para_display_math.take() {
+                self.cur_text.push_str("$$");
+                self.cur_text.push_str(&prev);
+                self.cur_text.push_str("$$");
+            }
+            self.cur_text.push_str("$$");
+            self.cur_text.push_str(tex);
+            self.cur_text.push_str("$$");
+        }
+    }
+
+    fn on_footnote_ref(&mut self, label: &str, _range: &Range<usize>) {
+        self.para_has_non_display_math = true;
+        self.cur_text.push_str("[^");
+        self.cur_text.push_str(label);
+        self.cur_text.push(']');
+    }
+
+    fn on_code(&mut self, code: &str, in_image: bool, _range: &Range<usize>) {
+        if in_image {
+            self.cur_text.push_str(code);
+        } else {
+            let start = self.cur_text.len();
+            self.cur_text.push_str(code);
+            if start < self.cur_text.len() {
+                self.cur_marks
+                    .push(MarkRange::new(start..self.cur_text.len(), Mark::Code));
+            }
+        }
+    }
+
+    fn on_inline_html(&mut self, html: &str, _range: &Range<usize>) {
+        if is_html_br(html) {
+            if !self.cur_text.is_empty() {
+                self.cur_text.push('\n');
+            }
+        } else {
+            self.cur_text.push_str(html);
+        }
+    }
+
+    fn on_break(&mut self, _range: &Range<usize>) {
+        if !self.cur_text.is_empty() {
+            self.cur_text.push('\n');
+        }
+    }
+
+    fn on_rule(&mut self, _range: Range<usize>) {
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Rule { id });
+    }
+
+    fn last_is_html(&self) -> bool {
+        matches!(self.blocks.last(), Some(EditorBlock::Html { .. }))
+    }
+
+    fn extend_last_html(&mut self, range: Range<usize>) {
+        if let Some(EditorBlock::Html { raw, .. }) = self.blocks.last_mut() {
+            *raw = self.source.get(range).unwrap_or("").to_owned();
+        }
+    }
+
+    fn on_html(&mut self, range: Range<usize>) {
+        let raw_chunk = self.source.get(range).unwrap_or("");
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Html {
+            id,
+            raw: raw_chunk.to_owned(),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn markdown_to_blocks(source: &str, next_id: &mut u64) -> (Vec<EditorBlock>, String) {
+    let mut sink = EagerBlockSink::new(source, next_id);
+    let covered_ranges = parse_markdown_blocks(source, &mut sink);
     let ref_defs = extract_link_ref_defs(source, &covered_ranges);
-    (blocks, ref_defs)
+    (sink.blocks, ref_defs)
 }
 
 fn write_heading_hashes<W: std::fmt::Write>(out: &mut W, heading: Option<u8>) -> std::fmt::Result {
