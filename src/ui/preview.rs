@@ -355,6 +355,7 @@ fn rich_focused_field(
                     doc.focused_block = Some(block_id);
                     doc.active_code_block = None;
                     doc.active_frontmatter_block = None;
+                    doc.flush_math_preview_debounce(None);
                     doc.active_math_block = None;
                     doc.block_menu = None;
                 } else if doc.slash_dismissed_block == Some(block_id) {
@@ -1918,6 +1919,7 @@ fn render_frontmatter_card(
                             doc.focused_block = Some(block_id);
                             doc.active_frontmatter_block = Some(block_id);
                             doc.active_code_block = None;
+                            doc.flush_math_preview_debounce(None);
                             doc.active_math_block = None;
                         } else if doc.active_frontmatter_block == Some(block_id) {
                             doc.active_frontmatter_block = None;
@@ -2061,7 +2063,11 @@ fn render_frontmatter_card(
 
 #[allow(clippy::too_many_arguments)]
 fn render_math_block_card(
+    tab_id: u64,
+    reload_gen: u64,
     block_id: u64,
+    block_rev: u64,
+    math_preview_rev: u64,
     edit: &TextEdit,
     active: bool,
     find_ranges: &[(usize, usize, bool)],
@@ -2127,6 +2133,7 @@ fn render_math_block_card(
                 k,
                 move |s: &mut State, tx: &mut Tx| {
                     if let Some(doc) = s.active_document_mut() {
+                        doc.flush_math_preview_debounce(Some(block_id));
                         doc.active_math_block = None;
                         doc.focused_block = None;
                         doc.blocks.clear_focus();
@@ -2165,6 +2172,7 @@ fn render_math_block_card(
                         doc.active_code_block = None;
                         doc.active_frontmatter_block = None;
                     } else if doc.active_math_block == Some(block_id) {
+                        doc.flush_math_preview_debounce(Some(block_id));
                         doc.active_math_block = None;
                         if doc.focused_block == Some(block_id) {
                             doc.focused_block = None;
@@ -2173,8 +2181,10 @@ fn render_math_block_card(
                     }
                 }
             })
-            .on_input_change(move |s: &mut State, _| {
+            .on_input_change(move |s: &mut State, tx: &mut Tx| {
                 if let Some(doc) = s.active_document_mut() {
+                    let prev_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                    doc.schedule_math_preview_debounce(block_id, prev_rev, tx);
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
                     doc.mark_block_modified(block_id);
@@ -2184,6 +2194,7 @@ fn render_math_block_card(
             .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == Key::Escape {
                     if let Some(doc) = s.active_document_mut() {
+                        doc.flush_math_preview_debounce(Some(block_id));
                         doc.active_math_block = None;
                         doc.focused_block = None;
                         doc.blocks.clear_focus();
@@ -2205,7 +2216,7 @@ fn render_math_block_card(
             &edit.text,
             lang,
             k,
-            1u8,
+            (tab_id, reload_gen, math_preview_rev),
         );
 
         col()
@@ -2231,61 +2242,76 @@ fn render_math_block_card(
                     .child(live_preview),
             )
     } else {
-        let preview = math::render_math_memo(
-            format!("math-view-{block_id}"),
-            block_id,
-            &edit.text,
-            lang,
-            k,
-            0u8,
-        );
-        let math_label = {
-            let normalized = math::normalize_tex_label(&edit.text);
-            if normalized.is_empty() {
-                format!("{}: {}", t.math_block_title, t.math_placeholder)
-            } else {
-                format!("{}: {normalized}", t.math_block_title)
-            }
-        };
-        let mut card = col()
-            .key(format!("math-card-{block_id}"))
-            .w_full()
-            .radius(8.0)
-            .fill(card_bg)
-            .border(0.75, border)
-            .hover(k.alpha(c.text_base, if k.dark { 0.10 } else { 0.045 }))
-            .cursor(Cursor::Pointer)
-            .role("button")
-            .label(math_label)
-            .focusable(true)
-            .press_on_return()
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.clear_editor_focus();
-                    if let Some(EditorBlock::MathBlock { edit, .. }) =
-                        doc.blocks.materialize_by_id_mut(block_id)
-                    {
-                        edit.focused = true;
+        let has_find = !find_ranges.is_empty();
+        memo(
+            format!("math-card-{block_id}"),
+            (
+                tab_id,
+                reload_gen,
+                block_rev,
+                k.dark,
+                k.text_scale().to_bits(),
+                lang,
+                has_find,
+            ),
+            || {
+                let preview = math::render_math_memo(
+                    format!("math-view-{block_id}"),
+                    block_id,
+                    &edit.text,
+                    lang,
+                    k,
+                    (tab_id, reload_gen, block_rev),
+                );
+                let math_label = {
+                    let normalized = math::normalize_tex_label(&edit.text);
+                    if normalized.is_empty() {
+                        format!("{}: {}", t.math_block_title, t.math_placeholder)
+                    } else {
+                        format!("{}: {normalized}", t.math_block_title)
                     }
-                    doc.focused_block = Some(block_id);
-                    doc.active_math_block = Some(block_id);
-                    doc.bump_block_rev(block_id);
-                    tx.focus(format!("math-editor-{block_id}/input"), false);
+                };
+                let mut card = col()
+                    .key(format!("math-card-{block_id}"))
+                    .w_full()
+                    .radius(8.0)
+                    .fill(card_bg)
+                    .border(0.75, border)
+                    .hover(k.alpha(c.text_base, if k.dark { 0.10 } else { 0.045 }))
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(math_label)
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.clear_editor_focus();
+                            if let Some(EditorBlock::MathBlock { edit, .. }) =
+                                doc.blocks.materialize_by_id_mut(block_id)
+                            {
+                                edit.focused = true;
+                            }
+                            doc.focused_block = Some(block_id);
+                            doc.active_math_block = Some(block_id);
+                            doc.bump_block_rev(block_id);
+                            tx.focus(format!("math-editor-{block_id}/input"), false);
+                        }
+                    })
+                    .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.atomic_drag_start(block_id, d, tx);
+                        } else {
+                            tx.live_only();
+                        }
+                    })
+                    .child(preview);
+                if has_find {
+                    let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+                    card = card.border(1.25, active_border);
                 }
-            })
-            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.atomic_drag_start(block_id, d, tx);
-                } else {
-                    tx.live_only();
-                }
-            })
-            .child(preview);
-        if !find_ranges.is_empty() {
-            let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
-            card = card.border(1.25, active_border);
-        }
-        k.focus_ring(card, 2.0, 2.0)
+                k.focus_ring(card, 2.0, 2.0)
+            },
+        )
     }
 }
 
@@ -2339,6 +2365,7 @@ fn render_footnote_def_block(
                     doc.focused_block = Some(block_id);
                     doc.active_code_block = None;
                     doc.active_frontmatter_block = None;
+                    doc.flush_math_preview_debounce(None);
                     doc.active_math_block = None;
                 }
             })
@@ -3873,7 +3900,11 @@ pub(crate) fn markdown_document_with_options(
                                     let find_linear =
                                         doc.find_replace.rich_or_code_ranges_for(block_id);
                                     render_math_block_card(
+                                        doc_tab_id,
+                                        doc.reload_gen,
                                         block_id,
+                                        block_rev,
+                                        doc.math_preview_rev(block_id),
                                         edit,
                                         active_math_here,
                                         &find_linear,

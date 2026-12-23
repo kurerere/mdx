@@ -5436,6 +5436,230 @@ mod suite {
     }
 
     #[test]
+    fn math_live_preview_debounces_typing_and_flushes_on_exit_and_blur() {
+        let md = concat!(
+            "# Math Debounce\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n\n",
+            "Trailing paragraph.\n",
+        );
+        let path = temp_markdown("math-debounce", md);
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let block_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("math block");
+        let math_card_key = format!("math-card-{block_id}");
+        let math_done_key = format!("math-done-{block_id}");
+        let math_drawing_key = format!("math-drawing-{block_id}");
+
+        crate::math::reset_math_draw_count();
+        click(&mut rt, &math_card_key);
+        assert_eq!(
+            open_document(&rt.state).active_math_block,
+            Some(block_id),
+            "clicking math card should enter edit mode"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "entering math edit mode should render the live preview once"
+        );
+
+        // Caret moves inside the active math editor rebuild the row via edit_visual_sig
+        // but must not invalidate render_math_memo.
+        for key in [Key::Left, Key::Left, Key::Right, Key::End] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "caret moves must not trigger math preview redraws"
+        );
+
+        // Type a 20-character burst across consecutive 16ms frames.
+        let burst = " + \\frac{a^2 + b}{2}";
+        assert_eq!(burst.len(), 20);
+        for ch in burst.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+            rt.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        assert_eq!(
+            crate::math::math_draw_count(),
+            1,
+            "typing 20 characters across consecutive 16ms frames must keep math_draw_count constant"
+        );
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id),
+            "pending math debounce entry should exist during typing burst"
+        );
+
+        // Advance past the 200ms debounce window and poll.
+        rt.frame(MATH_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the math preview debounce deadline expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "expired math preview debounce entry must be cleared"
+        );
+        assert_eq!(
+            crate::math::math_draw_count(),
+            2,
+            "live math preview must redraw exactly once after the 200ms debounce window expires"
+        );
+
+        // Theme switch during an active debounce window must bypass edit debounce on the next frame.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::math::math_draw_count(), 2);
+        rt.update(|s, _| s.appearance.theme = Theme::Dark);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::math::math_draw_count(),
+            3,
+            "theme switch must bypass math edit debounce and update on the next frame"
+        );
+        rt.update(|s, _| s.appearance.theme = Theme::Light);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(crate::math::math_draw_count(), 4);
+
+        // Language switch during an active debounce window must also bypass edit debounce.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(crate::math::math_draw_count(), 4);
+        rt.update(|s, _| s.appearance.language = Language::En);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::math::math_draw_count(),
+            5,
+            "UI language switch must bypass math edit debounce and update on the next frame"
+        );
+
+        // Pressing Escape before 200ms immediately flushes and updates the view-mode math card.
+        for ch in " + 1".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_esc = crate::math::math_draw_count();
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "Escape should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "Escape must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_esc,
+            "exiting via Escape must immediately render the updated view-mode math card"
+        );
+        assert!(rt.find(&math_drawing_key).is_some());
+
+        // Clicking Done before 200ms immediately flushes and updates the view-mode math card.
+        click(&mut rt, &math_card_key);
+        for ch in " + 2".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_done = crate::math::math_draw_count();
+        click(&mut rt, &math_done_key);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "Done button should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "Done button must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_done,
+            "exiting via Done must immediately render the updated view-mode math card"
+        );
+
+        // Blurring before 200ms immediately flushes and updates the view-mode math card.
+        click(&mut rt, &math_card_key);
+        for ch in " + 3".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(
+            open_document(&rt.state)
+                .math_preview_debounce
+                .contains_key(&block_id)
+        );
+        let draws_before_blur = crate::math::math_draw_count();
+        rt.update(|_, tx| tx.blur());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).active_math_block.is_none(),
+            "blur should exit math editor"
+        );
+        assert!(
+            open_document(&rt.state).math_preview_debounce.is_empty(),
+            "blur must flush pending math preview debounce immediately"
+        );
+        assert!(
+            crate::math::math_draw_count() > draws_before_blur,
+            "exiting via blur must immediately render the updated view-mode math card"
+        );
+        assert!(rt.find(&math_drawing_key).is_some());
+    }
+
+    #[test]
     fn mermaid_narrow_resize_quantizes_width_into_32px_buckets() {
         // Verify quantize_mermaid_width floors downward and clamps to [240.0, 758.0].
         assert_eq!(crate::mermaid::quantize_mermaid_width(180.0), 240.0);
