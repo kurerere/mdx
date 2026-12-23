@@ -2084,4 +2084,46 @@ mod tests {
                 .contains("http-equiv=\"Content-Security-Policy\"")
         );
     }
+
+    #[test]
+    fn gfm_alerts_respect_html_escaping_and_url_allowlist() {
+        let md = concat!(
+            "> [!WARNING]\n",
+            "> <script>alert(1)</script> Inline <span data-x=\"1\">raw</span>.\n",
+            "> [bad-js](javascript:alert(1)) [bad-file](file:///etc/passwd) ![bad-img](data:text/html,hi)\n",
+            "> [good-link](https://example.com/safe)\n",
+        );
+        let opts = HtmlExportOptions::new("AlertSecurity", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(
+            rendered
+                .html
+                .contains("<div class=\"mdx-alert mdx-alert-warning\" role=\"note\">")
+        );
+        assert!(rendered.html.contains("<span>Warning</span>"));
+        assert!(!rendered.html.contains("<script>"));
+        assert!(!rendered.html.contains("<span data-x=\"1\">"));
+        assert!(
+            rendered
+                .html
+                .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("&lt;span data-x=\"1\"&gt;raw&lt;/span&gt;")
+        );
+        assert!(!rendered.html.contains("javascript:"));
+        assert!(!rendered.html.contains("file:///"));
+        assert!(!rendered.html.contains("data:text/html"));
+        assert!(rendered.html.contains("bad-js"));
+        assert!(rendered.html.contains("bad-file"));
+        assert!(rendered.html.contains("bad-img"));
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"https://example.com/safe\">good-link</a>")
+        );
+    }
 }
