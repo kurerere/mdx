@@ -15,7 +15,7 @@ use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_de
 use crate::math::estimate_math_block_height;
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
-    BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, RichBlockKind,
+    AlertKind, BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, RichBlockKind,
     collapsed_gap_for_tags, extract_display_math_body, extract_footnote_def_body,
     extract_frontmatter_body, line_start_at, markdown_options, new_rich_edit,
     parse_inline_markdown_with_refs, parse_link_ref_defs, trim_trailing_line_breaks,
@@ -489,6 +489,8 @@ pub(crate) fn estimate_rich_content_height_with_layout(
             24.0
         };
         ((lvl as f32) * 20.0 + marker_w).min(240.0)
+    } else if kind.alert_kind().is_some() {
+        31.5
     } else if kind.is_quote() {
         17.0
     } else {
@@ -496,7 +498,13 @@ pub(crate) fn estimate_rich_content_height_with_layout(
     };
     let avail_w = (prose_w - indent).max(120.0);
     let lines = estimate_wrapped_lines(text, font_size, avail_w);
-    let extra = if kind.is_quote() { 2.0 } else { 0.0 };
+    let extra = if kind.alert_kind().is_some() {
+        26.0 + 20.0 * scale
+    } else if kind.is_quote() {
+        2.0
+    } else {
+        0.0
+    };
     lines as f32 * lh + extra
 }
 
@@ -1644,7 +1652,7 @@ impl BlockStore {
 
         let mut depth = 0usize;
         let mut top_start: Option<usize> = None;
-        let mut quote_depth = 0usize;
+        let mut quote_stack: Vec<(Option<AlertKind>, Option<usize>, bool)> = Vec::new();
         let mut list_stack: Vec<(bool, u8)> = Vec::new();
 
         let mut in_text_container: Option<RichBlockKind> = None;
@@ -1876,7 +1884,7 @@ impl BlockStore {
                     depth += 1;
 
                     match tag {
-                        Tag::BlockQuote(_) => {
+                        Tag::BlockQuote(bq_kind) => {
                             flush_pending_rich_slot(
                                 &mut in_text_container,
                                 &mut container_block_start,
@@ -1887,7 +1895,9 @@ impl BlockStore {
                                 &mut alloc_id,
                                 range.start,
                             );
-                            quote_depth += 1;
+                            let alert = bq_kind.map(AlertKind::from_cmark);
+                            let quote_start = alert.map(|_| line_start_at(src, range.start));
+                            quote_stack.push((alert, quote_start, false));
                         }
                         Tag::List(first_num) => {
                             flush_pending_rich_slot(
@@ -1935,10 +1945,19 @@ impl BlockStore {
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start));
                                 (kind, bs)
-                            } else if quote_depth > 0 {
+                            } else if let Some((alert, quote_start, emitted)) =
+                                quote_stack.last_mut()
+                            {
+                                *emitted = true;
+                                let bs = quote_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
                                 (
-                                    RichBlockKind::Quote { heading: Some(h) },
-                                    line_start_at(src, range.start),
+                                    RichBlockKind::Quote {
+                                        heading: Some(h),
+                                        alert: *alert,
+                                    },
+                                    bs,
                                 )
                             } else {
                                 (RichBlockKind::Heading(h), line_start_at(src, range.start))
@@ -1954,6 +1973,7 @@ impl BlockStore {
                             para_has_non_display_math = false;
                             let is_primary_list_para = !list_stack.is_empty()
                                 && item_emitted_primary.last() != Some(&true);
+                            let mut alert_block_start = None;
                             let kind = if is_primary_list_para
                                 && let Some(&(ordered, lvl)) = list_stack.last()
                             {
@@ -1976,8 +1996,15 @@ impl BlockStore {
                                         heading: None,
                                     }
                                 }
-                            } else if quote_depth > 0 {
-                                RichBlockKind::Quote { heading: None }
+                            } else if let Some((alert, quote_start, emitted)) =
+                                quote_stack.last_mut()
+                            {
+                                *emitted = true;
+                                alert_block_start = quote_start.take();
+                                RichBlockKind::Quote {
+                                    heading: None,
+                                    alert: *alert,
+                                }
                             } else {
                                 RichBlockKind::Paragraph
                             };
@@ -1985,6 +2012,8 @@ impl BlockStore {
                                 item_line_start
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start))
+                            } else if let Some(abs) = alert_block_start {
+                                abs
                             } else {
                                 line_start_at(src, range.start)
                             };
@@ -2307,7 +2336,27 @@ impl BlockStore {
                             list_stack.pop();
                         }
                         TagEnd::BlockQuote(_) => {
-                            quote_depth = quote_depth.saturating_sub(1);
+                            if let Some((Some(alert), quote_start, false)) = quote_stack.pop() {
+                                let bs =
+                                    quote_start.unwrap_or_else(|| line_start_at(src, range.start));
+                                let block_end = trim_trailing_line_breaks(src, bs, range.end);
+                                let kind = RichBlockKind::Quote {
+                                    heading: None,
+                                    alert: Some(alert),
+                                };
+                                let content_height =
+                                    estimate_rich_content_height(kind, "", 760.0, 1.0);
+                                slots.push(BlockSlot::Raw(RawBlockMeta {
+                                    id: alloc_id(),
+                                    summary: RawBlockSummary::Rich {
+                                        kind,
+                                        heading_text: None,
+                                    },
+                                    source_range: block_end..block_end,
+                                    block_range: bs..block_end,
+                                    content_height,
+                                }));
+                            }
                         }
                         _ => {}
                     }
@@ -3511,6 +3560,22 @@ impl BlockStore {
         self.materialize_mut(idx)
     }
 
+    pub(crate) fn into_blocks(self) -> Vec<EditorBlock> {
+        let mut live = self.live_cache.into_inner().entries;
+        self.slots
+            .into_iter()
+            .map(|slot| match slot {
+                BlockSlot::Edited(block) => *block,
+                BlockSlot::Raw(meta) => live
+                    .remove(&meta.id)
+                    .map(|entry| entry.block)
+                    .unwrap_or_else(|| {
+                        materialize_raw_block(&meta, &self.raw_source, &self.ref_map)
+                    }),
+            })
+            .collect()
+    }
+
     pub(crate) fn snapshot_block(&self, idx: usize) -> Option<EditorBlock> {
         self.with_block(idx, None, Clone::clone)
     }
@@ -4686,6 +4751,34 @@ fn strip_quote_continuation_markers(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn strip_alert_header_line(raw: &str) -> &str {
+    let first_line = raw.split('\n').next().unwrap_or("");
+    let trimmed = first_line.trim_end_matches('\r').trim_start_matches(' ');
+    let after_gt = trimmed
+        .strip_prefix('>')
+        .map(|s| s.trim_start_matches(' '))
+        .unwrap_or(trimmed);
+    let marker = after_gt.trim_end();
+    let is_alert_marker = marker.eq_ignore_ascii_case("[!NOTE]")
+        || marker.eq_ignore_ascii_case("[!TIP]")
+        || marker.eq_ignore_ascii_case("[!IMPORTANT]")
+        || marker.eq_ignore_ascii_case("[!WARNING]")
+        || marker.eq_ignore_ascii_case("[!CAUTION]");
+    if !is_alert_marker {
+        return raw;
+    }
+    let Some(nl) = raw.find('\n') else {
+        return "";
+    };
+    let rest = &raw[nl + 1..];
+    let rest_trimmed = rest.trim_start_matches(' ');
+    if let Some(after_gt) = rest_trimmed.strip_prefix('>') {
+        after_gt.strip_prefix(' ').unwrap_or(after_gt)
+    } else {
+        rest
+    }
+}
+
 fn materialize_raw_block(
     meta: &RawBlockMeta,
     raw_source: &str,
@@ -4696,9 +4789,22 @@ fn materialize_raw_block(
             let raw_slice = raw_source.get(meta.source_range.clone()).unwrap_or("");
             let edit = if raw_slice.is_empty() {
                 new_rich_edit("", Vec::new())
-            } else if *kind == (RichBlockKind::Quote { heading: None }) {
-                let cleaned = strip_quote_continuation_markers(raw_slice);
-                parse_inline_markdown_with_refs(&cleaned, ref_map)
+            } else if let RichBlockKind::Quote {
+                heading: None,
+                alert,
+            } = *kind
+            {
+                let without_header = if alert.is_some() {
+                    strip_alert_header_line(raw_slice)
+                } else {
+                    raw_slice
+                };
+                if without_header.is_empty() {
+                    new_rich_edit("", Vec::new())
+                } else {
+                    let cleaned = strip_quote_continuation_markers(without_header);
+                    parse_inline_markdown_with_refs(&cleaned, ref_map)
+                }
             } else {
                 parse_inline_markdown_with_refs(raw_slice, ref_map)
             };
@@ -6583,5 +6689,100 @@ let count = 42;
             count_text_stats("Updated caption")
         );
         assert_eq!(store.slot_text_stats(0).words, 2);
+    }
+
+    #[test]
+    fn lazy_store_parses_materializes_and_roundtrips_gfm_alerts() {
+        let md = concat!(
+            "> [!NOTE]\n> Note body.\n\n",
+            "> [!TIP]\n> Tip body.\n\n",
+            "> [!IMPORTANT]\n> Important body.\n\n",
+            "> [!WARNING]\n> Warning line 1.\n> Warning line 2.\n\n",
+            "> [!CAUTION]\n> Caution body.\n\n",
+            "> Plain quote body.\n",
+        );
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 6);
+
+        // Unmodified lazy serialization must preserve exact alert markers.
+        let unmodified = store.to_markdown();
+        assert!(unmodified.contains("> [!NOTE]\n> Note body."));
+        assert!(unmodified.contains("> [!CAUTION]\n> Caution body."));
+        assert!(unmodified.contains("> Plain quote body."));
+
+        let expected = [
+            (Some(AlertKind::Note), "Note body."),
+            (Some(AlertKind::Tip), "Tip body."),
+            (Some(AlertKind::Important), "Important body."),
+            (Some(AlertKind::Warning), "Warning line 1.\nWarning line 2."),
+            (Some(AlertKind::Caution), "Caution body."),
+            (None, "Plain quote body."),
+        ];
+
+        // Alert height must exceed plain quote height for identical text.
+        let plain_h = estimate_rich_content_height(
+            RichBlockKind::Quote {
+                heading: None,
+                alert: None,
+            },
+            "Same body text",
+            760.0,
+            1.0,
+        );
+        let alert_h = estimate_rich_content_height(
+            RichBlockKind::Quote {
+                heading: None,
+                alert: Some(AlertKind::Note),
+            },
+            "Same body text",
+            760.0,
+            1.0,
+        );
+        assert!(
+            alert_h > plain_h + 30.0,
+            "alert height ({alert_h}) must include header and padding over plain quote ({plain_h})"
+        );
+
+        // Edit only block 0 and mark touched while blocks 1..5 are still raw to verify
+        // both edited serialization and raw block_range preservation.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(0) {
+            assert_eq!(edit.text, "Note body.");
+            edit.text = "Edited note body.".to_owned();
+        }
+        store.mark_touched();
+        let saved = store.to_markdown();
+        assert!(saved.contains("> [!NOTE]\n> Edited note body."));
+        assert!(saved.contains("> [!TIP]\n> Tip body."));
+        assert!(saved.contains("> [!IMPORTANT]\n> Important body."));
+        assert!(saved.contains("> [!WARNING]\n> Warning line 1.\n> Warning line 2."));
+        assert!(saved.contains("> [!CAUTION]\n> Caution body."));
+        assert!(saved.contains("> Plain quote body."));
+
+        // Materialize every remaining block and verify alert kind and stripped body text.
+        for (idx, (expected_alert, expected_text)) in expected.into_iter().enumerate().skip(1) {
+            let block = store.materialize_mut(idx).expect("block should exist");
+            match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    assert_eq!(
+                        *kind,
+                        RichBlockKind::Quote {
+                            heading: None,
+                            alert: expected_alert,
+                        }
+                    );
+                    assert_eq!(edit.text, expected_text);
+                    assert!(!edit.text.contains("[!"));
+                }
+                other => panic!("expected rich block at {idx}, got {other:?}"),
+            }
+        }
+
+        // Direct unit check for strip_alert_header_line defensive handling.
+        assert_eq!(strip_alert_header_line("> [!NOTE]\n> Hello"), "Hello");
+        assert_eq!(strip_alert_header_line("[!tip]\r\n> World"), "World");
+        assert_eq!(strip_alert_header_line("> [!CAUTION]"), "");
+        assert_eq!(strip_alert_header_line("Plain line"), "Plain line");
     }
 }

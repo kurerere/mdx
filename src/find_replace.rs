@@ -686,8 +686,8 @@ fn contains_html_entity(raw: &str) -> bool {
 
 #[inline]
 fn contains_html_br_tag(raw: &str) -> bool {
-    raw.as_bytes().windows(3).any(|w| {
-        w[0] == b'<' && w[1].eq_ignore_ascii_case(&b'b') && w[2].eq_ignore_ascii_case(&b'r')
+    raw.as_bytes().array_windows().any(|&[a, b, c]| {
+        a == b'<' && b.eq_ignore_ascii_case(&b'b') && c.eq_ignore_ascii_case(&b'r')
     })
 }
 

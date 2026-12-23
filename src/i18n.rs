@@ -8,7 +8,9 @@ use rune_kit::shell::TabWords;
 
 use crate::default_editor::DefaultEditorError;
 use crate::error::AppError;
+use crate::export::ExportCssFallback;
 use crate::image_loader::ImageLoadError;
+use crate::settings::ThemePreset;
 use crate::updater::UpdateError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,6 +217,22 @@ pub struct Strings {
     pub open_folder: &'static str,
     pub open_folder_title: &'static str,
     pub new_file_in_folder: &'static str,
+    pub new_subfolder_in_folder: &'static str,
+    pub file_tree_context_menu: &'static str,
+    pub ctx_new_file: &'static str,
+    pub ctx_new_subfolder: &'static str,
+    pub ctx_rename: &'static str,
+    pub ctx_duplicate: &'static str,
+    pub ctx_copy_path: &'static str,
+    pub ctx_reveal_in_file_manager: &'static str,
+    pub ctx_move_to_trash: &'static str,
+    pub file_delete_confirm_title: &'static str,
+    pub file_delete_permanent_title: &'static str,
+    pub file_delete_move_to_trash: &'static str,
+    pub file_delete_permanently: &'static str,
+    pub inline_new_file_label: &'static str,
+    pub inline_new_folder_label: &'static str,
+    pub inline_rename_label: &'static str,
     pub refresh_folder: &'static str,
     pub show_all_files: &'static str,
     pub no_folder_open: &'static str,
@@ -293,6 +311,7 @@ pub struct Strings {
     pub auto_save_interval: &'static str,
     pub restore_session: &'static str,
     pub restore_session_description: &'static str,
+    pub auto_pair: &'static str,
     pub toggle_on: &'static str,
     pub toggle_off: &'static str,
     pub language: &'static str,
@@ -302,8 +321,17 @@ pub struct Strings {
     pub follow_system: &'static str,
     pub theme_light: &'static str,
     pub theme_dark: &'static str,
+    pub theme_sepia: &'static str,
+    pub theme_nord: &'static str,
+    pub theme_solarized_light: &'static str,
+    pub theme_solarized_dark: &'static str,
     pub markdown_preview_sample: &'static str,
     pub markdown_preview_body: &'static str,
+    pub export_css: &'static str,
+    pub export_css_choose: &'static str,
+    pub export_css_clear: &'static str,
+    pub export_css_none: &'static str,
+    pub export_css_dialog_title: &'static str,
     pub text_size: &'static str,
     pub prose_width: &'static str,
     pub prose_width_narrow: &'static str,
@@ -339,6 +367,16 @@ pub struct Strings {
     pub slash_ordered_list: &'static str,
     pub slash_task_list: &'static str,
     pub slash_quote: &'static str,
+    pub slash_alert_note: &'static str,
+    pub slash_alert_tip: &'static str,
+    pub slash_alert_important: &'static str,
+    pub slash_alert_warning: &'static str,
+    pub slash_alert_caution: &'static str,
+    pub alert_note: &'static str,
+    pub alert_tip: &'static str,
+    pub alert_important: &'static str,
+    pub alert_warning: &'static str,
+    pub alert_caution: &'static str,
     pub slash_code_block: &'static str,
     pub slash_mermaid: &'static str,
     pub slash_table: &'static str,
@@ -373,7 +411,6 @@ pub struct Strings {
     pub open_link: &'static str,
     pub apply: &'static str,
     pub remove: &'static str,
-    pub paste_image_save_first: &'static str,
     pub paste_image_target_gone: &'static str,
     pub image_generic: &'static str,
     pub image_loading: &'static str,
@@ -590,6 +627,40 @@ pub static ZH: Strings = Strings {
     open_folder: "打开文件夹",
     open_folder_title: "打开文件夹",
     new_file_in_folder: "新建 Markdown 文件",
+    new_subfolder_in_folder: "新建子文件夹",
+    file_tree_context_menu: "文件操作菜单",
+    ctx_new_file: "新建文件",
+    ctx_new_subfolder: "新建子文件夹",
+    ctx_rename: "重命名",
+    ctx_duplicate: "创建副本",
+    ctx_copy_path: "复制路径",
+    ctx_reveal_in_file_manager: if cfg!(target_os = "macos") {
+        "在访达中显示"
+    } else if cfg!(target_os = "windows") {
+        "在文件资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    },
+    ctx_move_to_trash: if cfg!(target_os = "macos") {
+        "移到废纸篓"
+    } else {
+        "移至回收站"
+    },
+    file_delete_confirm_title: if cfg!(target_os = "macos") {
+        "移到废纸篓？"
+    } else {
+        "移至回收站？"
+    },
+    file_delete_permanent_title: "永久删除？",
+    file_delete_move_to_trash: if cfg!(target_os = "macos") {
+        "移到废纸篓"
+    } else {
+        "移至回收站"
+    },
+    file_delete_permanently: "永久删除",
+    inline_new_file_label: "新文件名",
+    inline_new_folder_label: "新文件夹名",
+    inline_rename_label: "重命名项目",
     refresh_folder: "刷新文件夹",
     show_all_files: "显示全部与隐藏文件",
     no_folder_open: "未打开文件夹",
@@ -668,6 +739,7 @@ pub static ZH: Strings = Strings {
     auto_save_interval: "自动保存间隔",
     restore_session: "启动时恢复上次标签页",
     restore_session_description: "正常启动时重新打开上次的标签页；关闭后，异常退出时的崩溃恢复仍会生效。",
+    auto_pair: "自动配对括号与符号",
     toggle_on: "已开启",
     toggle_off: "已关闭",
     language: "语言",
@@ -677,8 +749,17 @@ pub static ZH: Strings = Strings {
     follow_system: "跟随系统",
     theme_light: "浅色",
     theme_dark: "深色",
+    theme_sepia: "护眼纸色",
+    theme_nord: "Nord 深蓝",
+    theme_solarized_light: "Solarized 浅色",
+    theme_solarized_dark: "Solarized 深色",
     markdown_preview_sample: "Markdown 预览",
     markdown_preview_body: "清晰排版，专注阅读与写作。",
+    export_css: "导出自定义 CSS",
+    export_css_choose: "选择文件…",
+    export_css_clear: "清除",
+    export_css_none: "未设置（使用内置主题样式）",
+    export_css_dialog_title: "选择导出自定义 CSS 文件",
     text_size: "字体大小",
     prose_width: "正文宽度",
     prose_width_narrow: "窄",
@@ -714,6 +795,16 @@ pub static ZH: Strings = Strings {
     slash_ordered_list: "有序列表",
     slash_task_list: "待办清单",
     slash_quote: "引用块",
+    slash_alert_note: "注意提示块",
+    slash_alert_tip: "提示块",
+    slash_alert_important: "重要提示块",
+    slash_alert_warning: "警告提示块",
+    slash_alert_caution: "小心提示块",
+    alert_note: "注意",
+    alert_tip: "提示",
+    alert_important: "重要",
+    alert_warning: "警告",
+    alert_caution: "小心",
     slash_code_block: "代码块",
     slash_mermaid: "Mermaid 图表",
     slash_table: "表格",
@@ -748,7 +839,6 @@ pub static ZH: Strings = Strings {
     open_link: "打开",
     apply: "应用",
     remove: "移除",
-    paste_image_save_first: "请先保存文档后再粘贴剪贴板图片",
     paste_image_target_gone: "剪贴板图片粘贴未完成：目标标签页或内容块已不存在",
     image_generic: "图片",
     image_loading: "正在加载图片…",
@@ -965,6 +1055,42 @@ pub static EN: Strings = Strings {
     open_folder: "Open Folder",
     open_folder_title: "Open Folder",
     new_file_in_folder: "New Markdown File",
+    new_subfolder_in_folder: "New Subfolder",
+    file_tree_context_menu: "File actions menu",
+    ctx_new_file: "New File",
+    ctx_new_subfolder: "New Subfolder",
+    ctx_rename: "Rename",
+    ctx_duplicate: "Duplicate",
+    ctx_copy_path: "Copy Path",
+    ctx_reveal_in_file_manager: if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Reveal in File Explorer"
+    } else {
+        "Reveal in File Manager"
+    },
+    ctx_move_to_trash: if cfg!(target_os = "macos") {
+        "Move to Trash"
+    } else if cfg!(target_os = "windows") {
+        "Move to Recycle Bin"
+    } else {
+        "Move to Trash"
+    },
+    file_delete_confirm_title: if cfg!(target_os = "windows") {
+        "Move to Recycle Bin?"
+    } else {
+        "Move to Trash?"
+    },
+    file_delete_permanent_title: "Delete permanently?",
+    file_delete_move_to_trash: if cfg!(target_os = "windows") {
+        "Move to Recycle Bin"
+    } else {
+        "Move to Trash"
+    },
+    file_delete_permanently: "Delete Permanently",
+    inline_new_file_label: "New file name",
+    inline_new_folder_label: "New folder name",
+    inline_rename_label: "Rename item",
     refresh_folder: "Refresh Folder",
     show_all_files: "Show All & Hidden Files",
     no_folder_open: "No folder open",
@@ -1043,6 +1169,7 @@ pub static EN: Strings = Strings {
     auto_save_interval: "Auto Save Interval",
     restore_session: "Restore Session on Startup",
     restore_session_description: "Reopens your previous tabs on normal startup. Crash recovery stays active even when turned off.",
+    auto_pair: "Auto-Pair Brackets & Symbols",
     toggle_on: "On",
     toggle_off: "Off",
     language: "Language",
@@ -1052,8 +1179,17 @@ pub static EN: Strings = Strings {
     follow_system: "System",
     theme_light: "Light",
     theme_dark: "Dark",
+    theme_sepia: "Sepia",
+    theme_nord: "Nord",
+    theme_solarized_light: "Solarized Light",
+    theme_solarized_dark: "Solarized Dark",
     markdown_preview_sample: "Markdown Preview",
     markdown_preview_body: "Clear typography for reading.",
+    export_css: "Export Custom CSS",
+    export_css_choose: "Choose…",
+    export_css_clear: "Clear",
+    export_css_none: "None (using built-in theme)",
+    export_css_dialog_title: "Choose Custom Export CSS",
     text_size: "Text Size",
     prose_width: "Prose Width",
     prose_width_narrow: "Narrow",
@@ -1089,6 +1225,16 @@ pub static EN: Strings = Strings {
     slash_ordered_list: "Ordered List",
     slash_task_list: "To-do List",
     slash_quote: "Quote",
+    slash_alert_note: "Note Alert",
+    slash_alert_tip: "Tip Alert",
+    slash_alert_important: "Important Alert",
+    slash_alert_warning: "Warning Alert",
+    slash_alert_caution: "Caution Alert",
+    alert_note: "Note",
+    alert_tip: "Tip",
+    alert_important: "Important",
+    alert_warning: "Warning",
+    alert_caution: "Caution",
     slash_code_block: "Code Block",
     slash_mermaid: "Mermaid Diagram",
     slash_table: "Table",
@@ -1123,7 +1269,6 @@ pub static EN: Strings = Strings {
     open_link: "Open",
     apply: "Apply",
     remove: "Remove",
-    paste_image_save_first: "Save the document before pasting clipboard images",
     paste_image_target_gone: "Clipboard image paste did not complete because the target tab or block no longer exists",
     image_generic: "Image",
     image_loading: "Loading image…",
@@ -1304,6 +1449,71 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub(crate) fn link_target_error_message(
+    lang: Language,
+    err: &crate::document::LinkTargetError,
+) -> String {
+    use crate::document::LinkTargetError;
+    match (lang, err) {
+        (Language::Zh, LinkTargetError::Empty) => "请输入链接地址。".to_owned(),
+        (Language::En, LinkTargetError::Empty) => "Enter a link URL.".to_owned(),
+        (Language::Zh, LinkTargetError::InvalidCharacters) => "链接包含无效的控制字符。".to_owned(),
+        (Language::En, LinkTargetError::InvalidCharacters) => {
+            "Link contains invalid control characters.".to_owned()
+        }
+        (Language::Zh, LinkTargetError::UnsupportedScheme(scheme)) => {
+            format!("不支持“{scheme}:”协议；仅支持 http(s)、mailto 或相对 .md 文件。")
+        }
+        (Language::En, LinkTargetError::UnsupportedScheme(scheme)) => {
+            format!("Unsupported “{scheme}:” scheme; use http(s), mailto, or a relative .md file.")
+        }
+        (Language::Zh, LinkTargetError::MissingScheme) => {
+            "缺少协议前缀，请添加 https://（或 http://）。".to_owned()
+        }
+        (Language::En, LinkTargetError::MissingScheme) => {
+            "Add https:// (or http://) before the web address to open it.".to_owned()
+        }
+        (Language::Zh, LinkTargetError::RelativeRequiresSavedDocument) => {
+            "请先保存当前文档，再打开相对 Markdown 文件链接。".to_owned()
+        }
+        (Language::En, LinkTargetError::RelativeRequiresSavedDocument) => {
+            "Save this document first to open relative Markdown links.".to_owned()
+        }
+        (Language::Zh, LinkTargetError::MissingRelativeMarkdown(path)) => {
+            format!("找不到相对 Markdown 文件“{path}”。")
+        }
+        (Language::En, LinkTargetError::MissingRelativeMarkdown(path)) => {
+            format!("Relative Markdown file “{path}” was not found.")
+        }
+        (Language::Zh, LinkTargetError::UnsupportedTarget) => {
+            "无法打开此目标；仅支持 http(s)、mailto 或相对 .md/.markdown 文件。".to_owned()
+        }
+        (Language::En, LinkTargetError::UnsupportedTarget) => {
+            "Cannot open this target; use http(s), mailto, or a relative .md/.markdown file."
+                .to_owned()
+        }
+    }
+}
+
+pub(crate) fn link_open_failed_notice(
+    lang: Language,
+    url: &str,
+    err: &crate::document::LinkTargetError,
+) -> String {
+    let reason = link_target_error_message(lang, err);
+    if url.is_empty() {
+        match lang {
+            Language::Zh => format!("无法打开链接：{reason}"),
+            Language::En => format!("Could not open link: {reason}"),
+        }
+    } else {
+        match lang {
+            Language::Zh => format!("无法打开链接“{url}”：{reason}"),
+            Language::En => format!("Could not open link “{url}”: {reason}"),
+        }
     }
 }
 
@@ -1545,9 +1755,6 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
             Language::Zh => "无法打开保存对话框。".to_owned(),
             Language::En => "Could not open the save dialog.".to_owned(),
         },
-        AppError::PasteImageRequiresSavedDoc { .. } => {
-            strings(lang).paste_image_save_first.to_owned()
-        }
         AppError::SaveClipboardImage { kind, .. } => match (lang, kind) {
             (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
                 "无法保存剪贴板图片，文档所在文件夹没有写入权限。".to_owned()
@@ -1650,7 +1857,172 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
         AppError::AutoSaveConflict { path, .. } => {
             error_auto_save_conflict(lang, &display_file_name(path))
         }
+        AppError::FileTreeOp { op, path, kind, .. } => {
+            let name = display_file_name(path);
+            use crate::folder_tree::FileTreeOpKind;
+            match (lang, op, kind) {
+                (Language::Zh, FileTreeOpKind::CreateFile, ErrorKind::AlreadyExists) => {
+                    format!("无法创建「{name}」，同名文件或文件夹已存在。")
+                }
+                (Language::En, FileTreeOpKind::CreateFile, ErrorKind::AlreadyExists) => {
+                    format!("Could not create \"{name}\": an item with that name already exists.")
+                }
+                (Language::Zh, FileTreeOpKind::CreateFile, _) => {
+                    format!("无法创建文件「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::CreateFile, _) => {
+                    format!("Could not create file \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::CreateFolder, ErrorKind::AlreadyExists) => {
+                    format!("无法创建文件夹「{name}」，同名项目已存在。")
+                }
+                (Language::En, FileTreeOpKind::CreateFolder, ErrorKind::AlreadyExists) => {
+                    format!(
+                        "Could not create folder \"{name}\": an item with that name already exists."
+                    )
+                }
+                (Language::Zh, FileTreeOpKind::CreateFolder, _) => {
+                    format!("无法创建文件夹「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::CreateFolder, _) => {
+                    format!("Could not create folder \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Rename, ErrorKind::AlreadyExists) => {
+                    format!("无法重命名「{name}」，目标名称已存在。")
+                }
+                (Language::En, FileTreeOpKind::Rename, ErrorKind::AlreadyExists) => {
+                    format!("Could not rename \"{name}\": target name already exists.")
+                }
+                (Language::Zh, FileTreeOpKind::Rename, _) => {
+                    format!("无法重命名「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::Rename, _) => {
+                    format!("Could not rename \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Duplicate, _) => {
+                    format!("无法创建「{name}」的副本。")
+                }
+                (Language::En, FileTreeOpKind::Duplicate, _) => {
+                    format!("Could not duplicate \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Trash, _) => {
+                    format!("无法将「{name}」移至回收站。")
+                }
+                (Language::En, FileTreeOpKind::Trash, _) => {
+                    format!("Could not move \"{name}\" to Trash.")
+                }
+                (Language::Zh, FileTreeOpKind::PermanentDelete, _) => {
+                    format!("无法永久删除「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::PermanentDelete, _) => {
+                    format!("Could not permanently delete \"{name}\".")
+                }
+                (Language::Zh, FileTreeOpKind::Reveal, _) => {
+                    format!("无法在系统文件管理器中显示「{name}」。")
+                }
+                (Language::En, FileTreeOpKind::Reveal, _) => {
+                    format!("Could not reveal \"{name}\" in the file manager.")
+                }
+            }
+        }
     }
+}
+
+pub(crate) fn file_name_validation_message(
+    lang: Language,
+    err: crate::folder_tree::FileNameValidationError,
+) -> &'static str {
+    use crate::folder_tree::FileNameValidationError;
+    match (lang, err) {
+        (Language::Zh, FileNameValidationError::Empty) => "名称不能为空。",
+        (Language::En, FileNameValidationError::Empty) => "Name cannot be empty.",
+        (Language::Zh, FileNameValidationError::PathSeparator) => {
+            "名称不能包含路径分隔符（/ 或 \\）。"
+        }
+        (Language::En, FileNameValidationError::PathSeparator) => {
+            "Name cannot contain path separators (/ or \\)."
+        }
+        (Language::Zh, FileNameValidationError::DotSegment) => "名称不能为 . 或 ..。",
+        (Language::En, FileNameValidationError::DotSegment) => "Name cannot be . or ..",
+        (Language::Zh, FileNameValidationError::IllegalChar) => {
+            "名称包含不受支持的字符（< > : \" | ? * 或控制字符）。"
+        }
+        (Language::En, FileNameValidationError::IllegalChar) => {
+            "Name contains unsupported characters (< > : \" | ? * or control characters)."
+        }
+        (Language::Zh, FileNameValidationError::ReservedName) => "该名称为系统保留名称。",
+        (Language::En, FileNameValidationError::ReservedName) => {
+            "This name is reserved by the operating system."
+        }
+        (Language::Zh, FileNameValidationError::TrailingDotOrSpace) => "名称不能以句点或空格结尾。",
+        (Language::En, FileNameValidationError::TrailingDotOrSpace) => {
+            "Name cannot end with a dot or space."
+        }
+        (Language::Zh, FileNameValidationError::AlreadyExists) => "当前目录已存在同名项目。",
+        (Language::En, FileNameValidationError::AlreadyExists) => {
+            "An item with that name already exists in this folder."
+        }
+        (Language::Zh, FileNameValidationError::OutsideRoot) => "操作超出当前打开的文件夹范围。",
+        (Language::En, FileNameValidationError::OutsideRoot) => {
+            "Operation cannot escape the opened folder root."
+        }
+    }
+}
+
+pub(crate) fn file_delete_confirm_description(
+    lang: Language,
+    name: &str,
+    is_dir: bool,
+    permanent_fallback: bool,
+    dirty_tab_names: &[String],
+    fallback_reason: Option<&str>,
+) -> String {
+    let mut base = match (lang, is_dir, permanent_fallback) {
+        (Language::Zh, true, false) => {
+            format!("确定要将文件夹「{name}」及其所有内容移至回收站吗？")
+        }
+        (Language::En, true, false) => {
+            format!("Move folder \"{name}\" and all of its contents to Trash?")
+        }
+        (Language::Zh, false, false) => format!("确定要将文件「{name}」移至回收站吗？"),
+        (Language::En, false, false) => format!("Move file \"{name}\" to Trash?"),
+        (Language::Zh, true, true) => {
+            format!(
+                "系统回收站不可用。确定要永久删除文件夹「{name}」及其所有内容吗？此操作无法撤销。"
+            )
+        }
+        (Language::En, true, true) => {
+            format!(
+                "System Trash is unavailable. Permanently delete folder \"{name}\" and all of its contents? This cannot be undone."
+            )
+        }
+        (Language::Zh, false, true) => {
+            format!("系统回收站不可用。确定要永久删除文件「{name}」吗？此操作无法撤销。")
+        }
+        (Language::En, false, true) => {
+            format!(
+                "System Trash is unavailable. Permanently delete file \"{name}\"? This cannot be undone."
+            )
+        }
+    };
+    if let Some(reason) = fallback_reason.filter(|r| !r.trim().is_empty()) {
+        match lang {
+            Language::Zh => base.push_str(&format!("\n原因：{reason}")),
+            Language::En => base.push_str(&format!("\nReason: {reason}")),
+        }
+    }
+    if !dirty_tab_names.is_empty() {
+        let joined = dirty_tab_names.join(", ");
+        match lang {
+            Language::Zh => base.push_str(&format!(
+                "\n注意：以下已打开标签页包含未保存更改，删除后将保留为未命名副本：{joined}"
+            )),
+            Language::En => base.push_str(&format!(
+                "\nWarning: Unsaved open tabs will be kept as untitled copies after deletion: {joined}"
+            )),
+        }
+    }
+    base
 }
 
 pub fn error_read_folder(lang: Language, err: &str) -> String {
@@ -1792,6 +2164,56 @@ pub fn error_export_empty_output(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("PDF 导出失败：未能生成有效的 {name}"),
         Language::En => format!("PDF export failed: did not produce a valid {name}"),
+    }
+}
+
+pub fn theme_preset_name(lang: Language, preset: ThemePreset) -> &'static str {
+    let t = strings(lang);
+    match preset {
+        ThemePreset::Light => t.theme_light,
+        ThemePreset::Dark => t.theme_dark,
+        ThemePreset::Sepia => t.theme_sepia,
+        ThemePreset::Nord => t.theme_nord,
+        ThemePreset::SolarizedLight => t.theme_solarized_light,
+        ThemePreset::SolarizedDark => t.theme_solarized_dark,
+    }
+}
+
+pub fn export_css_fallback_notice(lang: Language, fallback: &ExportCssFallback) -> String {
+    let file_label = |path: &Path| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string())
+    };
+    match (lang, fallback) {
+        (Language::Zh, ExportCssFallback::Missing { path }) => format!(
+            "未找到自定义 CSS（{}），已回退至内置主题样式。",
+            file_label(path)
+        ),
+        (Language::En, ExportCssFallback::Missing { path }) => format!(
+            "Custom CSS ({}) was not found; fell back to the built-in theme.",
+            file_label(path)
+        ),
+        (Language::Zh, ExportCssFallback::TooLarge { path, max_bytes }) => format!(
+            "自定义 CSS（{}）超过 {} KiB 上限，已回退至内置主题样式。",
+            file_label(path),
+            max_bytes / 1024
+        ),
+        (Language::En, ExportCssFallback::TooLarge { path, max_bytes }) => format!(
+            "Custom CSS ({}) exceeds the {} KiB limit; fell back to the built-in theme.",
+            file_label(path),
+            max_bytes / 1024
+        ),
+        (Language::Zh, ExportCssFallback::Unreadable { path, error }) => format!(
+            "无法读取自定义 CSS（{}：{error}），已回退至内置主题样式。",
+            file_label(path)
+        ),
+        (Language::En, ExportCssFallback::Unreadable { path, error }) => format!(
+            "Could not read custom CSS ({}: {error}); fell back to the built-in theme.",
+            file_label(path)
+        ),
     }
 }
 

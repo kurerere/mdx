@@ -80,7 +80,6 @@ pub(crate) fn wrap_code_frame(
         full_lines,
     } = meta;
     let t = strings(lang);
-    let c = &k.c;
     let lines = full_lines;
     let collapsible = !is_mermaid && lines > COLLAPSE_LINE_COUNT;
 
@@ -149,20 +148,13 @@ pub(crate) fn wrap_code_frame(
     }
     controls = controls.child(copy);
 
-    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
-    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
-    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
-    let header = row()
-        .w_full()
-        .min_h(k.text_size(32.0).round())
-        .px(10.0)
-        .py(3.0)
-        .center_y()
-        .justify_between()
-        .fill(header_fill)
-        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
-        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
-        .child(controls);
+    let palette = crate::ui::block_card_palette(k);
+    let header = crate::ui::block_card_header(
+        code_lang_trigger(block_id, language, picker_open, lang, k),
+        controls,
+        true,
+        k,
+    );
     let body = if collapsible && !expanded {
         card.max_h(crate::ui::scaled_height(k, COLLAPSED_CODE_HEIGHT))
             .clip_soft(18.0)
@@ -174,8 +166,8 @@ pub(crate) fn wrap_code_frame(
         col()
             .key(format!("code-frame-{index}"))
             .w_full()
-            .fill(fill)
-            .border(0.5, hairline)
+            .fill(palette.fill)
+            .border(0.5, palette.hairline)
             .radius(8.0)
             .clip_rounded(8.0)
             .child(header)
@@ -403,11 +395,10 @@ pub(crate) fn render_code_editor_card(
     lang: Language,
 ) -> El {
     let t = strings(lang);
-    let c = &k.c;
     let is_mermaid = mermaid::is_mermaid_language(language);
-    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
-    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
-    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
+    let palette = crate::ui::block_card_palette(k);
+    let fill = palette.fill;
+    let hairline = palette.hairline;
     let copy_label = if copied { t.copied } else { t.copy };
     let copy_btn = Button::new(copy_label)
         .variant(ButtonVariant::Ghost)
@@ -432,17 +423,12 @@ pub(crate) fn render_code_editor_card(
         })
         .build(k)
         .key("finish-code-edit");
-    let header = row()
-        .w_full()
-        .min_h(k.text_size(32.0).round())
-        .px(10.0)
-        .py(3.0)
-        .center_y()
-        .justify_between()
-        .fill(header_fill)
-        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
-        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
-        .child(row().center_y().gap(4.0).child(finish_btn).child(copy_btn));
+    let header = crate::ui::block_card_header(
+        code_lang_trigger(block_id, language, picker_open, lang, k),
+        row().center_y().gap(4.0).child(finish_btn).child(copy_btn),
+        true,
+        k,
+    );
     let lines = edit.text.split('\n').take(24).count().clamp(3, 24);
     let editor_w = (prose_w.min(760.0) - 1.0).max(120.0);
     let editor = CodeEditor::new(edit)

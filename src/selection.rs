@@ -447,13 +447,24 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
                     let h = lvl.clamp(1, 6);
                     format!("<h{h}>{inner}</h{h}>")
                 }
-                RichBlockKind::Quote { heading } => match heading {
-                    Some(lvl) => {
-                        let h = lvl.clamp(1, 6);
-                        format!("<blockquote><h{h}>{inner}</h{h}></blockquote>")
+                RichBlockKind::Quote { heading, alert } => {
+                    let body = match heading {
+                        Some(lvl) => {
+                            let h = lvl.clamp(1, 6);
+                            format!("<h{h}>{inner}</h{h}>")
+                        }
+                        None => format!("<p>{inner}</p>"),
+                    };
+                    if let Some(alert_kind) = alert {
+                        let slug = alert_kind.css_slug();
+                        let title = alert_kind.label(crate::i18n::Language::En);
+                        format!(
+                            "<div class=\"mdx-alert mdx-alert-{slug}\" role=\"note\"><p class=\"mdx-alert-title\">{title}</p>{body}</div>"
+                        )
+                    } else {
+                        format!("<blockquote>{body}</blockquote>")
                     }
-                    None => format!("<blockquote><p>{inner}</p></blockquote>"),
-                },
+                }
                 RichBlockKind::Bullet { heading, .. } => match heading {
                     Some(lvl) => {
                         let h = lvl.clamp(1, 6);
@@ -1560,9 +1571,7 @@ mod tests {
                 }
             };
 
-        for pair in boundaries.windows(2) {
-            let s = pair[0];
-            let e = pair[1];
+        for &[s, e] in boundaries.array_windows() {
             if s >= e {
                 continue;
             }
@@ -1762,6 +1771,36 @@ mod tests {
         println!(
             "BENCH html 2501 marks: reference={ref_elapsed:?} sweep_line={sweep_elapsed:?} speedup={:.1}x",
             ref_elapsed.as_secs_f64() / sweep_elapsed.as_secs_f64().max(1e-9)
+        );
+    }
+
+    #[test]
+    fn clipboard_html_serializes_alert_blocks_and_plain_quotes() {
+        let alert_block = EditorBlock::Rich {
+            id: 1,
+            kind: RichBlockKind::Quote {
+                heading: None,
+                alert: Some(crate::rich_md::AlertKind::Warning),
+            },
+            edit: new_rich_edit("Be careful here.", Vec::new()),
+        };
+        let alert_html = editor_block_to_html(&alert_block);
+        assert_eq!(
+            alert_html,
+            "<div class=\"mdx-alert mdx-alert-warning\" role=\"note\"><p class=\"mdx-alert-title\">Warning</p><p>Be careful here.</p></div>"
+        );
+
+        let plain_block = EditorBlock::Rich {
+            id: 2,
+            kind: RichBlockKind::Quote {
+                heading: None,
+                alert: None,
+            },
+            edit: new_rich_edit("Just a quote.", Vec::new()),
+        };
+        assert_eq!(
+            editor_block_to_html(&plain_block),
+            "<blockquote><p>Just a quote.</p></blockquote>"
         );
     }
 }
