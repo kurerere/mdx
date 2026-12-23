@@ -344,6 +344,7 @@ pub(crate) struct FolderTreeState {
     pub(crate) file_index: Option<RecursiveFileIndex>,
     pub(crate) link_index: WorkspaceLinkIndex,
     pub(crate) scan_gen: u64,
+    pub(crate) file_index_rev: u64,
     pub(crate) tree_rev: u64,
     pub(crate) flat_rows: Vec<FlatTreeRow>,
     pub(crate) status_error: Option<String>,
@@ -361,6 +362,7 @@ impl FolderTreeState {
         self.entries.insert(root, DirScanState::Loading);
         self.status_error = None;
         self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.file_index_rev = self.file_index_rev.wrapping_add(1);
         self.rebuild_flat_rows();
     }
 
@@ -374,6 +376,7 @@ impl FolderTreeState {
         self.link_index.reset_for_root(None);
         self.status_error = None;
         self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.file_index_rev = self.file_index_rev.wrapping_add(1);
         self.flat_rows.clear();
         self.tree_rev = self.tree_rev.wrapping_add(1);
     }
@@ -381,11 +384,13 @@ impl FolderTreeState {
     pub(crate) fn toggle_show_all_files(&mut self) {
         self.show_all_files = !self.show_all_files;
         self.file_index = None;
+        self.file_index_rev = self.file_index_rev.wrapping_add(1);
         self.rebuild_flat_rows();
     }
 
     pub(crate) fn invalidate_file_index(&mut self) {
         self.file_index = None;
+        self.file_index_rev = self.file_index_rev.wrapping_add(1);
     }
 
     pub(crate) fn needs_recursive_index(&self) -> bool {
@@ -414,6 +419,7 @@ impl FolderTreeState {
             files: Vec::new(),
             truncated: false,
         });
+        self.file_index_rev = self.file_index_rev.wrapping_add(1);
     }
 
     pub(crate) fn apply_recursive_index_result(
@@ -441,6 +447,7 @@ impl FolderTreeState {
             files,
             truncated,
         });
+        self.file_index_rev = self.file_index_rev.wrapping_add(1);
         true
     }
 

@@ -143,6 +143,7 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             s.command_palette = Some(crate::palette::CommandPaletteState::new(
                 crate::palette::CommandPaletteMode::Files,
             ));
+            s.refresh_command_palette_cache();
         }),
         ("command-palette-commands", |s| {
             load_scene_doc(s);
@@ -151,6 +152,7 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             s.command_palette = Some(crate::palette::CommandPaletteState::new(
                 crate::palette::CommandPaletteMode::Commands,
             ));
+            s.refresh_command_palette_cache();
         }),
         ("files-sidebar", |s| {
             load_scene_doc(s);
