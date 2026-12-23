@@ -40445,4 +40445,501 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(rt.find("wikilink-menu").is_none());
         assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
     }
+
+    fn decode_seed_ready_image_state(
+        rt: &mut Runtime<State>,
+        dir: &std::path::Path,
+    ) -> crate::image_loader::ImageLoadState {
+        let seed_path = dir.join("seed_test_image.png");
+        std::fs::write(&seed_path, decode_test_b64(TEST_PNG_64X48_B64)).expect("write seed png");
+        let _ = rt
+            .state
+            .image_loader
+            .get_or_request(&seed_path.to_string_lossy(), None, None);
+        rt.state.image_loader.flush();
+        let _ = rt.state.image_loader.apply_completed();
+        rt.state
+            .image_loader
+            .peek(&seed_path.to_string_lossy(), None)
+            .expect("seed image should be Ready")
+    }
+
+    #[test]
+    fn image_load_preserves_row_offset_sentinel_and_keeps_single_block_edit_incremental() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        let mut rt = runtime();
+        let ready_state = decode_seed_ready_image_state(&mut rt, dir.path());
+
+        let mut md = String::from("# Title\n\n");
+        for i in 0..40 {
+            md.push_str(&format!("Paragraph {i} before image.\n\n"));
+        }
+        md.push_str("![Diagram](assets/diagram.png)\n\n");
+        for i in 0..40 {
+            md.push_str(&format!("Paragraph {i} after image.\n\n"));
+        }
+
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.clone(), doc_path.clone());
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+
+        let img_idx = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.cached_image_blocks.len(), 1);
+            doc.cached_image_blocks[0].block_index
+        };
+        let old_img_h = open_document(&rt.state).cached_row_heights[img_idx];
+
+        rt.state.image_loader.push_completed_for_test(
+            "assets/diagram.png",
+            Some(&doc_path),
+            ready_state,
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+
+        // 1. Verify sentinel invariant and prefix sums after image height change.
+        {
+            let doc = open_document(&rt.state);
+            let len = doc.blocks.len();
+            assert!(
+                (doc.cached_row_heights[img_idx] - old_img_h).abs() > 0.5,
+                "expected image height to change after load"
+            );
+            assert_eq!(
+                doc.cached_row_offsets.len(),
+                len + 1,
+                "cached_row_offsets must preserve the blocks.len() + 1 sentinel"
+            );
+            assert_eq!(doc.cached_row_offsets[0], 0.0);
+            let mut acc = 0.0f32;
+            for (i, &h) in doc.cached_row_heights.iter().enumerate() {
+                assert!(
+                    (doc.cached_row_offsets[i] - acc).abs() < 1e-2,
+                    "offset mismatch at {i}: got {}, expected {acc}",
+                    doc.cached_row_offsets[i]
+                );
+                acc += h;
+            }
+            assert!(
+                (doc.cached_row_offsets[len] - acc).abs() < 1e-2,
+                "sentinel total height mismatch: got {}, expected {acc}",
+                doc.cached_row_offsets[len]
+            );
+        }
+
+        // 2. Next single-block Preview edit must stay on refresh_single_block_metadata fast path
+        //    without falling back to compute_block_metadata.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let full_before = doc.full_block_metadata_compute_count;
+            let para_id = doc.blocks.id_at(2).expect("paragraph block id");
+            if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(para_id)
+            {
+                edit.text.push_str(" extra words typed after image load");
+            }
+            doc.refresh_single_block_metadata(para_id);
+            assert_eq!(
+                doc.full_block_metadata_compute_count, full_before,
+                "single-block edit after image load must not fall back to compute_block_metadata"
+            );
+            assert_eq!(doc.cached_row_offsets.len(), doc.blocks.len() + 1);
+        });
+    }
+
+    #[test]
+    fn image_load_skips_zero_image_and_non_matching_tabs_without_scans_or_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tab0_path = dir.path().join("tab0.md");
+        let tab1_path = dir.path().join("tab1.md");
+        let tab2_path = dir.path().join("tab2.md");
+        let mut rt = runtime();
+        let ready_state = decode_seed_ready_image_state(&mut rt, dir.path());
+
+        let tab0_md = "Intro\n\n![A](assets/a.png)\n\nMiddle\n\n![B](assets/b.png)\n\nEnd\n";
+        let tab1_md = "Plain paragraph.\n\n".repeat(120);
+        let mut tab2_md = String::new();
+        for i in 0..5 {
+            tab2_md.push_str(&format!(
+                "![Other {i}](assets/other_{i}.png)\n\nBody {i}.\n\n"
+            ));
+        }
+
+        rt.update(|s, _| {
+            let mut d0 = OpenDocument::file(tab0_md.to_owned(), tab0_path.clone());
+            d0.switch_to_preview();
+            let mut d1 = OpenDocument::file(tab1_md.clone(), tab1_path.clone());
+            d1.switch_to_preview();
+            let mut d2 = OpenDocument::file(tab2_md.clone(), tab2_path.clone());
+            d2.switch_to_preview();
+            s.tabs = vec![
+                Tab::document(1, d0),
+                Tab::document(2, d1),
+                Tab::document(3, d2),
+            ];
+            s.active = 0;
+        });
+
+        // First batch warms the per-tab resolved key index for tabs that have images.
+        rt.state.image_loader.push_completed_for_test(
+            "assets/a.png",
+            Some(&tab0_path),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+
+        {
+            let d1 = rt.state.tabs[1].as_document().unwrap();
+            assert_eq!(d1.image_source_resolve_count, 0);
+            assert_eq!(d1.image_height_block_inspect_count, 0);
+            let d2 = rt.state.tabs[2].as_document().unwrap();
+            assert_eq!(d2.image_source_resolve_count, 5);
+            assert_eq!(d2.image_height_block_inspect_count, 0);
+        }
+
+        let (r0, i0, r1, i1, r2, i2) = {
+            let d0 = rt.state.tabs[0].as_document().unwrap();
+            let d1 = rt.state.tabs[1].as_document().unwrap();
+            let d2 = rt.state.tabs[2].as_document().unwrap();
+            (
+                d0.image_source_resolve_count,
+                d0.image_height_block_inspect_count,
+                d1.image_source_resolve_count,
+                d1.image_height_block_inspect_count,
+                d2.image_source_resolve_count,
+                d2.image_height_block_inspect_count,
+            )
+        };
+
+        // Second batch completes only `assets/b.png` in tab 0.
+        rt.state.image_loader.push_completed_for_test(
+            "assets/b.png",
+            Some(&tab0_path),
+            ready_state,
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+
+        let d0 = rt.state.tabs[0].as_document().unwrap();
+        let d1 = rt.state.tabs[1].as_document().unwrap();
+        let d2 = rt.state.tabs[2].as_document().unwrap();
+        assert_eq!(
+            d0.image_source_resolve_count, r0,
+            "warm tab 0 should not re-resolve image sources"
+        );
+        assert_eq!(
+            d0.image_height_block_inspect_count,
+            i0 + 1,
+            "tab 0 should inspect only the single matching image block"
+        );
+        assert_eq!(
+            d1.image_source_resolve_count, r1,
+            "zero-image tab must perform zero resolve_image_source calls"
+        );
+        assert_eq!(
+            d1.image_height_block_inspect_count, i1,
+            "zero-image tab must perform zero block inspections"
+        );
+        assert_eq!(
+            d2.image_source_resolve_count, r2,
+            "non-matching tab must perform zero resolve_image_source calls once indexed"
+        );
+        assert_eq!(
+            d2.image_height_block_inspect_count, i2,
+            "non-matching tab must perform zero block inspections"
+        );
+    }
+
+    #[test]
+    fn image_index_tracks_add_delete_edit_rewrite_and_save_as_origin_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub1 = dir.path().join("sub1");
+        let sub2 = dir.path().join("sub2");
+        std::fs::create_dir_all(&sub1).expect("create sub1");
+        std::fs::create_dir_all(&sub2).expect("create sub2");
+        let doc_path_1 = sub1.join("notes.md");
+        let doc_path_2 = sub2.join("notes.md");
+
+        let mut rt = runtime();
+        let ready_state = decode_seed_ready_image_state(&mut rt, dir.path());
+
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(
+                "Paragraph 1\n\nParagraph 2\n".to_owned(),
+                doc_path_1.clone(),
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        assert!(open_document(&rt.state).cached_image_blocks.is_empty());
+
+        // 1. Add an image block via splice.
+        let mut img_id = 0u64;
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                1,
+                crate::rich_md::EditorBlock::Image {
+                    id,
+                    alt: "Added".to_owned(),
+                    url: "assets/added.png".to_owned(),
+                    title: None,
+                },
+            );
+            doc.refresh_block_metadata();
+            assert_eq!(doc.cached_image_blocks.len(), 1);
+            assert_eq!(doc.cached_image_blocks[0].block_id, id);
+            assert_eq!(doc.cached_image_blocks[0].block_index, 1);
+            img_id = id;
+        });
+
+        let rev_before = open_document(&rt.state)
+            .block_revs
+            .get(&img_id)
+            .copied()
+            .unwrap_or(0);
+        rt.state.image_loader.push_completed_for_test(
+            "assets/added.png",
+            Some(&doc_path_1),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        assert_eq!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&img_id)
+                .copied()
+                .unwrap_or(0),
+            rev_before + 1
+        );
+
+        // 2. Edit the image URL via image editor commit.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.open_image_editor(img_id, crate::document::ImageEditorField::Url));
+            let ed = doc.image_editor.as_mut().expect("image editor");
+            ed.url_edit.text = "assets/edited.png".to_owned();
+            assert!(doc.commit_image_editor());
+        });
+        let rev_after_edit = open_document(&rt.state)
+            .block_revs
+            .get(&img_id)
+            .copied()
+            .unwrap_or(0);
+        // Old URL no longer matches.
+        rt.state.image_loader.push_completed_for_test(
+            "assets/added.png",
+            Some(&doc_path_1),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        assert_eq!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&img_id)
+                .copied()
+                .unwrap_or(0),
+            rev_after_edit
+        );
+        // New URL matches.
+        rt.state.image_loader.push_completed_for_test(
+            "assets/edited.png",
+            Some(&doc_path_1),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        assert_eq!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&img_id)
+                .copied()
+                .unwrap_or(0),
+            rev_after_edit + 1
+        );
+
+        // 3. Rewrite URL via rewrite_staged_image_urls.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.rewrite_staged_image_urls(&[(
+                "assets/edited.png".to_owned(),
+                "assets/rewritten.png".to_owned(),
+            )]));
+        });
+        let rev_after_rewrite = open_document(&rt.state)
+            .block_revs
+            .get(&img_id)
+            .copied()
+            .unwrap_or(0);
+        rt.state.image_loader.push_completed_for_test(
+            "assets/rewritten.png",
+            Some(&doc_path_1),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        assert_eq!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&img_id)
+                .copied()
+                .unwrap_or(0),
+            rev_after_rewrite + 1
+        );
+
+        // 4. Change origin via save-as (`set_file_path`) so relative paths resolve under sub2.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.set_file_path(doc_path_2.clone(), None);
+        });
+        let rev_after_save_as = open_document(&rt.state)
+            .block_revs
+            .get(&img_id)
+            .copied()
+            .unwrap_or(0);
+        rt.state.image_loader.push_completed_for_test(
+            "assets/rewritten.png",
+            Some(&doc_path_2),
+            ready_state.clone(),
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        assert_eq!(
+            open_document(&rt.state)
+                .block_revs
+                .get(&img_id)
+                .copied()
+                .unwrap_or(0),
+            rev_after_save_as + 1
+        );
+
+        // 5. Delete the image block and verify index is empty and subsequent loads do zero work.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.blocks.remove_block(1);
+            doc.refresh_block_metadata();
+            assert!(doc.cached_image_blocks.is_empty());
+        });
+        let (res_before, insp_before) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.image_source_resolve_count,
+                doc.image_height_block_inspect_count,
+            )
+        };
+        rt.state.image_loader.push_completed_for_test(
+            "assets/rewritten.png",
+            Some(&doc_path_2),
+            ready_state,
+        );
+        rt.update(|s, _| {
+            assert!(s.apply_completed_image_loads());
+        });
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.image_source_resolve_count, res_before);
+        assert_eq!(doc.image_height_block_inspect_count, insp_before);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_image_completions_and_post_load_single_block_edit() {
+        use std::time::Instant;
+
+        const TABS: usize = 12;
+        const PARAGRAPHS_PER_TAB: usize = 1000;
+        const IMAGES_PER_TAB: usize = 20;
+        const COMPLETIONS: usize = 20;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rt = runtime();
+        let ready_state = decode_seed_ready_image_state(&mut rt, dir.path());
+
+        let mut doc_paths = Vec::with_capacity(TABS);
+        rt.update(|s, _| {
+            s.tabs.clear();
+            for tab_idx in 0..TABS {
+                let doc_path = dir.path().join(format!("bench_tab_{tab_idx}.md"));
+                let mut md = String::new();
+                if tab_idx < 4 {
+                    for img_idx in 0..IMAGES_PER_TAB {
+                        md.push_str(&format!(
+                            "![Tab {tab_idx} image {img_idx}](assets/t{tab_idx}_img_{img_idx}.png)\n\n"
+                        ));
+                        for p in 0..(PARAGRAPHS_PER_TAB / IMAGES_PER_TAB) {
+                            md.push_str(&format!("Paragraph {img_idx}-{p} in tab {tab_idx}.\n\n"));
+                        }
+                    }
+                } else {
+                    for p in 0..PARAGRAPHS_PER_TAB {
+                        md.push_str(&format!("Text-only paragraph {p} in tab {tab_idx}.\n\n"));
+                    }
+                }
+                let mut doc = OpenDocument::file(md, doc_path.clone());
+                doc.switch_to_preview();
+                s.tabs.push(Tab::document((tab_idx + 1) as u64, doc));
+                doc_paths.push(doc_path);
+            }
+            s.active = 0;
+        });
+
+        let tab0_path = doc_paths[0].clone();
+        let mut total_apply = std::time::Duration::ZERO;
+        let mut total_edit = std::time::Duration::ZERO;
+        let para_id = rt.state.tabs[0]
+            .as_document()
+            .unwrap()
+            .blocks
+            .id_at(1)
+            .expect("paragraph block id");
+
+        for i in 0..COMPLETIONS {
+            let url = format!("assets/t0_img_{i}.png");
+            rt.state.image_loader.push_completed_for_test(
+                &url,
+                Some(&tab0_path),
+                ready_state.clone(),
+            );
+            let t0 = Instant::now();
+            rt.update(|s, _| {
+                assert!(s.apply_completed_image_loads());
+            });
+            total_apply += t0.elapsed();
+
+            let t1 = Instant::now();
+            rt.update(|s, _| {
+                let doc = s.tabs[0].as_document_mut().unwrap();
+                if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.text.push('x');
+                }
+                doc.refresh_single_block_metadata(para_id);
+            });
+            total_edit += t1.elapsed();
+        }
+
+        eprintln!(
+            "BENCH image_load_plus_edit: tabs={TABS} blocks_per_tab~{PARAGRAPHS_PER_TAB} completions={COMPLETIONS} apply_ms={:.3} post_load_edit_ms={:.3}",
+            total_apply.as_secs_f64() * 1000.0,
+            total_edit.as_secs_f64() * 1000.0,
+        );
+    }
 }
