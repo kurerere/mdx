@@ -238,7 +238,12 @@ pub struct Strings {
     pub saving_file: &'static str,
     pub reloading_file: &'static str,
     pub new_document: &'static str,
+    pub starter_templates: &'static str,
+    pub new_from_template: &'static str,
     pub recent_files: &'static str,
+    pub recent_folders: &'static str,
+    pub switch_folder: &'static str,
+    pub open_another_folder: &'static str,
     pub open_markdown_title: &'static str,
     pub save_markdown_title: &'static str,
     pub export_html_title: &'static str,
@@ -551,7 +556,12 @@ pub static ZH: Strings = Strings {
     saving_file: "正在保存…",
     reloading_file: "正在刷新…",
     new_document: "新建文档",
+    starter_templates: "快捷模板",
+    new_from_template: "从模板新建",
     recent_files: "最近打开",
+    recent_folders: "最近文件夹",
+    switch_folder: "切换文件夹",
+    open_another_folder: "打开文件夹…",
     open_markdown_title: "打开 Markdown",
     save_markdown_title: "保存 Markdown",
     export_html_title: "导出 HTML",
@@ -864,7 +874,12 @@ pub static EN: Strings = Strings {
     saving_file: "Saving…",
     reloading_file: "Reloading…",
     new_document: "New Document",
+    starter_templates: "Starter Templates",
+    new_from_template: "New from Template",
     recent_files: "Recent Files",
+    recent_folders: "Recent Folders",
+    switch_folder: "Switch Folder",
+    open_another_folder: "Open Folder…",
     open_markdown_title: "Open Markdown",
     save_markdown_title: "Save Markdown",
     export_html_title: "Export HTML",
@@ -1336,6 +1351,33 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
                 "Could not create a new file in this folder. Please try again.".to_owned()
             }
         },
+        AppError::OpenFolder { path, kind, .. } => {
+            let name = display_file_name(path);
+            match (lang, kind) {
+                (Language::Zh, ErrorKind::NotFound) => {
+                    format!("找不到文件夹“{name}”，它可能已被移动或删除，已从最近列表中移除。")
+                }
+                (Language::En, ErrorKind::NotFound) => {
+                    format!(
+                        "Could not find folder \"{name}\". It may have been moved or deleted, and was removed from recent folders."
+                    )
+                }
+                (Language::Zh, ErrorKind::PermissionDenied) => {
+                    format!("没有权限读取文件夹“{name}”，已从最近列表中移除。")
+                }
+                (Language::En, ErrorKind::PermissionDenied) => {
+                    format!(
+                        "Permission denied while opening folder \"{name}\". It was removed from recent folders."
+                    )
+                }
+                (Language::Zh, _) => {
+                    format!("无法打开文件夹“{name}”，已从最近列表中移除。")
+                }
+                (Language::En, _) => {
+                    format!("Could not open folder \"{name}\". It was removed from recent folders.")
+                }
+            }
+        }
         AppError::DropImageRequiresOpenDoc => strings(lang).drop_image_open_doc_first.to_owned(),
         AppError::DropMixedImagesSkipped => strings(lang).drop_mixed_images_skipped.to_owned(),
         AppError::PasteImageTargetGone { .. } => strings(lang).paste_image_target_gone.to_owned(),
@@ -1947,6 +1989,23 @@ pub fn recent_file_label(lang: Language, name: &str, parent: Option<&str>) -> St
             Language::En => format!("{name}, {dir}"),
         },
         None => name.to_owned(),
+    }
+}
+
+pub fn recent_folder_label(lang: Language, name: &str, parent: Option<&str>) -> String {
+    match parent.filter(|dir| !dir.is_empty()) {
+        Some(dir) => match lang {
+            Language::Zh => format!("{name}（{dir}）"),
+            Language::En => format!("{name} ({dir})"),
+        },
+        None => name.to_owned(),
+    }
+}
+
+pub fn starter_template_label(lang: Language, title: &str, description: &str) -> String {
+    match lang {
+        Language::Zh => format!("{title}：{description}"),
+        Language::En => format!("{title}: {description}"),
     }
 }
 

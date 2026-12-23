@@ -38,6 +38,7 @@ use rune::{CloseResponse, FileDialogOptions, FileDialogResult, QuitResponse, Tx,
 use rune_kit::shell::{TabDragState, TabReorder};
 
 pub(crate) const MAX_RECENT_FILES: usize = 5;
+pub(crate) const MAX_RECENT_FOLDERS: usize = 5;
 pub(crate) const TITLEBAR_HEIGHT: f32 = 38.0;
 pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
@@ -176,6 +177,7 @@ pub(crate) struct OutlineDragState {
 pub(crate) enum OverlayKind {
     CommandPalette,
     TabContextMenu,
+    FilesMenu,
     CodeLangPicker,
     BlockMenu,
     FormatBlockPicker,
@@ -632,6 +634,19 @@ impl SaveConflictDialogState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilesMenuKind {
+    RecentFolders,
+    NewTemplate,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilesMenuState {
+    pub(crate) kind: FilesMenuKind,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OverlayFocusEntry {
     pub(crate) kind: OverlayKind,
@@ -783,6 +798,7 @@ pub(crate) struct State {
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
     pub(crate) folder_tree: FolderTreeState,
@@ -793,6 +809,7 @@ pub(crate) struct State {
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
     pub(crate) overlay_focus_stack: Vec<OverlayFocusEntry>,
     pub(crate) recent: Vec<PathBuf>,
+    pub(crate) recent_folders: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
@@ -2228,6 +2245,7 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            files_menu: None,
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
             folder_tree: FolderTreeState::default(),
@@ -2238,6 +2256,7 @@ impl Default for State {
             outline_minimap_dismissed_while_hovered: false,
             overlay_focus_stack: Vec::new(),
             recent: Vec::new(),
+            recent_folders: Vec::new(),
             config_path: None,
             last_persisted_config: None,
             pending_persisted_config: None,
@@ -2380,6 +2399,7 @@ impl State {
             last_seen_version: self.last_seen_version.clone(),
             pending_changelog: self.pending_changelog.clone(),
             recent: self.recent.clone(),
+            recent_folders: self.recent_folders.clone(),
             auto_save_enabled: self.auto_save_enabled,
             auto_save_interval_secs: settings::sanitize_auto_save_interval_secs(
                 self.auto_save_interval_secs,
@@ -2627,6 +2647,8 @@ impl State {
         self.pending_changelog = cfg.pending_changelog;
         self.recent = cfg.recent;
         self.recent.truncate(MAX_RECENT_FILES);
+        self.recent_folders = cfg.recent_folders;
+        self.recent_folders.truncate(MAX_RECENT_FOLDERS);
         self.auto_save_enabled = cfg.auto_save_enabled;
         self.auto_save_interval_secs =
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
@@ -3119,6 +3141,48 @@ impl State {
         true
     }
 
+    pub(crate) fn open_files_menu_for_anchor(
+        &mut self,
+        kind: FilesMenuKind,
+        anchor_key: &'static str,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if self.files_menu.is_some_and(|m| m.kind == kind) {
+            self.dismiss_files_menu(tx);
+            return;
+        }
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.push_overlay_focus(OverlayKind::FilesMenu, anchor_key, keyboard);
+        self.files_menu = Some(FilesMenuState {
+            kind,
+            x: 12.0,
+            y: TITLEBAR_HEIGHT + 72.0,
+        });
+        tx.read_layout(anchor_key, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, h]) = rect
+                && let Some(menu) = &mut s.files_menu
+                && menu.kind == kind
+            {
+                menu.x = x;
+                menu.y = y + h + 4.0;
+            }
+        });
+    }
+
+    pub(crate) fn dismiss_files_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(menu) = self.files_menu.take() else {
+            return false;
+        };
+        let fallback = match menu.kind {
+            FilesMenuKind::RecentFolders => "files-folder-switcher",
+            FilesMenuKind::NewTemplate => "files-new-template",
+        };
+        self.restore_overlay_focus(OverlayKind::FilesMenu, Some(fallback), tx);
+        true
+    }
+
     pub(crate) fn dismiss_code_lang_picker(&mut self, tx: &mut Tx) -> bool {
         let block_id = self
             .active_document_mut()
@@ -3215,6 +3279,8 @@ impl State {
         }
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.files_menu = None;
+        self.clear_overlay_focus(OverlayKind::FilesMenu);
         self.outline_drag = None;
         self.reset_outline_minimap_state();
         if self.command_palette.is_none() {
@@ -3249,6 +3315,9 @@ impl State {
             return true;
         }
         if self.dismiss_tab_context_menu(tx) {
+            return true;
+        }
+        if self.dismiss_files_menu(tx) {
             return true;
         }
         if self.dismiss_code_lang_picker(tx) {
@@ -3876,7 +3945,8 @@ impl State {
             AppError::CreateFile { .. } => {
                 self.create_file_in_root();
             }
-            AppError::DropImageRequiresOpenDoc
+            AppError::OpenFolder { .. }
+            | AppError::DropImageRequiresOpenDoc
             | AppError::DropMixedImagesSkipped
             | AppError::PasteImageTargetGone { .. }
             | AppError::ExportDocument { .. } => {}
@@ -6521,18 +6591,37 @@ impl State {
 
     pub(crate) fn open_folder(&mut self, path: &Path) {
         self.outline_drag = None;
+        self.files_menu = None;
+        self.clear_overlay_focus(OverlayKind::FilesMenu);
         self.reset_outline_minimap_state();
         let root = path.to_path_buf();
+        record_recent_folder(&mut self.recent_folders, root.clone());
         self.folder_tree.set_root(root.clone(), true);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&root);
-        self.enqueue_folder_scan_job(root, ancestors);
+        self.enqueue_folder_scan_job(root.clone(), ancestors);
         self.sidebar_open = true;
-        if self.sidebar_mode != SidebarMode::Files {
-            self.sidebar_mode = SidebarMode::Files;
-            self.persist_config();
-        }
+        self.sidebar_mode = SidebarMode::Files;
+        self.persist_config();
         self.errors.clear_open_dialog();
+        self.errors.clear_open_folder(&root);
         self.reconcile_file_watcher();
+    }
+
+    pub(crate) fn open_recent_folder(&mut self, path: &Path) -> bool {
+        self.files_menu = None;
+        self.clear_overlay_focus(OverlayKind::FilesMenu);
+        match std::fs::read_dir(path) {
+            Ok(_) => {
+                self.open_folder(path);
+                true
+            }
+            Err(err) => {
+                self.recent_folders.retain(|p| p != path);
+                self.persist_config();
+                self.push_error(AppError::open_folder(path.to_path_buf(), &err));
+                false
+            }
+        }
     }
 
     pub(crate) fn sync_auto_folder_root(&mut self) {
@@ -6632,6 +6721,30 @@ impl State {
         }
     }
 
+    pub(crate) fn create_file_in_root_from_template(
+        &mut self,
+        template: crate::templates::StarterTemplate,
+    ) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        let content = template.markdown(self.appearance.language);
+        match crate::folder_tree::create_new_markdown_file_with_content(
+            &root,
+            template.file_stem(),
+            content,
+        ) {
+            Ok(path) => {
+                self.errors.clear_create_file(&root);
+                self.refresh_folder_tree();
+                load_file(self, &path);
+            }
+            Err(e) => {
+                self.push_error(AppError::create_file(root, &e));
+            }
+        }
+    }
+
     pub(crate) fn apply_completed_folder_scans(&mut self) -> bool {
         let results = self.folder_scan_worker.drain_completed();
         let index_results = self.folder_scan_worker.drain_completed_indices();
@@ -6699,6 +6812,12 @@ pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
     recent.retain(|p| p != &path);
     recent.insert(0, path);
     recent.truncate(MAX_RECENT_FILES);
+}
+
+pub(crate) fn record_recent_folder(recent_folders: &mut Vec<PathBuf>, path: PathBuf) {
+    recent_folders.retain(|p| p != &path);
+    recent_folders.insert(0, path);
+    recent_folders.truncate(MAX_RECENT_FOLDERS);
 }
 
 pub(crate) fn load_file(s: &mut State, path: &Path) {
@@ -6920,6 +7039,13 @@ pub(crate) fn request_open_folder(s: &mut State, tx: &mut Tx) {
 
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
+    s.errors.clear();
+}
+
+pub(crate) fn open_template_document(s: &mut State, template: crate::templates::StarterTemplate) {
+    let markdown = template.markdown(s.appearance.language).to_owned();
+    let doc = OpenDocument::from_template(markdown, s.effective_text_scale());
+    s.open_document_in_tab(doc);
     s.errors.clear();
 }
 

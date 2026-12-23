@@ -144,6 +144,15 @@ pub(crate) static OUTLINE_ICON: Icon = Icon {
     body: r#"<path d="M4 6.5H20M4 12H15M4 17.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub(crate) static TEMPLATE_ICON: Icon = Icon {
+    name: "mdx-template",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="4" y="4" width="16" height="16" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M4 9.5H20M10.5 9.5V20" stroke="currentColor" stroke-width="1.8"/>"#,
+    ),
+};
+
 pub(crate) static EXPORT_HTML_ICON: Icon = Icon {
     name: "mdx-export-html",
     view: 24.0,
@@ -1143,6 +1152,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
+    files_menu_overlay(s, &k, &mut overlays);
     let viewport = cx
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);

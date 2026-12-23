@@ -36273,4 +36273,247 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save self-write must not trigger ExternalChange notice"
         );
     }
+
+    #[test]
+    fn legacy_config_without_recent_folders_deserializes_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let legacy_json = r#"{
+            "theme": "dark",
+            "language": "en",
+            "recent": ["/tmp/example.md"],
+            "outline_width": 280.0
+        }"#;
+        std::fs::write(&cfg_path, legacy_json).expect("write legacy config");
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("legacy config without recent_folders should deserialize");
+        assert_eq!(loaded.theme, crate::settings::Theme::Dark);
+        assert_eq!(loaded.language, Language::En);
+        assert_eq!(loaded.recent, vec![PathBuf::from("/tmp/example.md")]);
+        assert!(loaded.recent_folders.is_empty());
+    }
+
+    #[test]
+    fn open_folder_records_deduplicates_caps_and_persists_recent_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let folders: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = dir.path().join(format!("folder-{i}"));
+                std::fs::create_dir_all(&p).expect("create folder");
+                p
+            })
+            .collect();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            for folder in &folders {
+                s.open_folder(folder);
+            }
+            // Re-open folder[2] to verify deduplication and promotion to top.
+            s.open_folder(&folders[2]);
+            s.flush_config_sync();
+        });
+
+        let expected = vec![
+            folders[2].clone(),
+            folders[5].clone(),
+            folders[4].clone(),
+            folders[3].clone(),
+            folders[1].clone(),
+        ];
+        assert_eq!(rt.state.recent_folders, expected);
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("persisted config should reload");
+        assert_eq!(loaded.recent_folders, expected);
+    }
+
+    #[test]
+    fn welcome_screen_starter_templates_and_recent_folders_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder_a = dir.path().join("alpha-notes");
+        let folder_b = dir.path().join("beta-docs");
+        std::fs::create_dir_all(&folder_a).expect("create folder_a");
+        std::fs::create_dir_all(&folder_b).expect("create folder_b");
+        std::fs::write(folder_a.join("index.md"), "# Alpha\n").expect("write alpha");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Starter templates always render; Recent Folders hidden when empty.
+        assert!(rt.find("starter-templates").is_some());
+        for &tmpl in crate::templates::StarterTemplate::ALL {
+            assert!(
+                rt.find(&format!("starter-template-{}", tmpl.id()))
+                    .is_some(),
+                "missing welcome card for template {}",
+                tmpl.id()
+            );
+        }
+        assert!(rt.find("recent-folders").is_none());
+
+        // Populate recent_folders and verify Recent Folders section renders.
+        rt.update(|s, _| {
+            s.recent_folders = vec![folder_a.clone(), folder_b.clone()];
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("recent-folders").is_some());
+        assert!(rt.find("recent-folder-0").is_some());
+        assert!(rt.find("recent-folder-1").is_some());
+
+        // Clicking a recent folder opens it in the Files sidebar.
+        click(&mut rt, "recent-folder-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Files
+        );
+        assert_eq!(
+            rt.state.folder_tree.root.as_deref(),
+            Some(folder_a.as_path())
+        );
+
+        // Clicking a starter template opens an unsaved Preview tab populated with template blocks.
+        click(&mut rt, "starter-template-meeting-notes");
+        rt.frame(1.0 / 60.0);
+        let doc = rt.state.active_document().expect("template doc open");
+        assert!(doc.path().is_none());
+        assert!(doc.is_dirty());
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("# Meeting Notes"));
+        assert!(doc.markdown_text().contains("- [ ]"));
+
+        // New Document continues to open a blank tab.
+        rt.update(|s, _| s.reset_to_empty());
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "new-document");
+        rt.frame(1.0 / 60.0);
+        let blank = rt.state.active_document().expect("blank doc open");
+        assert!(blank.path().is_none());
+        assert!(blank.markdown_text().is_empty());
+    }
+
+    #[test]
+    fn missing_recent_folder_shows_error_and_prunes_persisted_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let valid_folder = dir.path().join("still-here");
+        let missing_folder = dir.path().join("deleted-folder");
+        std::fs::create_dir_all(&valid_folder).expect("create valid folder");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.recent_folders = vec![missing_folder.clone(), valid_folder.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "recent-folder-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent_folders, vec![valid_folder.clone()]);
+        assert!(
+            rt.state
+                .errors
+                .items()
+                .iter()
+                .any(|item| matches!(&item.error, crate::error::AppError::OpenFolder { path, .. } if path == &missing_folder)),
+            "expected AppError::OpenFolder for missing recent folder"
+        );
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after pruning");
+        assert_eq!(loaded.recent_folders, vec![valid_folder]);
+    }
+
+    #[test]
+    fn files_sidebar_recent_folder_switcher_and_template_picker_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder_a = dir.path().join("workspace-a");
+        let folder_b = dir.path().join("workspace-b");
+        std::fs::create_dir_all(&folder_a).expect("create folder_a");
+        std::fs::create_dir_all(&folder_b).expect("create folder_b");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&folder_b);
+            s.open_folder(&folder_a);
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Open recent folders switcher menu from files-toolbar.
+        click(&mut rt, "files-folder-switcher");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("files-recent-folder-0").is_some());
+        assert!(rt.find("files-recent-folder-1").is_some());
+        assert!(rt.find("files-menu-open-folder").is_some());
+
+        // Switch to folder_b via menu (index 1 since folder_a is at index 0).
+        click(&mut rt, "files-recent-folder-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.folder_tree.root.as_deref(),
+            Some(folder_b.as_path())
+        );
+        assert_eq!(rt.state.recent_folders[0], folder_b);
+        assert!(rt.state.files_menu.is_none());
+
+        // Open template picker menu next to new-file button and create a Technical Spec file.
+        click(&mut rt, "files-new-template");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("files-template-technical-spec").is_some());
+
+        click(&mut rt, "files-template-technical-spec");
+        rt.frame(1.0 / 60.0);
+        let created_path = folder_b.join("technical-spec.md");
+        assert!(
+            created_path.exists(),
+            "expected technical-spec.md in folder_b"
+        );
+        let on_disk = std::fs::read_to_string(&created_path).expect("read created template file");
+        assert!(on_disk.contains("# Technical Specification"));
+        assert_eq!(
+            rt.state.active_document().and_then(OpenDocument::path),
+            Some(created_path.as_path())
+        );
+    }
+
+    #[test]
+    fn starter_templates_and_new_strings_are_localized_for_all_languages() {
+        for &tmpl in crate::templates::StarterTemplate::ALL {
+            let en_title = tmpl.title(Language::En);
+            let zh_title = tmpl.title(Language::Zh);
+            let en_body = tmpl.markdown(Language::En);
+            let zh_body = tmpl.markdown(Language::Zh);
+            assert!(!en_title.is_empty() && !zh_title.is_empty());
+            assert_ne!(en_title, zh_title);
+            assert!(en_body.contains("# ") && en_body.contains("- [ ]"));
+            assert!(zh_body.contains("# ") && zh_body.contains("- [ ]"));
+            assert_ne!(en_body, zh_body);
+        }
+
+        let en = crate::i18n::strings(Language::En);
+        let zh = crate::i18n::strings(Language::Zh);
+        assert_ne!(en.starter_templates, zh.starter_templates);
+        assert_ne!(en.new_from_template, zh.new_from_template);
+        assert_ne!(en.recent_folders, zh.recent_folders);
+        assert_ne!(en.switch_folder, zh.switch_folder);
+        assert_ne!(en.open_another_folder, zh.open_another_folder);
+    }
 }
