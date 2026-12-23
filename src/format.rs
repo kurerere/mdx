@@ -996,15 +996,12 @@ pub(crate) enum SmartPasteOutcome {
         image: rune::clipboard::ClipboardImage,
         doc_path: Option<PathBuf>,
     },
-    #[allow(dead_code)]
-    RequiresSavedDocument,
 }
 
 pub(crate) fn handle_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
     doc_path: Option<&Path>,
-    _lang: Language,
 ) -> SmartPasteOutcome {
     if !content.files().is_empty() {
         let imgs: Vec<String> = content
@@ -1059,7 +1056,6 @@ pub(crate) fn handle_source_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
     doc_path: Option<&Path>,
-    _lang: Language,
 ) -> SmartPasteOutcome {
     if !content.files().is_empty() {
         let imgs: Vec<String> = content
@@ -1240,7 +1236,6 @@ pub(crate) fn handle_rich_target_paste(
     content: &ClipboardContent,
     tx: &mut Tx,
 ) -> bool {
-    let lang = s.appearance.language;
     let tab_id = s.active_tab().id;
     let doc_path = s
         .active_document()
@@ -1256,7 +1251,7 @@ pub(crate) fn handle_rich_target_paste(
         };
         let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
         (
-            handle_smart_paste(edit, content, doc_path.as_deref(), lang),
+            handle_smart_paste(edit, content, doc_path.as_deref()),
             insert_offset,
         )
     };
@@ -1300,12 +1295,6 @@ pub(crate) fn handle_rich_target_paste(
                 },
                 tx,
             );
-            true
-        }
-        SmartPasteOutcome::RequiresSavedDocument => {
-            s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
-                tab_id,
-            ));
             true
         }
     }
@@ -1999,7 +1988,6 @@ mod tests {
             &mut link_edit,
             &ClipboardContent::new("https://docs.rs/mdx"),
             None,
-            Language::Zh,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(link_edit.text, "read docs here");
@@ -2016,7 +2004,6 @@ mod tests {
             &mut img_edit,
             &ClipboardContent::new(pasted_text),
             Some(&doc_path),
-            Language::Zh,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(
@@ -2026,7 +2013,7 @@ mod tests {
 
         let mut html_edit = edit_with_selection("", 0..0);
         let html_clip = ClipboardContent::new("hi bold").with_html("<p>hi <b>bold</b></p>");
-        let outcome = handle_smart_paste(&mut html_edit, &html_clip, None, Language::Zh);
+        let outcome = handle_smart_paste(&mut html_edit, &html_clip, None);
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(serialize_inline_markdown(&html_edit), "hi **bold**");
     }
@@ -2045,7 +2032,6 @@ mod tests {
             &mut edit,
             &ClipboardContent::new("").with_image(clip_img.clone()),
             None,
-            Language::Zh,
         );
         assert_eq!(
             outcome,
@@ -2061,7 +2047,6 @@ mod tests {
             &mut edit,
             &ClipboardContent::new("").with_files([file_img]),
             Some(&doc_path),
-            Language::Zh,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(edit.text, "![logo](img/logo.svg)");
@@ -2083,7 +2068,6 @@ mod tests {
             &mut edit,
             &ClipboardContent::new("").with_image(clip_img.clone()),
             Some(&doc_path),
-            Language::En,
         );
         assert_eq!(
             outcome,
@@ -2258,7 +2242,6 @@ mod tests {
             &mut url_edit,
             &ClipboardContent::new("https://docs.rs/mdx"),
             None,
-            Language::En,
         );
         assert_eq!(outcome, SmartPasteOutcome::Applied);
         assert_eq!(url_edit.text, "read [docs](https://docs.rs/mdx) here");
@@ -2271,7 +2254,7 @@ mod tests {
         let mut html_edit = source_edit_with_selection("", 0, 0);
         let html_clip = ClipboardContent::new("hi bold").with_html("<p>hi <b>bold</b></p>");
         assert_eq!(
-            handle_source_smart_paste(&mut html_edit, &html_clip, None, Language::En),
+            handle_source_smart_paste(&mut html_edit, &html_clip, None),
             SmartPasteOutcome::NotHandled
         );
         assert_eq!(html_edit.text, "");
@@ -2284,7 +2267,6 @@ mod tests {
                 &mut img_edit,
                 &ClipboardContent::new("").with_files([file_img]),
                 Some(&doc_path),
-                Language::En,
             ),
             SmartPasteOutcome::Applied
         );

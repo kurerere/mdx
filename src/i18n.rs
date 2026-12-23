@@ -411,7 +411,6 @@ pub struct Strings {
     pub open_link: &'static str,
     pub apply: &'static str,
     pub remove: &'static str,
-    pub paste_image_save_first: &'static str,
     pub paste_image_target_gone: &'static str,
     pub image_generic: &'static str,
     pub image_loading: &'static str,
@@ -840,7 +839,6 @@ pub static ZH: Strings = Strings {
     open_link: "打开",
     apply: "应用",
     remove: "移除",
-    paste_image_save_first: "请先保存文档后再粘贴剪贴板图片",
     paste_image_target_gone: "剪贴板图片粘贴未完成：目标标签页或内容块已不存在",
     image_generic: "图片",
     image_loading: "正在加载图片…",
@@ -1271,7 +1269,6 @@ pub static EN: Strings = Strings {
     open_link: "Open",
     apply: "Apply",
     remove: "Remove",
-    paste_image_save_first: "Save the document before pasting clipboard images",
     paste_image_target_gone: "Clipboard image paste did not complete because the target tab or block no longer exists",
     image_generic: "Image",
     image_loading: "Loading image…",
@@ -1758,9 +1755,6 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
             Language::Zh => "无法打开保存对话框。".to_owned(),
             Language::En => "Could not open the save dialog.".to_owned(),
         },
-        AppError::PasteImageRequiresSavedDoc { .. } => {
-            strings(lang).paste_image_save_first.to_owned()
-        }
         AppError::SaveClipboardImage { kind, .. } => match (lang, kind) {
             (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
                 "无法保存剪贴板图片，文档所在文件夹没有写入权限。".to_owned()

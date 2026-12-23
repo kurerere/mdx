@@ -4205,8 +4205,7 @@ impl State {
             AppError::SaveDialog { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
-            AppError::PasteImageRequiresSavedDoc { tab_id }
-            | AppError::SaveClipboardImage { tab_id, .. } => {
+            AppError::SaveClipboardImage { tab_id, .. } => {
                 request_save_as_for_tab(self, tab_id, tx);
             }
             AppError::CreateFile { .. } => {
