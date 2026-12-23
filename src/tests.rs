@@ -25221,6 +25221,345 @@ Tail paragraph
     }
 
     #[test]
+    fn sparse_preview_replace_all_and_patch_blocks_undo_redo_avoid_full_scans() {
+        let mut md = String::from("# Start\n\nFirst SPARSE_NEEDLE paragraph.\n\n");
+        for i in 0..500 {
+            md.push_str(&format!(
+                "## Section {i}\n\nUntouched body paragraph {i} with regular prose.\n\n"
+            ));
+        }
+        md.push_str("Last SPARSE_NEEDLE paragraph.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file(md, PathBuf::from("sparse-replace-all.md"));
+            assert!(doc.blocks.len() >= 1000);
+            assert!(doc.sync_text_scale(1.25));
+            assert_doc_metadata_matches_full_rebuild(&doc, "sparse initial");
+
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("SPARSE_NEEDLE");
+            doc.find_replace.replacement = rune::TextEdit::new("SPARSE_REPLACED");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+
+            // 1. Sparse Preview Replace All
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            let replaced = doc.replace_all_matches(tx);
+            assert_eq!(replaced, 2);
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "sparse Preview Replace All must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "sparse Preview Replace All must only rescan the 2 modified blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "sparse Preview Replace All rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert!(doc.find_replace.matches.is_empty());
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all");
+            let expected_after_replace =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_replace.heading_keys);
+
+            // 2. Undo multi-block HistoryOp::PatchBlocks
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            assert!(doc.apply_undo(tx));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "PatchBlocks Undo must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "PatchBlocks Undo must only rescan the 2 patched blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "PatchBlocks Undo rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all undo");
+            let expected_after_undo =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_undo.heading_keys);
+
+            let matches_after_undo = doc.find_replace.matches.clone();
+            doc.refresh_find_matches();
+            assert_eq!(matches_after_undo, doc.find_replace.matches);
+
+            // 3. Redo multi-block HistoryOp::PatchBlocks
+            doc.reset_find_scan_counts();
+            doc.blocks.reset_searchable_block_visit_count();
+            doc.blocks.reset_raw_height_scan_count();
+
+            assert!(doc.apply_redo(tx));
+            assert_eq!(
+                doc.full_find_scan_count(),
+                0,
+                "PatchBlocks Redo must not trigger a full find scan"
+            );
+            assert_eq!(
+                doc.blocks.searchable_block_visit_count(),
+                2,
+                "PatchBlocks Redo must only rescan the 2 patched blocks"
+            );
+            assert!(
+                doc.blocks.raw_height_scan_count() <= 2,
+                "PatchBlocks Redo rescanned {} Raw blocks (expected <= 2)",
+                doc.blocks.raw_height_scan_count()
+            );
+            assert!(doc.find_replace.matches.is_empty());
+            assert_doc_metadata_matches_full_rebuild(&doc, "after sparse replace all redo");
+            let expected_after_redo =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected_after_redo.heading_keys);
+
+            let _ = s;
+        });
+    }
+
+    #[test]
+    fn sparse_metadata_delta_promotes_to_splice_on_structural_edit() {
+        let md = "# Heading 0\n\nPara 1\n\n1. Item A\n2. Item B\n\n```rs\nlet x = 1;\n```\n\nPara 5\n\n## Heading 6\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("sparse-promote.md"));
+        assert_doc_metadata_matches_full_rebuild(&doc, "promote initial");
+
+        // Two disjoint in-place edits stay Sparse.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+            edit.text.push_str(" edited");
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5) {
+            edit.text.push_str(" edited");
+        }
+        let delta = doc.blocks.take_pending_metadata_delta();
+        assert!(
+            matches!(delta, crate::doc_store::PendingMetadataDelta::Sparse(ref s) if s.indices == vec![1, 5]),
+            "expected Sparse([1, 5]), got {delta:?}"
+        );
+
+        // Re-record sparse edits and then mix in a structural insertion -> promotes to Splice.
+        let mut doc2 = OpenDocument::file(md.to_owned(), PathBuf::from("sparse-promote-2.md"));
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(1) {
+            edit.text.push_str(" edited");
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(5) {
+            edit.text.push_str(" edited");
+        }
+        let new_id = doc2.alloc_block_id();
+        doc2.blocks.insert_block(
+            3,
+            EditorBlock::Rich {
+                id: new_id,
+                kind: RichBlockKind::Numbered {
+                    level: 0,
+                    heading: None,
+                },
+                edit: rune::TextEdit::new("Inserted Item"),
+            },
+        );
+        doc2.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc2, "after sparse promoted to splice insert");
+        let expected =
+            crate::document::compute_block_metadata(&doc2.blocks, doc2.cached_text_scale);
+        assert_eq!(doc2.cached_heading_keys, expected.heading_keys);
+
+        // Also verify sparse edits followed by structural deletion.
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(0) {
+            edit.text = "Renamed Heading 0".to_owned();
+        }
+        if let Some(EditorBlock::Rich { edit, .. }) = doc2.blocks.materialize_mut(6) {
+            edit.text.push_str(" tail");
+        }
+        doc2.blocks.remove_block(3);
+        doc2.refresh_block_metadata();
+        assert_doc_metadata_matches_full_rebuild(&doc2, "after sparse promoted to splice delete");
+        let expected =
+            crate::document::compute_block_metadata(&doc2.blocks, doc2.cached_text_scale);
+        assert_eq!(doc2.cached_heading_keys, expected.heading_keys);
+    }
+
+    #[test]
+    fn sparse_preview_replace_all_heading_collisions_match_full_rebuild() {
+        let md = "## Topic Old\n\nBody 1\n\n## Topic New\n\nBody 2\n\n## Topic Old\n\nBody 3\n";
+        let mut rt = runtime();
+        rt.update(|_, tx| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("heading-collisions.md"));
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions initial");
+            let rev_before = doc.structure_rev;
+
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("Old");
+            doc.find_replace.replacement = rune::TextEdit::new("New");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            doc.reset_find_scan_counts();
+
+            // Replace All turns both "## Topic Old" into "## Topic New", colliding with the middle heading.
+            assert_eq!(doc.replace_all_matches(tx), 2);
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(
+                doc.structure_rev, rev_before,
+                "heading text edits must bump structure_rev"
+            );
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after replace all");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+            assert_eq!(doc.cached_headings.len(), 3);
+            assert!(doc.cached_headings[0].key.ends_with("-0"));
+            assert!(doc.cached_headings[1].key.ends_with("-1"));
+            assert!(doc.cached_headings[2].key.ends_with("-2"));
+
+            // Undo restores the original collision state.
+            let rev_before_undo = doc.structure_rev;
+            doc.reset_find_scan_counts();
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(doc.structure_rev, rev_before_undo);
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after undo");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+
+            // Redo re-applies the collision state.
+            let rev_before_redo = doc.structure_rev;
+            doc.reset_find_scan_counts();
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.full_find_scan_count(), 0);
+            assert_ne!(doc.structure_rev, rev_before_redo);
+            assert_doc_metadata_matches_full_rebuild(&doc, "heading collisions after redo");
+            let expected =
+                crate::document::compute_block_metadata(&doc.blocks, doc.cached_text_scale);
+            assert_eq!(doc.cached_heading_keys, expected.heading_keys);
+        });
+    }
+
+    #[test]
+    fn batched_find_sync_falls_back_safely_when_cache_invalid_or_non_preview() {
+        let md = "# Title\n\nalpha one\n\nalpha two\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("batch-find-fallback.md"));
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 1. Query changed without rebuilding cached_query -> falls back to full scan.
+        doc.find_replace.query = rune::TextEdit::new("one");
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[1]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 1);
+
+        // 2. Non-Preview matches in find_replace.matches -> falls back to full scan.
+        doc.find_replace.query = rune::TextEdit::new("alpha");
+        doc.refresh_find_matches();
+        doc.find_replace
+            .set_matches(vec![crate::find_replace::MatchLocation::Source {
+                range: 0..5,
+            }]);
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[1]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+
+        // 3. Source mode -> falls back to full scan.
+        doc.switch_to_source();
+        doc.reset_find_scan_counts();
+        doc.refresh_find_matches_for_blocks(&[0]);
+        assert_eq!(doc.full_find_scan_count(), 1);
+        assert_eq!(doc.find_replace.matches.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "run in release mode with -- --ignored --nocapture"]
+    fn benchmark_sparse_and_dense_preview_replace_all_and_undo_redo() {
+        let mut sparse_md = String::from("# Start\n\nFirst SPARSE_TOKEN paragraph.\n\n");
+        let mut dense_md = String::from("# Start\n\n");
+        for i in 0..998 {
+            sparse_md.push_str(&format!(
+                "## Section {i}\n\nRegular untouched paragraph {i} with filler prose.\n\n"
+            ));
+            if i % 4 == 0 {
+                dense_md.push_str(&format!(
+                    "## Section {i}\n\nParagraph {i} contains DENSE_TOKEN here.\n\n"
+                ));
+            } else {
+                dense_md.push_str(&format!(
+                    "## Section {i}\n\nRegular untouched paragraph {i} with filler prose.\n\n"
+                ));
+            }
+        }
+        sparse_md.push_str("Last SPARSE_TOKEN paragraph.\n");
+
+        let mut rt = runtime();
+        rt.update(|_, tx| {
+            // Sparse benchmark (2 matches across ~2000 blocks)
+            let mut doc = OpenDocument::file(sparse_md, PathBuf::from("bench-sparse.md"));
+            doc.sync_text_scale(1.25);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("SPARSE_TOKEN");
+            doc.find_replace.replacement = rune::TextEdit::new("SPARSE_DONE");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+
+            let t0 = std::time::Instant::now();
+            assert_eq!(doc.replace_all_matches(tx), 2);
+            let replace_sparse = t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            assert!(doc.apply_undo(tx));
+            let undo_sparse = t1.elapsed();
+
+            let t2 = std::time::Instant::now();
+            assert!(doc.apply_redo(tx));
+            let redo_sparse = t2.elapsed();
+
+            // Dense benchmark (~250 matches across ~2000 blocks)
+            let mut dense_doc = OpenDocument::file(dense_md, PathBuf::from("bench-dense.md"));
+            dense_doc.sync_text_scale(1.25);
+            dense_doc.find_replace.open = true;
+            dense_doc.find_replace.query = rune::TextEdit::new("DENSE_TOKEN");
+            dense_doc.find_replace.replacement = rune::TextEdit::new("DENSE_DONE");
+            dense_doc.refresh_find_matches();
+            let dense_count = dense_doc.find_replace.matches.len();
+            assert!(dense_count >= 200);
+
+            let t3 = std::time::Instant::now();
+            assert_eq!(dense_doc.replace_all_matches(tx), dense_count);
+            let replace_dense = t3.elapsed();
+
+            let t4 = std::time::Instant::now();
+            assert!(dense_doc.apply_undo(tx));
+            let undo_dense = t4.elapsed();
+
+            let t5 = std::time::Instant::now();
+            assert!(dense_doc.apply_redo(tx));
+            let redo_dense = t5.elapsed();
+
+            eprintln!(
+                "Preview Replace All benchmark (2000 blocks, scale=1.25):\n\
+                 - Sparse (2 blocks): replace_all={replace_sparse:?}, undo={undo_sparse:?}, redo={redo_sparse:?}\n\
+                 - Dense ({dense_count} blocks): replace_all={replace_dense:?}, undo={undo_dense:?}, redo={redo_dense:?}"
+            );
+        });
+    }
+
+    #[test]
     fn dropping_multiple_markdown_files_opens_all_tabs_in_one_batch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
@@ -25779,6 +26118,8 @@ Tail paragraph
                             base_fingerprint: None,
                         },
                     ],
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -25801,6 +26142,8 @@ Tail paragraph
                             base_fingerprint: None,
                         },
                     ],
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
             ],
         };
@@ -25968,6 +26311,8 @@ Tail paragraph
                         base_fingerprint: None,
                     },
                 ],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &original_manifest)
@@ -26197,6 +26542,8 @@ Tail paragraph
                         base_fingerprint: None,
                     },
                 ],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(
@@ -26284,6 +26631,8 @@ Tail paragraph
                     recovery_id: None,
                     base_fingerprint: None,
                 }],
+                sidebar_open: false,
+                pinned_folder_root: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
@@ -26340,11 +26689,15 @@ Tail paragraph
                     key: windows::PRIMARY_WINDOW_KEY.to_owned(),
                     active: 4,
                     tabs: win1_tabs,
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
                     active: 3,
                     tabs: win2_tabs,
+                    sidebar_open: false,
+                    pinned_folder_root: None,
                 },
             ],
         };
@@ -39789,6 +40142,88 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn sidebar_filtered_empty_and_truly_empty_states_render_inline_recovery_actions() {
+        let filtered_dir = tempfile::tempdir().expect("filtered tempdir");
+        std::fs::write(filtered_dir.path().join("notes.txt"), "plain text").expect("write txt");
+        std::fs::write(filtered_dir.path().join(".secret.md"), "# hidden").expect("write hidden");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.open_folder(filtered_dir.path());
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.folder_tree.flat_rows.is_empty());
+        assert!(rt.state.folder_tree.has_hidden_root_entries());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-show-all").is_some());
+        assert!(rt.find("files-empty-new-file").is_some());
+        let tree_en = rt.accessibility_json().to_string();
+        assert!(tree_en.contains(crate::i18n::EN.filtered_empty_folder));
+        assert!(!tree_en.contains(crate::i18n::EN.empty_folder));
+
+        // Verify Chinese localization as well.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.filtered_empty_folder));
+
+        // Clicking Show All & Hidden Files reveals the filtered entries.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "files-empty-show-all");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.show_all_files);
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 2);
+        assert!(rt.find("files-tree-list").is_some());
+
+        // Truly empty folder shows empty_folder with New Markdown File button only.
+        let truly_empty_dir = tempfile::tempdir().expect("empty tempdir");
+        rt.update(|s, _| {
+            s.folder_tree.show_all_files = false;
+            s.open_folder(truly_empty_dir.path());
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.folder_tree.flat_rows.is_empty());
+        assert!(!rt.state.folder_tree.has_hidden_root_entries());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-show-all").is_none());
+        assert!(rt.find("files-empty-new-file").is_some());
+        let empty_tree = rt.accessibility_json().to_string();
+        assert!(empty_tree.contains(crate::i18n::EN.empty_folder));
+
+        // Clicking New Markdown File creates untitled.md and opens it.
+        click(&mut rt, "files-empty-new-file");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            let _ = s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let created = truly_empty_dir.path().join("untitled.md");
+        assert!(created.exists());
+        assert_eq!(
+            rt.state.active_document().and_then(OpenDocument::path),
+            Some(created.as_path())
+        );
+    }
+
+    #[test]
     fn source_mode_auto_pair_wrap_skip_over_backspace_and_undo() {
         let mut rt = runtime_with_markdown("hello world");
         click(&mut rt, "mode-toggle");
@@ -41839,6 +42274,271 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn sidebar_root_error_renders_retry_and_open_folder_buttons_and_recovers() {
+        let parent = tempfile::tempdir().expect("parent tempdir");
+        let target = parent.path().join("recoverable-workspace");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.open_folder(&target);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.folder_tree.status_error.is_some());
+        assert!(rt.find("files-root-error").is_some());
+        assert!(rt.find("files-root-error-retry").is_some());
+        assert!(rt.find("files-root-error-open-folder").is_some());
+
+        // Create the missing folder and click Retry to recover inline.
+        std::fs::create_dir_all(&target).expect("create target");
+        std::fs::write(target.join("recovered.md"), "# Recovered\n").expect("write md");
+        click(&mut rt, "files-root-error-retry");
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_folder_scans());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.folder_tree.status_error.is_none());
+        assert!(rt.find("files-root-error").is_none());
+        assert!(rt.find("files-tree-list").is_some());
+        assert_eq!(rt.state.folder_tree.flat_rows.len(), 1);
+        assert_eq!(rt.state.folder_tree.flat_rows[0].name, "recovered.md");
+    }
+
+    #[test]
+    fn outline_welcome_tab_shows_no_document_copy_and_links_tab_controls() {
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.sidebar_open = true;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.active_document().is_none());
+        let a11y = rt.accessibility_json();
+        let tree_en = a11y.to_string();
+        assert!(tree_en.contains(crate::i18n::EN.outline_no_document));
+        assert!(!tree_en.contains(crate::i18n::EN.no_headings));
+
+        let outline_tab =
+            find_a11y_node(&a11y, "sidebar-tab-outline").expect("sidebar-tab-outline");
+        assert_eq!(
+            outline_tab["controls"],
+            serde_json::json!(["outline-scroll"])
+        );
+
+        // Chinese Welcome tab shows ZH outline_no_document.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.outline_no_document));
+        assert!(!tree_zh.contains(crate::i18n::ZH.no_headings));
+
+        // Document without headings still shows no_headings.
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::En;
+            let doc = OpenDocument::new(
+                "Just a paragraph without headings.\n".to_owned(),
+                DocumentOrigin::Untitled,
+            );
+            s.open_document_in_tab(doc);
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_doc = rt.accessibility_json().to_string();
+        assert!(tree_doc.contains(crate::i18n::EN.no_headings));
+        assert!(!tree_doc.contains(crate::i18n::EN.outline_no_document));
+    }
+
+    #[test]
+    fn session_manifest_persists_and_restores_per_window_sidebar_state_sync_and_async() {
+        // 1. Legacy session.json without sidebar_open / pinned_folder_root deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "clean_shutdown": true,
+            "windows": [
+                {
+                    "key": "main",
+                    "active": 0,
+                    "tabs": [{ "kind": "empty" }]
+                }
+            ]
+        }"#;
+        let legacy: crate::session::SessionManifest =
+            serde_json::from_str(legacy_json).expect("legacy manifest should deserialize");
+        assert_eq!(legacy.windows.len(), 1);
+        assert!(!legacy.windows[0].sidebar_open);
+        assert!(legacy.windows[0].pinned_folder_root.is_none());
+
+        // 2. Multi-window save & restore (both sync and async).
+        let base = tempfile::tempdir().expect("base tempdir");
+        let cfg_path = base.path().join("config.json");
+        let dir_a = base.path().join("workspace-a");
+        let dir_c = base.path().join("workspace-c");
+        let missing_dir = base.path().join("missing-workspace-b");
+        std::fs::create_dir_all(&dir_a).expect("create dir_a");
+        std::fs::create_dir_all(&dir_c).expect("create dir_c");
+        let doc_a = dir_a.join("a.md");
+        let doc_b = base.path().join("b.md");
+        let doc_c = dir_c.join("c.md");
+        std::fs::write(&doc_a, "# A\n").expect("write a");
+        std::fs::write(&doc_b, "# B\n").expect("write b");
+        std::fs::write(&doc_c, "# C\n").expect("write c");
+
+        // Seed 3 windows:
+        // - main: sidebar_open = true, pinned_folder_root = Some(dir_a)
+        // - win-2: sidebar_open = false, pinned_folder_root = Some(missing_dir)
+        // - win-3: sidebar_open = true, unpinned auto-synced root (must persist as None)
+        {
+            let mut seed = State::default();
+            seed.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut seed, &doc_a);
+            seed.open_folder(&dir_a);
+            assert!(seed.sidebar_open);
+            assert!(seed.folder_tree.pinned);
+
+            let win2_tab = Tab::document(
+                seed.alloc_tab_id(),
+                OpenDocument::file("# B\n".to_owned(), doc_b.clone()),
+            );
+            seed.other_windows.insert(
+                "win-2".to_owned(),
+                crate::windows::WindowSlot::with_tabs_and_sidebar(
+                    vec![win2_tab],
+                    0,
+                    false,
+                    Some(missing_dir.clone()),
+                ),
+            );
+            seed.window_meta.insert(
+                "win-2".to_owned(),
+                crate::windows::WindowMeta {
+                    open: true,
+                    focus_seq: 2,
+                    ..Default::default()
+                },
+            );
+
+            let win3_tab = Tab::document(
+                seed.alloc_tab_id(),
+                OpenDocument::file("# C\n".to_owned(), doc_c.clone()),
+            );
+            let mut win3_slot =
+                crate::windows::WindowSlot::with_tabs_and_sidebar(vec![win3_tab], 0, true, None);
+            win3_slot.folder_tree.set_root(dir_c.clone(), false); // unpinned!
+            seed.other_windows.insert("win-3".to_owned(), win3_slot);
+            seed.window_meta.insert(
+                "win-3".to_owned(),
+                crate::windows::WindowMeta {
+                    open: true,
+                    focus_seq: 3,
+                    ..Default::default()
+                },
+            );
+
+            let manifest = seed.snapshot_session_manifest(true);
+            assert_eq!(manifest.windows.len(), 3);
+            assert!(manifest.windows[0].sidebar_open);
+            assert_eq!(manifest.windows[0].pinned_folder_root, Some(dir_a.clone()));
+            assert!(!manifest.windows[1].sidebar_open);
+            assert_eq!(
+                manifest.windows[1].pinned_folder_root,
+                Some(missing_dir.clone())
+            );
+            assert!(manifest.windows[2].sidebar_open);
+            assert!(
+                manifest.windows[2].pinned_folder_root.is_none(),
+                "unpinned auto-synced folder root must not be persisted"
+            );
+
+            seed.flush_clean_shutdown_session_sync();
+            seed.flush_config_sync();
+        }
+
+        let manifest_path = crate::session::session_manifest_path(&cfg_path);
+        let saved_manifest =
+            crate::session::load_session_manifest(&manifest_path).expect("saved manifest");
+
+        // 2a. Synchronous restore path.
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.folder_scan_worker.flush();
+            assert!(state.apply_completed_folder_scans());
+
+            assert!(state.sidebar_open);
+            assert!(state.folder_tree.pinned);
+            assert_eq!(state.folder_tree.root, Some(dir_a.clone()));
+            assert!(state.folder_tree.status_error.is_none());
+            assert_eq!(state.folder_tree.flat_rows.len(), 1);
+            assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+            let win2 = state.other_windows.get("win-2").expect("win-2 restored");
+            assert!(!win2.sidebar_open);
+            assert!(win2.folder_tree.pinned);
+            assert_eq!(win2.folder_tree.root, Some(missing_dir.clone()));
+            assert!(
+                win2.folder_tree.status_error.is_some(),
+                "missing pinned root must surface error instead of crashing"
+            );
+
+            let win3 = state.other_windows.get("win-3").expect("win-3 restored");
+            assert!(win3.sidebar_open);
+            assert!(!win3.folder_tree.pinned);
+        }
+
+        // Restore saved clean manifest before async test.
+        crate::session::save_session_manifest(&manifest_path, &saved_manifest)
+            .expect("rewrite saved manifest");
+
+        // 2b. Asynchronous restore path.
+        {
+            let mut state = State {
+                force_async_doc_io: true,
+                ..Default::default()
+            };
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut tx = Tx::default();
+            state.restore_startup_session(&mut tx);
+            state.startup_restore_worker.flush();
+            assert!(state.apply_completed_startup_restore(&mut tx));
+            state.folder_scan_worker.flush();
+            assert!(state.apply_completed_folder_scans());
+
+            assert!(state.sidebar_open);
+            assert!(state.folder_tree.pinned);
+            assert_eq!(state.folder_tree.root, Some(dir_a.clone()));
+            assert!(state.folder_tree.status_error.is_none());
+            assert_eq!(state.folder_tree.flat_rows.len(), 1);
+            assert_eq!(state.folder_tree.flat_rows[0].name, "a.md");
+
+            let win2 = state.other_windows.get("win-2").expect("win-2 restored");
+            assert!(!win2.sidebar_open);
+            assert!(win2.folder_tree.pinned);
+            assert_eq!(win2.folder_tree.root, Some(missing_dir.clone()));
+            assert!(win2.folder_tree.status_error.is_some());
+
+            let win3 = state.other_windows.get("win-3").expect("win-3 restored");
+            assert!(win3.sidebar_open);
+            assert!(!win3.folder_tree.pinned);
+        }
+    }
+
+    #[test]
     fn math_and_mermaid_error_banners_and_empty_mermaid_placeholder_are_localized_in_en_and_zh() {
         let md = "Inline bad math $\\frac{1$ here.\n\n$$\n\\frac{1\n$$\n\n```mermaid\nnot valid mermaid syntax %%%%\n```\n\n```mermaid\n```\n";
         for (lang, expected_math_cue, expected_mermaid_cue, expected_placeholder) in [
@@ -42740,5 +43440,307 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.frame(1.0 / 60.0);
         assert!(rt.find("wikilink-menu").is_none());
         assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
+    }
+
+    #[test]
+    fn commit_edit_snapshot_frontmatter_math_and_footnote_undo_redo_and_focus() {
+        let md = "---\ntitle: Demo\n---\n\n$$\nx^2 + y^2\n$$\n\n[^1]: Original **note**.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("commit-helpers.md"));
+
+        let mut fm_id = None;
+        let mut math_id = None;
+        let mut fn_id = None;
+        for idx in 0..doc.blocks.len() {
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Frontmatter { id, .. } => fm_id = Some(*id),
+                EditorBlock::MathBlock { id, .. } => math_id = Some(*id),
+                EditorBlock::FootnoteDef { id, .. } => fn_id = Some(*id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let math_id = math_id.expect("math block");
+        let fn_id = fn_id.expect("footnote def block");
+        let mut tx = Tx::default();
+
+        // 1. Frontmatter commit + undo/redo + focus restoration.
+        let fm_orig = doc
+            .blocks
+            .with_block_by_id(fm_id, None, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let fm_before_caret = fm_orig.len();
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(fm_before_caret);
+        }
+        doc.ensure_edit_snapshot(fm_id, None);
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.insert("\nauthor: Ada");
+        }
+        let fm_after_caret = fm_before_caret + "\nauthor: Ada".len();
+        doc.bump_block_rev(fm_id);
+        doc.refresh_single_block_metadata(fm_id);
+        doc.mark_block_modified(fm_id);
+        doc.commit_edit_snapshot(fm_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fm_id));
+        let (fm_undone, fm_undone_caret) = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fm_undone, fm_orig);
+        assert_eq!(fm_undone_caret, fm_before_caret);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fm_id));
+        let (fm_redone, fm_redone_caret) = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fm_redone, format!("{fm_orig}\nauthor: Ada"));
+        assert_eq!(fm_redone_caret, fm_after_caret);
+
+        // 2. MathBlock commit + undo/redo + focus restoration.
+        let math_orig = doc
+            .blocks
+            .with_block_by_id(math_id, None, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => edit.text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let math_before_caret = math_orig.len();
+        if let Some(EditorBlock::MathBlock { edit, .. }) = doc.blocks.materialize_by_id_mut(math_id)
+        {
+            edit.set_caret(math_before_caret);
+        }
+        doc.ensure_edit_snapshot(math_id, None);
+        if let Some(EditorBlock::MathBlock { edit, .. }) = doc.blocks.materialize_by_id_mut(math_id)
+        {
+            edit.insert(" = z^2");
+        }
+        let math_after_caret = math_before_caret + " = z^2".len();
+        doc.bump_block_rev(math_id);
+        doc.refresh_single_block_metadata(math_id);
+        doc.mark_block_modified(math_id);
+        doc.commit_edit_snapshot(math_id, None, false);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(math_id));
+        let (math_undone, math_undone_caret) = doc
+            .blocks
+            .with_block_by_id(math_id, doc.focused_block, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(math_undone, math_orig);
+        assert_eq!(math_undone_caret, math_before_caret);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(math_id));
+        let (math_redone, math_redone_caret) = doc
+            .blocks
+            .with_block_by_id(math_id, doc.focused_block, |b| match b {
+                EditorBlock::MathBlock { edit, .. } => (edit.text.clone(), edit.focus),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(math_redone, format!("{math_orig} = z^2"));
+        assert_eq!(math_redone_caret, math_after_caret);
+
+        // 3. FootnoteDef commit (text + shifted marks) + undo/redo + focus restoration.
+        let (fn_orig_text, fn_orig_marks) = doc
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert!(!fn_orig_marks.is_empty());
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fn_id, None);
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.insert("Updated: ");
+        }
+        let fn_after_caret = "Updated: ".len();
+        doc.bump_block_rev(fn_id);
+        doc.refresh_single_block_metadata(fn_id);
+        doc.mark_block_modified(fn_id);
+        doc.commit_edit_snapshot(fn_id, None, false);
+
+        let (fn_edited_text, fn_edited_marks) = doc
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => (edit.text.clone(), edit.marks().to_vec()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_edited_text, format!("Updated: {fn_orig_text}"));
+        assert_ne!(fn_edited_marks, fn_orig_marks);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fn_id));
+        let (fn_undone_text, fn_undone_marks, fn_undone_caret) = doc
+            .blocks
+            .with_block_by_id(fn_id, doc.focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => {
+                    (edit.text.clone(), edit.marks().to_vec(), edit.focus)
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_undone_text, fn_orig_text);
+        assert_eq!(fn_undone_marks, fn_orig_marks);
+        assert_eq!(fn_undone_caret, 0);
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.focused_block, Some(fn_id));
+        let (fn_redone_text, fn_redone_marks, fn_redone_caret) = doc
+            .blocks
+            .with_block_by_id(fn_id, doc.focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => {
+                    (edit.text.clone(), edit.marks().to_vec(), edit.focus)
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(fn_redone_text, fn_edited_text);
+        assert_eq!(fn_redone_marks, fn_edited_marks);
+        assert_eq!(fn_redone_caret, fn_after_caret);
+    }
+
+    #[test]
+    fn commit_edit_snapshot_noop_caret_and_mismatch_handling() {
+        let md = "---\ntitle: Demo\n---\n\n$$\nx^2\n$$\n\n[^1]: Note text.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("commit-edges.md"));
+
+        let mut fm_id = None;
+        let mut math_id = None;
+        let mut fn_id = None;
+        for idx in 0..doc.blocks.len() {
+            doc.blocks.with_block(idx, None, |b| match b {
+                EditorBlock::Frontmatter { id, .. } => fm_id = Some(*id),
+                EditorBlock::MathBlock { id, .. } => math_id = Some(*id),
+                EditorBlock::FootnoteDef { id, .. } => fn_id = Some(*id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let math_id = math_id.expect("math block");
+        let fn_id = fn_id.expect("footnote def block");
+        let mut tx = Tx::default();
+
+        // 1. No-op commit on Frontmatter pushes no history entry but updates pending caret.
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fm_id, None);
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.set_caret(5);
+        }
+        doc.commit_edit_snapshot(fm_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::Frontmatter { caret: 5, .. },
+            }) if block_id == fm_id
+        ));
+
+        // Subsequent edit records caret 5 as before_focus.
+        if let Some(EditorBlock::Frontmatter { edit, .. }) = doc.blocks.materialize_by_id_mut(fm_id)
+        {
+            edit.insert("X");
+        }
+        doc.mark_block_modified(fm_id);
+        doc.commit_edit_snapshot(fm_id, None, false);
+        assert!(doc.apply_undo(&mut tx));
+        let restored_fm_caret = doc
+            .blocks
+            .with_block_by_id(fm_id, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => edit.focus,
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(restored_fm_caret, 5);
+        doc.clear_history();
+
+        // 2. No-op commit on FootnoteDef pushes no history entry but updates pending caret.
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(0);
+        }
+        doc.ensure_edit_snapshot(fn_id, None);
+        if let Some(EditorBlock::FootnoteDef { edit, .. }) = doc.blocks.materialize_by_id_mut(fn_id)
+        {
+            edit.set_caret(4);
+        }
+        doc.commit_edit_snapshot(fn_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::FootnoteDef { caret: 4, .. },
+            }) if block_id == fn_id
+        ));
+
+        // 3. Snapshot mismatch (pending holds FootnoteDef, commit targets MathBlock) resets
+        //    pending_edit_snapshot to MathBlock without pushing history.
+        doc.commit_edit_snapshot(math_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::MathBlock { .. },
+            }) if block_id == math_id
+        ));
+
+        // 4. Snapshot target-variant mismatch with same block_id resets to the matching variant.
+        doc.pending_edit_snapshot = Some(PendingEditSnapshot {
+            block_id: math_id,
+            target: PendingEditTarget::Code {
+                text: "stale".to_owned(),
+                caret: 0,
+            },
+        });
+        doc.commit_edit_snapshot(math_id, None, false);
+        assert!(!doc.history.has_undo());
+        assert!(matches!(
+            doc.pending_edit_snapshot,
+            Some(PendingEditSnapshot {
+                block_id,
+                target: PendingEditTarget::MathBlock { .. },
+            }) if block_id == math_id
+        ));
+
+        // 5. Mismatched table_cell on non-table block clears pending_edit_snapshot.
+        doc.commit_edit_snapshot(math_id, Some((0, 0)), false);
+        assert!(doc.pending_edit_snapshot.is_none());
+
+        // 6. Missing block_id clears pending_edit_snapshot.
+        doc.ensure_edit_snapshot(math_id, None);
+        assert!(doc.pending_edit_snapshot.is_some());
+        doc.commit_edit_snapshot(u64::MAX, None, false);
+        assert!(doc.pending_edit_snapshot.is_none());
     }
 }

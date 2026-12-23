@@ -203,10 +203,8 @@ fn rich_unfocused_field(
                 if let Some(EditorBlock::Rich { edit, .. }) =
                     doc.blocks.materialize_by_id_mut(block_id)
                 {
-                    let a = edit
-                        .text
-                        .floor_char_boundary(anchor.offset.min(edit.text.len()));
-                    let f = edit.text.floor_char_boundary(caret.min(edit.text.len()));
+                    let a = edit.text.floor_char_boundary(anchor.offset);
+                    let f = edit.text.floor_char_boundary(caret);
                     edit.set_selection(a, f);
                     edit.focused = true;
                 }
@@ -232,9 +230,8 @@ fn rich_unfocused_field(
             tx.focus(format!("rich-block-{block_id}"), false);
         });
     let valid_highlight = selection.and_then(|(sa, sb)| {
-        let len = edit.text.len();
-        let a = edit.text.floor_char_boundary(sa.min(len));
-        let b = edit.text.floor_char_boundary(sb.min(len));
+        let a = edit.text.floor_char_boundary(sa);
+        let b = edit.text.floor_char_boundary(sb);
         (a < b).then_some(TextHighlight::new(a..b, k.selection()))
     });
     let mut hls = Vec::new();
@@ -1551,7 +1548,7 @@ pub(crate) fn slice_segment_highlights(
         let ov_end = sb.min(abs_end);
         if ov_start < ov_end {
             let lo = seg.floor_char_boundary(ov_start - abs_start);
-            let hi = seg.ceil_char_boundary((ov_end - abs_start).min(seg.len()));
+            let hi = seg.ceil_char_boundary(ov_end - abs_start);
             if lo < hi {
                 out.push(TextHighlight::new(lo..hi, k.selection()));
             }
@@ -1567,7 +1564,7 @@ pub(crate) fn slice_segment_highlights(
             let ov_end = b.min(abs_end);
             if ov_start < ov_end {
                 let lo = seg.floor_char_boundary(ov_start - abs_start);
-                let hi = seg.ceil_char_boundary((ov_end - abs_start).min(seg.len()));
+                let hi = seg.ceil_char_boundary(ov_end - abs_start);
                 if lo < hi {
                     let mut hl = if active {
                         let mut h = TextHighlight::new(lo..hi, active_bg).ring(active_ring, 1.0);
@@ -1867,6 +1864,130 @@ fn summarize_frontmatter_keys(yaml: &str) -> String {
     keys.join(" · ")
 }
 
+#[derive(Clone, Copy)]
+enum RawBlockEditorKind {
+    Frontmatter,
+    MathBlock,
+}
+
+fn commit_block_input_change(s: &mut State, block_id: u64) {
+    if let Some(doc) = s.active_document_mut() {
+        doc.bump_block_rev(block_id);
+        doc.refresh_single_block_metadata(block_id);
+        doc.mark_block_modified(block_id);
+        doc.commit_edit_snapshot(block_id, None, true);
+    }
+}
+
+fn apply_find_highlights(el: El, find_ranges: &[(usize, usize, bool)], text: &str, k: &Kit) -> El {
+    let hls = highlights_for_ranges(find_ranges, text, k);
+    if hls.is_empty() {
+        el
+    } else {
+        el.text_highlights(hls)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_block_text_input(
+    kind: RawBlockEditorKind,
+    block_id: u64,
+    edit: &TextEdit,
+    style: TextStyle,
+    key: String,
+    label: &'static str,
+    placeholder: &'static str,
+    find_ranges: &[(usize, usize, bool)],
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let field = text_input(edit, style)
+        .key(key)
+        .label(label)
+        .w_full()
+        .wrap_anywhere()
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .placeholder(placeholder, c.text_faint)
+        .on_edit(move |s: &mut State| {
+            let doc = s.active_document_mut().expect(match kind {
+                RawBlockEditorKind::Frontmatter => "frontmatter edit requires open document",
+                RawBlockEditorKind::MathBlock => "math edit requires open document",
+            });
+            doc.ensure_edit_snapshot(block_id, None);
+            match (kind, doc.blocks.materialize_by_id_mut(block_id)) {
+                (RawBlockEditorKind::Frontmatter, Some(EditorBlock::Frontmatter { edit, .. }))
+                | (RawBlockEditorKind::MathBlock, Some(EditorBlock::MathBlock { edit, .. })) => {
+                    edit
+                }
+                _ => &mut doc.fallback_edit,
+            }
+        })
+        .on_focus_change(move |s: &mut State, focused, _| {
+            if let Some(doc) = s.active_document_mut() {
+                if focused {
+                    doc.focused_block = Some(block_id);
+                    doc.active_code_block = None;
+                    match kind {
+                        RawBlockEditorKind::Frontmatter => {
+                            doc.active_frontmatter_block = Some(block_id);
+                            doc.flush_math_preview_debounce(None);
+                            doc.active_math_block = None;
+                        }
+                        RawBlockEditorKind::MathBlock => {
+                            doc.active_math_block = Some(block_id);
+                            doc.active_frontmatter_block = None;
+                        }
+                    }
+                } else {
+                    let active_slot = match kind {
+                        RawBlockEditorKind::Frontmatter => &mut doc.active_frontmatter_block,
+                        RawBlockEditorKind::MathBlock => &mut doc.active_math_block,
+                    };
+                    if *active_slot == Some(block_id) {
+                        *active_slot = None;
+                        if matches!(kind, RawBlockEditorKind::MathBlock) {
+                            doc.flush_math_preview_debounce(Some(block_id));
+                        }
+                        if doc.focused_block == Some(block_id) {
+                            doc.focused_block = None;
+                        }
+                        doc.bump_block_rev(block_id);
+                    }
+                }
+            }
+        })
+        .on_input_change(move |s: &mut State, tx: &mut Tx| {
+            if matches!(kind, RawBlockEditorKind::MathBlock)
+                && let Some(doc) = s.active_document_mut()
+            {
+                let prev_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                doc.schedule_math_preview_debounce(block_id, prev_rev, tx);
+            }
+            commit_block_input_change(s, block_id);
+        })
+        .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                if let Some(doc) = s.active_document_mut() {
+                    match kind {
+                        RawBlockEditorKind::Frontmatter => doc.active_frontmatter_block = None,
+                        RawBlockEditorKind::MathBlock => {
+                            doc.flush_math_preview_debounce(Some(block_id));
+                            doc.active_math_block = None;
+                        }
+                    }
+                    doc.focused_block = None;
+                    doc.blocks.clear_focus();
+                    doc.bump_block_rev(block_id);
+                }
+                tx.blur();
+                return true;
+            }
+            false
+        });
+    apply_find_highlights(field, find_ranges, &edit.text, k)
+}
+
 fn frontmatter_indent_columns(line: &str) -> usize {
     let mut cols = 0usize;
     for ch in line.chars() {
@@ -2047,69 +2168,17 @@ fn render_frontmatter_card(
             ..k.ty.mono
         };
         if active {
-            let mut field = text_input(edit, mono_style)
-                .key(format!("frontmatter-editor-{block_id}/input"))
-                .label(t.frontmatter_title)
-                .w_full()
-                .wrap_anywhere()
-                .color(c.text_base)
-                .caret(c.text_base, k.selection())
-                .placeholder(t.frontmatter_placeholder, c.text_faint)
-                .on_edit(move |s: &mut State| {
-                    let doc = s
-                        .active_document_mut()
-                        .expect("frontmatter edit requires open document");
-                    doc.ensure_edit_snapshot(block_id, None);
-                    if let Some(EditorBlock::Frontmatter { edit, .. }) =
-                        doc.blocks.materialize_by_id_mut(block_id)
-                    {
-                        edit
-                    } else {
-                        &mut doc.fallback_edit
-                    }
-                })
-                .on_focus_change(move |s: &mut State, focused, _| {
-                    if let Some(doc) = s.active_document_mut() {
-                        if focused {
-                            doc.focused_block = Some(block_id);
-                            doc.active_frontmatter_block = Some(block_id);
-                            doc.active_code_block = None;
-                            doc.flush_math_preview_debounce(None);
-                            doc.active_math_block = None;
-                        } else if doc.active_frontmatter_block == Some(block_id) {
-                            doc.active_frontmatter_block = None;
-                            if doc.focused_block == Some(block_id) {
-                                doc.focused_block = None;
-                            }
-                            doc.bump_block_rev(block_id);
-                        }
-                    }
-                })
-                .on_input_change(move |s: &mut State, _| {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_single_block_metadata(block_id);
-                        doc.mark_block_modified(block_id);
-                        doc.commit_edit_snapshot(block_id, None, true);
-                    }
-                })
-                .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                    if ev.key == Key::Escape {
-                        if let Some(doc) = s.active_document_mut() {
-                            doc.active_frontmatter_block = None;
-                            doc.focused_block = None;
-                            doc.blocks.clear_focus();
-                            doc.bump_block_rev(block_id);
-                        }
-                        tx.blur();
-                        return true;
-                    }
-                    false
-                });
-            let hls = highlights_for_ranges(find_ranges, &edit.text, k);
-            if !hls.is_empty() {
-                field = field.text_highlights(hls);
-            }
+            let field = raw_block_text_input(
+                RawBlockEditorKind::Frontmatter,
+                block_id,
+                edit,
+                mono_style,
+                format!("frontmatter-editor-{block_id}/input"),
+                t.frontmatter_title,
+                t.frontmatter_placeholder,
+                find_ranges,
+                k,
+            );
             card = card.child(col().w_full().px(12.0).py(10.0).child(field));
         } else {
             let body_label = if summary.is_empty() {
@@ -2375,72 +2444,17 @@ fn render_math_block_card(
             k,
         );
 
-        let mut field = text_input(edit, mono_style)
-            .key(format!("math-editor-{block_id}/input"))
-            .label(t.math_block_title)
-            .w_full()
-            .wrap_anywhere()
-            .color(c.text_base)
-            .caret(c.text_base, k.selection())
-            .placeholder(t.math_placeholder, c.text_faint)
-            .on_edit(move |s: &mut State| {
-                let doc = s
-                    .active_document_mut()
-                    .expect("math edit requires open document");
-                doc.ensure_edit_snapshot(block_id, None);
-                if let Some(EditorBlock::MathBlock { edit, .. }) =
-                    doc.blocks.materialize_by_id_mut(block_id)
-                {
-                    edit
-                } else {
-                    &mut doc.fallback_edit
-                }
-            })
-            .on_focus_change(move |s: &mut State, focused, _| {
-                if let Some(doc) = s.active_document_mut() {
-                    if focused {
-                        doc.focused_block = Some(block_id);
-                        doc.active_math_block = Some(block_id);
-                        doc.active_code_block = None;
-                        doc.active_frontmatter_block = None;
-                    } else if doc.active_math_block == Some(block_id) {
-                        doc.flush_math_preview_debounce(Some(block_id));
-                        doc.active_math_block = None;
-                        if doc.focused_block == Some(block_id) {
-                            doc.focused_block = None;
-                        }
-                        doc.bump_block_rev(block_id);
-                    }
-                }
-            })
-            .on_input_change(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let prev_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
-                    doc.schedule_math_preview_debounce(block_id, prev_rev, tx);
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_single_block_metadata(block_id);
-                    doc.mark_block_modified(block_id);
-                    doc.commit_edit_snapshot(block_id, None, true);
-                }
-            })
-            .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                if ev.key == Key::Escape {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.flush_math_preview_debounce(Some(block_id));
-                        doc.active_math_block = None;
-                        doc.focused_block = None;
-                        doc.blocks.clear_focus();
-                        doc.bump_block_rev(block_id);
-                    }
-                    tx.blur();
-                    return true;
-                }
-                false
-            });
-        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
-        if !hls.is_empty() {
-            field = field.text_highlights(hls);
-        }
+        let field = raw_block_text_input(
+            RawBlockEditorKind::MathBlock,
+            block_id,
+            edit,
+            mono_style,
+            format!("math-editor-{block_id}/input"),
+            t.math_block_title,
+            t.math_placeholder,
+            find_ranges,
+            k,
+        );
 
         let live_preview = math::render_math_memo(
             format!("math-live-{block_id}"),
@@ -2597,7 +2611,7 @@ fn render_footnote_def_block(
     let back_label = label.to_owned();
 
     let field = if focused_here {
-        let mut input = text_input(edit, font_style)
+        let input = text_input(edit, font_style)
             .key(format!("footnote-block-{block_id}"))
             .label(crate::i18n::footnote_ref_label(lang, label))
             .w_full()
@@ -2631,14 +2645,7 @@ fn render_footnote_def_block(
             })
             .on_input_selection(|_: &mut State, _| {})
             .on_input_copy(move |s: &mut State, _, _| copy_rich_target(s, block_id, None))
-            .on_input_change(move |s: &mut State, _| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_single_block_metadata(block_id);
-                    doc.mark_block_modified(block_id);
-                    doc.commit_edit_snapshot(block_id, None, true);
-                }
-            })
+            .on_input_change(move |s: &mut State, _| commit_block_input_change(s, block_id))
             .on_input_paste(move |s: &mut State, content, tx| {
                 handle_rich_target_paste(s, block_id, None, content, tx)
             })
@@ -2657,11 +2664,7 @@ fn render_footnote_def_block(
                 }
                 false
             });
-        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
-        if !hls.is_empty() {
-            input = input.text_highlights(hls);
-        }
-        input
+        apply_find_highlights(input, find_ranges, &edit.text, k)
     } else {
         let hls = highlights_for_ranges(find_ranges, &edit.text, k);
         let content = if !edit.text.is_empty() {
@@ -2856,6 +2859,117 @@ fn commit_active_image_editor(s: &mut State) {
             .image_loader
             .invalidate_failed(&committed_url, doc_path.as_deref());
     }
+}
+
+fn image_editor_field(
+    block_id: u64,
+    ed: &ImageBlockEditorState,
+    field: ImageEditorField,
+    input_style: TextStyle,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let (edit, key, placeholder, label) = match field {
+        ImageEditorField::Alt => (
+            &ed.alt_edit,
+            format!("image-alt-input-{block_id}"),
+            t.image_alt_placeholder,
+            t.image_alt_label,
+        ),
+        ImageEditorField::Url => (
+            &ed.url_edit,
+            format!("image-url-input-{block_id}"),
+            t.image_url_placeholder,
+            t.image_url_label,
+        ),
+    };
+    text_input(edit, input_style)
+        .key(key)
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .placeholder(placeholder, c.text_faint)
+        .label(label)
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(8.0)
+        .py(5.0)
+        .radius(5.0)
+        .fill(c.bg_base)
+        .border(
+            1.0,
+            if edit.focused {
+                c.border_focus
+            } else {
+                control_border(k)
+            },
+        )
+        .on_edit(move |s: &mut State| {
+            let doc = s
+                .active_document_mut()
+                .expect("image editor requires an open document");
+            if let Some(ed) = doc.image_editor.as_mut()
+                && ed.block_id == block_id
+            {
+                match field {
+                    ImageEditorField::Alt => &mut ed.alt_edit,
+                    ImageEditorField::Url => &mut ed.url_edit,
+                }
+            } else {
+                &mut doc.fallback_edit
+            }
+        })
+        .on_focus_change(move |s: &mut State, focused, _| {
+            if let Some(doc) = s.active_document_mut()
+                && let Some(ed) = doc.image_editor.as_mut()
+                && ed.block_id == block_id
+            {
+                match field {
+                    ImageEditorField::Alt => ed.alt_edit.focused = focused,
+                    ImageEditorField::Url => ed.url_edit.focused = focused,
+                }
+                if focused {
+                    ed.active_field = field;
+                }
+                doc.bump_block_rev(block_id);
+            }
+        })
+        .on_input_change(move |s: &mut State, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.sync_image_editor_edits();
+            }
+        })
+        .on_input_key(move |s: &mut State, ev, tx| match ev.key {
+            Key::Escape => {
+                commit_active_image_editor(s);
+                tx.blur();
+                true
+            }
+            Key::Tab => match (field, ev.mods.shift) {
+                (ImageEditorField::Alt, false) => {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_image_editor(block_id, ImageEditorField::Url);
+                    }
+                    tx.focus(format!("image-url-input-{block_id}"), false);
+                    true
+                }
+                (ImageEditorField::Url, true) => {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.open_image_editor(block_id, ImageEditorField::Alt);
+                    }
+                    tx.focus(format!("image-alt-input-{block_id}"), false);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+        .on_submit(move |s: &mut State, tx| {
+            commit_active_image_editor(s);
+            tx.blur();
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3109,145 +3223,10 @@ fn render_image_block(
 
     if let Some(ed) = editor {
         let input_style = crate::ui::scaled_text_style(k, 13.0, 400.0, 18.0);
-        let alt_field = text_input(&ed.alt_edit, input_style)
-            .key(format!("image-alt-input-{block_id}"))
-            .color(c.text_base)
-            .caret(c.text_base, k.selection())
-            .placeholder(t.image_alt_placeholder, c.text_faint)
-            .label(t.image_alt_label)
-            .single_line()
-            .grow(1.0)
-            .min_w(0.0)
-            .px(8.0)
-            .py(5.0)
-            .radius(5.0)
-            .fill(c.bg_base)
-            .border(
-                1.0,
-                if ed.alt_edit.focused {
-                    c.border_focus
-                } else {
-                    control_border(k)
-                },
-            )
-            .on_edit(move |s: &mut State| {
-                let doc = s
-                    .active_document_mut()
-                    .expect("image editor requires an open document");
-                if let Some(ed) = doc.image_editor.as_mut()
-                    && ed.block_id == block_id
-                {
-                    &mut ed.alt_edit
-                } else {
-                    &mut doc.fallback_edit
-                }
-            })
-            .on_focus_change(move |s: &mut State, focused, _| {
-                if let Some(doc) = s.active_document_mut()
-                    && let Some(ed) = doc.image_editor.as_mut()
-                    && ed.block_id == block_id
-                {
-                    ed.alt_edit.focused = focused;
-                    if focused {
-                        ed.active_field = ImageEditorField::Alt;
-                    }
-                    doc.bump_block_rev(block_id);
-                }
-            })
-            .on_input_change(move |s: &mut State, _| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.sync_image_editor_edits();
-                }
-            })
-            .on_input_key(move |s: &mut State, ev, tx| match ev.key {
-                Key::Escape => {
-                    commit_active_image_editor(s);
-                    tx.blur();
-                    true
-                }
-                Key::Tab if !ev.mods.shift => {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.open_image_editor(block_id, ImageEditorField::Url);
-                    }
-                    tx.focus(format!("image-url-input-{block_id}"), false);
-                    true
-                }
-                _ => false,
-            })
-            .on_submit(move |s: &mut State, tx| {
-                commit_active_image_editor(s);
-                tx.blur();
-            });
-
-        let url_field = text_input(&ed.url_edit, input_style)
-            .key(format!("image-url-input-{block_id}"))
-            .color(c.text_base)
-            .caret(c.text_base, k.selection())
-            .placeholder(t.image_url_placeholder, c.text_faint)
-            .label(t.image_url_label)
-            .single_line()
-            .grow(1.0)
-            .min_w(0.0)
-            .px(8.0)
-            .py(5.0)
-            .radius(5.0)
-            .fill(c.bg_base)
-            .border(
-                1.0,
-                if ed.url_edit.focused {
-                    c.border_focus
-                } else {
-                    control_border(k)
-                },
-            )
-            .on_edit(move |s: &mut State| {
-                let doc = s
-                    .active_document_mut()
-                    .expect("image editor requires an open document");
-                if let Some(ed) = doc.image_editor.as_mut()
-                    && ed.block_id == block_id
-                {
-                    &mut ed.url_edit
-                } else {
-                    &mut doc.fallback_edit
-                }
-            })
-            .on_focus_change(move |s: &mut State, focused, _| {
-                if let Some(doc) = s.active_document_mut()
-                    && let Some(ed) = doc.image_editor.as_mut()
-                    && ed.block_id == block_id
-                {
-                    ed.url_edit.focused = focused;
-                    if focused {
-                        ed.active_field = ImageEditorField::Url;
-                    }
-                    doc.bump_block_rev(block_id);
-                }
-            })
-            .on_input_change(move |s: &mut State, _| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.sync_image_editor_edits();
-                }
-            })
-            .on_input_key(move |s: &mut State, ev, tx| match ev.key {
-                Key::Escape => {
-                    commit_active_image_editor(s);
-                    tx.blur();
-                    true
-                }
-                Key::Tab if ev.mods.shift => {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.open_image_editor(block_id, ImageEditorField::Alt);
-                    }
-                    tx.focus(format!("image-alt-input-{block_id}"), false);
-                    true
-                }
-                _ => false,
-            })
-            .on_submit(move |s: &mut State, tx| {
-                commit_active_image_editor(s);
-                tx.blur();
-            });
+        let alt_field =
+            image_editor_field(block_id, ed, ImageEditorField::Alt, input_style, lang, k);
+        let url_field =
+            image_editor_field(block_id, ed, ImageEditorField::Url, input_style, lang, k);
 
         let done_btn = accessible_button(
             row()
@@ -4359,6 +4338,36 @@ pub(crate) fn markdown_document_with_options(
         )
 }
 
+fn drag_below_threshold(active: bool, start_window: [f32; 2], window_pos: [f32; 2]) -> bool {
+    !active && (window_pos[0] - start_window[0]).hypot(window_pos[1] - start_window[1]) < 2.0
+}
+
+fn hit_test_drag_point(
+    doc: &OpenDocument,
+    window_pos: [f32; 2],
+    sans: &str,
+    mono: &str,
+    rich_style: RichStyle,
+    k: &Kit,
+) -> Option<selection::DocPoint> {
+    doc.hit_test_doc_point(window_pos[0], window_pos[1], sans, mono, rich_style, k)
+}
+
+fn apply_multi_block_drag_selection(
+    doc: &mut OpenDocument,
+    next_drag: selection::SelectionDrag,
+    anchor: selection::DocPoint,
+    focus: selection::DocPoint,
+    tx: &mut Tx,
+) {
+    doc.selection_drag = Some(next_drag);
+    doc.apply_drag_selection(
+        selection::PreviewSelection::Blocks(selection::MultiBlockSelection { anchor, focus }),
+        true,
+        tx,
+    );
+}
+
 pub(crate) fn preview_content(
     document: &OpenDocument,
     tab_id: u64,
@@ -4525,11 +4534,8 @@ pub(crate) fn preview_content_with_options(
                                     if let Some(EditorBlock::Rich { edit, .. }) =
                                         doc.blocks.materialize_by_id_mut(b.anchor.block_id)
                                     {
-                                        let len = edit.text.len();
-                                        let a =
-                                            edit.text.floor_char_boundary(b.anchor.offset.min(len));
-                                        let f =
-                                            edit.text.floor_char_boundary(b.focus.offset.min(len));
+                                        let a = edit.text.floor_char_boundary(b.anchor.offset);
+                                        let f = edit.text.floor_char_boundary(b.focus.offset);
                                         edit.set_selection(a, f);
                                         edit.focused = true;
                                     }
@@ -4564,23 +4570,20 @@ pub(crate) fn preview_content_with_options(
                         return;
                     }
                     if let Some(drag) = doc.selection_drag {
+                        let window_pos = [p.window_x, p.window_y];
                         match drag {
                             selection::SelectionDrag::Rich {
                                 anchor,
                                 start_window,
-                                mut active_multi,
+                                active_multi,
                             } => {
-                                if !active_multi
-                                    && (p.window_x - start_window[0])
-                                        .hypot(p.window_y - start_window[1])
-                                        < 2.0
-                                {
+                                if drag_below_threshold(active_multi, start_window, window_pos) {
                                     tx.live_only();
                                     return;
                                 }
-                                let Some(target) = doc.hit_test_doc_point(
-                                    p.window_x,
-                                    p.window_y,
+                                let Some(target) = hit_test_drag_point(
+                                    doc,
+                                    window_pos,
                                     &sans,
                                     &mono,
                                     hit_rich_style,
@@ -4590,20 +4593,15 @@ pub(crate) fn preview_content_with_options(
                                     return;
                                 };
                                 if active_multi || target.block_id != anchor.block_id {
-                                    active_multi = true;
-                                    doc.selection_drag = Some(selection::SelectionDrag::Rich {
+                                    apply_multi_block_drag_selection(
+                                        doc,
+                                        selection::SelectionDrag::Rich {
+                                            anchor,
+                                            start_window,
+                                            active_multi: true,
+                                        },
                                         anchor,
-                                        start_window,
-                                        active_multi,
-                                    });
-                                    doc.apply_drag_selection(
-                                        selection::PreviewSelection::Blocks(
-                                            selection::MultiBlockSelection {
-                                                anchor,
-                                                focus: target,
-                                            },
-                                        ),
-                                        true,
+                                        target,
                                         tx,
                                     );
                                     return;
@@ -4611,9 +4609,8 @@ pub(crate) fn preview_content_with_options(
                                 if let Some(EditorBlock::Rich { edit, .. }) =
                                     doc.blocks.materialize_by_id_mut(anchor.block_id)
                                 {
-                                    let len = edit.text.len();
-                                    let a = edit.text.floor_char_boundary(anchor.offset.min(len));
-                                    let f = edit.text.floor_char_boundary(target.offset.min(len));
+                                    let a = edit.text.floor_char_boundary(anchor.offset);
+                                    let f = edit.text.floor_char_boundary(target.offset);
                                     if (edit.anchor, edit.focus) != (a, f) {
                                         edit.set_selection(a, f);
                                         edit.focused = true;
@@ -4631,11 +4628,7 @@ pub(crate) fn preview_content_with_options(
                                 start_window,
                                 mut crossed_cell,
                             } => {
-                                if !crossed_cell
-                                    && (p.window_x - start_window[0])
-                                        .hypot(p.window_y - start_window[1])
-                                        < 2.0
-                                {
+                                if drag_below_threshold(crossed_cell, start_window, window_pos) {
                                     tx.live_only();
                                     return;
                                 }
@@ -4643,9 +4636,9 @@ pub(crate) fn preview_content_with_options(
                                     .block_window_rect(block_id)
                                     .is_some_and(|r| p.window_y < r[1] || p.window_y > r[1] + r[3]);
                                 if out_of_table_v
-                                    && let Some(target) = doc.hit_test_doc_point(
-                                        p.window_x,
-                                        p.window_y,
+                                    && let Some(target) = hit_test_drag_point(
+                                        doc,
+                                        window_pos,
                                         &sans,
                                         &mono,
                                         hit_rich_style,
@@ -4653,23 +4646,18 @@ pub(crate) fn preview_content_with_options(
                                     )
                                     && target.block_id != block_id
                                 {
-                                    doc.selection_drag =
-                                        Some(selection::SelectionDrag::AtomicBlock {
+                                    apply_multi_block_drag_selection(
+                                        doc,
+                                        selection::SelectionDrag::AtomicBlock {
                                             block_id,
                                             start_window,
                                             active_multi: true,
-                                        });
-                                    doc.apply_drag_selection(
-                                        selection::PreviewSelection::Blocks(
-                                            selection::MultiBlockSelection {
-                                                anchor: selection::DocPoint {
-                                                    block_id,
-                                                    offset: 1,
-                                                },
-                                                focus: target,
-                                            },
-                                        ),
-                                        true,
+                                        },
+                                        selection::DocPoint {
+                                            block_id,
+                                            offset: 1,
+                                        },
+                                        target,
                                         tx,
                                     );
                                     return;
@@ -4716,10 +4704,8 @@ pub(crate) fn preview_content_with_options(
                                         doc.blocks.materialize_by_id_mut(block_id)
                                         && let Some(cell) = table.cell_mut(tr, tc)
                                     {
-                                        let len = cell.text.len();
-                                        let a =
-                                            cell.text.floor_char_boundary(anchor_offset.min(len));
-                                        let f = cell.text.floor_char_boundary(cur_off.min(len));
+                                        let a = cell.text.floor_char_boundary(anchor_offset);
+                                        let f = cell.text.floor_char_boundary(cur_off);
                                         if (cell.anchor, cell.focus) != (a, f) {
                                             cell.set_selection(a, f);
                                             cell.focused = true;
@@ -4734,19 +4720,15 @@ pub(crate) fn preview_content_with_options(
                             selection::SelectionDrag::AtomicBlock {
                                 block_id,
                                 start_window,
-                                mut active_multi,
+                                active_multi,
                             } => {
-                                if !active_multi
-                                    && (p.window_x - start_window[0])
-                                        .hypot(p.window_y - start_window[1])
-                                        < 2.0
-                                {
+                                if drag_below_threshold(active_multi, start_window, window_pos) {
                                     tx.live_only();
                                     return;
                                 }
-                                let Some(target) = doc.hit_test_doc_point(
-                                    p.window_x,
-                                    p.window_y,
+                                let Some(target) = hit_test_drag_point(
+                                    doc,
+                                    window_pos,
                                     &sans,
                                     &mono,
                                     hit_rich_style,
@@ -4756,24 +4738,18 @@ pub(crate) fn preview_content_with_options(
                                     return;
                                 };
                                 if active_multi || target.block_id != block_id {
-                                    active_multi = true;
-                                    doc.selection_drag =
-                                        Some(selection::SelectionDrag::AtomicBlock {
+                                    apply_multi_block_drag_selection(
+                                        doc,
+                                        selection::SelectionDrag::AtomicBlock {
                                             block_id,
                                             start_window,
-                                            active_multi,
-                                        });
-                                    doc.apply_drag_selection(
-                                        selection::PreviewSelection::Blocks(
-                                            selection::MultiBlockSelection {
-                                                anchor: selection::DocPoint {
-                                                    block_id,
-                                                    offset: 1,
-                                                },
-                                                focus: target,
-                                            },
-                                        ),
-                                        true,
+                                            active_multi: true,
+                                        },
+                                        selection::DocPoint {
+                                            block_id,
+                                            offset: 1,
+                                        },
+                                        target,
                                         tx,
                                     );
                                     return;

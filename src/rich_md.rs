@@ -1342,8 +1342,8 @@ pub(crate) fn for_each_marked_segment<'a>(
 
     let mut events = Vec::with_capacity(marks.len() * 2);
     for (idx, m) in marks.iter().enumerate() {
-        let s = text.floor_char_boundary(m.start.min(len));
-        let e = text.floor_char_boundary(m.end.min(len));
+        let s = text.floor_char_boundary(m.start);
+        let e = text.floor_char_boundary(m.end);
         if s >= e {
             continue;
         }
@@ -2564,12 +2564,7 @@ pub(crate) fn blocks_to_markdown(blocks: &[EditorBlock], ref_defs: &str) -> Stri
 }
 
 pub(crate) fn split_rich_edit(edit: &TextEdit, at: usize) -> (TextEdit, TextEdit) {
-    let split_at = at.min(edit.text.len());
-    let split_at = if edit.text.is_char_boundary(split_at) {
-        split_at
-    } else {
-        edit.text.floor_char_boundary(split_at)
-    };
+    let split_at = edit.text.floor_char_boundary(at);
     let left_text = edit.text[..split_at].to_owned();
     let right_text = edit.text[split_at..].to_owned();
 
@@ -2897,6 +2892,24 @@ mod tests {
         assert!(!edit.has_mark(&Mark::Code));
         edit.insert(" now");
         assert_eq!(serialize_inline_markdown(&edit), "use `cargo test` now");
+    }
+
+    #[test]
+    fn split_rich_edit_handles_out_of_range_and_mid_codepoint_offsets() {
+        let edit = parse_inline_markdown("a **é😀** z");
+        // "a " (2) + "é" (2: 2..4) + "😀" (4: 4..8) + " z" (2: 8..10)
+        assert_eq!(edit.text, "a é😀 z");
+        let (left_mid, right_mid) = split_rich_edit(&edit, 6);
+        assert_eq!(left_mid.text, "a é");
+        assert_eq!(right_mid.text, "😀 z");
+        assert_eq!(serialize_inline_markdown(&left_mid), "a **é**");
+        assert_eq!(serialize_inline_markdown(&right_mid), "**😀** z");
+
+        let (left_oob, right_oob) = split_rich_edit(&edit, usize::MAX);
+        assert_eq!(left_oob.text, edit.text);
+        assert!(right_oob.text.is_empty());
+        assert_eq!(serialize_inline_markdown(&left_oob), "a **é😀** z");
+        assert!(right_oob.marks().is_empty());
     }
 
     #[test]

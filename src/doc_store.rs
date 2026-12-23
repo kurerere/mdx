@@ -1330,9 +1330,16 @@ pub(crate) struct MetadataSpliceDelta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetadataSparseDelta {
+    pub(crate) indices: Vec<usize>,
+    pub(crate) removed_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMetadataDelta {
     None,
     Full,
+    Sparse(MetadataSparseDelta),
     Splice(MetadataSpliceDelta),
 }
 
@@ -2546,7 +2553,6 @@ impl BlockStore {
                             summary: RawBlockSummary::Html,
                             source_range,
                             block_range,
-                            content_height,
                             ..
                         })) = slots.last_mut()
                     {
@@ -2555,22 +2561,18 @@ impl BlockStore {
                             prev_range.end = end;
                             *source_range = prev_range.clone();
                             *block_range = prev_range.clone();
-                            let raw_chunk = src.get(prev_range.clone()).unwrap_or("");
-                            *content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                             continue;
                         }
                     }
                     if depth == 0 {
                         covered_ranges.push(start..end);
                     }
-                    let raw_chunk = src.get(start..end).unwrap_or("");
-                    let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                     slots.push(BlockSlot::Raw(RawBlockMeta {
                         id: alloc_id(),
                         summary: RawBlockSummary::Html,
                         source_range: start..end,
                         block_range: start..end,
-                        content_height,
+                        content_height: 0.0,
                     }));
                 }
             }
@@ -2580,7 +2582,13 @@ impl BlockStore {
         let ref_map = parse_link_ref_defs(&ref_defs);
         let mut id_to_index = HashMap::with_capacity(slots.len());
         let mut footnote_index = FootnoteIndex::default();
-        for (idx, slot) in slots.iter().enumerate() {
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let BlockSlot::Raw(meta) = slot
+                && matches!(meta.summary, RawBlockSummary::Html)
+            {
+                let raw_chunk = src.get(meta.source_range.clone()).unwrap_or("");
+                meta.content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+            }
             id_to_index.insert(slot.id(), idx);
             footnote_index.insert_slot(slot, src);
         }
@@ -2613,15 +2621,59 @@ impl BlockStore {
     }
 
     fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
+        let is_single_in_place = old_end == start + 1 && new_end == start + 1;
         match &mut self.pending_metadata_delta {
             PendingMetadataDelta::Full => {}
             PendingMetadataDelta::None => {
-                self.pending_metadata_delta = PendingMetadataDelta::Splice(MetadataSpliceDelta {
-                    start,
-                    old_end,
-                    new_end,
-                    removed_ids: removed_ids.to_vec(),
-                });
+                if is_single_in_place {
+                    self.pending_metadata_delta =
+                        PendingMetadataDelta::Sparse(MetadataSparseDelta {
+                            indices: vec![start],
+                            removed_ids: removed_ids.to_vec(),
+                        });
+                } else {
+                    self.pending_metadata_delta =
+                        PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                            start,
+                            old_end,
+                            new_end,
+                            removed_ids: removed_ids.to_vec(),
+                        });
+                }
+            }
+            PendingMetadataDelta::Sparse(sparse) => {
+                if is_single_in_place {
+                    sparse.indices.push(start);
+                    sparse.removed_ids.extend_from_slice(removed_ids);
+                } else {
+                    let mut combined_removed = std::mem::take(&mut sparse.removed_ids);
+                    combined_removed.extend_from_slice(removed_ids);
+                    if let (Some(&min_idx), Some(&max_idx)) =
+                        (sparse.indices.iter().min(), sparse.indices.iter().max())
+                    {
+                        let prev_start = min_idx;
+                        let prev_end = max_idx + 1;
+                        let c_start = prev_start.min(start);
+                        let l1_end = prev_end.max(old_end);
+                        let c_old_end = l1_end;
+                        let c_new_end = new_end + (l1_end - old_end);
+                        self.pending_metadata_delta =
+                            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                                start: c_start,
+                                old_end: c_old_end,
+                                new_end: c_new_end,
+                                removed_ids: combined_removed,
+                            });
+                    } else {
+                        self.pending_metadata_delta =
+                            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                                start,
+                                old_end,
+                                new_end,
+                                removed_ids: combined_removed,
+                            });
+                    }
+                }
             }
             PendingMetadataDelta::Splice(prev) => {
                 let c_start = prev.start.min(start);
@@ -2645,13 +2697,23 @@ impl BlockStore {
     }
 
     pub(crate) fn clear_matching_single_block_delta(&mut self, idx: usize) {
-        if let PendingMetadataDelta::Splice(delta) = &self.pending_metadata_delta
-            && delta.start == idx
-            && delta.old_end == idx + 1
-            && delta.new_end == idx + 1
-            && delta.removed_ids.is_empty()
-        {
-            self.pending_metadata_delta = PendingMetadataDelta::None;
+        match &self.pending_metadata_delta {
+            PendingMetadataDelta::Splice(delta)
+                if delta.start == idx
+                    && delta.old_end == idx + 1
+                    && delta.new_end == idx + 1
+                    && delta.removed_ids.is_empty() =>
+            {
+                self.pending_metadata_delta = PendingMetadataDelta::None;
+            }
+            PendingMetadataDelta::Sparse(delta)
+                if delta.removed_ids.is_empty()
+                    && !delta.indices.is_empty()
+                    && delta.indices.iter().all(|&i| i == idx) =>
+            {
+                self.pending_metadata_delta = PendingMetadataDelta::None;
+            }
+            _ => {}
         }
     }
 
@@ -3240,7 +3302,7 @@ impl BlockStore {
         nums: &mut [Option<usize>],
         start: usize,
         end: usize,
-    ) {
+    ) -> usize {
         let len = self.slots.len().min(nums.len());
         let mut run_start = start.min(len);
         while run_start > 0 && self.is_list_at(run_start - 1) {
@@ -3257,6 +3319,7 @@ impl BlockStore {
         {
             *num = Self::step_ordered_counter(slot, &mut counters);
         }
+        run_end
     }
 
     pub(crate) fn collapsed_gap_at(&self, idx: usize) -> f32 {
@@ -4493,7 +4556,7 @@ fn markdown_rich_prefix_len(slice: &str) -> usize {
 }
 
 fn map_table_slice_offset(slice: &str, rel: usize) -> ((usize, usize), usize) {
-    let clamped_rel = slice.floor_char_boundary(rel.min(slice.len()));
+    let clamped_rel = slice.floor_char_boundary(rel);
     let mut line_idx = 0usize;
     let mut line_start = 0usize;
     for (idx, b) in slice.bytes().enumerate().take(clamped_rel) {
@@ -4635,7 +4698,7 @@ fn map_block_anchor_to_markdown_offset(
                 .min(end)
         }
     };
-    markdown.floor_char_boundary(raw_offset.min(markdown.len()))
+    markdown.floor_char_boundary(raw_offset)
 }
 
 fn is_focusable_block(block: &EditorBlock) -> bool {
@@ -6784,5 +6847,156 @@ let count = 42;
         assert_eq!(strip_alert_header_line("[!tip]\r\n> World"), "World");
         assert_eq!(strip_alert_header_line("> [!CAUTION]"), "");
         assert_eq!(strip_alert_header_line("Plain line"), "Plain line");
+    }
+
+    #[test]
+    fn html_block_ranges_and_heights_match_single_multi_blank_crlf_and_nested() {
+        let assert_html_case = |label: &str, md: &str| {
+            let mut store_id = 1u64;
+            let store = BlockStore::from_markdown(md.to_owned(), &mut store_id);
+            let mut ref_id = 1u64;
+            let (expected_blocks, _) = crate::rich_md::markdown_to_blocks(md, &mut ref_id);
+
+            assert_eq!(
+                store.len(),
+                expected_blocks.len(),
+                "{label}: slot count mismatch with markdown_to_blocks"
+            );
+
+            let mut html_count = 0usize;
+            for (idx, (slot, expected)) in
+                store.slots.iter().zip(expected_blocks.iter()).enumerate()
+            {
+                if let BlockSlot::Raw(meta) = slot
+                    && matches!(meta.summary, RawBlockSummary::Html)
+                {
+                    html_count += 1;
+                    assert_eq!(
+                        meta.source_range, meta.block_range,
+                        "{label}[{idx}]: source_range != block_range"
+                    );
+                    let slice = md.get(meta.source_range.clone()).unwrap_or("");
+                    let expected_height = slice.lines().count().max(1) as f32 * 22.0 + 12.0;
+                    assert_eq!(
+                        meta.content_height, expected_height,
+                        "{label}[{idx}]: unexpected content_height"
+                    );
+                    match expected {
+                        EditorBlock::Html { raw, .. } => {
+                            assert_eq!(slice, raw.as_str(), "{label}[{idx}]: raw html mismatch");
+                        }
+                        other => panic!("{label}[{idx}]: expected Html block, got {other:?}"),
+                    }
+                }
+            }
+            assert!(html_count > 0, "{label}: expected at least one HTML slot");
+        };
+
+        // 1. Single-line HTML block (clamped to >= 1 line -> 34.0)
+        assert_html_case("single-line", "<div>hello</div>\n");
+
+        // 2. Multi-line HTML block
+        assert_html_case(
+            "multi-line",
+            "<div>\n  <p>line 1</p>\n  <p>line 2</p>\n</div>\n",
+        );
+
+        // 3. Blank-line-separated HTML blocks
+        assert_html_case("blank-separated", "<div>first</div>\n\n<div>second</div>\n");
+
+        // 4. CRLF multi-line HTML block
+        assert_html_case(
+            "crlf",
+            "<div>\r\n  <span>a</span>\r\n  <span>b</span>\r\n</div>\r\n",
+        );
+
+        // 5. Nested HTML block (depth > 0 inside a blockquote)
+        assert_html_case("nested", "> <div>\n>   <p>nested</p>\n> </div>\n");
+
+        // Explicit range and height spot checks for single-line and blank-line-separated blocks
+        let mut next_id = 1u64;
+        let single_store = BlockStore::from_markdown("<div>hello</div>\n".to_owned(), &mut next_id);
+        match &single_store.slots[0] {
+            BlockSlot::Raw(meta) => {
+                assert!(matches!(meta.summary, RawBlockSummary::Html));
+                assert_eq!(meta.source_range, 0..16);
+                assert_eq!(meta.block_range, 0..16);
+                assert_eq!(meta.content_height, 34.0);
+            }
+            _ => panic!("expected Raw Html slot"),
+        }
+
+        let separated_store = BlockStore::from_markdown(
+            "<div>first</div>\n\n<div>second</div>\n".to_owned(),
+            &mut next_id,
+        );
+        assert_eq!(separated_store.slots.len(), 2);
+        match (&separated_store.slots[0], &separated_store.slots[1]) {
+            (BlockSlot::Raw(a), BlockSlot::Raw(b)) => {
+                assert_eq!(a.source_range, 0..16);
+                assert_eq!(a.block_range, 0..16);
+                assert_eq!(a.content_height, 34.0);
+                assert_eq!(b.source_range, 18..35);
+                assert_eq!(b.block_range, 18..35);
+                assert_eq!(b.content_height, 34.0);
+            }
+            _ => panic!("expected two Raw Html slots"),
+        }
+    }
+
+    #[test]
+    fn from_markdown_multiline_html_block_scales_linearly() {
+        fn build_html_block(lines: usize) -> String {
+            let mut s = String::with_capacity(lines * 24 + 16);
+            s.push_str("<div>\n");
+            for i in 0..lines.saturating_sub(2) {
+                s.push_str(&format!("  <p>line {i}</p>\n"));
+            }
+            s.push_str("</div>\n");
+            s
+        }
+
+        let small_lines = 200usize;
+        let large_lines = 4_000usize;
+        let small_md = build_html_block(small_lines);
+        let large_md = build_html_block(large_lines);
+
+        // Warm up allocator / parser
+        let mut id = 1u64;
+        let warm = BlockStore::from_markdown(small_md.clone(), &mut id);
+        assert!(!warm.is_empty());
+
+        let t_small = std::time::Instant::now();
+        let small_store = BlockStore::from_markdown(small_md, &mut id);
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        let large_store = BlockStore::from_markdown(large_md, &mut id);
+        let large_elapsed = t_large.elapsed();
+
+        eprintln!(
+            "HTML parse timing: {small_lines} lines = {small_elapsed:?}, {large_lines} lines = {large_elapsed:?}"
+        );
+
+        assert!(!small_store.is_empty());
+        assert!(!large_store.is_empty());
+        for slot in &large_store.slots {
+            match slot {
+                BlockSlot::Raw(meta) => {
+                    assert!(matches!(meta.summary, RawBlockSummary::Html));
+                    assert!(meta.content_height >= 34.0);
+                }
+                _ => panic!("expected Raw Html slot"),
+            }
+        }
+
+        // 20x more lines should stay well below quadratic (400x) growth.
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(80)
+                    .max(std::time::Duration::from_millis(100)),
+            "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
     }
 }

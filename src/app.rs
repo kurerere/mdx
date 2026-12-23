@@ -1271,6 +1271,8 @@ pub(crate) struct PreparedRestoredTab {
 pub(crate) struct PreparedRestoredWindow {
     pub(crate) active_idx: usize,
     pub(crate) tabs: Vec<PreparedRestoredTab>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) pinned_folder_root: Option<PathBuf>,
 }
 
 struct MaterializedRestoredTab {
@@ -1299,6 +1301,8 @@ pub(crate) enum StartupRestoreResult {
         primary_active_emitted: bool,
         primary_restored_active: usize,
         primary_remaining: Vec<PreparedRestoredTab>,
+        primary_sidebar_open: bool,
+        primary_pinned_folder_root: Option<PathBuf>,
         secondary_windows: Vec<PreparedRestoredWindow>,
         keep_recovery_files: HashSet<String>,
     },
@@ -1710,9 +1714,13 @@ fn execute_startup_restore_job(
     let mut primary_active_emitted = false;
     let mut primary_restored_active: usize = 0;
     let mut primary_remaining: Vec<PreparedRestoredTab> = Vec::new();
+    let mut primary_sidebar_open = false;
+    let mut primary_pinned_folder_root: Option<PathBuf> = None;
     let mut secondary_windows: Vec<PreparedRestoredWindow> = Vec::new();
 
     if let Some(win0) = manifest.windows.first() {
+        primary_sidebar_open = win0.sidebar_open;
+        primary_pinned_folder_root = win0.pinned_folder_root.clone();
         let handled_priority_idx = if !win0.tabs.is_empty() {
             let priority_idx = if win0.active < win0.tabs.len() {
                 win0.active
@@ -1804,6 +1812,8 @@ fn execute_startup_restore_job(
             secondary_windows.push(PreparedRestoredWindow {
                 active_idx: restored_active,
                 tabs,
+                sidebar_open: win.sidebar_open,
+                pinned_folder_root: win.pinned_folder_root.clone(),
             });
         }
     }
@@ -1816,6 +1826,8 @@ fn execute_startup_restore_job(
         primary_active_emitted,
         primary_restored_active,
         primary_remaining,
+        primary_sidebar_open,
+        primary_pinned_folder_root,
         secondary_windows,
         keep_recovery_files,
     });
@@ -5530,9 +5542,7 @@ impl State {
                                 crate::table::find_table_mut(&mut doc.blocks, block_id)
                             {
                                 if let Some(edit) = table.cell_mut(r, c) {
-                                    let clamped = edit.text.floor_char_boundary(
-                                        res.insert_offset.min(edit.text.len()),
-                                    );
+                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
                                     edit.set_caret(clamped);
                                     edit.insert(&md);
                                 }
@@ -5582,9 +5592,7 @@ impl State {
                                 if let Some((_, kind, edit)) =
                                     find_rich_block_mut(&mut doc.blocks, block_id)
                                 {
-                                    let clamped = edit.text.floor_char_boundary(
-                                        res.insert_offset.min(edit.text.len()),
-                                    );
+                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
                                     edit.set_caret(clamped);
                                     edit.insert(&md);
                                     let prev_kind = *kind;
@@ -5617,9 +5625,7 @@ impl State {
                             if let Some(crate::rich_md::EditorBlock::FootnoteDef { edit, .. }) =
                                 doc.blocks.materialize_by_id_mut(block_id)
                             {
-                                let clamped = edit
-                                    .text
-                                    .floor_char_boundary(res.insert_offset.min(edit.text.len()));
+                                let clamped = edit.text.floor_char_boundary(res.insert_offset);
                                 edit.set_caret(clamped);
                                 edit.insert(&md);
                             }
@@ -5637,10 +5643,7 @@ impl State {
                                 continue;
                             }
                             doc.ensure_source_snapshot();
-                            let clamped = doc
-                                .edit
-                                .text
-                                .floor_char_boundary(res.insert_offset.min(doc.edit.text.len()));
+                            let clamped = doc.edit.text.floor_char_boundary(res.insert_offset);
                             doc.edit.set_caret(clamped);
                             doc.edit.insert(&md);
                             doc.commit_source_snapshot_with_coalesce(false);
@@ -5904,14 +5907,29 @@ impl State {
     pub(crate) fn snapshot_session_manifest(&self, clean_shutdown: bool) -> SessionManifest {
         let mut windows = Vec::new();
         for key in self.open_window_keys_ordered() {
-            let Some((tabs, active)) = (if key == self.loaded_window {
-                Some((&self.tabs, self.active))
+            let Some((tabs, active, sidebar_open, folder_tree)) = (if key == self.loaded_window {
+                Some((
+                    &self.tabs,
+                    self.active,
+                    self.sidebar_open,
+                    &self.folder_tree,
+                ))
             } else {
-                self.other_windows
-                    .get(&key)
-                    .map(|slot| (&slot.tabs, slot.active))
+                self.other_windows.get(&key).map(|slot| {
+                    (
+                        &slot.tabs,
+                        slot.active,
+                        slot.sidebar_open,
+                        &slot.folder_tree,
+                    )
+                })
             }) else {
                 continue;
+            };
+            let pinned_folder_root = if folder_tree.pinned {
+                folder_tree.root.clone()
+            } else {
+                None
             };
             let persisted_tabs: Vec<PersistedTab> = tabs
                 .iter()
@@ -5958,6 +5976,8 @@ impl State {
                 key,
                 active,
                 tabs: persisted_tabs,
+                sidebar_open,
+                pinned_folder_root,
             });
         }
         SessionManifest {
@@ -6183,22 +6203,44 @@ impl State {
         }
     }
 
+    fn apply_restored_primary_sidebar(
+        &mut self,
+        sidebar_open: bool,
+        pinned_folder_root: Option<PathBuf>,
+    ) {
+        self.with_window_slot(PRIMARY_WINDOW_KEY, |s| {
+            s.sidebar_open = sidebar_open;
+            if let Some(root) = pinned_folder_root {
+                s.folder_tree.set_root(root.clone(), true);
+                let ancestors = s.folder_tree.ancestor_canonicals_for(&root);
+                s.enqueue_folder_scan_job(root, ancestors);
+            } else if sidebar_open && s.sidebar_mode == SidebarMode::Files {
+                s.sync_auto_folder_root();
+            }
+        });
+    }
+
     fn open_restored_secondary_window_with_key(
         &mut self,
         new_key: String,
         tabs: Vec<Tab>,
         active: usize,
+        sidebar_open: bool,
+        pinned_folder_root: Option<PathBuf>,
         tx: &mut Tx,
     ) {
         let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
-        self.other_windows
-            .insert(new_key.clone(), WindowSlot::with_tabs(tabs, active));
+        let has_pinned_root = pinned_folder_root.is_some();
+        self.other_windows.insert(
+            new_key.clone(),
+            WindowSlot::with_tabs_and_sidebar(tabs, active, sidebar_open, pinned_folder_root),
+        );
         let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
         let handle = tx.open_shared_window(spec);
         let focus_seq = self.next_focus_seq;
         self.next_focus_seq += 1;
         self.window_meta.insert(
-            new_key,
+            new_key.clone(),
             WindowMeta {
                 open: true,
                 handle: Some(handle),
@@ -6207,6 +6249,18 @@ impl State {
                 focus_seq,
             },
         );
+        if has_pinned_root || (sidebar_open && self.sidebar_mode == SidebarMode::Files) {
+            self.with_window_slot(&new_key, |s| {
+                if let Some(root) = s.folder_tree.root.clone()
+                    && s.folder_tree.pinned
+                {
+                    let ancestors = s.folder_tree.ancestor_canonicals_for(&root);
+                    s.enqueue_folder_scan_job(root, ancestors);
+                } else if s.sidebar_open && s.sidebar_mode == SidebarMode::Files {
+                    s.sync_auto_folder_root();
+                }
+            });
+        }
     }
 
     fn materialize_prepared_tab(
@@ -6401,6 +6455,8 @@ impl State {
                     primary_active_emitted,
                     mut primary_restored_active,
                     mut primary_remaining,
+                    mut primary_sidebar_open,
+                    mut primary_pinned_folder_root,
                     mut secondary_windows,
                     mut keep_recovery_files,
                 } => {
@@ -6415,7 +6471,12 @@ impl State {
                         let promoted = secondary_windows.remove(0);
                         primary_remaining = promoted.tabs;
                         primary_restored_active = promoted.active_idx;
+                        primary_sidebar_open = promoted.sidebar_open;
+                        primary_pinned_folder_root = promoted.pinned_folder_root;
                     }
+
+                    let primary_has_restored_window =
+                        primary_active_emitted || !primary_remaining.is_empty();
 
                     if let (Some(anchor_tab_id), Some(anchor_orig_idx)) = (
                         restore_state.primary_active_tab_id,
@@ -6518,12 +6579,21 @@ impl State {
                         }
                     }
 
+                    if primary_has_restored_window {
+                        self.apply_restored_primary_sidebar(
+                            primary_sidebar_open,
+                            primary_pinned_folder_root,
+                        );
+                    }
+
                     let mut secondary_recovered: Vec<RecoveredTabRef> = Vec::new();
                     let mut secondary_conflicts: Vec<RecoveryConflict> = Vec::new();
                     for sec_win in secondary_windows {
                         let candidate_key = format!("win-{}", self.next_window_id);
                         let mut new_tabs: Vec<Tab> = Vec::new();
                         let mut adjusted_active: usize = 0;
+                        let sec_sidebar_open = sec_win.sidebar_open;
+                        let sec_pinned_folder_root = sec_win.pinned_folder_root;
                         for (idx, prepared) in sec_win.tabs.into_iter().enumerate() {
                             let MaterializedRestoredTab {
                                 new_tab,
@@ -6551,6 +6621,8 @@ impl State {
                                 candidate_key,
                                 new_tabs,
                                 active,
+                                sec_sidebar_open,
+                                sec_pinned_folder_root,
                                 tx,
                             );
                         }
@@ -6647,7 +6719,14 @@ impl State {
         let mut recovered_tabs: Vec<RecoveredTabRef> = Vec::new();
         let mut conflicts: Vec<RecoveryConflict> = Vec::new();
         let mut keep_recovery_files: HashSet<String> = HashSet::new();
-        let mut restored_windows: Vec<(String, Vec<Tab>, usize)> = Vec::new();
+        struct RestoredSyncWindow {
+            key: String,
+            tabs: Vec<Tab>,
+            active: usize,
+            sidebar_open: bool,
+            pinned_folder_root: Option<PathBuf>,
+        }
+        let mut restored_windows: Vec<RestoredSyncWindow> = Vec::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
         for win in &manifest.windows {
@@ -6706,31 +6785,52 @@ impl State {
             }
 
             if !new_tabs.is_empty() {
-                restored_windows.push((win.key.clone(), new_tabs, restored_active));
+                restored_windows.push(RestoredSyncWindow {
+                    key: win.key.clone(),
+                    tabs: new_tabs,
+                    active: restored_active,
+                    sidebar_open: win.sidebar_open,
+                    pinned_folder_root: win.pinned_folder_root.clone(),
+                });
             }
         }
 
         let mut primary_restored = false;
-        for (win_key, tabs, active) in restored_windows {
+        for restored in restored_windows {
             if !primary_restored {
-                self.tabs = tabs;
-                self.active = active.min(self.tabs.len().saturating_sub(1));
+                self.tabs = restored.tabs;
+                self.active = restored.active.min(self.tabs.len().saturating_sub(1));
+                self.apply_restored_primary_sidebar(
+                    restored.sidebar_open,
+                    restored.pinned_folder_root,
+                );
                 primary_restored = true;
             } else {
                 let new_key = format!("win-{}", self.next_window_id);
                 self.next_window_id += 1;
                 for r in &mut recovered_tabs {
-                    if r.window_key == win_key {
+                    if r.window_key == restored.key {
                         r.window_key = new_key.clone();
                     }
                 }
                 for c in &mut conflicts {
-                    if c.window_key == win_key {
+                    if c.window_key == restored.key {
                         c.window_key = new_key.clone();
                     }
                 }
-                self.open_restored_secondary_window_with_key(new_key, tabs, active, tx);
+                self.open_restored_secondary_window_with_key(
+                    new_key,
+                    restored.tabs,
+                    restored.active,
+                    restored.sidebar_open,
+                    restored.pinned_folder_root,
+                    tx,
+                );
             }
+        }
+
+        if primary_restored {
+            self.reconcile_file_watcher();
         }
 
         if !recovered_tabs.is_empty() || !conflicts.is_empty() {
@@ -7045,10 +7145,12 @@ impl State {
         self.reset_outline_minimap_state();
         if self.sidebar_open {
             self.sidebar_open = false;
+            self.mark_session_manifest_dirty();
             self.reconcile_file_watcher();
             return;
         }
         self.sidebar_open = true;
+        self.mark_session_manifest_dirty();
         if self.sidebar_mode == SidebarMode::Files {
             let prev_root = self.folder_tree.root.clone();
             self.sync_auto_folder_root();
@@ -7137,6 +7239,7 @@ impl State {
         self.persist_config();
         self.errors.clear_open_dialog();
         self.errors.clear_open_folder(&root);
+        self.mark_session_manifest_dirty();
         self.reconcile_file_watcher();
     }
 

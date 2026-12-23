@@ -1369,114 +1369,19 @@ pub(crate) fn validate_update_url(url: &str, allow_http_override: bool) -> Resul
     Ok(())
 }
 
-fn normalize_url_path(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    let mut normalized = format!("/{}", segments.join("/"));
-    if trailing_slash && !normalized.ends_with('/') {
-        normalized.push('/');
-    }
-    normalized
-}
-
-fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
-    let raw_location = location.trim();
-    let without_fragment = raw_location
-        .split_once('#')
-        .map_or(raw_location, |(before, _)| before)
-        .trim();
-    if without_fragment.is_empty() {
-        return Err("Redirect response has empty Location header".to_owned());
-    }
-
-    let current_uri: ureq::http::Uri = current_url
-        .trim()
-        .parse()
-        .map_err(|e| format!("Invalid current update URL `{current_url}`: {e}"))?;
-    let current_scheme = current_uri
-        .scheme_str()
-        .ok_or_else(|| format!("Current update URL missing scheme `{current_url}`"))?;
-    let current_authority = current_uri
-        .authority()
-        .ok_or_else(|| format!("Current update URL missing authority `{current_url}`"))?;
-
-    if let Some(rest) = without_fragment.strip_prefix("//") {
-        return Ok(format!("{current_scheme}://{rest}"));
-    }
-
-    if let Ok(parsed) = without_fragment.parse::<ureq::http::Uri>()
-        && parsed.scheme().is_some()
-    {
-        return Ok(without_fragment.to_owned());
-    }
-
-    if without_fragment.starts_with('/') {
-        return Ok(format!(
-            "{current_scheme}://{current_authority}{without_fragment}"
-        ));
-    }
-
-    if without_fragment.starts_with('?') {
-        return Ok(format!(
-            "{current_scheme}://{current_authority}{}{without_fragment}",
-            current_uri.path()
-        ));
-    }
-
-    let (rel_path, rel_query) = match without_fragment.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (without_fragment, None),
-    };
-    let current_path = current_uri.path();
-    let base_dir = match current_path.rfind('/') {
-        Some(idx) => &current_path[..=idx],
-        None => "/",
-    };
-    let merged = normalize_url_path(&format!("{base_dir}{rel_path}"));
-    match rel_query {
-        Some(q) => Ok(format!(
-            "{current_scheme}://{current_authority}{merged}?{q}"
-        )),
-        None => Ok(format!("{current_scheme}://{current_authority}{merged}")),
-    }
-}
-
-fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
 fn follow_validated_redirects_with<T>(
     initial_url: &str,
     allow_http_override: bool,
-    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, T), String>,
+    send: impl FnMut(&str) -> Result<(u16, Option<String>, T), String>,
 ) -> Result<T, String> {
-    let mut current_url = initial_url.trim().to_owned();
-    validate_update_url(&current_url, allow_http_override)?;
-
-    for _hop in 0..=MAX_UPDATE_REDIRECTS {
-        let (status, location, payload) = send(&current_url)?;
-        if !is_redirect_status(status) {
-            return Ok(payload);
-        }
-        let location =
-            location.ok_or_else(|| format!("Redirect ({status}) missing Location header"))?;
-        let next_url = resolve_redirect_url(&current_url, &location)?;
-        validate_update_url(&next_url, allow_http_override)?;
-        current_url = next_url;
-    }
-
-    Err(format!(
-        "Too many redirects while fetching update (max {MAX_UPDATE_REDIRECTS})"
-    ))
+    crate::http_redirect::follow_validated_redirects_with(
+        initial_url,
+        MAX_UPDATE_REDIRECTS,
+        "update",
+        |url| validate_update_url(url, allow_http_override),
+        send,
+    )
+    .map_err(|err| err.into_message("update"))
 }
 
 fn get_with_validated_redirects(
@@ -1492,19 +1397,7 @@ fn get_with_validated_redirects(
         }
         let response = req.call().map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
-        let location = if is_redirect_status(status) {
-            match response.headers().get("location") {
-                Some(val) => {
-                    let s = val
-                        .to_str()
-                        .map_err(|e| format!("Invalid Location header encoding: {e}"))?;
-                    Some(s.to_owned())
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
+        let location = crate::http_redirect::extract_redirect_location(status, &response)?;
         Ok((status, location, response))
     })
 }
@@ -4218,42 +4111,58 @@ mod tests {
     #[test]
     fn resolve_redirect_url_handles_absolute_and_relative_locations() {
         assert_eq!(
-            resolve_redirect_url(
+            crate::http_redirect::resolve_redirect_url(
                 "https://github.com/kurerere/mdx/releases/download/v0.2.0/mdx.tar.gz",
-                "https://objects.githubusercontent.com/asset?sig=1#frag"
+                "https://objects.githubusercontent.com/asset?sig=1#frag",
+                "update",
             )
             .unwrap(),
             "https://objects.githubusercontent.com/asset?sig=1"
         );
         assert_eq!(
-            resolve_redirect_url(
+            crate::http_redirect::resolve_redirect_url(
                 "https://github.com/kurerere/mdx/releases/latest",
-                "//release-assets.githubusercontent.com/asset/123"
+                "//release-assets.githubusercontent.com/asset/123",
+                "update",
             )
             .unwrap(),
             "https://release-assets.githubusercontent.com/asset/123"
         );
         assert_eq!(
-            resolve_redirect_url(
+            crate::http_redirect::resolve_redirect_url(
                 "https://github.com/kurerere/mdx/releases/latest",
-                "/kurerere/mdx/releases/tag/v0.2.0"
+                "/kurerere/mdx/releases/tag/v0.2.0",
+                "update",
             )
             .unwrap(),
             "https://github.com/kurerere/mdx/releases/tag/v0.2.0"
         );
         assert_eq!(
-            resolve_redirect_url(
+            crate::http_redirect::resolve_redirect_url(
                 "https://github.com/kurerere/mdx/releases/download/v0.2.0/old.tar.gz",
-                "../v0.2.1/new.tar.gz?sig=1"
+                "../v0.2.1/new.tar.gz?sig=1",
+                "update",
             )
             .unwrap(),
             "https://github.com/kurerere/mdx/releases/download/v0.2.1/new.tar.gz?sig=1"
         );
         assert_eq!(
-            resolve_redirect_url("http://127.0.0.1:9999/download/file", "?token=abc").unwrap(),
+            crate::http_redirect::resolve_redirect_url(
+                "http://127.0.0.1:9999/download/file",
+                "?token=abc",
+                "update",
+            )
+            .unwrap(),
             "http://127.0.0.1:9999/download/file?token=abc"
         );
-        assert!(resolve_redirect_url("https://github.com/kurerere/mdx/a", "   ").is_err());
+        assert!(
+            crate::http_redirect::resolve_redirect_url(
+                "https://github.com/kurerere/mdx/a",
+                "   ",
+                "update",
+            )
+            .is_err()
+        );
     }
 
     #[test]
