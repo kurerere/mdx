@@ -6,8 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, ScrollSpec, Side, TextEdit, Tx,
-    col, el, icon, row, text, text_input,
+    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, ScrollSpec, Side,
+    TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -172,6 +172,226 @@ pub(crate) fn selection_range(edit: &TextEdit) -> Option<Range<usize>> {
     let lo = edit.anchor.min(edit.focus).min(edit.text.len());
     let hi = edit.anchor.max(edit.focus).min(edit.text.len());
     (lo < hi && edit.text.is_char_boundary(lo) && edit.text.is_char_boundary(hi)).then_some(lo..hi)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoPairOutcome {
+    NotHandled,
+    InsertedPair,
+    WrappedSelection,
+    SkippedClosing(char),
+}
+
+pub(crate) fn single_char_text(txt: &str) -> Option<char> {
+    let mut chars = txt.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+pub(crate) fn closing_delimiter_for(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '*' => Some('*'),
+        '_' => Some('_'),
+        '`' => Some('`'),
+        '$' => Some('$'),
+        '~' => Some('~'),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_auto_pair_closing(ch: char) -> bool {
+    matches!(
+        ch,
+        ')' | ']' | '}' | '"' | '\'' | '*' | '_' | '`' | '$' | '~'
+    )
+}
+
+pub(crate) fn is_auto_pair_char(ch: char) -> bool {
+    closing_delimiter_for(ch).is_some() || is_auto_pair_closing(ch)
+}
+
+pub(crate) fn is_markdown_delimiter(ch: char) -> bool {
+    matches!(ch, '*' | '_' | '`' | '$' | '~')
+}
+
+fn remap_marks_for_insert(edit: &mut TextEdit, pos: usize, delta: usize) {
+    if delta == 0 || edit.marks().is_empty() {
+        return;
+    }
+    let mut marks = Vec::with_capacity(edit.marks().len());
+    for m in edit.marks() {
+        let s = if m.start >= pos {
+            m.start + delta
+        } else {
+            m.start
+        };
+        let e = if m.end > pos { m.end + delta } else { m.end };
+        if s < e {
+            marks.push(MarkRange::new(s..e, m.mark.clone()));
+        }
+    }
+    edit.set_marks(marks);
+}
+
+fn remap_marks_for_wrap(
+    edit: &mut TextEdit,
+    lo: usize,
+    hi: usize,
+    open_len: usize,
+    close_len: usize,
+) {
+    if edit.marks().is_empty() {
+        return;
+    }
+    let total = open_len + close_len;
+    let mut marks = Vec::with_capacity(edit.marks().len());
+    for m in edit.marks() {
+        let s = if m.start < lo {
+            m.start
+        } else if m.start < hi {
+            m.start + open_len
+        } else {
+            m.start + total
+        };
+        let e = if m.end <= lo {
+            m.end
+        } else if m.end <= hi {
+            m.end + open_len
+        } else {
+            m.end + total
+        };
+        if s < e {
+            marks.push(MarkRange::new(s..e, m.mark.clone()));
+        }
+    }
+    edit.set_marks(marks);
+}
+
+fn remap_marks_for_delete(edit: &mut TextEdit, del_start: usize, del_end: usize) {
+    if del_start >= del_end || edit.marks().is_empty() {
+        return;
+    }
+    let del_len = del_end - del_start;
+    let map_pos = |p: usize| -> usize {
+        if p <= del_start {
+            p
+        } else if p <= del_end {
+            del_start
+        } else {
+            p - del_len
+        }
+    };
+    let mut marks = Vec::with_capacity(edit.marks().len());
+    for m in edit.marks() {
+        let s = map_pos(m.start);
+        let e = map_pos(m.end);
+        if s < e {
+            marks.push(MarkRange::new(s..e, m.mark.clone()));
+        }
+    }
+    edit.set_marks(marks);
+}
+
+pub(crate) fn apply_auto_pair_text(edit: &mut TextEdit, ch: char) -> AutoPairOutcome {
+    if edit.is_composing() {
+        return AutoPairOutcome::NotHandled;
+    }
+    let len = edit.text.len();
+    let reversed = edit.anchor > edit.focus;
+    let lo = edit
+        .text
+        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
+    let hi = edit
+        .text
+        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+
+    if lo < hi {
+        let Some(close) = closing_delimiter_for(ch) else {
+            return AutoPairOutcome::NotHandled;
+        };
+        let open_len = ch.len_utf8();
+        let close_len = close.len_utf8();
+        let selected = edit.text[lo..hi].to_owned();
+        let mut replacement = String::with_capacity(open_len + selected.len() + close_len);
+        replacement.push(ch);
+        replacement.push_str(&selected);
+        replacement.push(close);
+        edit.text.replace_range(lo..hi, &replacement);
+        remap_marks_for_wrap(edit, lo, hi, open_len, close_len);
+        let new_lo = lo + open_len;
+        let new_hi = hi + open_len;
+        if reversed {
+            edit.set_selection(new_hi, new_lo);
+        } else {
+            edit.set_selection(new_lo, new_hi);
+        }
+        return AutoPairOutcome::WrappedSelection;
+    }
+
+    let pos = lo;
+    if is_auto_pair_closing(ch) && edit.text[pos..].starts_with(ch) {
+        edit.set_caret(pos + ch.len_utf8());
+        return AutoPairOutcome::SkippedClosing(ch);
+    }
+
+    let Some(close) = closing_delimiter_for(ch) else {
+        return AutoPairOutcome::NotHandled;
+    };
+
+    if matches!(ch, '\'' | '_')
+        && edit.text[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    {
+        return AutoPairOutcome::NotHandled;
+    }
+
+    let open_len = ch.len_utf8();
+    let mut pair = String::with_capacity(open_len + close.len_utf8());
+    pair.push(ch);
+    pair.push(close);
+    edit.text.replace_range(pos..pos, &pair);
+    remap_marks_for_insert(edit, pos, pair.len());
+    edit.set_caret(pos + open_len);
+    AutoPairOutcome::InsertedPair
+}
+
+pub(crate) fn apply_auto_pair_backspace(edit: &mut TextEdit) -> bool {
+    if edit.is_composing() {
+        return false;
+    }
+    let len = edit.text.len();
+    let lo = edit
+        .text
+        .floor_char_boundary(edit.anchor.min(edit.focus).min(len));
+    let hi = edit
+        .text
+        .ceil_char_boundary(edit.anchor.max(edit.focus).min(len));
+    if lo != hi || lo == 0 || lo >= len {
+        return false;
+    }
+    let pos = lo;
+    let Some(prev_ch) = edit.text[..pos].chars().next_back() else {
+        return false;
+    };
+    let Some(next_ch) = edit.text[pos..].chars().next() else {
+        return false;
+    };
+    if closing_delimiter_for(prev_ch) != Some(next_ch) {
+        return false;
+    }
+    let del_start = pos - prev_ch.len_utf8();
+    let del_end = pos + next_ch.len_utf8();
+    edit.text.replace_range(del_start..del_end, "");
+    remap_marks_for_delete(edit, del_start, del_end);
+    edit.set_caret(del_start);
+    true
 }
 
 pub(crate) fn apply_rich_format(edit: &mut TextEdit, fmt: InlineFormat) -> bool {
@@ -2062,5 +2282,187 @@ mod tests {
             SmartPasteOutcome::Applied
         );
         assert_eq!(img_edit.text, "![logo](img/logo.svg)");
+    }
+
+    #[test]
+    fn auto_pair_inserts_pairs_skips_closing_and_deletes_empty_pairs() {
+        for (open, close) in [
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('"', '"'),
+            ('\'', '\''),
+            ('*', '*'),
+            ('_', '_'),
+            ('`', '`'),
+            ('$', '$'),
+            ('~', '~'),
+        ] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                apply_auto_pair_text(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(edit.text, format!("{open}{close}"));
+            assert_eq!((edit.anchor, edit.focus), (1, 1));
+
+            // Backspace inside empty pair deletes both characters.
+            assert!(apply_auto_pair_backspace(&mut edit));
+            assert_eq!(edit.text, "");
+            assert_eq!((edit.anchor, edit.focus), (0, 0));
+
+            // Re-insert pair, type inner text, then skip over closing delimiter.
+            assert_eq!(
+                apply_auto_pair_text(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            edit.text.insert_str(1, "abc");
+            edit.set_caret(4);
+            assert_eq!(
+                apply_auto_pair_text(&mut edit, close),
+                AutoPairOutcome::SkippedClosing(close)
+            );
+            assert_eq!(edit.text, format!("{open}abc{close}"));
+            assert_eq!((edit.anchor, edit.focus), (5, 5));
+        }
+
+        // Backspace does not delete mismatched or non-empty pairs.
+        let mut mismatched = source_edit_with_selection("(]", 1, 1);
+        assert!(!apply_auto_pair_backspace(&mut mismatched));
+        assert_eq!(mismatched.text, "(]");
+
+        let mut at_start = source_edit_with_selection("()", 0, 0);
+        assert!(!apply_auto_pair_backspace(&mut at_start));
+        let mut at_end = source_edit_with_selection("()", 2, 2);
+        assert!(!apply_auto_pair_backspace(&mut at_end));
+    }
+
+    #[test]
+    fn auto_pair_wraps_selection_and_handles_multibyte_utf8() {
+        let mut forward = source_edit_with_selection("hello world!", 6, 11);
+        assert_eq!(
+            apply_auto_pair_text(&mut forward, '('),
+            AutoPairOutcome::WrappedSelection
+        );
+        assert_eq!(forward.text, "hello (world)!");
+        assert_eq!((forward.anchor, forward.focus), (7, 12));
+        assert_eq!(&forward.text[forward.anchor..forward.focus], "world");
+
+        // Reversed selection preserves direction and works on multibyte UTF-8.
+        let mut utf8 = source_edit_with_selection("你好 世界！", 13, 7);
+        assert_eq!(
+            apply_auto_pair_text(&mut utf8, '['),
+            AutoPairOutcome::WrappedSelection
+        );
+        assert_eq!(utf8.text, "你好 [世界]！");
+        assert_eq!((utf8.anchor, utf8.focus), (14, 8));
+        assert_eq!(&utf8.text[utf8.focus..utf8.anchor], "世界");
+
+        // Non-opening character over selection is not handled.
+        let mut non_open = source_edit_with_selection("hello", 0, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut non_open, ')'),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(non_open.text, "hello");
+    }
+
+    #[test]
+    fn auto_pair_guards_apostrophe_and_underscore_after_alphanumeric() {
+        let mut contraction = source_edit_with_selection("don", 3, 3);
+        assert_eq!(
+            apply_auto_pair_text(&mut contraction, '\''),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(contraction.text, "don");
+
+        let mut snake = source_edit_with_selection("snake", 5, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut snake, '_'),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(snake.text, "snake");
+
+        // Closing skip-over still works after alphanumeric when closing delimiter is adjacent.
+        let mut quoted = source_edit_with_selection("'don'", 4, 4);
+        assert_eq!(
+            apply_auto_pair_text(&mut quoted, '\''),
+            AutoPairOutcome::SkippedClosing('\'')
+        );
+        assert_eq!((quoted.anchor, quoted.focus), (5, 5));
+
+        let mut italic_under = source_edit_with_selection("_word_", 5, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut italic_under, '_'),
+            AutoPairOutcome::SkippedClosing('_')
+        );
+        assert_eq!((italic_under.anchor, italic_under.focus), (6, 6));
+    }
+
+    #[test]
+    fn auto_pair_preserves_rich_marks_on_insert_wrap_and_backspace() {
+        let mut edit = TextEdit::new("aa bb cc");
+        edit.set_marks(vec![
+            MarkRange::new(0..2, Mark::Bold),
+            MarkRange::new(3..5, Mark::Italic),
+            MarkRange::new(6..8, Mark::Strike),
+        ]);
+
+        // Wrap middle marked word "bb".
+        edit.set_selection(3, 5);
+        assert_eq!(
+            apply_auto_pair_text(&mut edit, '('),
+            AutoPairOutcome::WrappedSelection
+        );
+        assert_eq!(edit.text, "aa (bb) cc");
+        assert_eq!(
+            edit.marks(),
+            &[
+                MarkRange::new(0..2, Mark::Bold),
+                MarkRange::new(4..6, Mark::Italic),
+                MarkRange::new(8..10, Mark::Strike),
+            ]
+        );
+
+        // Insert an empty pair between "aa" and "(bb)" at offset 3.
+        edit.set_caret(3);
+        assert_eq!(
+            apply_auto_pair_text(&mut edit, '['),
+            AutoPairOutcome::InsertedPair
+        );
+        assert_eq!(edit.text, "aa [](bb) cc");
+        assert_eq!(
+            edit.marks(),
+            &[
+                MarkRange::new(0..2, Mark::Bold),
+                MarkRange::new(6..8, Mark::Italic),
+                MarkRange::new(10..12, Mark::Strike),
+            ]
+        );
+
+        // Backspace deletes the empty "[]" pair and shifts marks back.
+        assert!(apply_auto_pair_backspace(&mut edit));
+        assert_eq!(edit.text, "aa (bb) cc");
+        assert_eq!(
+            edit.marks(),
+            &[
+                MarkRange::new(0..2, Mark::Bold),
+                MarkRange::new(4..6, Mark::Italic),
+                MarkRange::new(8..10, Mark::Strike),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_pair_bypasses_when_ime_preedit_is_active() {
+        let mut edit = source_edit_with_selection("()", 1, 1);
+        edit.ime(&rune::Ime::Preedit("ni".into(), None, Vec::new()));
+        assert!(edit.is_composing());
+        assert_eq!(
+            apply_auto_pair_text(&mut edit, '('),
+            AutoPairOutcome::NotHandled
+        );
+        assert!(!apply_auto_pair_backspace(&mut edit));
+        assert_eq!(edit.text, "()");
     }
 }

@@ -861,6 +861,7 @@ pub(crate) struct State {
     pub(crate) auto_save_enabled: bool,
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
+    pub(crate) auto_pair_enabled: bool,
     pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) last_system_dark: AtomicBool,
     pub(crate) shortcuts: ShortcutConfig,
@@ -2321,6 +2322,7 @@ impl Default for State {
             auto_save_enabled: false,
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
+            auto_pair_enabled: true,
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             last_system_dark: AtomicBool::new(false),
             shortcuts: ShortcutConfig::default(),
@@ -2462,6 +2464,7 @@ impl State {
                 self.auto_save_interval_secs,
             ),
             restore_session_on_startup: self.restore_session_on_startup,
+            auto_pair_enabled: self.auto_pair_enabled,
         }
     }
 
@@ -2489,6 +2492,14 @@ impl State {
             return;
         }
         self.restore_session_on_startup = enabled;
+        self.persist_config();
+    }
+
+    pub(crate) fn set_auto_pair_enabled(&mut self, enabled: bool) {
+        if self.auto_pair_enabled == enabled {
+            return;
+        }
+        self.auto_pair_enabled = enabled;
         self.persist_config();
     }
 
@@ -2857,6 +2868,7 @@ impl State {
         self.auto_save_interval_secs =
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
         self.restore_session_on_startup = cfg.restore_session_on_startup;
+        self.auto_pair_enabled = cfg.auto_pair_enabled;
         self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);

@@ -499,6 +499,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
     }
 
     let lang = s.appearance.language;
+    let auto_pair_enabled = s.auto_pair_enabled;
     let Some(doc) = s.active_document_mut() else {
         return false;
     };
@@ -716,6 +717,18 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                     return true;
                 }
             }
+        } else if auto_pair_enabled && !ev.mods.logo {
+            let snap = doc.snapshot_block_for_history(block_id);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx)
+                && format::apply_auto_pair_backspace(edit)
+            {
+                doc.format_block_picker = false;
+                doc.bump_block_rev(block_id);
+                doc.refresh_single_block_metadata(block_id);
+                doc.mark_blocks_modified();
+                doc.record_block_history(snap, false);
+                return true;
+            }
         }
     }
 
@@ -753,6 +766,42 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
         doc.clear_editor_focus();
         tx.blur();
         return true;
+    }
+
+    if auto_pair_enabled
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.logo
+        && let Key::Text(txt) = &ev.key
+        && let Some(ch) = format::single_char_text(txt)
+        && format::is_auto_pair_char(ch)
+    {
+        let snap = doc.snapshot_block_for_history(block_id);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx) {
+            match format::apply_auto_pair_text(edit, ch) {
+                format::AutoPairOutcome::NotHandled => {}
+                format::AutoPairOutcome::InsertedPair
+                | format::AutoPairOutcome::WrappedSelection => {
+                    doc.format_block_picker = false;
+                    doc.bump_block_rev(block_id);
+                    doc.refresh_single_block_metadata(block_id);
+                    doc.mark_blocks_modified();
+                    doc.record_block_history(snap, false);
+                    return true;
+                }
+                format::AutoPairOutcome::SkippedClosing(skipped) => {
+                    if format::is_markdown_delimiter(skipped) && apply_inline_input_rule(edit) {
+                        doc.format_block_picker = false;
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_single_block_metadata(block_id);
+                        doc.mark_blocks_modified();
+                        doc.record_block_history(snap, false);
+                    }
+                    return true;
+                }
+            }
+        }
     }
     false
 }
@@ -5089,6 +5138,7 @@ fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    let auto_pair_enabled = s.auto_pair_enabled;
     let Some(doc) = s.active_document_mut() else {
         return false;
     };
@@ -5119,6 +5169,32 @@ fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             doc.commit_source_snapshot_with_coalesce_and_tx(false, tx);
         }
         return true;
+    }
+
+    if auto_pair_enabled && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
+        if ev.key == Key::Backspace {
+            doc.ensure_source_snapshot();
+            if format::apply_auto_pair_backspace(&mut doc.edit) {
+                doc.commit_source_snapshot_with_coalesce_and_tx(false, tx);
+                return true;
+            }
+        } else if let Key::Text(txt) = &ev.key
+            && let Some(ch) = format::single_char_text(txt)
+            && format::is_auto_pair_char(ch)
+        {
+            doc.ensure_source_snapshot();
+            match format::apply_auto_pair_text(&mut doc.edit, ch) {
+                format::AutoPairOutcome::NotHandled => {}
+                format::AutoPairOutcome::InsertedPair
+                | format::AutoPairOutcome::WrappedSelection => {
+                    doc.commit_source_snapshot_with_coalesce_and_tx(false, tx);
+                    return true;
+                }
+                format::AutoPairOutcome::SkippedClosing(_) => {
+                    return true;
+                }
+            }
+        }
     }
 
     false
