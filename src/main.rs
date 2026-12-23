@@ -9,6 +9,7 @@ mod doc_store;
 mod document;
 mod error;
 mod export;
+mod file_watcher;
 mod find_replace;
 mod folder_tree;
 mod format;
@@ -19,6 +20,7 @@ mod image_loader;
 mod input;
 mod math;
 mod mermaid;
+mod palette;
 mod rich_md;
 #[cfg(any(debug_assertions, test, feature = "dev-scenes"))]
 mod scenes;
@@ -176,6 +178,7 @@ fn main() {
             if !initial_paths.is_empty() {
                 open_initial_paths(s, &initial_paths);
             }
+            s.reconcile_file_watcher();
         });
         updater::spawn_startup_cleanup();
         updater::spawn_startup_check(handle);

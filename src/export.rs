@@ -15,13 +15,13 @@ use crate::i18n::{
     error_export_browser_timeout, error_export_empty_output, error_export_write_file, strings,
 };
 use crate::rich_md::markdown_options;
+use crate::selection::sanitize_html_link_href;
 use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT};
 use crate::ui::PROSE_MAX_WIDTH;
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const EXPORT_HTML_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
+const EXPORT_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
 const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const PDF_PROFILE_PREFERENCES: &[u8] =
     br#"{"profile":{"default_content_setting_values":{"javascript":2}}}"#;
@@ -58,6 +58,19 @@ pub(crate) struct HtmlExportOptions {
     pub(crate) base_dir: Option<PathBuf>,
 }
 
+fn sanitize_css_font_family(font: &str) -> String {
+    font.chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '<' | '>' | ';' | '{' | '}' | '\\' | '"' | '\'' | '\n' | '\r'
+            ) && !ch.is_control()
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 impl HtmlExportOptions {
     pub(crate) fn new(
         title: impl Into<String>,
@@ -71,14 +84,14 @@ impl HtmlExportOptions {
             dark,
             lang,
             base_font: base_font
-                .map(str::trim)
+                .map(sanitize_css_font_family)
                 .filter(|s| !s.is_empty())
-                .map(|f| format!("\"{}\", {}", f.replace('"', ""), DEFAULT_BASE_FONT))
+                .map(|f| format!("\"{f}\", {DEFAULT_BASE_FONT}"))
                 .unwrap_or_else(|| DEFAULT_BASE_FONT.to_owned()),
             code_font: code_font
-                .map(str::trim)
+                .map(sanitize_css_font_family)
                 .filter(|s| !s.is_empty())
-                .map(|f| format!("\"{}\", {}", f.replace('"', ""), DEFAULT_CODE_FONT))
+                .map(|f| format!("\"{f}\", {DEFAULT_CODE_FONT}"))
                 .unwrap_or_else(|| DEFAULT_CODE_FONT.to_owned()),
             include_outline: true,
             base_dir: None,
@@ -339,53 +352,6 @@ pub(crate) fn render_markdown_to_html_document(
     }
 }
 
-fn is_allowed_benign_html_tag(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
-        return false;
-    };
-    let inner = inner.trim();
-    let (closing, rest) = match inner.strip_prefix('/') {
-        Some(rest) => (true, rest),
-        None => (false, inner),
-    };
-    let rest = if !closing {
-        rest.strip_suffix('/').unwrap_or(rest).trim_end()
-    } else {
-        rest
-    };
-    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    matches!(
-        rest.to_ascii_lowercase().as_str(),
-        "br" | "hr" | "sub" | "sup" | "kbd" | "mark" | "details" | "summary"
-    )
-}
-
-fn inline_raw_tag_transition(raw: &str) -> Option<(&'static str, bool)> {
-    let trimmed = raw.trim();
-    let inner = trimmed.strip_prefix('<')?.strip_suffix('>')?.trim();
-    let (closing, rest) = match inner.strip_prefix('/') {
-        Some(rest) => (true, rest.trim_start()),
-        None => (false, inner),
-    };
-    if !closing && rest.ends_with('/') {
-        return None;
-    }
-    let name_end = rest
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(rest.len());
-    let name = &rest[..name_end];
-    if name.eq_ignore_ascii_case("script") {
-        Some(("script", !closing))
-    } else if name.eq_ignore_ascii_case("style") {
-        Some(("style", !closing))
-    } else {
-        None
-    }
-}
-
 fn has_url_scheme(url: &str) -> bool {
     if url.starts_with("//") {
         return true;
@@ -536,7 +502,7 @@ fn inline_validated_local_image(raw_url: &str, base_dir: &Path) -> Option<String
 
 fn sanitize_image_dest_url(raw_url: &str, base_dir: Option<&Path>) -> Option<String> {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     if is_safe_raster_data_image_uri(trimmed) {
@@ -548,63 +514,37 @@ fn sanitize_image_dest_url(raw_url: &str, base_dir: Option<&Path>) -> Option<Str
     base_dir.and_then(|dir| inline_validated_local_image(trimmed, dir))
 }
 
-fn is_safe_export_link_url(raw_url: &str) -> bool {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:")
-    {
-        return false;
-    }
-    true
-}
-
 fn sanitize_export_events<'a>(events: Vec<Event<'a>>, base_dir: Option<&Path>) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
-    let mut suppressed_raw_tag: Option<&'static str> = None;
-    let mut suppressed_image_depth: usize = 0;
-    let mut suppressed_link_depth: usize = 0;
+    let mut link_allowed_stack: Vec<bool> = Vec::new();
+    let mut image_allowed_stack: Vec<bool> = Vec::new();
 
     for event in events {
-        if let Some(tag_name) = suppressed_raw_tag {
-            match &event {
-                Event::InlineHtml(raw) => {
-                    if matches!(inline_raw_tag_transition(raw), Some((name, false)) if name == tag_name)
-                    {
-                        suppressed_raw_tag = None;
-                    }
-                    continue;
-                }
-                Event::End(
-                    TagEnd::Paragraph
-                    | TagEnd::Heading(_)
-                    | TagEnd::Item
-                    | TagEnd::BlockQuote(_)
-                    | TagEnd::TableCell,
-                ) => {
-                    suppressed_raw_tag = None;
-                    out.push(event);
-                    continue;
-                }
-                _ => continue,
-            }
-        }
-
         match event {
-            Event::Html(raw) => {
-                if is_allowed_benign_html_tag(&raw) {
-                    out.push(Event::Html(raw));
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                out.push(Event::Text(raw));
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                if let Some(safe_url) = sanitize_html_link_href(&dest_url) {
+                    link_allowed_stack.push(true);
+                    out.push(Event::Start(Tag::Link {
+                        link_type,
+                        dest_url: CowStr::from(safe_url.to_owned()),
+                        title,
+                        id,
+                    }));
+                } else {
+                    link_allowed_stack.push(false);
                 }
             }
-            Event::InlineHtml(raw) => {
-                if let Some((tag_name, true)) = inline_raw_tag_transition(&raw) {
-                    suppressed_raw_tag = Some(tag_name);
-                } else if is_allowed_benign_html_tag(&raw) {
-                    out.push(Event::InlineHtml(raw));
+            Event::End(TagEnd::Link) => {
+                if link_allowed_stack.pop().unwrap_or(false) {
+                    out.push(Event::End(TagEnd::Link));
                 }
             }
             Event::Start(Tag::Image {
@@ -614,6 +554,7 @@ fn sanitize_export_events<'a>(events: Vec<Event<'a>>, base_dir: Option<&Path>) -
                 id,
             }) => {
                 if let Some(safe_url) = sanitize_image_dest_url(&dest_url, base_dir) {
+                    image_allowed_stack.push(true);
                     out.push(Event::Start(Tag::Image {
                         link_type,
                         dest_url: CowStr::from(safe_url),
@@ -621,38 +562,12 @@ fn sanitize_export_events<'a>(events: Vec<Event<'a>>, base_dir: Option<&Path>) -
                         id,
                     }));
                 } else {
-                    suppressed_image_depth += 1;
+                    image_allowed_stack.push(false);
                 }
             }
             Event::End(TagEnd::Image) => {
-                if suppressed_image_depth > 0 {
-                    suppressed_image_depth -= 1;
-                } else {
+                if image_allowed_stack.pop().unwrap_or(false) {
                     out.push(Event::End(TagEnd::Image));
-                }
-            }
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }) => {
-                if is_safe_export_link_url(&dest_url) {
-                    out.push(Event::Start(Tag::Link {
-                        link_type,
-                        dest_url,
-                        title,
-                        id,
-                    }));
-                } else {
-                    suppressed_link_depth += 1;
-                }
-            }
-            Event::End(TagEnd::Link) => {
-                if suppressed_link_depth > 0 {
-                    suppressed_link_depth -= 1;
-                } else {
-                    out.push(Event::End(TagEnd::Link));
                 }
             }
             other => out.push(other),
@@ -1881,7 +1796,6 @@ mod tests {
     fn export_html_includes_restrictive_csp_and_strips_raw_html_and_remote_images() {
         let md = concat!(
             "# Hardened Export\n\n",
-            "Safe text<br>with <sup>2</sup>.\n\n",
             "<script>fetch('http://127.0.0.1:9999/block-script')</script>\n\n",
             "Inline <script>window.pwned = true;</script> paragraph.\n\n",
             "<img src=\"http://127.0.0.1:9999/raw-img\" onerror=\"alert(1)\">\n\n",
@@ -1898,18 +1812,17 @@ mod tests {
         let rendered = render_markdown_to_html_document(md, &opts);
 
         assert!(rendered.html.contains(
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;\">"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'\">"
         ));
-        assert!(rendered.html.contains("Safe text<br>with <sup>2</sup>."));
-        assert!(rendered.html.contains("Inline  paragraph."));
         assert!(!rendered.html.contains("<script"));
-        assert!(!rendered.html.contains("window.pwned"));
-        assert!(!rendered.html.contains("block-script"));
         assert!(!rendered.html.contains("<iframe"));
         assert!(!rendered.html.contains("<link"));
-        assert!(!rendered.html.contains("raw-img"));
+        assert!(!rendered.html.contains("<img src=\"http://"));
+        assert!(!rendered.html.contains("<img src=\"file://"));
+        assert!(rendered.html.contains("&lt;script&gt;"));
+        assert!(rendered.html.contains("&lt;iframe "));
         assert!(!rendered.html.contains("md-img.png"));
-        assert!(!rendered.html.contains("file:///etc/passwd"));
+        assert!(rendered.html.contains("<p>localfile</p>"));
         assert!(!rendered.html.contains("javascript:alert"));
         assert!(
             rendered
@@ -2203,6 +2116,209 @@ mod tests {
         assert_eq!(
             fallback_print_html_path(pdf_path),
             PathBuf::from("/tmp/docs/guide.print.html")
+        );
+    }
+
+    #[test]
+    fn raw_html_blocks_comments_and_inline_html_are_escaped_while_trusted_html_remains() {
+        let md = concat!(
+            "# Security Check <script>alert(1)</script>\n\n",
+            "<!-- MARKER_RAW_HTML_COMMENT -->\n",
+            "<div data-marker=\"inert-raw-html-block\">hello</div>\n\n",
+            "Inline <span data-marker=\"inert-inline-html\">text</span>.\n\n",
+            "- [x] Trusted checkbox\n\n",
+            "```rust\nlet x = 1;\n```\n",
+        );
+        let opts = HtmlExportOptions::new("VerifyHtml", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(!rendered.html.contains("<script>"));
+        assert!(!rendered.html.contains("<!-- MARKER_RAW_HTML_COMMENT -->"));
+        assert!(
+            !rendered
+                .html
+                .contains("<div data-marker=\"inert-raw-html-block\">")
+        );
+        assert!(
+            !rendered
+                .html
+                .contains("<span data-marker=\"inert-inline-html\">")
+        );
+        assert!(rendered.html.contains("&lt;script&gt;"));
+        assert!(
+            rendered
+                .html
+                .contains("&lt;!-- MARKER_RAW_HTML_COMMENT --&gt;")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("&lt;div data-marker=\"inert-raw-html-block\"&gt;hello&lt;/div&gt;")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("&lt;span data-marker=\"inert-inline-html\"&gt;text&lt;/span&gt;")
+        );
+        // Trusted accessibility HTML emitted by enhance_export_accessibility must still render.
+        assert!(rendered.html.contains(
+            "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Trusted checkbox\"/>"
+        ));
+        assert!(
+            rendered
+                .html
+                .contains("<pre tabindex=\"0\"><code class=\"language-rust\">")
+        );
+    }
+
+    #[test]
+    fn export_url_allowlist_blocks_unsafe_schemes_and_preserves_safe_urls() {
+        let md = concat!(
+            "[js-link](javascript:void(0))\n\n",
+            "[upper-js](JaVaScRiPt:alert(1))\n\n",
+            "[data-link](data:text/html,<script>alert(1)</script>)\n\n",
+            "[file-link](file:///etc/hosts)\n\n",
+            "![data-img](data:text/plain;base64,SGVsbG8=)\n\n",
+            "![file-img](file:///etc/passwd)\n\n",
+            "[https-link](https://example.com/docs)\n\n",
+            "[http-link](http://example.com/page)\n\n",
+            "[mail-link](mailto:user@example.com)\n\n",
+            "[rel-link](./guide.md)\n\n",
+            "[frag-link](#section-1)\n\n",
+            "![safe-img](https://example.com/logo.png)\n\n",
+            "![rel-img](./diagram.png)\n",
+        );
+        let opts = HtmlExportOptions::new("VerifyUrls", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(!rendered.html.contains("javascript:"));
+        assert!(!rendered.html.contains("JaVaScRiPt:"));
+        assert!(!rendered.html.contains("data:text/"));
+        assert!(!rendered.html.contains("file:///"));
+        // Link text and image alt text remain as harmless plain text.
+        assert!(rendered.html.contains("<p>js-link</p>"));
+        assert!(rendered.html.contains("<p>upper-js</p>"));
+        assert!(rendered.html.contains("<p>file-link</p>"));
+        assert!(rendered.html.contains("<p>data-img</p>"));
+        assert!(rendered.html.contains("<p>file-img</p>"));
+
+        // Safe URL schemes and relative/fragment links are preserved.
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"https://example.com/docs\">https-link</a>")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"http://example.com/page\">http-link</a>")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"mailto:user@example.com\">mail-link</a>")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"./guide.md\">rel-link</a>")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"#section-1\">frag-link</a>")
+        );
+        // Remote and unscoped relative images are omitted (alt text preserved) to prevent SSRF
+        // and cross-directory local file loads.
+        assert!(!rendered.html.contains("https://example.com/logo.png"));
+        assert!(!rendered.html.contains("./diagram.png"));
+        assert!(rendered.html.contains("<p>safe-img</p>"));
+        assert!(rendered.html.contains("<p>rel-img</p>"));
+    }
+
+    #[test]
+    fn export_options_sanitize_css_font_family_metacharacters() {
+        let opts = HtmlExportOptions::new(
+            "Fonts",
+            false,
+            Language::En,
+            Some("Inter</style><script>alert(1)</script>;}\n'\"\\"),
+            Some("JetBrains Mono\"; } body { display: none; }\r\n<style>"),
+        );
+
+        for font in [&opts.base_font, &opts.code_font] {
+            assert!(!font.contains('<'));
+            assert!(!font.contains('>'));
+            assert!(!font.contains(';'));
+            assert!(!font.contains('{'));
+            assert!(!font.contains('}'));
+            assert!(!font.contains('\\'));
+            assert!(!font.contains('\n'));
+            assert!(!font.contains('\r'));
+            assert!(!font.contains('\''));
+        }
+
+        let rendered = render_markdown_to_html_document("# Hello\n", &opts);
+        assert!(!rendered.html.contains("<script>"));
+        // Only the document's single closing </style> tag should exist.
+        assert_eq!(rendered.html.matches("</style>").count(), 1);
+
+        // Font strings consisting only of stripped characters fall back to defaults.
+        let fallback_opts = HtmlExportOptions::new(
+            "Fallback",
+            false,
+            Language::En,
+            Some("  <>\"';{}\\\n\r  "),
+            Some(";;;"),
+        );
+        assert_eq!(fallback_opts.base_font, DEFAULT_BASE_FONT);
+        assert_eq!(fallback_opts.code_font, DEFAULT_CODE_FONT);
+    }
+
+    #[test]
+    fn exported_html_includes_restrictive_csp_meta_tag() {
+        let opts = HtmlExportOptions::new("CSP", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document("# CSP Check\n", &opts);
+
+        assert!(rendered.html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'\">"
+        ));
+    }
+
+    #[test]
+    fn export_security_verification_check() {
+        let md = concat!(
+            "# Export Security Check\n\n",
+            "BENIGN_BODY_MARKER\n\n",
+            "<!-- MARKER_RAW_HTML_COMMENT -->\n",
+            "<div data-marker=\"inert-raw-html-block\">hello</div>\n\n",
+            "Inline <span data-marker=\"inert-inline-html\">text</span>.\n\n",
+            "[inert-js-link](javascript:void(0))\n\n",
+            "![inert-data-img](data:text/plain;base64,SGVsbG8=)\n\n",
+            "[inert-file-link](file:///etc/hosts)\n",
+        );
+        let opts = HtmlExportOptions::new("VerifyExport", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(rendered.html.contains("BENIGN_BODY_MARKER"));
+        assert!(!rendered.html.contains("<!-- MARKER_RAW_HTML_COMMENT -->"));
+        assert!(
+            !rendered
+                .html
+                .contains("<div data-marker=\"inert-raw-html-block\">")
+        );
+        assert!(
+            !rendered
+                .html
+                .contains("<span data-marker=\"inert-inline-html\">")
+        );
+        assert!(!rendered.html.contains("href=\"javascript:"));
+        assert!(!rendered.html.contains("src=\"data:"));
+        assert!(!rendered.html.contains("href=\"file://"));
+        assert!(
+            rendered
+                .html
+                .contains("http-equiv=\"Content-Security-Policy\"")
         );
     }
 }
