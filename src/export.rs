@@ -125,11 +125,9 @@ impl ExportError {
     pub(crate) fn localized_message(&self, lang: Language, path: &Path) -> String {
         let name = file_name(path);
         match self {
-            Self::Io(err) => error_export_write_file(lang, &name, err),
-            Self::BrowserLaunch(err) => error_export_browser_launch(lang, err),
-            Self::BrowserFailed { code, stderr } => {
-                error_export_browser_failed(lang, *code, stderr)
-            }
+            Self::Io(_) => error_export_write_file(lang, &name),
+            Self::BrowserLaunch(_) => error_export_browser_launch(lang),
+            Self::BrowserFailed { .. } => error_export_browser_failed(lang),
             Self::BrowserTimeout => error_export_browser_timeout(lang),
             Self::EmptyOutput => error_export_empty_output(lang, &name),
         }
@@ -298,7 +296,7 @@ pub(crate) fn render_markdown_to_html_document(
     }
 
     let sanitized_events = sanitize_export_events(processed_events, options.base_dir.as_deref());
-    let accessible_events = enhance_export_accessibility(sanitized_events);
+    let accessible_events = enhance_export_accessibility(sanitized_events, options.lang);
 
     let mut body_html = String::new();
     html::push_html(&mut body_html, accessible_events.into_iter());
@@ -590,13 +588,14 @@ fn task_item_plain_text(remaining_events: &[Event<'_>]) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
+fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> Vec<Event<'a>> {
+    let fallback_task_label = strings(lang).task_item;
     let mut labels: Vec<Option<String>> = vec![None; events.len()];
     for (idx, event) in events.iter().enumerate() {
         if matches!(event, Event::TaskListMarker(_)) {
             let text = task_item_plain_text(&events[idx + 1..]);
             let label = if text.is_empty() {
-                "Task item".to_owned()
+                fallback_task_label.to_owned()
             } else {
                 text
             };
@@ -608,7 +607,7 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
     for (idx, event) in events.into_iter().enumerate() {
         match event {
             Event::TaskListMarker(checked) => {
-                let label = labels[idx].as_deref().unwrap_or("Task item");
+                let label = labels[idx].as_deref().unwrap_or(fallback_task_label);
                 let escaped_label = escape_html(label);
                 let input_html = if checked {
                     format!(
@@ -1656,11 +1655,10 @@ mod tests {
         assert!(rendered.html.contains(
             "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Nested child task\"/>"
         ));
-        assert!(
-            rendered
-                .html
-                .contains("<input disabled=\"\" type=\"checkbox\" aria-label=\"Task item\"/>")
-        );
+        assert!(rendered.html.contains(&format!(
+            "<input disabled=\"\" type=\"checkbox\" aria-label=\"{}\"/>",
+            strings(Language::En).task_item
+        )));
         assert!(rendered.html.contains(
             "<input disabled=\"\" type=\"checkbox\" aria-label=\"Loose item with code\"/>"
         ));
@@ -1677,6 +1675,22 @@ mod tests {
                 .html
                 .contains(".mdx-prose li > input[type=\"checkbox\"]")
         );
+    }
+
+    #[test]
+    fn empty_task_list_checkbox_uses_localized_chinese_fallback_label() {
+        let md = "- [ ] \n- [x] \n";
+        let opts = HtmlExportOptions::new("待办", false, Language::Zh, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+        let zh_label = strings(Language::Zh).task_item;
+
+        assert!(rendered.html.contains(&format!(
+            "<input disabled=\"\" type=\"checkbox\" aria-label=\"{zh_label}\"/>"
+        )));
+        assert!(rendered.html.contains(&format!(
+            "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"{zh_label}\"/>"
+        )));
+        assert!(!rendered.html.contains("Task item"));
     }
 
     #[test]

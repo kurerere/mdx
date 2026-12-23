@@ -817,6 +817,7 @@ pub(crate) struct State {
     pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) config_writer: settings::ConfigWriter,
     pub(crate) config_alert: Option<ConfigAlert>,
+    pub(crate) config_alert_details_expanded: bool,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -2267,6 +2268,7 @@ impl Default for State {
             pending_persisted_config: None,
             config_writer: settings::ConfigWriter::new(),
             config_alert: None,
+            config_alert_details_expanded: false,
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -2680,7 +2682,7 @@ impl State {
                         self.pending_persisted_config = None;
                     }
                     if matches!(self.config_alert, Some(ConfigAlert::SaveFailed { .. })) {
-                        self.config_alert = None;
+                        self.clear_config_alert();
                         changed = true;
                     }
                 }
@@ -2692,8 +2694,7 @@ impl State {
                         self.pending_persisted_config = None;
                     }
                     let next_alert = Some(ConfigAlert::SaveFailed { error });
-                    if self.config_alert != next_alert {
-                        self.config_alert = next_alert;
+                    if self.set_config_alert(next_alert) {
                         changed = true;
                     }
                 }
@@ -2725,6 +2726,21 @@ impl State {
         self.config_writer.writes_completed()
     }
 
+    pub(crate) fn clear_config_alert(&mut self) {
+        self.config_alert = None;
+        self.config_alert_details_expanded = false;
+    }
+
+    pub(crate) fn set_config_alert(&mut self, alert: Option<ConfigAlert>) -> bool {
+        if self.config_alert != alert {
+            self.config_alert = alert;
+            self.config_alert_details_expanded = false;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn apply_loaded_config(
         &mut self,
         path: PathBuf,
@@ -2736,32 +2752,32 @@ impl State {
         self.pending_persisted_config = None;
         let cfg = match outcome {
             settings::ConfigLoadOutcome::Loaded(cfg) => {
-                self.config_alert = None;
+                self.clear_config_alert();
                 *cfg
             }
             settings::ConfigLoadOutcome::Missing => {
                 self.last_persisted_config = None;
-                self.config_alert = None;
+                self.clear_config_alert();
                 return;
             }
             settings::ConfigLoadOutcome::Corrupt(error) => {
                 let backup_path = settings::backup_config_file(&path).ok();
                 self.last_persisted_config = None;
-                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                self.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
                     issue: ConfigLoadIssue::Corrupt,
                     error,
                     backup_path,
-                });
+                }));
                 return;
             }
             settings::ConfigLoadOutcome::Unreadable(error) => {
                 let backup_path = settings::backup_config_file(&path).ok();
                 self.last_persisted_config = None;
-                self.config_alert = Some(ConfigAlert::StartupLoadFailed {
+                self.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
                     issue: ConfigLoadIssue::Unreadable,
                     error,
                     backup_path,
-                });
+                }));
                 return;
             }
         };
