@@ -199,6 +199,12 @@ pub struct Strings {
     pub split: &'static str,
     pub outline: &'static str,
     pub files: &'static str,
+    pub search: &'static str,
+    pub search_in_folder_placeholder: &'static str,
+    pub search_prompt: &'static str,
+    pub search_scanning: &'static str,
+    pub search_no_results: &'static str,
+    pub search_clear: &'static str,
     pub backlinks: &'static str,
     pub no_backlinks: &'static str,
     pub backlinks_loading: &'static str,
@@ -493,6 +499,7 @@ pub struct Strings {
     pub shortcut_quick_switcher: &'static str,
     pub shortcut_command_palette: &'static str,
     pub shortcut_find: &'static str,
+    pub shortcut_find_in_folder: &'static str,
     pub shortcut_replace: &'static str,
     pub shortcut_reload: &'static str,
     pub shortcut_find_next: &'static str,
@@ -555,6 +562,12 @@ pub static ZH: Strings = Strings {
     split: "分屏",
     outline: "大纲",
     files: "文件",
+    search: "搜索",
+    search_in_folder_placeholder: "在文件夹中搜索…",
+    search_prompt: "输入关键词以搜索文件夹中的 Markdown 文件",
+    search_scanning: "正在搜索…",
+    search_no_results: "未找到匹配结果",
+    search_clear: "清除搜索",
     backlinks: "反向链接",
     no_backlinks: "暂无反向链接",
     backlinks_loading: "正在索引链接…",
@@ -849,6 +862,7 @@ pub static ZH: Strings = Strings {
     shortcut_quick_switcher: "快速切换文件",
     shortcut_command_palette: "命令面板",
     shortcut_find: "查找",
+    shortcut_find_in_folder: "在文件夹中查找",
     shortcut_replace: "替换",
     shortcut_reload: "刷新文档",
     shortcut_find_next: "下一个匹配",
@@ -911,6 +925,12 @@ pub static EN: Strings = Strings {
     split: "Split",
     outline: "Outline",
     files: "Files",
+    search: "Search",
+    search_in_folder_placeholder: "Search in folder…",
+    search_prompt: "Type to search Markdown files in this folder",
+    search_scanning: "Searching…",
+    search_no_results: "No results found",
+    search_clear: "Clear search",
     backlinks: "Backlinks",
     no_backlinks: "No backlinks",
     backlinks_loading: "Indexing links…",
@@ -1205,6 +1225,7 @@ pub static EN: Strings = Strings {
     shortcut_quick_switcher: "Quick Switcher",
     shortcut_command_palette: "Command Palette",
     shortcut_find: "Find",
+    shortcut_find_in_folder: "Find in Folder",
     shortcut_replace: "Replace",
     shortcut_reload: "Reload from Disk",
     shortcut_find_next: "Find Next",
@@ -1253,6 +1274,39 @@ pub const fn strings(lang: Language) -> &'static Strings {
     match lang {
         Language::Zh => &ZH,
         Language::En => &EN,
+    }
+}
+
+pub fn workspace_search_summary(
+    lang: Language,
+    matches: usize,
+    files: usize,
+    scanning: bool,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if scanning {
+                format!("{matches} 个结果，{files} 个文件（搜索中…）")
+            } else {
+                format!("{matches} 个结果，{files} 个文件")
+            }
+        }
+        Language::En => {
+            let match_word = if matches == 1 { "result" } else { "results" };
+            let file_word = if files == 1 { "file" } else { "files" };
+            if scanning {
+                format!("{matches} {match_word} in {files} {file_word} (searching…)")
+            } else {
+                format!("{matches} {match_word} in {files} {file_word}")
+            }
+        }
+    }
+}
+
+pub fn workspace_search_truncated_notice(lang: Language, limit: usize) -> String {
+    match lang {
+        Language::Zh => format!("结果已达上限，仅显示前 {limit} 条匹配"),
+        Language::En => format!("Showing first {limit} matches (limit reached)"),
     }
 }
 

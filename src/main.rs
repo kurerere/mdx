@@ -38,6 +38,7 @@ mod updater;
 mod wikilink;
 mod windows;
 mod worker;
+mod workspace_search;
 
 use std::path::PathBuf;
 use std::sync::Arc;

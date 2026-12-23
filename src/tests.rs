@@ -14206,36 +14206,46 @@ let c = 3;
         let path = PathBuf::from("/tmp/report.pdf");
         let io_err = crate::error::AppError::export_document(
             path.clone(),
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::Io("Permission denied (os error 13)".to_owned()),
+            None,
             1,
         );
         let launch_err = crate::error::AppError::export_document(
             path.clone(),
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserLaunch("No such file or directory".to_owned()),
+            None,
             1,
         );
         let failed_stderr_err = crate::error::AppError::export_document(
             path.clone(),
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserFailed {
                 code: Some(1),
                 stderr: "ERROR:gpu_process_host.cc(991) crash".to_owned(),
             },
+            None,
             1,
         );
         let failed_code_only_err = crate::error::AppError::export_document(
             path.clone(),
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserFailed {
                 code: Some(42),
                 stderr: String::new(),
             },
+            None,
             1,
         );
         let failed_unknown_err = crate::error::AppError::export_document(
             path,
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserFailed {
                 code: None,
                 stderr: String::new(),
             },
+            None,
             1,
         );
 
@@ -14267,10 +14277,12 @@ let c = 3;
 
         let with_stderr = crate::error::AppError::export_document(
             path.clone(),
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserFailed {
                 code: Some(1),
                 stderr: "  headless chrome stderr  \n".to_owned(),
             },
+            None,
             1,
         );
         assert_eq!(
@@ -14280,20 +14292,24 @@ let c = 3;
 
         let code_only = crate::error::AppError::export_document(
             path.clone(),
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserFailed {
                 code: Some(7),
                 stderr: "   ".to_owned(),
             },
+            None,
             1,
         );
         assert_eq!(code_only.detail().as_deref(), Some("exit code 7"));
 
         let empty_and_no_code = crate::error::AppError::export_document(
             path,
+            crate::export::ExportFormat::Pdf,
             crate::export::ExportError::BrowserFailed {
                 code: None,
                 stderr: " \n\t ".to_owned(),
             },
+            None,
             1,
         );
         assert_eq!(empty_and_no_code.detail().as_deref(), None);
@@ -37393,6 +37409,186 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             vec![id_b, id_c],
             "completing K distinct images should trigger O(K) visible image memo rebuilds"
         );
+    }
+
+    #[test]
+    fn sidebar_mode_serialization_backward_compatible() {
+        use crate::folder_tree::SidebarMode;
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"outline\"").unwrap(),
+            SidebarMode::Outline
+        );
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"files\"").unwrap(),
+            SidebarMode::Files
+        );
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"search\"").unwrap(),
+            SidebarMode::Search
+        );
+        assert_eq!(
+            serde_json::to_string(&SidebarMode::Search).unwrap(),
+            "\"search\""
+        );
+    }
+
+    #[test]
+    fn workspace_search_shortcut_opens_sidebar_and_focuses_input() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("note.md"), "# Note\nhello world\n").unwrap();
+
+        let mut rt = runtime();
+        rt.set_system_reduced_motion(true);
+        rt.state.reset_to_empty();
+        rt.state.folder_tree.clear();
+        rt.frame(0.0);
+        assert!(!rt.state.sidebar_open);
+        assert!(rt.state.folder_tree.root.is_none());
+
+        // Press Cmd/Ctrl+Shift+F with no folder open: opens sidebar to Search and shows empty state.
+        let ev = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, ev.clone()));
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert!(rt.find("search-empty-open-folder").is_some());
+
+        // Close sidebar, open a folder, then press Cmd/Ctrl+Shift+F again: focuses workspace-search-input.
+        rt.state.open_folder(tmp.path());
+        rt.state.sidebar_open = false;
+        rt.state.sidebar_mode = SidebarMode::Outline;
+        rt.frame(0.0);
+
+        assert!(dispatch_key(&mut rt, ev));
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert!(rt.state.workspace_search.query.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("workspace-search-input"));
+    }
+
+    #[test]
+    fn workspace_search_toggles_and_inline_regex_error() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("words.md"), "Foo foo foobar\n").unwrap();
+
+        let mut rt = runtime();
+        rt.state.open_folder(tmp.path());
+        rt.state.sidebar_mode = SidebarMode::Search;
+        rt.state.sidebar_open = true;
+        rt.state.workspace_search.query = rune::TextEdit::new("[unclosed");
+        rt.state.toggle_workspace_search_regex();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        rt.frame(0.0);
+
+        assert!(rt.state.workspace_search.regex_error.is_some());
+        assert!(rt.find("workspace-search-regex-error").is_some());
+
+        // Switch off regex and test case-sensitive + whole-word toggles.
+        rt.state.workspace_search.query = rune::TextEdit::new("foo");
+        rt.state.toggle_workspace_search_regex();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert!(rt.state.workspace_search.regex_error.is_none());
+        assert_eq!(rt.state.workspace_search.total_matches, 3);
+
+        rt.state.toggle_workspace_search_case();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_matches, 2);
+
+        rt.state.toggle_workspace_search_whole_word();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_matches, 1);
+    }
+
+    #[test]
+    fn workspace_search_dirty_buffer_and_click_to_scroll_source_and_preview() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha_path = tmp.path().join("alpha.md");
+        let beta_path = tmp.path().join("beta.md");
+        std::fs::write(&alpha_path, "disk_alpha_content\n").unwrap();
+        let mut beta_lines = String::new();
+        for i in 1..=79 {
+            beta_lines.push_str(&format!("Paragraph line {i}\n\n"));
+        }
+        let target_offset = beta_lines.len();
+        beta_lines.push_str("Deep target_needle_token here\n");
+        std::fs::write(&beta_path, &beta_lines).unwrap();
+
+        let mut rt = runtime();
+        rt.state.open_folder(tmp.path());
+        load_file(&mut rt.state, &alpha_path);
+
+        // Edit alpha.md in memory without saving.
+        let doc = rt.state.active_document_mut().unwrap();
+        doc.switch_to_source();
+        doc.edit.text = "unsaved_live_token\n".to_owned();
+        doc.cached_dirty = true;
+
+        rt.state.sidebar_mode = SidebarMode::Search;
+        rt.state.sidebar_open = true;
+        rt.state.workspace_search.query = rune::TextEdit::new("unsaved_live_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(rt.state.workspace_search.groups[0].display_path, "alpha.md");
+
+        // Search for deep token in unopened beta.md and click result via async DocumentIoWorker.
+        rt.state.workspace_search.query = rune::TextEdit::new("target_needle_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(rt.state.workspace_search.groups[0].display_path, "beta.md");
+        let match_byte_offset = rt.state.workspace_search.groups[0].matches[0].byte_offset;
+        assert_eq!(match_byte_offset, target_offset + "Deep ".len());
+
+        rt.state.force_async_doc_io = true;
+        rt.update(|s, tx| {
+            s.open_workspace_search_match(0, 0, tx);
+        });
+        assert!(rt.state.workspace_search.pending_navigation.is_some());
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.workspace_search.pending_navigation.is_none());
+        let active_doc = rt.state.active_document().unwrap();
+        assert_eq!(active_doc.path(), Some(beta_path.as_path()));
+        assert_eq!(active_doc.mode, DocumentMode::Preview);
+        assert!(active_doc.find_replace.open);
+        assert_eq!(active_doc.find_replace.matches.len(), 1);
+        assert_eq!(active_doc.find_replace.current, 0);
+
+        // Switch beta.md to Source mode and click the same result again: jumps to exact byte offset.
+        rt.state.active_document_mut().unwrap().switch_to_source();
+        rt.state.active_document_mut().unwrap().edit.set_caret(0);
+        rt.update(|s, tx| {
+            s.open_workspace_search_match(0, 0, tx);
+        });
+        let source_doc = rt.state.active_document().unwrap();
+        assert_eq!(source_doc.mode, DocumentMode::Source);
+        assert_eq!(source_doc.edit.focus, match_byte_offset);
+        assert!(source_doc.find_replace.open);
+        assert_eq!(source_doc.find_replace.matches.len(), 1);
     }
 
     #[test]

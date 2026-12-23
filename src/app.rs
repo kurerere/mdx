@@ -13,6 +13,7 @@ use crate::export::{
     HtmlExportOptions, default_export_file_name,
 };
 use crate::file_watcher::FileWatcher;
+use crate::find_replace::MatchLocation;
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
     SidebarMode, create_new_markdown_file,
@@ -34,6 +35,10 @@ use crate::windows::{
     PRIMARY_WINDOW_KEY, TabTearSession, WindowMeta, WindowSlot, initial_window_meta,
 };
 use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy, WorkerQueue};
+use crate::workspace_search::{
+    PendingSearchNavigation, WORKSPACE_SEARCH_DEBOUNCE_SECS, WorkspaceSearchJob,
+    WorkspaceSearchState, WorkspaceSearchWorker,
+};
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
 use rune::WindowGeometry;
@@ -814,6 +819,7 @@ pub(crate) struct State {
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
     pub(crate) folder_tree: FolderTreeState,
+    pub(crate) workspace_search: WorkspaceSearchState,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_ratio: f32,
@@ -879,6 +885,7 @@ pub(crate) struct State {
     pub(crate) last_closed_session: Option<SessionManifest>,
     pub(crate) recovery_prompt: Option<RecoveryPromptState>,
     pub(crate) folder_scan_worker: FolderScanWorker,
+    pub(crate) workspace_search_worker: WorkspaceSearchWorker,
     pub(crate) link_index_worker: crate::wikilink::LinkIndexWorker,
     pub(crate) file_watcher: FileWatcher,
     pub(crate) next_open_batch_id: u64,
@@ -2267,6 +2274,7 @@ impl Default for State {
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
             folder_tree: FolderTreeState::default(),
+            workspace_search: WorkspaceSearchState::default(),
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
             split_ratio: settings::SPLIT_RATIO_DEFAULT,
@@ -2332,6 +2340,7 @@ impl Default for State {
             last_closed_session: None,
             recovery_prompt: None,
             folder_scan_worker: FolderScanWorker::new(),
+            workspace_search_worker: WorkspaceSearchWorker::new(),
             link_index_worker: crate::wikilink::LinkIndexWorker::new(),
             file_watcher: FileWatcher::new(),
             next_open_batch_id: 1,
@@ -4666,9 +4675,17 @@ impl State {
                             s.open_document_in_tab(*doc);
                             s.errors.clear_for_path(&path);
                             record_recent(&mut s.recent, path);
+                            s.apply_pending_search_navigation(tx);
                             true
                         }
                         Err(e) => {
+                            if s.workspace_search
+                                .pending_navigation
+                                .as_ref()
+                                .is_some_and(|nav| nav.path == path)
+                            {
+                                s.workspace_search.pending_navigation = None;
+                            }
                             s.push_error(AppError::read_file(path, &e, None, false));
                             false
                         }
@@ -6826,6 +6843,13 @@ impl State {
             if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
             }
+        } else if self.sidebar_mode == SidebarMode::Search {
+            self.sync_auto_folder_root();
+            if !self.workspace_search.query.text.is_empty()
+                && self.workspace_search.searched_root != self.folder_tree.root
+            {
+                self.dispatch_workspace_search_now();
+            }
         } else if self.sidebar_mode == SidebarMode::Backlinks {
             self.sync_auto_folder_root();
             self.ensure_link_index();
@@ -6847,6 +6871,13 @@ impl State {
             self.sync_auto_folder_root();
             if self.folder_tree.root.is_some() && self.folder_tree.root == prev_root {
                 self.refresh_folder_tree();
+            }
+        } else if mode == SidebarMode::Search {
+            self.sync_auto_folder_root();
+            if !self.workspace_search.query.text.is_empty()
+                && self.workspace_search.searched_root != self.folder_tree.root
+            {
+                self.dispatch_workspace_search_now();
             }
         } else if mode == SidebarMode::Backlinks {
             self.sync_auto_folder_root();
@@ -6883,7 +6914,14 @@ impl State {
         self.enqueue_folder_scan_job(root.clone(), ancestors);
         self.enqueue_link_index_full_scan();
         self.sidebar_open = true;
-        self.sidebar_mode = SidebarMode::Files;
+        if self.sidebar_mode == SidebarMode::Search {
+            self.workspace_search.clear_results();
+            if !self.workspace_search.query.text.is_empty() {
+                self.dispatch_workspace_search_now();
+            }
+        } else if self.sidebar_mode != SidebarMode::Files {
+            self.sidebar_mode = SidebarMode::Files;
+        }
         self.persist_config();
         self.errors.clear_open_dialog();
         self.errors.clear_open_folder(&root);
@@ -7187,6 +7225,331 @@ impl State {
             }
         }
         !dirty_windows.is_empty() || index_applied
+    }
+
+    pub(crate) fn open_workspace_search(&mut self, tx: &mut Tx) {
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        self.sidebar_open = true;
+        if self.sidebar_mode != SidebarMode::Search {
+            self.sidebar_mode = SidebarMode::Search;
+            self.persist_config();
+        }
+        self.sync_auto_folder_root();
+
+        let prefill = if !self.workspace_search.query.focused {
+            self.active_document()
+                .and_then(OpenDocument::selected_single_line_text)
+        } else {
+            None
+        };
+        let mut should_search = false;
+        if let Some(sel) = prefill
+            && sel != self.workspace_search.query.text
+        {
+            self.workspace_search.query = rune::TextEdit::new(sel);
+            should_search = true;
+        }
+        self.workspace_search.query.focused = true;
+        let len = self.workspace_search.query.text.len();
+        self.workspace_search.query.set_selection(0, len);
+        tx.focus("workspace-search-input", false);
+
+        if should_search
+            || (!self.workspace_search.query.text.is_empty()
+                && self.workspace_search.searched_root != self.folder_tree.root)
+        {
+            self.dispatch_workspace_search_now();
+        }
+    }
+
+    pub(crate) fn schedule_workspace_search(&mut self, tx: &mut Tx) {
+        if self.workspace_search.query.text.is_empty() {
+            self.workspace_search.clear_results();
+            return;
+        }
+        if self.folder_tree.root.is_none() {
+            self.workspace_search.clear_results();
+            return;
+        }
+        // Cancel any obsolete in-flight scan immediately while waiting for debounce.
+        self.workspace_search.cancel_active();
+        let due = tx.clock() + WORKSPACE_SEARCH_DEBOUNCE_SECS;
+        self.workspace_search.debounce_at = Some(due);
+        tx.wake_at(due);
+    }
+
+    pub(crate) fn clear_workspace_search_query(&mut self, tx: &mut Tx) {
+        self.workspace_search.query = rune::TextEdit::default();
+        self.workspace_search.query.focused = true;
+        self.workspace_search.clear_results();
+        tx.focus("workspace-search-input", false);
+    }
+
+    pub(crate) fn toggle_workspace_search_case(&mut self) {
+        self.workspace_search.case_sensitive = !self.workspace_search.case_sensitive;
+        self.dispatch_workspace_search_now();
+    }
+
+    pub(crate) fn toggle_workspace_search_whole_word(&mut self) {
+        self.workspace_search.whole_word = !self.workspace_search.whole_word;
+        self.dispatch_workspace_search_now();
+    }
+
+    pub(crate) fn toggle_workspace_search_regex(&mut self) {
+        self.workspace_search.use_regex = !self.workspace_search.use_regex;
+        self.dispatch_workspace_search_now();
+    }
+
+    pub(crate) fn toggle_workspace_search_file(&mut self, path: &Path) {
+        self.workspace_search.toggle_file_collapsed(path);
+    }
+
+    pub(crate) fn snapshot_dirty_buffers(&self) -> HashMap<PathBuf, String> {
+        let mut dirty = HashMap::new();
+        let mut collect_tabs = |tabs: &[Tab]| {
+            for tab in tabs {
+                if let Some(doc) = tab.as_document()
+                    && doc.is_dirty()
+                    && let Some(path) = doc.path()
+                {
+                    let text = doc.markdown_text();
+                    dirty.insert(path.to_path_buf(), text.clone());
+                    if let Some(canon) = doc.canonical_path()
+                        && canon != path
+                    {
+                        dirty.insert(canon.to_path_buf(), text);
+                    }
+                }
+            }
+        };
+        collect_tabs(&self.tabs);
+        for (key, slot) in &self.other_windows {
+            if self.window_meta.get(key).is_some_and(|m| m.open) {
+                collect_tabs(&slot.tabs);
+            }
+        }
+        dirty
+    }
+
+    pub(crate) fn dispatch_workspace_search_now(&mut self) {
+        if self.workspace_search.query.text.is_empty() {
+            self.workspace_search.clear_results();
+            return;
+        }
+        let Some(root) = self.folder_tree.root.clone() else {
+            self.workspace_search.clear_results();
+            return;
+        };
+        let generation = self.workspace_search.begin_scan(root.clone());
+        let dirty_buffers = self.snapshot_dirty_buffers();
+        let job = WorkspaceSearchJob {
+            window_key: self.loaded_window.clone(),
+            root,
+            query: self.workspace_search.query.text.clone(),
+            case_sensitive: self.workspace_search.case_sensitive,
+            whole_word: self.workspace_search.whole_word,
+            use_regex: self.workspace_search.use_regex,
+            show_all_files: self.folder_tree.show_all_files,
+            generation,
+            cancel_token: Arc::clone(&self.workspace_search.cancel_token),
+            dirty_buffers,
+            wake_handle: self.primary_handle.clone(),
+        };
+        self.workspace_search_worker.enqueue(job);
+    }
+
+    pub(crate) fn apply_completed_workspace_search(&mut self) -> bool {
+        let updates = self.workspace_search_worker.drain_completed();
+        if updates.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for update in updates {
+            if !self.is_window_open(&update.window_key) {
+                continue;
+            }
+            let win_key = update.window_key.clone();
+            let applied =
+                self.with_window_slot(&win_key, |s| s.workspace_search.apply_update(update));
+            changed |= applied;
+        }
+        changed
+    }
+
+    pub(crate) fn poll_workspace_search(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = self.apply_completed_workspace_search();
+        let mut due_windows = Vec::new();
+        if let Some(due) = self.workspace_search.debounce_at {
+            if now >= due {
+                due_windows.push(self.loaded_window.clone());
+            } else {
+                tx.wake_at(due);
+            }
+        }
+        for (key, slot) in &self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            if let Some(due) = slot.workspace_search.debounce_at {
+                if now >= due {
+                    due_windows.push(key.clone());
+                } else {
+                    tx.wake_at(due);
+                }
+            }
+        }
+        for win_key in due_windows {
+            self.with_window_slot(&win_key, |s| {
+                s.workspace_search.debounce_at = None;
+                s.dispatch_workspace_search_now();
+            });
+            changed = true;
+        }
+        if self.primary_handle.is_none() && self.workspace_search_worker.has_pending_or_in_flight()
+        {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed
+    }
+
+    pub(crate) fn open_workspace_search_match(
+        &mut self,
+        group_idx: usize,
+        match_idx: usize,
+        tx: &mut Tx,
+    ) {
+        let Some(group) = self.workspace_search.groups.get(group_idx) else {
+            return;
+        };
+        let Some(m) = group.matches.get(match_idx) else {
+            return;
+        };
+        let path = group.path.clone();
+        let canonical_path = group.canonical_path.clone();
+        let nav = PendingSearchNavigation {
+            path: path.clone(),
+            canonical_path: canonical_path.clone(),
+            byte_offset: m.byte_offset,
+            byte_end: m.byte_end,
+            line_number: m.line_number,
+            match_idx,
+            query: self.workspace_search.query.text.clone(),
+            case_sensitive: self.workspace_search.case_sensitive,
+            whole_word: self.workspace_search.whole_word,
+            use_regex: self.workspace_search.use_regex,
+        };
+        self.workspace_search.pending_navigation = Some(nav);
+
+        // If the file is already open in a tab in this window, activate it immediately.
+        let existing_idx = self.tabs.iter().position(|t| {
+            t.as_document().is_some_and(|d| {
+                d.path().is_some_and(|p| {
+                    crate::windows::cached_paths_match(
+                        p,
+                        d.canonical_path(),
+                        &path,
+                        canonical_path.as_deref(),
+                    )
+                })
+            })
+        });
+        if let Some(idx) = existing_idx {
+            self.tab_context_menu = None;
+            self.outline_drag = None;
+            self.outline_minimap_open = false;
+            self.commit_active_document_block();
+            self.active = idx;
+            self.sync_active_document_text_scale();
+            self.apply_pending_search_navigation(tx);
+            return;
+        }
+
+        let loaded = load_file_with_persist(self, &path, true);
+        if loaded && !self.should_use_async_doc_io() {
+            self.apply_pending_search_navigation(tx);
+        } else if !loaded {
+            self.workspace_search.pending_navigation = None;
+        }
+    }
+
+    pub(crate) fn apply_pending_search_navigation(&mut self, tx: &mut Tx) {
+        let Some(nav) = self.workspace_search.pending_navigation.as_ref() else {
+            return;
+        };
+        let matches_active = self.active_document().is_some_and(|doc| {
+            doc.path().is_some_and(|p| {
+                crate::windows::cached_paths_match(
+                    p,
+                    doc.canonical_path(),
+                    &nav.path,
+                    nav.canonical_path.as_deref(),
+                )
+            })
+        });
+        if !matches_active {
+            return;
+        }
+        let Some(nav) = self.workspace_search.pending_navigation.take() else {
+            return;
+        };
+        let Some(doc) = self.active_document_mut() else {
+            return;
+        };
+
+        doc.find_replace.open = true;
+        doc.find_replace.query = rune::TextEdit::new(nav.query);
+        doc.find_replace.case_sensitive = nav.case_sensitive;
+        doc.find_replace.whole_word = nav.whole_word;
+        doc.find_replace.use_regex = nav.use_regex;
+        doc.refresh_find_matches();
+
+        match doc.mode {
+            DocumentMode::Source | DocumentMode::Split => {
+                if !doc.find_replace.matches.is_empty() {
+                    let best_idx = doc
+                        .find_replace
+                        .matches
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, loc)| match loc {
+                            MatchLocation::Source { range } => {
+                                range.start.abs_diff(nav.byte_offset)
+                            }
+                            _ => usize::MAX,
+                        })
+                        .map_or(0, |(i, _)| i);
+                    doc.find_replace.current = best_idx;
+                    doc.find_replace.bump_rev();
+                }
+                doc.jump_to_source_offset(nav.byte_offset, tx);
+            }
+            DocumentMode::Preview => {
+                if !doc.find_replace.matches.is_empty() {
+                    let target_idx = doc
+                        .blocks
+                        .map_source_offset_to_block(nav.byte_offset)
+                        .and_then(|(_, block_id, _)| {
+                            doc.find_replace
+                                .matches
+                                .iter()
+                                .position(|loc| loc.block_id() == Some(block_id))
+                        })
+                        .unwrap_or_else(|| {
+                            nav.match_idx
+                                .min(doc.find_replace.matches.len().saturating_sub(1))
+                        });
+                    doc.find_replace.current = target_idx;
+                    doc.find_replace.bump_rev();
+                    doc.scroll_to_current_find_match(tx);
+                } else if let Some((block_idx, _, _)) =
+                    doc.blocks.map_source_offset_to_block(nav.byte_offset)
+                    && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
+                {
+                    tx.scroll_center_in("document-scroll", row_key);
+                }
+            }
+        }
     }
 }
 
@@ -8021,6 +8384,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let workspace_search_changed = s.poll_workspace_search(now, tx);
     let link_index_changed = s.apply_completed_link_index();
     if s.primary_handle.is_none() && s.link_index_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -8047,6 +8411,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || folder_scan_changed
+        || workspace_search_changed
         || link_index_changed
         || watcher_changed
         || dirty_changed

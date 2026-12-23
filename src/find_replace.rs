@@ -15,7 +15,7 @@ use crate::i18n::{Language, strings};
 
 pub(crate) const MAX_SOURCE_HIGHLIGHTS: usize = 1000;
 
-static WHOLE_WORD_ICON: Icon = Icon {
+pub(crate) static WHOLE_WORD_ICON: Icon = Icon {
     name: "mdx-find-word",
     view: 16.0,
     body: concat!(
@@ -2256,7 +2256,7 @@ fn bar_icon_button(
     crate::ui::accessible_button(btn, label, enabled, k, on_press)
 }
 
-fn option_toggle_button(
+pub(crate) fn option_toggle_button(
     key: &'static str,
     label: &'static str,
     active: bool,
