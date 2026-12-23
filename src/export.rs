@@ -22,8 +22,8 @@ use crate::ui::PROSE_MAX_WIDTH;
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExportFormat {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExportFormat {
     Html,
     Pdf,
 }
@@ -37,10 +37,44 @@ impl ExportFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportNoticeKind {
+    InProgress,
+    Completed,
+    PdfFallback,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExportNotice {
     pub(crate) message: String,
     pub(crate) open_path: Option<PathBuf>,
+    pub(crate) kind: ExportNoticeKind,
+}
+
+impl ExportNotice {
+    pub(crate) fn in_progress(message: String) -> Self {
+        Self {
+            message,
+            open_path: None,
+            kind: ExportNoticeKind::InProgress,
+        }
+    }
+
+    pub(crate) fn completed(message: String, open_path: Option<PathBuf>) -> Self {
+        Self {
+            message,
+            open_path,
+            kind: ExportNoticeKind::Completed,
+        }
+    }
+
+    pub(crate) fn pdf_fallback(message: String, html_path: PathBuf) -> Self {
+        Self {
+            message,
+            open_path: Some(html_path),
+            kind: ExportNoticeKind::PdfFallback,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,9 +166,17 @@ impl ExportError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExportOutcome {
-    Exported { path: PathBuf, format: ExportFormat },
-    PdfFallbackReady { html_path: PathBuf },
-    Failed(ExportError),
+    Exported {
+        path: PathBuf,
+        format: ExportFormat,
+    },
+    PdfFallbackReady {
+        html_path: PathBuf,
+    },
+    Failed {
+        error: ExportError,
+        fallback_html_path: Option<PathBuf>,
+    },
 }
 
 pub(crate) fn default_export_file_name(doc_title: &str, format: ExportFormat) -> String {
@@ -936,6 +978,76 @@ pub(crate) fn fallback_print_html_path(pdf_path: &Path) -> PathBuf {
     }
 }
 
+pub(crate) fn reveal_folder_path(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn should_write_pdf_fallback(err: &ExportError) -> bool {
+    matches!(
+        err,
+        ExportError::BrowserLaunch(_)
+            | ExportError::BrowserFailed { .. }
+            | ExportError::BrowserTimeout
+            | ExportError::EmptyOutput
+    )
+}
+
+fn write_print_html_fallback(pdf_path: &Path, html_content: &str) -> Result<PathBuf, ExportError> {
+    let fallback_path = fallback_print_html_path(pdf_path);
+    match write_atomic_bytes(&fallback_path, html_content.as_bytes()) {
+        Ok(()) => Ok(fallback_path),
+        Err(_) => {
+            let temp_fallback = std::env::temp_dir().join(
+                fallback_path
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("document.print.html")),
+            );
+            write_atomic_bytes(&temp_fallback, html_content.as_bytes())
+                .map(|()| temp_fallback)
+                .map_err(|e| ExportError::Io(e.to_string()))
+        }
+    }
+}
+
+fn execute_pdf_export_with_timeout(
+    path: &Path,
+    html_content: &str,
+    browser: Option<PathBuf>,
+    timeout: Duration,
+) -> ExportOutcome {
+    match browser {
+        Some(browser_path) => {
+            match render_pdf_with_browser(&browser_path, html_content, path, timeout) {
+                Ok(()) => ExportOutcome::Exported {
+                    path: path.to_path_buf(),
+                    format: ExportFormat::Pdf,
+                },
+                Err(err) => {
+                    let fallback_html_path = if should_write_pdf_fallback(&err) {
+                        write_print_html_fallback(path, html_content).ok()
+                    } else {
+                        None
+                    };
+                    ExportOutcome::Failed {
+                        error: err,
+                        fallback_html_path,
+                    }
+                }
+            }
+        }
+        None => match write_print_html_fallback(path, html_content) {
+            Ok(html_path) => ExportOutcome::PdfFallbackReady { html_path },
+            Err(error) => ExportOutcome::Failed {
+                error,
+                fallback_html_path: None,
+            },
+        },
+    }
+}
+
 pub(crate) fn render_pdf_with_browser(
     browser: &Path,
     html_content: &str,
@@ -1056,6 +1168,7 @@ pub(crate) struct ExportJob {
 pub(crate) struct ExportResult {
     pub(crate) tab_id: u64,
     pub(crate) window_key: String,
+    pub(crate) format: ExportFormat,
     pub(crate) path: PathBuf,
     pub(crate) outcome: ExportOutcome,
 }
@@ -1205,7 +1318,12 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
     let outcome = (|| -> ExportOutcome {
         let markdown_bytes = match snapshot.write_io(Vec::new()) {
             Ok((buf, _)) => buf,
-            Err(e) => return ExportOutcome::Failed(ExportError::Io(e.to_string())),
+            Err(e) => {
+                return ExportOutcome::Failed {
+                    error: ExportError::Io(e.to_string()),
+                    fallback_html_path: None,
+                };
+            }
         };
         let markdown = String::from_utf8_lossy(&markdown_bytes);
         let rendered = render_markdown_to_html_document(&markdown, &options);
@@ -1216,7 +1334,10 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
                     path: path.clone(),
                     format,
                 },
-                Err(e) => ExportOutcome::Failed(ExportError::Io(e.to_string())),
+                Err(e) => ExportOutcome::Failed {
+                    error: ExportError::Io(e.to_string()),
+                    fallback_html_path: None,
+                },
             },
             ExportFormat::Pdf => {
                 #[cfg(test)]
@@ -1227,43 +1348,7 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
                 #[cfg(not(test))]
                 let browser = discover_headless_browser();
 
-                match browser {
-                    Some(browser_path) => {
-                        match render_pdf_with_browser(
-                            &browser_path,
-                            &rendered.html,
-                            &path,
-                            PDF_RENDER_TIMEOUT,
-                        ) {
-                            Ok(()) => ExportOutcome::Exported {
-                                path: path.clone(),
-                                format,
-                            },
-                            Err(err) => ExportOutcome::Failed(err),
-                        }
-                    }
-                    None => {
-                        let fallback_path = fallback_print_html_path(&path);
-                        match write_atomic_bytes(&fallback_path, rendered.html.as_bytes()) {
-                            Ok(()) => ExportOutcome::PdfFallbackReady {
-                                html_path: fallback_path,
-                            },
-                            Err(_) => {
-                                let temp_fallback = std::env::temp_dir().join(
-                                    fallback_path.file_name().unwrap_or_else(|| {
-                                        std::ffi::OsStr::new("document.print.html")
-                                    }),
-                                );
-                                match write_atomic_bytes(&temp_fallback, rendered.html.as_bytes()) {
-                                    Ok(()) => ExportOutcome::PdfFallbackReady {
-                                        html_path: temp_fallback,
-                                    },
-                                    Err(e) => ExportOutcome::Failed(ExportError::Io(e.to_string())),
-                                }
-                            }
-                        }
-                    }
-                }
+                execute_pdf_export_with_timeout(&path, &rendered.html, browser, PDF_RENDER_TIMEOUT)
             }
         }
     })();
@@ -1272,6 +1357,7 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
         ExportResult {
             tab_id,
             window_key,
+            format,
             path,
             outcome,
         },
@@ -1842,5 +1928,124 @@ mod tests {
                 .html
                 .contains("http-equiv=\"Content-Security-Policy\"")
         );
+    }
+
+    #[test]
+    fn reveal_folder_path_returns_parent_or_dot() {
+        let nested = Path::new("/tmp/exports/report.pdf");
+        assert_eq!(reveal_folder_path(nested), PathBuf::from("/tmp/exports"));
+        assert_eq!(
+            reveal_folder_path(Path::new("report.pdf")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn pdf_browser_failures_write_print_ready_html_fallback() {
+        assert!(should_write_pdf_fallback(&ExportError::BrowserLaunch(
+            "missing".to_owned()
+        )));
+        assert!(should_write_pdf_fallback(&ExportError::BrowserFailed {
+            code: Some(1),
+            stderr: "boom".to_owned(),
+        }));
+        assert!(should_write_pdf_fallback(&ExportError::BrowserTimeout));
+        assert!(should_write_pdf_fallback(&ExportError::EmptyOutput));
+        assert!(!should_write_pdf_fallback(&ExportError::Io(
+            "disk full".to_owned()
+        )));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let html = "<!DOCTYPE html><html><body><h1>Fallback Test</h1></body></html>";
+
+        // Missing browser binary -> BrowserLaunch + print-ready HTML fallback.
+        let launch_pdf = dir.path().join("launch.pdf");
+        let outcome = execute_pdf_export_with_timeout(
+            &launch_pdf,
+            html,
+            Some(dir.path().join("nonexistent-chrome-bin")),
+            Duration::from_secs(1),
+        );
+        match outcome {
+            ExportOutcome::Failed {
+                error: ExportError::BrowserLaunch(_),
+                fallback_html_path: Some(fb),
+            } => {
+                assert!(fb.is_file());
+                assert_eq!(std::fs::read_to_string(&fb).unwrap(), html);
+            }
+            other => panic!("expected BrowserLaunch with fallback HTML, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let write_script = |name: &str, body: &str| -> PathBuf {
+                let p = dir.path().join(name);
+                std::fs::write(&p, body).unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            };
+
+            let fail_script =
+                write_script("fail.sh", "#!/bin/sh\necho 'render crash' >&2\nexit 1\n");
+            let fail_pdf = dir.path().join("fail.pdf");
+            match execute_pdf_export_with_timeout(
+                &fail_pdf,
+                html,
+                Some(fail_script),
+                Duration::from_secs(2),
+            ) {
+                ExportOutcome::Failed {
+                    error:
+                        ExportError::BrowserFailed {
+                            code: Some(1),
+                            stderr,
+                        },
+                    fallback_html_path: Some(fb),
+                } => {
+                    assert!(stderr.contains("render crash"));
+                    assert!(fb.is_file());
+                }
+                other => panic!("expected BrowserFailed with fallback HTML, got {other:?}"),
+            }
+
+            let empty_script = write_script("empty.sh", "#!/bin/sh\nexit 0\n");
+            let empty_pdf = dir.path().join("empty.pdf");
+            match execute_pdf_export_with_timeout(
+                &empty_pdf,
+                html,
+                Some(empty_script),
+                Duration::from_secs(2),
+            ) {
+                ExportOutcome::Failed {
+                    error: ExportError::EmptyOutput,
+                    fallback_html_path: Some(fb),
+                } => {
+                    assert!(fb.is_file());
+                }
+                other => panic!("expected EmptyOutput with fallback HTML, got {other:?}"),
+            }
+
+            let slow_script = write_script("slow.sh", "#!/bin/sh\nsleep 5\n");
+            let slow_pdf = dir.path().join("slow.pdf");
+            match execute_pdf_export_with_timeout(
+                &slow_pdf,
+                html,
+                Some(slow_script),
+                Duration::from_millis(60),
+            ) {
+                ExportOutcome::Failed {
+                    error: ExportError::BrowserTimeout,
+                    fallback_html_path: Some(fb),
+                } => {
+                    assert!(fb.is_file());
+                }
+                other => panic!("expected BrowserTimeout with fallback HTML, got {other:?}"),
+            }
+        }
     }
 }

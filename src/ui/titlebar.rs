@@ -923,7 +923,10 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .item(
             MenuItem::new(t.export_html)
                 .key("tab-ctx-export-html")
-                .disabled(!is_document_tab)
+                .disabled(
+                    !is_document_tab
+                        || s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html),
+                )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Html, tx);
                 }),
@@ -931,7 +934,10 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .item(
             MenuItem::new(t.export_pdf)
                 .key("tab-ctx-export-pdf")
-                .disabled(!is_document_tab)
+                .disabled(
+                    !is_document_tab
+                        || s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf),
+                )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
                 }),
@@ -1184,6 +1190,8 @@ pub(crate) fn document_action_rail(
     let dirty = document.is_dirty();
     let saving = s.is_tab_saving(tab_id);
     let reloading = s.is_tab_reloading(tab_id);
+    let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
+    let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1272,14 +1280,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-export-html",
-            label: Cow::Borrowed(t.export_html),
+            label: Cow::Borrowed(if exporting_html {
+                t.exporting_html
+            } else {
+                t.export_html
+            }),
             action: ShortcutAction::ExportHtml,
             glyph: &EXPORT_HTML_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !exporting_html,
+            busy: exporting_html,
             attention_dot: false,
             reduced_motion,
         },
@@ -1293,14 +1305,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-export-pdf",
-            label: Cow::Borrowed(t.export_pdf),
+            label: Cow::Borrowed(if exporting_pdf {
+                t.exporting_pdf
+            } else {
+                t.export_pdf
+            }),
             action: ShortcutAction::ExportPdf,
             glyph: &EXPORT_PDF_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !exporting_pdf,
+            busy: exporting_pdf,
             attention_dot: false,
             reduced_motion,
         },
