@@ -9,8 +9,8 @@ use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
     BlockSlotSnapshot, BlockStore, ContentFingerprint, DocumentTextStats, FingerprintSnapshot,
-    LineEnding, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock, count_text_stats,
-    fingerprint_str_with_ending,
+    LineEnding, MetadataSparseDelta, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock,
+    count_text_stats, fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -1815,6 +1815,13 @@ impl OpenDocument {
 
         match delta {
             PendingMetadataDelta::None if caches_consistent && old_len == new_len => {}
+            PendingMetadataDelta::Sparse(sparse)
+                if caches_consistent
+                    && old_len == new_len
+                    && sparse.indices.iter().all(|&idx| idx < new_len) =>
+            {
+                self.apply_metadata_sparse(sparse);
+            }
             PendingMetadataDelta::Splice(splice)
                 if caches_consistent
                     && splice.start <= splice.old_end
@@ -1837,6 +1844,260 @@ impl OpenDocument {
         }
     }
 
+    fn apply_metadata_sparse(&mut self, mut sparse: MetadataSparseDelta) {
+        sparse.indices.sort_unstable();
+        sparse.indices.dedup();
+        let indices = sparse.indices;
+        let new_len = self.blocks.len();
+
+        if indices.is_empty() {
+            for id in sparse.removed_ids {
+                if !self.blocks.contains_id(id) {
+                    self.block_revs.remove(&id);
+                    self.mermaid_preview_debounce.remove(&id);
+                    self.block_rects.remove(&id);
+                    self.rich_field_doc_rects.remove(&id);
+                    self.table_cell_doc_rects.remove(&id);
+                    self.block_doc_y.remove(&id);
+                }
+            }
+            return;
+        }
+
+        // 1. Update cached_headings, cached_heading_keys, and cached_row_keys.
+        let mut keys_changed = false;
+        let touches_heading = indices.iter().any(|&idx| {
+            self.blocks.heading_info_at(idx).is_some()
+                || self
+                    .cached_headings
+                    .binary_search_by_key(&idx, |h| h.block_index)
+                    .is_ok()
+        });
+
+        if !touches_heading {
+            for &idx in &indices {
+                let id = self.blocks.id_at(idx).unwrap_or(0);
+                let expected = format!("doc-block-{id}");
+                if self.cached_row_keys[idx] != expected {
+                    self.cached_row_keys[idx] = expected;
+                    keys_changed = true;
+                }
+            }
+        } else {
+            let old_touched_keys: Vec<(usize, String)> = indices
+                .iter()
+                .map(|&idx| (idx, self.cached_row_keys[idx].clone()))
+                .collect();
+            let mut dirty_occ: HashMap<(usize, u64), usize> = HashMap::new();
+            let old_headings = std::mem::take(&mut self.cached_headings);
+            let mut updated_headings = Vec::with_capacity(old_headings.len() + indices.len());
+            let mut h_iter = old_headings.into_iter().peekable();
+            let mut i_pos = 0usize;
+
+            while i_pos < indices.len() || h_iter.peek().is_some() {
+                match (
+                    h_iter.peek().map(|h| h.block_index),
+                    indices.get(i_pos).copied(),
+                ) {
+                    (Some(h_idx), Some(t_idx)) if h_idx < t_idx => {
+                        updated_headings.push(h_iter.next().unwrap());
+                    }
+                    (Some(h_idx), Some(t_idx)) if h_idx == t_idx => {
+                        let old_h = h_iter.next().unwrap();
+                        if !old_h.key.is_empty() {
+                            self.cached_heading_keys.remove(&old_h.key);
+                        }
+                        dirty_occ
+                            .entry((old_h.level, fnv1a(&old_h.text)))
+                            .or_insert(0);
+                        if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
+                        {
+                            dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
+                            updated_headings.push(Heading {
+                                level,
+                                text: heading_text.to_owned(),
+                                offset: 0,
+                                key: String::new(),
+                                block_id: id,
+                                block_index: t_idx,
+                            });
+                        }
+                        i_pos += 1;
+                    }
+                    (_, Some(t_idx)) => {
+                        if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
+                        {
+                            dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
+                            updated_headings.push(Heading {
+                                level,
+                                text: heading_text.to_owned(),
+                                offset: 0,
+                                key: String::new(),
+                                block_id: id,
+                                block_index: t_idx,
+                            });
+                        }
+                        i_pos += 1;
+                    }
+                    (Some(_), None) => {
+                        updated_headings.push(h_iter.next().unwrap());
+                    }
+                    (None, None) => break,
+                }
+            }
+            self.cached_headings = updated_headings;
+
+            for &idx in &indices {
+                if self.blocks.heading_info_at(idx).is_none() {
+                    let id = self.blocks.id_at(idx).unwrap_or(0);
+                    let expected = format!("doc-block-{id}");
+                    if self.cached_row_keys[idx] != expected {
+                        self.cached_row_keys[idx] = expected;
+                    }
+                }
+            }
+
+            if !dirty_occ.is_empty() {
+                for h in &self.cached_headings {
+                    if !h.key.is_empty() && dirty_occ.contains_key(&(h.level, fnv1a(&h.text))) {
+                        self.cached_heading_keys.remove(&h.key);
+                    }
+                }
+                for h in &mut self.cached_headings {
+                    let digest = fnv1a(&h.text);
+                    if let Some(occ) = dirty_occ.get_mut(&(h.level, digest)) {
+                        let key = format!("h{}-{:016x}-{}", h.level, digest, *occ);
+                        *occ += 1;
+                        self.cached_heading_keys.insert(key.clone());
+                        if h.key != key {
+                            h.key = key;
+                        }
+                        if self.cached_row_keys[h.block_index] != h.key {
+                            self.cached_row_keys[h.block_index] = h.key.clone();
+                            if indices.binary_search(&h.block_index).is_err() {
+                                keys_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !keys_changed
+                && old_touched_keys
+                    .iter()
+                    .any(|(idx, old_key)| self.cached_row_keys[*idx] != *old_key)
+            {
+                keys_changed = true;
+            }
+        }
+
+        // 2. Update cached_code_indices (O(K) no-op when code-ness is unchanged).
+        if let Some(&first_code_change) = indices
+            .iter()
+            .find(|&&idx| self.cached_code_indices[idx].is_some() != self.blocks.is_code_at(idx))
+        {
+            let mut code_counter = self.cached_code_indices[..first_code_change]
+                .iter()
+                .rev()
+                .find_map(|&c| c)
+                .map_or(0, |n| n + 1);
+            for idx in first_code_change..new_len {
+                if self.blocks.is_code_at(idx) {
+                    self.cached_code_indices[idx] = Some(code_counter);
+                    code_counter += 1;
+                } else {
+                    self.cached_code_indices[idx] = None;
+                }
+            }
+        }
+
+        // 3. Update cached_ordered_nums only for list runs touched by indices.
+        let mut covered_end = 0usize;
+        for &idx in &indices {
+            if idx < covered_end {
+                continue;
+            }
+            let touches_list = self.blocks.is_list_at(idx)
+                || self.cached_ordered_nums[idx].is_some()
+                || (idx > 0 && self.blocks.is_list_at(idx - 1))
+                || (idx + 1 < new_len && self.blocks.is_list_at(idx + 1));
+            if touches_list {
+                covered_end = self.blocks.update_ordered_numbers_range(
+                    &mut self.cached_ordered_nums,
+                    idx,
+                    idx + 1,
+                );
+            }
+        }
+
+        // 4. Update cached_row_heights for touched indices (and adjacent gap neighbor)
+        // and recompute cached_row_offsets once from the earliest height-changed block.
+        let scale = self.cached_text_scale;
+        let prose_width = self.cached_prose_width;
+        let line_height = self.cached_line_height;
+        let mut earliest_height_change: Option<usize> = None;
+        let mut last_height_idx: Option<usize> = None;
+        for &idx in &indices {
+            let candidates = [Some(idx), (idx + 1 < new_len).then_some(idx + 1)];
+            for cand in candidates.into_iter().flatten() {
+                if last_height_idx.is_some_and(|prev| cand <= prev) {
+                    continue;
+                }
+                last_height_idx = Some(cand);
+                let new_h = self.blocks.estimate_slot_height_with_layout(
+                    cand,
+                    false,
+                    scale,
+                    prose_width,
+                    line_height,
+                );
+                if self.cached_row_heights[cand].to_bits() != new_h.to_bits() {
+                    self.cached_row_heights[cand] = new_h;
+                    if earliest_height_change.is_none() {
+                        earliest_height_change = Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(first_changed) = earliest_height_change {
+            self.cached_row_offsets.resize(new_len + 1, 0.0);
+            let mut acc = self.cached_row_offsets[first_changed];
+            for idx in first_changed..new_len {
+                acc += self.cached_row_heights[idx];
+                self.cached_row_offsets[idx + 1] = acc;
+            }
+        }
+
+        // 4b. Update cached_block_text_stats and cached_text_stats for touched indices only.
+        let mut total_stats = self.cached_text_stats.get();
+        for &idx in &indices {
+            let old_stats = self.cached_block_text_stats[idx];
+            let new_stats = self.blocks.slot_text_stats(idx);
+            if new_stats != old_stats {
+                total_stats.sub_assign(old_stats);
+                total_stats.add_assign(new_stats);
+                self.cached_block_text_stats[idx] = new_stats;
+            }
+        }
+        self.cached_text_stats.set(total_stats);
+        self.cached_source_stats_dirty.set(false);
+
+        // 5. Update structure_rev and prune only removed block IDs.
+        if keys_changed {
+            self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        for id in sparse.removed_ids {
+            if !self.blocks.contains_id(id) {
+                self.block_revs.remove(&id);
+                self.mermaid_preview_debounce.remove(&id);
+                self.block_rects.remove(&id);
+                self.rich_field_doc_rects.remove(&id);
+                self.table_cell_doc_rects.remove(&id);
+                self.block_doc_y.remove(&id);
+            }
+        }
+    }
+
     fn apply_metadata_splice(&mut self, splice: MetadataSpliceDelta) {
         let start = splice.start;
         let old_end = splice.old_end;
@@ -1855,6 +2116,9 @@ impl OpenDocument {
 
         let mut dirty_occ: HashMap<(usize, u64), usize> = HashMap::new();
         for h in &self.cached_headings[h_start..h_old_end] {
+            if !h.key.is_empty() {
+                self.cached_heading_keys.remove(&h.key);
+            }
             dirty_occ.entry((h.level, fnv1a(&h.text))).or_insert(0);
         }
 
@@ -1917,11 +2181,17 @@ impl OpenDocument {
         }
 
         if !dirty_occ.is_empty() {
+            for h in &self.cached_headings {
+                if !h.key.is_empty() && dirty_occ.contains_key(&(h.level, fnv1a(&h.text))) {
+                    self.cached_heading_keys.remove(&h.key);
+                }
+            }
             for h in &mut self.cached_headings {
                 let digest = fnv1a(&h.text);
                 if let Some(occ) = dirty_occ.get_mut(&(h.level, digest)) {
                     let key = format!("h{}-{:016x}-{}", h.level, digest, *occ);
                     *occ += 1;
+                    self.cached_heading_keys.insert(key.clone());
                     if h.key != key {
                         h.key = key;
                     }
@@ -3589,6 +3859,7 @@ impl OpenDocument {
         };
         let mut bumped_block_ids = Vec::new();
         let mut fast_path_block: Option<(u64, bool)> = None;
+        let mut fast_path_blocks: Option<Vec<usize>> = None;
         let mut fast_path_source_delta: Option<(usize, usize, usize)> = None;
         match (self.mode, &entry.op) {
             (
@@ -3646,6 +3917,7 @@ impl OpenDocument {
                     bumped_block_ids.push(block_id);
                     fast_path_block = Some((block_id, height_changed));
                 } else {
+                    let mut patched_indices = Vec::with_capacity(patches.len());
                     for (idx, before, after) in patches {
                         let target = match dir {
                             HistoryDirection::Undo => before,
@@ -3654,7 +3926,9 @@ impl OpenDocument {
                         let bid = target.id();
                         self.blocks.replace_block(*idx, target.clone());
                         bumped_block_ids.push(bid);
+                        patched_indices.push(*idx);
                     }
+                    fast_path_blocks = Some(patched_indices);
                 }
             }
             (DocumentMode::Preview, history::HistoryOp::MoveBlock { from, to }) => {
@@ -3861,6 +4135,8 @@ impl OpenDocument {
             self.sync_find_matches();
         } else if let Some((block_id, _)) = fast_path_block {
             self.sync_find_matches_for_block(block_id);
+        } else if let Some(block_indices) = fast_path_blocks {
+            self.sync_find_matches_for_blocks(&block_indices);
         } else if let Some((start, old_len, new_len)) = fast_path_source_delta {
             self.sync_find_matches_for_source_delta(start, old_len, new_len);
         } else {
@@ -4304,6 +4580,14 @@ impl OpenDocument {
         self.edit_rev = self.edit_rev.wrapping_add(1);
         self.refresh_dirty_after_edit();
         self.sync_find_matches();
+    }
+
+    pub(crate) fn mark_blocks_modified_for_indices(&mut self, block_indices: &[usize]) {
+        self.blocks.mark_touched();
+        self.copied_block = None;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+        self.refresh_dirty_after_edit();
+        self.sync_find_matches_for_blocks(block_indices);
     }
 
     pub(crate) fn mark_block_modified(&mut self, block_id: u64) {
@@ -6631,6 +6915,12 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn sync_find_matches_for_blocks(&mut self, block_indices: &[usize]) {
+        if self.find_replace.open {
+            self.refresh_find_matches_for_blocks(block_indices);
+        }
+    }
+
     pub(crate) fn sync_find_matches_for_source_delta(
         &mut self,
         start: usize,
@@ -6806,6 +7096,61 @@ impl OpenDocument {
 
         self.find_replace
             .splice_block_matches(block_id, block_index, block_matches);
+        self.find_replace.bump_rev();
+    }
+
+    pub(crate) fn refresh_find_matches_for_blocks(&mut self, block_indices: &[usize]) {
+        self.find_replace.clear_replace_feedback();
+        if self.mode != DocumentMode::Preview {
+            self.refresh_find_matches();
+            return;
+        }
+        if !self.find_replace.has_matching_cached_query() {
+            self.refresh_find_matches();
+            return;
+        }
+        if self
+            .find_replace
+            .matches
+            .first()
+            .is_some_and(|m| m.block_index().is_none())
+        {
+            self.refresh_find_matches();
+            return;
+        }
+        if block_indices.iter().any(|&idx| idx >= self.blocks.len()) {
+            self.refresh_find_matches();
+            return;
+        }
+        let prepared = self.find_replace.ensure_prepared_query();
+        if prepared.is_empty() {
+            self.find_replace.clear_matches();
+            self.find_replace.bump_rev();
+            return;
+        }
+        if block_indices.is_empty() {
+            self.find_replace.bump_rev();
+            return;
+        }
+
+        let mut sorted_indices = block_indices.to_vec();
+        sorted_indices.sort_unstable();
+        sorted_indices.dedup();
+
+        let mut updates = Vec::with_capacity(sorted_indices.len());
+        for block_index in sorted_indices {
+            let mut block_matches = Vec::new();
+            self.blocks.visit_searchable_block(
+                block_index,
+                |raw, allow_inline_fallback| {
+                    prepared.raw_slice_might_match(raw, allow_inline_fallback)
+                },
+                |block| collect_block_matches(block_index, block, prepared, &mut block_matches),
+            );
+            updates.push((block_index, block_matches));
+        }
+
+        self.find_replace.replace_blocks_matches(updates);
         self.find_replace.bump_rev();
     }
 
@@ -7325,10 +7670,12 @@ impl OpenDocument {
                 }
 
                 if !patches.is_empty() {
+                    let modified_indices: Vec<usize> =
+                        patches.iter().map(|(idx, _, _)| *idx).collect();
                     self.pending_edit_snapshot = None;
                     self.clear_layout_caches();
                     self.refresh_block_metadata();
-                    self.mark_blocks_modified();
+                    self.mark_blocks_modified_for_indices(&modified_indices);
                     self.history.push(history::HistoryEntry {
                         before_rev,
                         after_rev: self.edit_rev,
