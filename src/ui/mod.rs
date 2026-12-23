@@ -466,7 +466,7 @@ pub(crate) fn error_banner_item(
                 .key(open_key),
         );
     }
-    let detail = item.error.detail().map(str::to_owned);
+    let detail = item.error.detail().map(|d| d.into_owned());
     if let Some(ref detail_str) = detail {
         has_actions = true;
         actions = actions.child(accessible_disclosure_button(
@@ -770,11 +770,17 @@ pub(crate) fn export_notice_bar(
     status_region(bar)
 }
 
-pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> El {
+pub(crate) fn config_alert_bar(
+    alert: &ConfigAlert,
+    details_expanded: bool,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
-    let (message, bg, fg, show_retry) = match alert {
+    let (message, raw_error, bg, fg, show_retry) = match alert {
         ConfigAlert::SaveFailed { error } => (
-            error_save_config(lang, error),
+            error_save_config(lang),
+            error.as_str(),
             k.c.danger.bg,
             k.c.danger.fg,
             true,
@@ -785,18 +791,23 @@ pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> 
             backup_path,
         } => {
             let msg = match issue {
-                ConfigLoadIssue::Corrupt => {
-                    warning_corrupt_config(lang, backup_path.as_deref(), error)
-                }
+                ConfigLoadIssue::Corrupt => warning_corrupt_config(lang, backup_path.as_deref()),
                 ConfigLoadIssue::Unreadable => {
-                    warning_unreadable_config(lang, backup_path.as_deref(), error)
+                    warning_unreadable_config(lang, backup_path.as_deref())
                 }
             };
-            (msg, k.c.warning.bg, k.c.warning.fg, false)
+            (msg, error.as_str(), k.c.warning.bg, k.c.warning.fg, false)
         }
     };
+    let detail = {
+        let trimmed = raw_error.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+
     let mut actions = row().gap(6.0).center_y();
+    let mut has_actions = false;
     if show_retry {
+        has_actions = true;
         actions = actions.child(
             Button::new(t.config_retry)
                 .variant(ButtonVariant::Outline)
@@ -806,38 +817,93 @@ pub(crate) fn config_alert_bar(alert: &ConfigAlert, lang: Language, k: &Kit) -> 
                 .key("config-alert-retry"),
         );
     }
-    actions = actions.child(
-        IconButton::new(k.glyph.close)
-            .variant(IconButtonVariant::Ghost)
+    if let Some(ref detail_str) = detail {
+        has_actions = true;
+        actions = actions.child(accessible_disclosure_button(
+            Button::new(if details_expanded {
+                t.error_hide_details
+            } else {
+                t.error_show_details
+            })
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .label(t.dismiss_config_alert)
-            .on_press(|s: &mut State| s.config_alert = None)
+            .on_press(|s: &mut State| {
+                s.config_alert_details_expanded = !s.config_alert_details_expanded;
+            })
             .build(k)
-            .key("config-alert-dismiss"),
-    );
-    alert_banner(
-        row()
-            .key("config-alert-bar")
-            .label(message.clone())
-            .w_full()
-            .min_h(k.text_size(32.0).round())
-            .pl(14.0)
-            .pr(6.0)
-            .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .fill(bg)
-            .child(
-                text(message)
-                    .font(k.ty.small)
-                    .color(fg)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(actions),
-    )
+            .key("config-alert-details"),
+            details_expanded,
+            Some("config-alert-detail-text"),
+        ));
+        if details_expanded {
+            let copy_detail = detail_str.clone();
+            actions = actions.child(
+                Button::new(t.error_copy_details)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
+                        tx.copy(&copy_detail);
+                    })
+                    .build(k)
+                    .key("config-alert-copy-details"),
+            );
+        }
+    }
+
+    let mut banner = col()
+        .key("config-alert-bar")
+        .label(message.clone())
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(6.0)
+        .fill(bg)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(message)
+                        .font(k.ty.small)
+                        .color(fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label(t.dismiss_config_alert)
+                        .on_press(|s: &mut State| s.clear_config_alert())
+                        .build(k)
+                        .key("config-alert-dismiss"),
+                ),
+        );
+
+    if has_actions {
+        banner = banner.child(actions);
+    }
+    if details_expanded && let Some(detail_str) = detail {
+        banner = banner.child(
+            text(detail_str)
+                .key("config-alert-detail-text")
+                .font(TextStyle {
+                    size: k.text_size(11.0),
+                    line_height: k.text_size(16.0),
+                    ..k.ty.mono
+                })
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    alert_banner(banner)
 }
 
 pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
@@ -1102,7 +1168,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(alert) = &s.config_alert {
         root = root
-            .child(config_alert_bar(alert, s.appearance.language, &k))
+            .child(config_alert_bar(
+                alert,
+                s.config_alert_details_expanded,
+                s.appearance.language,
+                &k,
+            ))
             .child(horizontal_rule(&k));
     }
     if let Some(document) = s.active_document()

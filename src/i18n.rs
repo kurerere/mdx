@@ -1453,30 +1453,24 @@ pub fn default_editor_error_message(lang: Language, error: &DefaultEditorError) 
     }
 }
 
-pub fn error_export_write_file(lang: Language, name: &str, err: &str) -> String {
+pub fn error_export_write_file(lang: Language, name: &str) -> String {
     match lang {
-        Language::Zh => format!("无法导出 {name}：{err}"),
-        Language::En => format!("Failed to export {name}: {err}"),
+        Language::Zh => format!("无法导出 {name}"),
+        Language::En => format!("Failed to export {name}"),
     }
 }
 
-pub fn error_export_browser_launch(lang: Language, err: &str) -> String {
+pub fn error_export_browser_launch(lang: Language) -> String {
     match lang {
-        Language::Zh => format!("无法启动浏览器以生成 PDF：{err}"),
-        Language::En => format!("Failed to launch browser for PDF export: {err}"),
+        Language::Zh => "无法启动浏览器以生成 PDF".to_owned(),
+        Language::En => "Failed to launch browser for PDF export".to_owned(),
     }
 }
 
-pub fn error_export_browser_failed(lang: Language, code: Option<i32>, stderr: &str) -> String {
-    let detail = if stderr.is_empty() {
-        code.map(|c| format!("exit code {c}"))
-            .unwrap_or_else(|| "unknown error".to_owned())
-    } else {
-        stderr.chars().take(180).collect()
-    };
+pub fn error_export_browser_failed(lang: Language) -> String {
     match lang {
-        Language::Zh => format!("PDF 导出失败（浏览器退出异常）：{detail}"),
-        Language::En => format!("PDF export failed (browser exited with error): {detail}"),
+        Language::Zh => "PDF 导出失败（浏览器退出异常）".to_owned(),
+        Language::En => "PDF export failed (browser exited with error)".to_owned(),
     }
 }
 
@@ -1579,42 +1573,39 @@ pub fn update_error_message(lang: Language, error: &UpdateError) -> String {
     }
 }
 
-pub fn error_save_config(lang: Language, err: &str) -> String {
+pub fn error_save_config(lang: Language) -> String {
     match lang {
-        Language::Zh => format!("无法保存设置：{err}"),
-        Language::En => format!("Failed to save settings: {err}"),
+        Language::Zh => "无法保存设置".to_owned(),
+        Language::En => "Failed to save settings".to_owned(),
     }
 }
 
-pub fn warning_corrupt_config(lang: Language, backup_path: Option<&Path>, err: &str) -> String {
+pub fn warning_corrupt_config(lang: Language, backup_path: Option<&Path>) -> String {
     match (lang, backup_path) {
-        (Language::Zh, Some(path)) => format!(
-            "配置文件已损坏，已备份至 {} 并加载默认设置（{err}）",
-            path.display()
-        ),
-        (Language::Zh, None) => format!("配置文件已损坏，已加载默认设置（{err}）"),
-        (Language::En, Some(path)) => format!(
-            "Settings file was corrupted; backed up to {} and loaded defaults ({err})",
-            path.display()
-        ),
-        (Language::En, None) => format!("Settings file was corrupted; loaded defaults ({err})"),
-    }
-}
-
-pub fn warning_unreadable_config(lang: Language, backup_path: Option<&Path>, err: &str) -> String {
-    match (lang, backup_path) {
-        (Language::Zh, Some(path)) => format!(
-            "无法读取配置文件，已备份至 {} 并加载默认设置（{err}）",
-            path.display()
-        ),
-        (Language::Zh, None) => format!("无法读取配置文件，已加载默认设置（{err}）"),
-        (Language::En, Some(path)) => format!(
-            "Settings file could not be read; backed up to {} and loaded defaults ({err})",
-            path.display()
-        ),
-        (Language::En, None) => {
-            format!("Settings file could not be read; loaded defaults ({err})")
+        (Language::Zh, Some(path)) => {
+            format!("配置文件已损坏，已备份至 {} 并加载默认设置", path.display())
         }
+        (Language::Zh, None) => "配置文件已损坏，已加载默认设置".to_owned(),
+        (Language::En, Some(path)) => format!(
+            "Settings file was corrupted; backed up to {} and loaded defaults",
+            path.display()
+        ),
+        (Language::En, None) => "Settings file was corrupted; loaded defaults".to_owned(),
+    }
+}
+
+pub fn warning_unreadable_config(lang: Language, backup_path: Option<&Path>) -> String {
+    match (lang, backup_path) {
+        (Language::Zh, Some(path)) => format!(
+            "无法读取配置文件，已备份至 {} 并加载默认设置",
+            path.display()
+        ),
+        (Language::Zh, None) => "无法读取配置文件，已加载默认设置".to_owned(),
+        (Language::En, Some(path)) => format!(
+            "Settings file could not be read; backed up to {} and loaded defaults",
+            path.display()
+        ),
+        (Language::En, None) => "Settings file could not be read; loaded defaults".to_owned(),
     }
 }
 

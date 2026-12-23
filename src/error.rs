@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -171,7 +172,7 @@ impl AppError {
         Self::AutoSaveConflict { path, tab_id }
     }
 
-    pub fn detail(&self) -> Option<&str> {
+    pub fn detail(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::ReadFile { detail, .. }
             | Self::SaveFile { detail, .. }
@@ -180,14 +181,20 @@ impl AppError {
             | Self::SaveClipboardImage { detail, .. }
             | Self::CreateFile { detail, .. } => {
                 let trimmed = detail.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
+                (!trimmed.is_empty()).then_some(Cow::Borrowed(trimmed))
             }
             Self::ExportDocument { error, .. } => match error {
-                ExportError::Io(detail)
-                | ExportError::BrowserLaunch(detail)
-                | ExportError::BrowserFailed { stderr: detail, .. } => {
+                ExportError::Io(detail) | ExportError::BrowserLaunch(detail) => {
                     let trimmed = detail.trim();
-                    (!trimmed.is_empty()).then_some(trimmed)
+                    (!trimmed.is_empty()).then_some(Cow::Borrowed(trimmed))
+                }
+                ExportError::BrowserFailed { code, stderr } => {
+                    let trimmed = stderr.trim();
+                    if !trimmed.is_empty() {
+                        Some(Cow::Borrowed(trimmed))
+                    } else {
+                        code.map(|c| Cow::Owned(format!("exit code {c}")))
+                    }
                 }
                 ExportError::BrowserTimeout | ExportError::EmptyOutput => None,
             },

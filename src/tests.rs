@@ -13839,7 +13839,8 @@ let c = 3;
                 .errors
                 .items()
                 .last()
-                .and_then(|item| item.error.detail()),
+                .and_then(|item| item.error.detail())
+                .as_deref(),
             Some("Document load failed")
         );
         assert_eq!(rt.state.last_persisted_config, initial_persisted);
@@ -13913,7 +13914,8 @@ let c = 3;
                 .errors
                 .items()
                 .last()
-                .and_then(|item| item.error.detail()),
+                .and_then(|item| item.error.detail())
+                .as_deref(),
             Some("Document load failed")
         );
         let saved = settings::load_config_from(&cfg_path)
@@ -14092,6 +14094,202 @@ let c = 3;
             "expected En unreadable warning, got {:?}",
             bar_en.label
         );
+    }
+
+    #[test]
+    fn export_error_headlines_omit_raw_diagnostics_and_english_leaks() {
+        let path = PathBuf::from("/tmp/report.pdf");
+        let io_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportError::Io("Permission denied (os error 13)".to_owned()),
+            1,
+        );
+        let launch_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportError::BrowserLaunch("No such file or directory".to_owned()),
+            1,
+        );
+        let failed_stderr_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportError::BrowserFailed {
+                code: Some(1),
+                stderr: "ERROR:gpu_process_host.cc(991) crash".to_owned(),
+            },
+            1,
+        );
+        let failed_code_only_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportError::BrowserFailed {
+                code: Some(42),
+                stderr: String::new(),
+            },
+            1,
+        );
+        let failed_unknown_err = crate::error::AppError::export_document(
+            path,
+            crate::export::ExportError::BrowserFailed {
+                code: None,
+                stderr: String::new(),
+            },
+            1,
+        );
+
+        for lang in [Language::Zh, Language::En] {
+            let io_msg = crate::i18n::app_error_message(lang, &io_err);
+            assert!(io_msg.contains("report.pdf"), "got {io_msg:?}");
+            assert!(!io_msg.contains("Permission denied"), "got {io_msg:?}");
+            assert!(!io_msg.contains("os error"), "got {io_msg:?}");
+
+            let launch_msg = crate::i18n::app_error_message(lang, &launch_err);
+            assert!(!launch_msg.contains("No such file"), "got {launch_msg:?}");
+
+            for err in [
+                &failed_stderr_err,
+                &failed_code_only_err,
+                &failed_unknown_err,
+            ] {
+                let msg = crate::i18n::app_error_message(lang, err);
+                assert!(!msg.contains("gpu_process_host"), "got {msg:?}");
+                assert!(!msg.contains("exit code"), "got {msg:?}");
+                assert!(!msg.contains("unknown error"), "got {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn export_browser_failed_detail_falls_back_to_exit_code_or_none() {
+        let path = PathBuf::from("/tmp/report.pdf");
+
+        let with_stderr = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportError::BrowserFailed {
+                code: Some(1),
+                stderr: "  headless chrome stderr  \n".to_owned(),
+            },
+            1,
+        );
+        assert_eq!(
+            with_stderr.detail().as_deref(),
+            Some("headless chrome stderr")
+        );
+
+        let code_only = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportError::BrowserFailed {
+                code: Some(7),
+                stderr: "   ".to_owned(),
+            },
+            1,
+        );
+        assert_eq!(code_only.detail().as_deref(), Some("exit code 7"));
+
+        let empty_and_no_code = crate::error::AppError::export_document(
+            path,
+            crate::export::ExportError::BrowserFailed {
+                code: None,
+                stderr: " \n\t ".to_owned(),
+            },
+            1,
+        );
+        assert_eq!(empty_and_no_code.detail().as_deref(), None);
+    }
+
+    #[test]
+    fn config_alert_bar_moves_raw_error_into_expandable_details_with_copy_and_reset() {
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+
+        let raw_save_err = "Permission denied (os error 13)";
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.set_config_alert(Some(ConfigAlert::SaveFailed {
+                error: raw_save_err.to_owned(),
+            }));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        let headline_zh = bar_zh.label.as_deref().unwrap_or("");
+        assert!(headline_zh.contains("无法保存设置"), "got {headline_zh:?}");
+        assert!(
+            !headline_zh.contains("Permission denied") && !headline_zh.contains("os error"),
+            "raw error must not appear in primary headline: {headline_zh:?}"
+        );
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+        assert!(rt.find("config-alert-details").is_some());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-detail-text").is_none());
+
+        // Expanding details shows the monospace detail text and Copy Details button.
+        click(&mut rt, "config-alert-details");
+        assert!(rt.state.config_alert_details_expanded);
+        assert!(rt.find("config-alert-detail-text").is_some());
+        assert!(rt.find("config-alert-copy-details").is_some());
+
+        // Clicking Copy Details copies the raw diagnostic string.
+        click(&mut rt, "config-alert-copy-details");
+        assert_eq!(cb.text().as_deref().map(String::as_str), Some(raw_save_err));
+
+        // Replacing config_alert resets details_expanded back to false and keeps backup_path.
+        let backup = PathBuf::from("/tmp/config.corrupt-123.json");
+        let raw_parse_err = "expected value at line 1 column 2";
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                error: raw_parse_err.to_owned(),
+                backup_path: Some(backup.clone()),
+            }));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.config_alert_details_expanded);
+        assert!(rt.find("config-alert-detail-text").is_none());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-details").is_some());
+        assert!(rt.find("config-alert-retry").is_none());
+
+        let bar_en = element_info(&rt, "config-alert-bar");
+        let headline_en = bar_en.label.as_deref().unwrap_or("");
+        assert!(
+            headline_en.contains("Settings file was corrupted")
+                && headline_en.contains(&backup.display().to_string()),
+            "expected En corrupt warning with backup path, got {headline_en:?}"
+        );
+        assert!(
+            !headline_en.contains("expected value"),
+            "raw JSON error must not appear in primary headline: {headline_en:?}"
+        );
+
+        // Expand then dismiss resets details_expanded.
+        click(&mut rt, "config-alert-details");
+        assert!(rt.state.config_alert_details_expanded);
+        click(&mut rt, "config-alert-dismiss");
+        assert!(rt.state.config_alert.is_none());
+        assert!(!rt.state.config_alert_details_expanded);
+    }
+
+    #[test]
+    fn config_alert_bar_omits_details_button_when_error_is_blank() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_config_alert(Some(ConfigAlert::SaveFailed {
+                error: "   \n\t  ".to_owned(),
+            }));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("config-alert-bar").is_some());
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+        assert!(rt.find("config-alert-details").is_none());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-detail-text").is_none());
     }
 
     #[test]
