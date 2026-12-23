@@ -40303,8 +40303,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
 
         // Duplicate sub directory -> creates sub-copy/item.md via worker.
-        rt.update(|s, _| {
-            s.request_duplicate_entry(sub_dir.clone());
+        rt.update(|s, tx| {
+            s.request_duplicate_entry(sub_dir.clone(), None, tx);
         });
         rt.state.file_tree_op_worker.flush();
         rt.update(|s, _| {
@@ -43303,7 +43303,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             find_a11y_node(&a11y, "sidebar-tab-outline").expect("sidebar-tab-outline");
         assert_eq!(
             outline_tab["controls"],
-            serde_json::json!(["outline-scroll"])
+            serde_json::json!(["outline-tabpanel"])
         );
 
         // Chinese Welcome tab shows ZH outline_no_document.
