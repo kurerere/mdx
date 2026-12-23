@@ -274,6 +274,27 @@ pub(crate) fn sanitize_html_link_href(url: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+pub(crate) fn sanitize_html_image_src(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    if crate::export::is_safe_raster_data_image_uri(trimmed) {
+        return Some(trimmed);
+    }
+    let prefix = match trimmed.find(['/', '?', '#']) {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    if let Some(colon_idx) = prefix.find(':') {
+        let scheme = &prefix[..colon_idx];
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
 pub(crate) fn inline_edit_to_html(edit: &TextEdit) -> String {
     if edit.text.is_empty() {
         return String::new();
@@ -540,15 +561,23 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
         EditorBlock::Image {
             alt, url, title, ..
         } => {
-            let mut out = String::with_capacity(alt.len() + url.len() + 32);
+            let Some(safe_url) = sanitize_html_image_src(url) else {
+                if alt.is_empty() {
+                    return String::new();
+                }
+                let mut out = String::with_capacity(alt.len());
+                push_escaped_html(&mut out, alt);
+                return out;
+            };
+            let mut out = String::with_capacity(alt.len() + safe_url.len() + 32);
             out.push_str("<img src=\"");
-            push_escaped_html(&mut out, url);
+            push_escaped_attr(&mut out, safe_url);
             out.push_str("\" alt=\"");
-            push_escaped_html(&mut out, alt);
+            push_escaped_attr(&mut out, alt);
             out.push('"');
             if let Some(title) = title.as_deref().filter(|t| !t.is_empty()) {
                 out.push_str(" title=\"");
-                push_escaped_html(&mut out, title);
+                push_escaped_attr(&mut out, title);
                 out.push('"');
             }
             out.push('>');
@@ -1183,6 +1212,131 @@ mod tests {
             "<pre><code>&lt;div onclick=&quot;alert(1)&quot;&gt;&lt;script&gt;evil()&lt;/script&gt;&lt;/div&gt;</code></pre>"
         ));
         assert!(html.contains("<p>See bad and <a href=\"./dir/a:b\">rel</a>.</p>"));
+
+        // extract_block_clipboard and extract_preview_selection_clipboard sanitize image URLs.
+        let mut next_id = 1;
+        let unsafe_img_md = concat!(
+            "![marker](invalid-scheme:mdx-img-marker)\n\n",
+            "![svg-marker](data:image/svg+xml,mdx-svg-marker)\n\n",
+            "![file-marker](file:///tmp/mdx-file-marker)\n"
+        );
+        let unsafe_img_blocks = BlockStore::from_markdown(unsafe_img_md.to_owned(), &mut next_id);
+        let block0_clip = unsafe_img_blocks
+            .with_block(0, None, extract_block_clipboard)
+            .expect("block 0 clipboard");
+        assert!(block0_clip.text().contains("invalid-scheme:mdx-img-marker"));
+        let block0_html = block0_clip.html().expect("block 0 html");
+        assert!(!block0_html.contains("src=\"invalid-scheme:mdx-img-marker\""));
+        assert!(!block0_html.contains("<img"));
+        assert_eq!(block0_html, "marker");
+
+        let img_sel = PreviewSelection::Blocks(MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: unsafe_img_blocks.id_at(0).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: unsafe_img_blocks.id_at(2).unwrap(),
+                offset: usize::MAX,
+            },
+        });
+        let img_sel_clip = extract_preview_selection_clipboard(&unsafe_img_blocks, img_sel)
+            .expect("image selection clipboard");
+        assert!(
+            img_sel_clip
+                .text()
+                .contains("invalid-scheme:mdx-img-marker")
+        );
+        assert!(
+            img_sel_clip
+                .text()
+                .contains("data:image/svg+xml,mdx-svg-marker")
+        );
+        assert!(img_sel_clip.text().contains("file:///tmp/mdx-file-marker"));
+        let img_sel_html = img_sel_clip.html().expect("image selection html");
+        assert!(!img_sel_html.contains("src=\"invalid-scheme:mdx-img-marker\""));
+        assert!(!img_sel_html.contains("src=\"data:image/svg+xml,mdx-svg-marker\""));
+        assert!(!img_sel_html.contains("src=\"file:///tmp/mdx-file-marker\""));
+        assert!(!img_sel_html.contains("<img"));
+        assert!(img_sel_html.contains("marker"));
+        assert!(img_sel_html.contains("svg-marker"));
+        assert!(img_sel_html.contains("file-marker"));
+
+        // Rejected URL with empty alt emits no <img> tag; unsafe alt text is escaped.
+        let empty_alt_unsafe = EditorBlock::Image {
+            id: 100,
+            alt: String::new(),
+            url: "  JaVaScRiPt:alert(1) ".to_owned(),
+            title: Some("ignored".to_owned()),
+        };
+        let empty_alt_clip = extract_block_clipboard(&empty_alt_unsafe);
+        assert!(empty_alt_clip.text().contains("JaVaScRiPt:alert(1)"));
+        assert_eq!(empty_alt_clip.html(), Some(""));
+
+        let html_alt_unsafe = EditorBlock::Image {
+            id: 101,
+            alt: "<script>evil()</script>".to_owned(),
+            url: "data:image/svg+xml;base64,PHN2Zz4=".to_owned(),
+            title: None,
+        };
+        let html_alt_clip = extract_block_clipboard(&html_alt_unsafe);
+        assert_eq!(
+            html_alt_clip.html(),
+            Some("&lt;script&gt;evil()&lt;/script&gt;")
+        );
+
+        let ctrl_char_unsafe = EditorBlock::Image {
+            id: 102,
+            alt: "ctrl".to_owned(),
+            url: "https://example.com/a\nb.png".to_owned(),
+            title: None,
+        };
+        assert_eq!(
+            extract_block_clipboard(&ctrl_char_unsafe).html(),
+            Some("ctrl")
+        );
+
+        // Safe https:, relative (with colon after path separator), and raster data:image/png URIs
+        // are preserved, and multiline alt/title attributes use push_escaped_attr without <br>.
+        let mut next_id = 1;
+        let safe_img_md = concat!(
+            "![https-pic](https://example.com/pic.png)\n\n",
+            "![rel-pic](./dir/a:b.png)\n\n",
+            "![data-pic](data:image/png;base64,iVBORw0KGgo=)\n"
+        );
+        let safe_img_blocks = BlockStore::from_markdown(safe_img_md.to_owned(), &mut next_id);
+        let safe_sel = PreviewSelection::Blocks(MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: safe_img_blocks.id_at(0).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: safe_img_blocks.id_at(2).unwrap(),
+                offset: usize::MAX,
+            },
+        });
+        let safe_clip = extract_preview_selection_clipboard(&safe_img_blocks, safe_sel)
+            .expect("safe image selection clipboard");
+        let safe_html = safe_clip.html().expect("safe image html");
+        assert!(safe_html.contains("<img src=\"https://example.com/pic.png\" alt=\"https-pic\">"));
+        assert!(safe_html.contains("<img src=\"./dir/a:b.png\" alt=\"rel-pic\">"));
+        assert!(
+            safe_html.contains("<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"data-pic\">")
+        );
+
+        let multiline_attr_img = EditorBlock::Image {
+            id: 103,
+            alt: "line1\nline2 \"q\" <x>".to_owned(),
+            url: "  HTTPS://example.com/a&b.png ".to_owned(),
+            title: Some("t1\nt2 \"q\" & <y>".to_owned()),
+        };
+        let multiline_clip = extract_block_clipboard(&multiline_attr_img);
+        let multiline_html = multiline_clip.html().expect("multiline image html");
+        assert!(!multiline_html.contains("<br>"));
+        assert_eq!(
+            multiline_html,
+            "<img src=\"HTTPS://example.com/a&amp;b.png\" alt=\"line1\nline2 &quot;q&quot; &lt;x&gt;\" title=\"t1\nt2 &quot;q&quot; &amp; &lt;y&gt;\">"
+        );
     }
 
     fn build_mixed_raw_markdown(target_blocks: usize) -> String {

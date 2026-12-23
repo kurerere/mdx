@@ -635,7 +635,7 @@ fn has_url_scheme(url: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn is_safe_raster_data_image_uri(url: &str) -> bool {
+pub(crate) fn is_safe_raster_data_image_uri(url: &str) -> bool {
     let Some(rest) = url.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")) else {
         return false;
     };
