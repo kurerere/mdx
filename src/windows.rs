@@ -9,9 +9,9 @@ use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 use crate::app::{
     DEFAULT_WINDOW_SIZE, FilesMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
     OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState,
-    State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
-    handle_window_placement, load_file_with_persist_policy_and_scope, logical_window_size,
-    poll_app,
+    SplitDragState, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction,
+    handle_close_request, handle_window_placement, load_file_with_persist_policy_and_scope,
+    logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
 use crate::error::ErrorQueue;
@@ -35,6 +35,7 @@ pub(crate) struct WindowSlot {
     pub(crate) folder_tree: FolderTreeState,
     pub(crate) workspace_search: WorkspaceSearchState,
     pub(crate) outline_drag: Option<OutlineDragState>,
+    pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
     pub(crate) outline_minimap_hovered: bool,
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
@@ -70,6 +71,7 @@ impl WindowSlot {
             folder_tree: FolderTreeState::default(),
             workspace_search: WorkspaceSearchState::default(),
             outline_drag: None,
+            split_drag: None,
             outline_minimap_open: false,
             outline_minimap_hovered: false,
             outline_minimap_dismissed_while_hovered: false,
@@ -164,6 +166,7 @@ impl State {
             folder_tree: std::mem::take(&mut self.folder_tree),
             workspace_search: std::mem::take(&mut self.workspace_search),
             outline_drag: self.outline_drag.take(),
+            split_drag: self.split_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
             outline_minimap_hovered: self.outline_minimap_hovered,
             outline_minimap_dismissed_while_hovered: self.outline_minimap_dismissed_while_hovered,
@@ -192,6 +195,7 @@ impl State {
         self.folder_tree = incoming.folder_tree;
         self.workspace_search = incoming.workspace_search;
         self.outline_drag = incoming.outline_drag;
+        self.split_drag = incoming.split_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;
         self.outline_minimap_hovered = incoming.outline_minimap_hovered;
         self.outline_minimap_dismissed_while_hovered =

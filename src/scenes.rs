@@ -82,6 +82,20 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             load_scene_doc(s);
             s.appearance.theme = Theme::Dark;
         }),
+        ("split", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Light;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split();
+            }
+        }),
+        ("split-dark", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Dark;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split();
+            }
+        }),
         ("en", |s| {
             load_scene_doc(s);
             s.appearance.language = Language::En;

@@ -81,7 +81,7 @@ fn sidebar_mode_tab(
             .grow(1.0)
             .min_w(0.0)
             .min_h(k.text_size(26.0).round())
-            .px(8.0)
+            .px(4.0)
             .py(3.0)
             .center()
             .radius(5.0)
@@ -1013,6 +1013,183 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         )
 }
 
+fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let index = &s.folder_tree.link_index;
+    let active_doc = s.active_document();
+    let active_path = active_doc.and_then(OpenDocument::path);
+    let active_canonical = active_doc.and_then(OpenDocument::canonical_path);
+    let has_target = s.folder_tree.root.is_some() && active_path.is_some();
+    let entries = if has_target {
+        index.backlinks_for(active_path, active_canonical)
+    } else {
+        &[]
+    };
+
+    let header_title = active_path
+        .map(file_name)
+        .unwrap_or_else(|| t.backlinks.to_owned());
+    let mut toolbar = row()
+        .key("backlinks-toolbar")
+        .w_full()
+        .min_h(k.text_size(34.0).round())
+        .px(10.0)
+        .py(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(header_title)
+                .font(k.ty.small_medium)
+                .color(if has_target {
+                    c.text_base
+                } else {
+                    c.text_faint
+                })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if has_target && !entries.is_empty() {
+        toolbar = toolbar.child(
+            text(entries.len().to_string())
+                .key("backlinks-count")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    if s.folder_tree.root.is_some() {
+        toolbar = toolbar.child(
+            IconButton::new(&crate::ui::REFRESH_ICON)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(t.refresh_folder)
+                .help(t.refresh_folder)
+                .on_press(State::enqueue_link_index_full_scan)
+                .build(k)
+                .key("backlinks-refresh"),
+        );
+    }
+
+    let mut list = col().w_full().gap(4.0).padding(8.0).pb(48.0);
+    if !has_target {
+        list = list.child(
+            row()
+                .key("backlinks-empty-folder")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .child(
+                    text(t.backlinks_open_folder_hint)
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                ),
+        );
+    } else if index.loading && !index.loaded {
+        list = list.child(
+            row()
+                .key("backlinks-loading")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .child(
+                    text(t.backlinks_loading)
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                ),
+        );
+    } else if entries.is_empty() {
+        list = list.child(
+            row()
+                .key("backlinks-empty")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .child(text(t.no_backlinks).font(k.ty.small).color(c.text_faint)),
+        );
+    } else {
+        for (idx, entry) in entries.iter().enumerate() {
+            let source_path = entry.source_path.clone();
+            let byte_offset = entry.byte_offset;
+            let meta = if entry.source_relative != entry.source_name {
+                format!("{} · L{}", entry.source_relative, entry.line_number)
+            } else {
+                format!("L{}", entry.line_number)
+            };
+            let a11y_label = format!(
+                "{} (L{}): {}",
+                entry.source_name, entry.line_number, entry.snippet
+            );
+            let card = col()
+                .key(format!("backlink-row-{idx}"))
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(2.0)
+                .radius(6.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .a11y_hidden()
+                        .child(icon(&glyphs::FILE_TEXT, 12.0).color(c.icon_muted))
+                        .child(
+                            text(entry.source_name.clone())
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(text(meta).font(k.ty.small).color(c.text_faint).truncate()),
+                )
+                .child(
+                    text(entry.snippet.clone())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            let item = crate::ui::accessible_option_button(
+                card,
+                a11y_label,
+                false,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    load_file(s, &source_path);
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.jump_to_backlink_offset(byte_offset, tx);
+                    }
+                },
+            );
+            list = list.child(item);
+        }
+    }
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar)
+        .child(crate::ui::horizontal_rule(k))
+        .child(
+            col()
+                .key("backlinks-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar(k),
+        )
+}
+
 pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
@@ -1053,11 +1230,20 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
             Some("search-scroll"),
             SidebarMode::Search,
             k,
+        ))
+        .child(sidebar_mode_tab(
+            "sidebar-tab-backlinks",
+            t.backlinks,
+            mode == SidebarMode::Backlinks,
+            Some("backlinks-scroll"),
+            SidebarMode::Backlinks,
+            k,
         ));
 
     let body = match mode {
         SidebarMode::Files => files_panel_body(s, lang, k),
         SidebarMode::Search => search_panel_body(s, lang, k),
+        SidebarMode::Backlinks => backlinks_panel_body(s, lang, k),
         SidebarMode::Outline => {
             let tab_id = s.active_tab().id;
             let list = match s.active_document() {
@@ -1169,6 +1355,23 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                                                             doc.jump_to_source_offset(offset, tx);
                                                         }
                                                         return;
+                                                    }
+                                                    if doc.mode == DocumentMode::Split {
+                                                        let now = tx.clock();
+                                                        doc.lock_split_scroll(
+                                                            ScrollOrigin::Source,
+                                                            now,
+                                                        );
+                                                        if let Some(offset) = doc
+                                                            .cached_headings
+                                                            .iter()
+                                                            .find(|h| h.key == key_for_state)
+                                                            .map(|h| h.offset)
+                                                        {
+                                                            doc.source_scroll_y = doc
+                                                                .source_scroll_y_for_offset(offset);
+                                                            doc.jump_to_source_offset(offset, tx);
+                                                        }
                                                     }
                                                 }
                                                 tx.scroll_key_to(key.clone(), 24.0);
