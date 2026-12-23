@@ -1081,6 +1081,14 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         )
         .separator()
         .item(
+            MenuItem::new(t.print_document)
+                .key("tab-ctx-print")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let _ = request_print_for_tab(s, tab_id, tx);
+                }),
+        )
+        .item(
             MenuItem::new(t.export_html)
                 .key("tab-ctx-export-html")
                 .disabled(
@@ -1100,6 +1108,23 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t.copy_as_html)
+                .key("tab-ctx-copy-html")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let _ = copy_tab_as_html(s, tab_id, tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.copy_as_markdown)
+                .key("tab-ctx-copy-markdown")
+                .disabled(!is_document_tab)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    let _ = copy_tab_as_markdown(s, tab_id, tx);
                 }),
         )
         .separator()
@@ -1525,6 +1550,27 @@ pub(crate) fn document_action_rail(
         },
     );
 
+    let print_btn = rail_icon_button(
+        s,
+        RailButtonSpec {
+            key: "action-print",
+            label: Cow::Borrowed(t.print_document),
+            action: ShortcutAction::Print,
+            glyph: &PRINT_ICON,
+            glyph_size: 16.0,
+            active: false,
+            expandable: false,
+            enabled: true,
+            busy: false,
+            attention_dot: false,
+            reduced_motion,
+        },
+        k,
+        |s: &mut State, tx| {
+            let _ = request_print_active_document(s, tx);
+        },
+    );
+
     col()
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
@@ -1535,6 +1581,7 @@ pub(crate) fn document_action_rail(
         .child(reload_btn)
         .child(export_html_btn)
         .child(export_pdf_btn)
+        .child(print_btn)
 }
 
 pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {

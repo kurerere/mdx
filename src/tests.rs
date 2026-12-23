@@ -29393,6 +29393,261 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn print_and_copy_shortcuts_and_ui_surface_work_across_document_and_empty_tabs() {
+        let path = temp_markdown("print-copy-surface", "# Title\n\nHello **world**.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+
+        let vp = DEFAULT_WINDOW_SIZE;
+        let export_pdf_btn = element_info(&rt, "action-export-pdf");
+        let print_btn = element_info(&rt, "action-print");
+        assert_in_viewport(&print_btn, vp);
+        assert!(print_btn.focusable);
+        assert!(print_btn.rect[1] >= export_pdf_btn.rect[1] + export_pdf_btn.rect[3] + 4.0);
+
+        // Open tab context menu for the document tab: print & copy items must be enabled.
+        let doc_tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: doc_tab_id,
+                x: 80.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-print").disabled);
+        assert!(!element_info(&rt, "tab-ctx-copy-html").disabled);
+        assert!(!element_info(&rt, "tab-ctx-copy-markdown").disabled);
+
+        // Open tab context menu for an empty tab: print & copy items must be disabled.
+        rt.update(|s, _| {
+            s.new_empty_tab();
+            let empty_id = s.active_tab().id;
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: empty_id,
+                x: 120.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "tab-ctx-print").disabled);
+        assert!(element_info(&rt, "tab-ctx-copy-html").disabled);
+        assert!(element_info(&rt, "tab-ctx-copy-markdown").disabled);
+
+        // Verify default shortcut specs parse cleanly and have no conflicts on any platform.
+        let cfg = crate::shortcuts::ShortcutConfig::default();
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::Print),
+            "mod+shift+alt+p"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::CopyAsHtml),
+            "mod+shift+c"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::CopyAsMarkdown),
+            "mod+alt+c"
+        );
+        for platform in [
+            rune::KeyPlatform::Windows,
+            rune::KeyPlatform::Linux,
+            rune::KeyPlatform::Mac,
+        ] {
+            for action in [
+                crate::shortcuts::ShortcutAction::Print,
+                crate::shortcuts::ShortcutAction::CopyAsHtml,
+                crate::shortcuts::ShortcutAction::CopyAsMarkdown,
+            ] {
+                let chord = cfg
+                    .chord(action)
+                    .expect("default shortcut must parse cleanly");
+                assert_eq!(
+                    cfg.find_conflict_on(action, chord, platform),
+                    None,
+                    "unexpected shortcut conflict for {:?} on {:?}",
+                    action,
+                    platform
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn auto_print_html_document_and_print_ready_worker_flow() {
+        let md = "# Printable Doc\n\nParagraph with **bold** text.\n";
+        let normal_opts =
+            crate::export::HtmlExportOptions::new("Printable", false, Language::En, None, None);
+        let normal_html = crate::export::render_markdown_to_html_document(md, &normal_opts).html;
+        assert!(!normal_html.contains("window.print()"));
+        assert!(!normal_html.contains("script-src 'unsafe-inline'"));
+
+        let mut print_opts = normal_opts;
+        print_opts.auto_print = true;
+        let print_html = crate::export::render_markdown_to_html_document(md, &print_opts).html;
+        assert!(print_html.contains("window.print()"));
+        assert!(print_html.contains("script-src 'unsafe-inline'"));
+
+        let dir =
+            std::env::temp_dir().join(format!("mdx-print-worker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("printable.md");
+        std::fs::write(&src_path, md).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let print_out = dir.join("printable.print.html");
+        let main_thread_id = std::thread::current().id();
+
+        rt.update(|s, _| {
+            assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+        });
+        rt.state.export_worker.flush();
+        assert_ne!(
+            rt.state.export_worker.last_worker_thread_id(),
+            Some(main_thread_id),
+            "print job must execute on background worker thread"
+        );
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.errors.is_empty());
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("print notice should be populated after PrintReady");
+        assert_eq!(notice.open_path.as_deref(), Some(print_out.as_path()));
+        assert!(print_out.is_file());
+        let written = std::fs::read_to_string(&print_out).unwrap();
+        assert!(written.contains("window.print()"));
+        assert!(written.contains("<h1 id=\"printable-doc\">Printable Doc</h1>"));
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-open-browser").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_as_html_and_markdown_write_plain_text_for_selection_full_doc_and_empty_doc() {
+        let md = "# Heading\n\nFirst **bold** paragraph.\n\nSecond paragraph.\n";
+        let path = temp_markdown("copy-html-md", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        let _ = std::fs::remove_file(&path);
+        rt.frame(1.0 / 60.0);
+
+        // Full-document Copy as Markdown (no selection).
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("# Heading\n\nFirst **bold** paragraph.\n\nSecond paragraph.\n")
+        );
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied Markdown to clipboard")
+        );
+        assert!(
+            rt.state
+                .export_notice
+                .as_ref()
+                .is_some_and(|n| n.open_path.is_none())
+        );
+
+        // Full-document Copy as HTML (no selection).
+        rt.update(|s, tx| {
+            assert!(copy_active_as_html(s, tx));
+        });
+        let full_html = cb.text().expect("expected plain-text HTML on clipboard");
+        assert!(full_html.contains("<h1>Heading</h1>"));
+        assert!(full_html.contains("<p>First <strong>bold</strong> paragraph.</p>"));
+        assert!(full_html.contains("<p>Second paragraph.</p>"));
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied HTML to clipboard")
+        );
+
+        // Preview multi-block selection copies only the selected range via keyboard shortcuts.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let id1 = doc.blocks.id_at(1).unwrap();
+            let id2 = doc.blocks.id_at(2).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: id1,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: id2,
+                        offset: 6,
+                    },
+                },
+            ));
+        });
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    alt: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        let sel_md = cb.text().expect("expected selected Markdown on clipboard");
+        assert!(sel_md.contains("First **bold** paragraph."));
+        assert!(sel_md.contains("Second"));
+        assert!(!sel_md.contains("# Heading"));
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        let sel_html = cb.text().expect("expected selected HTML on clipboard");
+        assert!(sel_html.contains("<strong>bold</strong>"));
+        assert!(sel_html.contains("Second"));
+        assert!(!sel_html.contains("<h1>Heading</h1>"));
+
+        // Empty document returns early without panicking or clobbering the clipboard.
+        let prev_clip = cb.text();
+        rt.update(|s, tx| {
+            open_blank_document(s);
+            assert!(!copy_active_as_markdown(s, tx));
+            assert!(!copy_active_as_html(s, tx));
+        });
+        assert_eq!(cb.text(), prev_clip);
+    }
+
+    #[test]
     fn export_busy_state_disables_duplicate_triggers_and_shows_progress_banner() {
         let dir = tempfile::tempdir().expect("tempdir");
         let src_path = dir.path().join("busy.md");
