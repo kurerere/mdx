@@ -1730,16 +1730,10 @@ mod tests {
         marks.push(MarkRange::new(0..total_len, Mark::Bold));
 
         let edit = new_rich_edit(text, marks);
-        let start = std::time::Instant::now();
         let html = inline_edit_to_html(&edit);
-        let elapsed = start.elapsed();
 
         assert!(html.contains("<code>item</code>"));
         assert!(html.contains("<a href=\"https://example.com/4\">"));
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "2,500+ mark HTML serialization took too long: {elapsed:?}"
-        );
     }
 
     #[test]

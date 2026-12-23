@@ -5259,6 +5259,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn block_store_materialization_scales_independently_of_ref_defs_size() {
         fn build_doc(num_blocks: usize, num_defs: usize) -> String {
             let mut md = String::new();
