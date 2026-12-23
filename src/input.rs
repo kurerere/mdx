@@ -31,6 +31,8 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::NewTab
         | ShortcutAction::CloseTab
         | ShortcutAction::ToggleSidebar
+        | ShortcutAction::ToggleFocusMode
+        | ShortcutAction::ToggleTypewriterMode
         | ShortcutAction::ZoomIn
         | ShortcutAction::ZoomOut
         | ShortcutAction::ZoomReset
@@ -167,6 +169,14 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             } else {
                 false
             }
+        }
+        ShortcutAction::ToggleFocusMode => {
+            s.toggle_focus_mode();
+            true
+        }
+        ShortcutAction::ToggleTypewriterMode => {
+            s.toggle_typewriter_mode(tx);
+            true
         }
         ShortcutAction::ZoomIn => {
             s.zoom_in();
@@ -607,6 +617,8 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::ToggleMode,
         ShortcutAction::ToggleSidebar,
         ShortcutAction::ToggleOutline,
+        ShortcutAction::ToggleFocusMode,
+        ShortcutAction::ToggleTypewriterMode,
         ShortcutAction::ZoomIn,
         ShortcutAction::ZoomOut,
         ShortcutAction::ZoomReset,

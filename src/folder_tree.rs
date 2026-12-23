@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -168,11 +169,22 @@ where
 /// Creates a new Markdown file (`untitled.md`, `untitled-2.md`, ...) in `root` without
 /// overwriting any existing file.
 pub(crate) fn create_new_markdown_file(root: &Path) -> std::io::Result<PathBuf> {
+    create_new_markdown_file_with_content(root, "untitled", "")
+}
+
+/// Creates a new Markdown file (`<stem>.md`, `<stem>-2.md`, ...) in `root` initialized with
+/// `content`, without overwriting any existing file.
+pub(crate) fn create_new_markdown_file_with_content(
+    root: &Path,
+    stem: &str,
+    content: &str,
+) -> std::io::Result<PathBuf> {
+    let base = if stem.is_empty() { "untitled" } else { stem };
     for idx in 1..=9999u32 {
         let name = if idx == 1 {
-            "untitled.md".to_owned()
+            format!("{base}.md")
         } else {
-            format!("untitled-{idx}.md")
+            format!("{base}-{idx}.md")
         };
         let candidate = root.join(name);
         match OpenOptions::new()
@@ -180,7 +192,15 @@ pub(crate) fn create_new_markdown_file(root: &Path) -> std::io::Result<PathBuf> 
             .create_new(true)
             .open(&candidate)
         {
-            Ok(_) => return Ok(candidate),
+            Ok(mut file) => {
+                if !content.is_empty()
+                    && let Err(err) = file.write_all(content.as_bytes())
+                {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
