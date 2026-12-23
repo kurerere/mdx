@@ -81,6 +81,8 @@ fi
 
 EXPECTED_TAG="v${PKG_VER}"
 
+CHECK_MAIN_ANCESTRY=0
+
 # Guard workflow_dispatch refs: only refs/heads/main and refs/tags/v* are allowed.
 if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
   case "$REF" in
@@ -89,6 +91,7 @@ if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
       ;;
     refs/tags/v*)
       TAG="${REF_NAME:-${REF#refs/tags/}}"
+      CHECK_MAIN_ANCESTRY=1
       ;;
     *)
       echo "Ref '${REF:-<unset>}' is not allowed for workflow_dispatch releases. Dispatch from 'refs/heads/main' or a 'refs/tags/v*' tag." >&2
@@ -98,7 +101,15 @@ if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
 elif [ -n "$EXPLICIT_TAG" ]; then
   TAG="$EXPLICIT_TAG"
 elif [ "$EVENT_NAME" = "push" ]; then
-  TAG="${REF_NAME:-${REF#refs/tags/}}"
+  case "$REF" in
+    refs/tags/v*)
+      TAG="${REF_NAME:-${REF#refs/tags/}}"
+      CHECK_MAIN_ANCESTRY=1
+      ;;
+    *)
+      TAG="${REF_NAME:-${REF#refs/tags/}}"
+      ;;
+  esac
 else
   TAG="$EXPECTED_TAG"
 fi
@@ -106,6 +117,18 @@ fi
 if [ "$TAG" != "$EXPECTED_TAG" ]; then
   echo "Tag '$TAG' does not match Cargo.toml version '$EXPECTED_TAG'." >&2
   exit 1
+fi
+
+if [ "$CHECK_MAIN_ANCESTRY" -eq 1 ]; then
+  if ! git -C "$REPO_ROOT" rev-parse --verify --quiet origin/main >/dev/null; then
+    echo "Cannot verify ancestry for tag '$TAG': remote tracking branch 'origin/main' not found. Fetch 'origin/main' history (e.g. 'git fetch origin main' or checkout with 'fetch-depth: 0')." >&2
+    exit 1
+  fi
+  if ! git -C "$REPO_ROOT" merge-base --is-ancestor HEAD origin/main; then
+    HEAD_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "HEAD")
+    echo "Tag '$TAG' ($HEAD_SHA) is not an ancestor of 'origin/main'. Merge the release commit into 'main' before tagging or dispatching a release." >&2
+    exit 1
+  fi
 fi
 
 # Compute expected 4-part numeric version for Inno Setup (matches tools/package-windows.ps1).
