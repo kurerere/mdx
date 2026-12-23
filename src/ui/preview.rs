@@ -3528,7 +3528,7 @@ pub(crate) fn render_block_with_gutter(
             })
             .child(
                 text(badge)
-                    .font(TextStyle::new(10.0, 600.0).lh(12.0))
+                    .font(k.text(TextStyle::new(10.0, 600.0).lh(12.0)))
                     .color(c.text_muted)
                     .a11y_hidden(),
             )
@@ -3538,9 +3538,10 @@ pub(crate) fn render_block_with_gutter(
         menu_open,
     );
 
+    let gutter_w = crate::ui::gutter_width(k);
     let mut gutter = row()
         .key("gutter")
-        .w(GUTTER_WIDTH)
+        .w(gutter_w)
         .pr(6.0)
         .pt(handle_top_offset)
         .gap(2.0)
@@ -3552,7 +3553,7 @@ pub(crate) fn render_block_with_gutter(
     }
 
     let prose_max_w = prose_width.max_width();
-    let column_max_w = prose_max_w.map(|w| w + GUTTER_WIDTH);
+    let column_max_w = prose_max_w.map(|w| w + gutter_w);
 
     let center = apply_optional_max_w(
         col()
@@ -3624,14 +3625,15 @@ pub(crate) fn render_block_with_gutter(
 }
 
 pub(crate) fn drop_indicator_row(k: &Kit, prose_width: crate::settings::ProseWidth) -> El {
+    let gutter_w = crate::ui::gutter_width(k);
     let prose_max_w = prose_width.max_width();
-    let column_max_w = prose_max_w.map(|w| w + GUTTER_WIDTH);
+    let column_max_w = prose_max_w.map(|w| w + gutter_w);
     apply_optional_max_w(
         row()
             .key("block-drop-indicator")
             .w_full()
             .self_center()
-            .child(el().w(GUTTER_WIDTH).h(2.0))
+            .child(el().w(gutter_w).h(2.0))
             .child(apply_optional_max_w(
                 el().grow(1.0)
                     .min_w(0.0)
@@ -3677,7 +3679,8 @@ pub(crate) fn markdown_document_with_options(
     let prose_width = layout.prose_width;
     let line_height = crate::settings::sanitize_line_height(layout.line_height);
     let focus_mode = layout.focus_mode;
-    let column_max_w = prose_width.max_width().map(|w| w + GUTTER_WIDTH);
+    let gutter_w = crate::ui::gutter_width(k);
+    let column_max_w = prose_width.max_width().map(|w| w + gutter_w);
     let total_blocks = document.blocks.len();
     if total_blocks == 0 {
         if read_only {
@@ -3713,7 +3716,7 @@ pub(crate) fn markdown_document_with_options(
                         .focusable(true)
                         .w_full()
                         .self_center()
-                        .pl(GUTTER_WIDTH)
+                        .pl(gutter_w)
                         .min_h(220.0)
                         .py(8.0)
                         .cursor(Cursor::Text)
@@ -4514,6 +4517,7 @@ pub(crate) fn preview_content_with_options(
     read_only: bool,
 ) -> El {
     let prose_width = layout.prose_width;
+    let gutter_w = crate::ui::gutter_width(k);
     let (extra_right, prose_w) = if read_only {
         let extra = 36.0;
         let prose = match prose_width.max_width() {
@@ -4524,15 +4528,15 @@ pub(crate) fn preview_content_with_options(
     } else {
         match prose_width.max_width() {
             Some(max_w) => {
-                let extra = (pane_w - (max_w + 48.0 + GUTTER_WIDTH))
-                    .clamp(0.0, GUTTER_WIDTH)
+                let extra = (pane_w - (max_w + 48.0 + gutter_w))
+                    .clamp(0.0, gutter_w)
                     .floor();
-                let prose = (pane_w - 48.0 - extra - GUTTER_WIDTH)
+                let prose = (pane_w - 48.0 - extra - gutter_w)
                     .clamp(200.0, max_w)
                     .floor();
                 (extra, prose)
             }
-            None => (0.0, (pane_w - 48.0 - GUTTER_WIDTH).max(200.0).floor()),
+            None => (0.0, (pane_w - 48.0 - gutter_w).max(200.0).floor()),
         }
     };
     let vertical_pad = if layout.typewriter_mode {
@@ -4543,7 +4547,7 @@ pub(crate) fn preview_content_with_options(
     let column_max_w = if read_only {
         prose_width.max_width()
     } else {
-        prose_width.max_width().map(|w| w + GUTTER_WIDTH)
+        prose_width.max_width().map(|w| w + gutter_w)
     };
     let hit_kit = k.clone();
     let press_hit_kit = k.clone();
@@ -5286,7 +5290,7 @@ pub(crate) fn source_content_with_key(
             .child(
                 text(t.source_editor_exit_hint)
                     .key("source-editor-exit-hint")
-                    .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                    .font(k.text(TextStyle::new(11.0, 400.0).lh(14.0)))
                     .color(c.text_muted),
             );
         pane = pane.child(hint_pill);

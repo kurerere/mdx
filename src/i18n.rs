@@ -246,6 +246,7 @@ pub struct Strings {
     pub outline_no_document: &'static str,
     pub resize_outline: &'static str,
     pub resize_split: &'static str,
+    pub split_ratio_presets: &'static str,
     pub narrow_sidebar: &'static str,
     pub widen_sidebar: &'static str,
     pub copy: &'static str,
@@ -437,6 +438,7 @@ pub struct Strings {
     pub table_exit_hint: &'static str,
     pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
+    pub export_table_region_label: &'static str,
     pub source_editor_exit_hint: &'static str,
     pub source_editor_a11y_description: &'static str,
 
@@ -679,6 +681,7 @@ pub static ZH: Strings = Strings {
     outline_no_document: "未打开文档",
     resize_outline: "调整大纲宽度",
     resize_split: "调整分屏比例",
+    split_ratio_presets: "分屏比例预设",
     narrow_sidebar: "缩小侧边栏",
     widen_sidebar: "加宽侧边栏",
     copy: "复制",
@@ -870,6 +873,7 @@ pub static ZH: Strings = Strings {
     table_exit_hint: "Esc 退出",
     table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
+    export_table_region_label: "可滚动表格",
     source_editor_exit_hint: "Esc 退出",
     source_editor_a11y_description: "按 Esc 退出源码编辑器",
 
@@ -1114,6 +1118,7 @@ pub static EN: Strings = Strings {
     outline_no_document: "No document open",
     resize_outline: "Resize outline",
     resize_split: "Resize split panes",
+    split_ratio_presets: "Split ratio presets",
     narrow_sidebar: "Narrow sidebar",
     widen_sidebar: "Widen sidebar",
     copy: "Copy",
@@ -1305,6 +1310,7 @@ pub static EN: Strings = Strings {
     table_exit_hint: "Esc to exit",
     table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
+    export_table_region_label: "Scrollable table",
     source_editor_exit_hint: "Esc to exit",
     source_editor_a11y_description: "Press Escape to exit source editor",
 
@@ -1621,6 +1627,24 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
     match lang {
         Language::Zh => format!("跳转到 {heading}"),
         Language::En => format!("Jump to {heading}"),
+    }
+}
+
+pub fn split_ratio_value_text(lang: Language, source_pct: u32) -> String {
+    let source = source_pct.min(100);
+    let preview = 100 - source;
+    match lang {
+        Language::Zh => format!("源码 {source}%，预览 {preview}%"),
+        Language::En => format!("{source}% source, {preview}% preview"),
+    }
+}
+
+pub fn split_ratio_preset_label(lang: Language, source_pct: u32) -> String {
+    let source = source_pct.min(100);
+    let preview = 100 - source;
+    match lang {
+        Language::Zh => format!("分屏 {source}% / {preview}%"),
+        Language::En => format!("Split {source}% / {preview}%"),
     }
 }
 

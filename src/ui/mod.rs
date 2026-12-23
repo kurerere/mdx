@@ -186,6 +186,10 @@ pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
 
+pub(crate) fn gutter_width(k: &Kit) -> f32 {
+    (GUTTER_WIDTH + (k.text_size(36.0) - 36.0).max(0.0)).round()
+}
+
 pub(crate) const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../assets/icon-light.png");
 pub(crate) const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../../assets/icon-dark.png");
 
@@ -226,13 +230,13 @@ pub(crate) static SPLIT_VIEW_ICON: Icon = Icon {
 pub(crate) const SPLIT_MIN_PANE_WIDTH: f32 = 260.0;
 pub(crate) const SPLIT_MIN_TOTAL_WIDTH: f32 = 560.0;
 pub(crate) const SPLIT_DIVIDER_WIDTH: f32 = 1.0;
-pub(crate) const SPLIT_HANDLE_WIDTH: f32 = 10.0;
+pub(crate) const SPLIT_HANDLE_WIDTH: f32 = 24.0;
 pub(crate) const SPLIT_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 pub(crate) const SPLIT_KEY_STEP_PX: f32 = 24.0;
 pub(crate) const SPLIT_KEY_STEP_LARGE_PX: f32 = 64.0;
 
 pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
-    let available = (pane_w - SPLIT_DIVIDER_WIDTH).max(0.0);
+    let available = (pane_w - SPLIT_HANDLE_WIDTH).max(0.0);
     let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
     let max_source = (available - min_w).max(min_w);
     let desired = available * crate::settings::sanitize_split_ratio(ratio);
@@ -243,8 +247,7 @@ pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn split_resize_handle(
-    slot_w: f32,
-    source_w: f32,
+    split_ratio: f32,
     pane_w: f32,
     dragging: bool,
     motion_spring: Spring,
@@ -252,15 +255,30 @@ pub(crate) fn split_resize_handle(
     lang: Language,
     k: &Kit,
 ) -> El {
-    let overhang = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_WIDTH) * 0.5;
-    let inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_ACTIVE_WIDTH) * 0.5;
-    let available = (pane_w - SPLIT_DIVIDER_WIDTH).max(1.0);
+    let rule_inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_WIDTH) * 0.5;
+    let active_inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_ACTIVE_WIDTH) * 0.5;
+    let available = (pane_w - SPLIT_HANDLE_WIDTH).max(1.0);
     let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
     let max_source = (available - min_w).max(min_w);
+    let (cur_w, _) = clamp_split_pane_widths(split_ratio, pane_w);
+    let effective_min_ratio = (min_w / available).max(crate::settings::SPLIT_RATIO_MIN);
+    let effective_max_ratio = (max_source / available)
+        .min(crate::settings::SPLIT_RATIO_MAX)
+        .max(effective_min_ratio);
+    let min_pct = f64::from((effective_min_ratio * 100.0).round());
+    let max_pct = f64::from((effective_max_ratio * 100.0).round());
+    let cur_pct = f64::from(((cur_w / available) * 100.0).round()).clamp(min_pct, max_pct);
+
+    let idle_rule = el()
+        .key("split-divider")
+        .pin(Some(rule_inset), Some(0.0), None, Some(0.0))
+        .w(SPLIT_DIVIDER_WIDTH)
+        .fill(k.c.border_muted)
+        .a11y_hidden();
 
     let mut indicator = el()
         .key("split-resize-indicator")
-        .pin(Some(inset), Some(0.0), None, Some(0.0))
+        .pin(Some(active_inset), Some(0.0), None, Some(0.0))
         .w(SPLIT_DIVIDER_ACTIVE_WIDTH)
         .fill(k.c.border_focus)
         .a11y_hidden()
@@ -280,15 +298,12 @@ pub(crate) fn split_resize_handle(
         .role("separator")
         .orientation(Orientation::Vertical)
         .label(strings(lang).resize_split)
+        .range_value(cur_pct, min_pct, max_pct)
+        .a11y_value(crate::i18n::split_ratio_value_text(lang, cur_pct as u32))
         .focusable(true)
         .cursor(Cursor::ResizeColumn)
-        .pin(
-            Some(slot_w + source_w - overhang),
-            Some(0.0),
-            None,
-            Some(0.0),
-        )
         .w(SPLIT_HANDLE_WIDTH)
+        .h_full()
         .fill(Color::TRANSPARENT)
         .hover_group_pointer()
         .motion(motion_spring)
@@ -371,6 +386,7 @@ pub(crate) fn split_resize_handle(
             s.split_ratio = crate::settings::SPLIT_RATIO_DEFAULT;
             s.persist_config();
         })
+        .child(idle_rule)
         .child(indicator);
     k.focus_ring(handle, 2.0, 2.0)
 }
@@ -552,6 +568,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         DEFAULT_WINDOW_WIDTH,
         DEFAULT_WINDOW_HEIGHT - scaled_titlebar_height(k.text_scale()) - 1.0,
     ]);
+    s.last_body_width
+        .store(body_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let outline_w = clamp_outline_width(s.outline_width, body_w);
     let dragging_outline = s.outline_drag.is_some();
     let dragging_split = s.split_drag.is_some();
@@ -661,7 +679,15 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             wikilink_popup,
                         )),
                 )
-                .child(vertical_rule(k).key("split-divider"))
+                .child(split_resize_handle(
+                    s.split_ratio,
+                    pane_w,
+                    dragging_split,
+                    drawer_spring,
+                    cx.is_reduced_motion(),
+                    lang,
+                    k,
+                ))
                 .child(
                     col()
                         .key("split-preview-pane-wrap")
@@ -729,18 +755,6 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             k,
         ));
     }
-    if split_active {
-        body = body.child(split_resize_handle(
-            slot_w,
-            split_source_w,
-            pane_w,
-            dragging_split,
-            drawer_spring,
-            cx.is_reduced_motion(),
-            lang,
-            k,
-        ));
-    }
     body = body.child(outline_toggle(s, lang, k));
     if let Some(document) = s.active_document() {
         body = body
@@ -748,6 +762,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             .child(document_action_rail(
                 s,
                 document,
+                split_active,
                 lang,
                 k,
                 cx.is_reduced_motion(),
