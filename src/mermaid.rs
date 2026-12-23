@@ -236,7 +236,7 @@ where
                 });
                 col()
                     .w_full()
-                    .child(render_mermaid_error_banner(block_id, &err_msg, k))
+                    .child(render_mermaid_error_banner(block_id, &err_msg, lang, k))
             }
         },
     );
@@ -254,26 +254,60 @@ where
     }
 }
 
-pub(crate) fn render_mermaid_error_banner(block_id: u64, message: &str, k: &Kit) -> El {
+pub(crate) fn render_mermaid_error_banner(
+    block_id: u64,
+    message: &str,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
     let c = &k.c;
     let border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
     let bg = k.alpha(c.danger.bg, if k.dark { 0.55 } else { 0.85 });
-    crate::ui::alert_banner(
-        row()
-            .key(format!("mermaid-error-{block_id}"))
-            .label(message.to_owned())
-            .w_full()
-            .px(12.0)
-            .py(8.0)
-            .fill(bg)
-            .border_sides([0.0, 0.0, 0.5, 0.0], border)
-            .child(
-                text(message.to_owned())
-                    .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
-                    .color(c.danger.fg)
-                    .wrap()
-                    .wrap_anywhere()
-                    .w_full(),
-            ),
-    )
+    let a11y_label = if message.trim().is_empty() {
+        format!("{}. {}", t.mermaid_error_title, t.mermaid_error_hint)
+    } else {
+        format!(
+            "{}: {}. {}",
+            t.mermaid_error_title,
+            message.trim(),
+            t.mermaid_error_hint
+        )
+    };
+    let mut banner = col()
+        .key(format!("mermaid-error-{block_id}"))
+        .label(a11y_label)
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .fill(bg)
+        .border_sides([0.0, 0.0, 0.5, 0.0], border)
+        .child(
+            text(t.mermaid_error_title.to_owned())
+                .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 17.0))
+                .color(c.danger.fg)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        )
+        .child(
+            text(t.mermaid_error_hint.to_owned())
+                .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
+                .color(c.text_muted)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        );
+    if !message.trim().is_empty() {
+        banner = banner.child(
+            text(message.to_owned())
+                .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
+                .color(c.text_faint)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        );
+    }
+    crate::ui::alert_banner(banner)
 }

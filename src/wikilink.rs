@@ -959,7 +959,7 @@ pub(crate) fn active_doc_wikilink_query(s: &State) -> Option<(Option<u64>, WikiL
             }
             Some((Some(block_id), q))
         }
-        DocumentMode::Source | DocumentMode::Split => {
+        DocumentMode::Source => {
             if !doc.edit.focused {
                 return None;
             }

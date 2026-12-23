@@ -52,6 +52,49 @@ pub(crate) enum ImageSourceKey {
     Remote(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImageLoadError {
+    EmptySource,
+    HttpsRequired,
+    UnsupportedScheme(String),
+    CredentialsInUrl,
+    InvalidUrl(String),
+    BlockedHost(String),
+    LocalNotFound,
+    LocalPermissionDenied,
+    LocalNotAFile,
+    LocalIo(String),
+    FileTooLarge { max_mb: usize },
+    TooManyRedirects { max_redirects: u32 },
+    HttpStatus(u16),
+    TimedOut,
+    Network(String),
+    DecodeFailed(String),
+}
+
+impl ImageLoadError {
+    pub(crate) fn detail(&self) -> Option<&str> {
+        match self {
+            Self::InvalidUrl(detail)
+            | Self::BlockedHost(detail)
+            | Self::LocalIo(detail)
+            | Self::Network(detail)
+            | Self::DecodeFailed(detail) => (!detail.is_empty()).then_some(detail.as_str()),
+            Self::EmptySource
+            | Self::HttpsRequired
+            | Self::UnsupportedScheme(_)
+            | Self::CredentialsInUrl
+            | Self::LocalNotFound
+            | Self::LocalPermissionDenied
+            | Self::LocalNotAFile
+            | Self::FileTooLarge { .. }
+            | Self::TooManyRedirects { .. }
+            | Self::HttpStatus(_)
+            | Self::TimedOut => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ImageLoadState {
     Loading,
@@ -59,7 +102,7 @@ pub(crate) enum ImageLoadState {
         image: Image,
         intrinsic_size: [f32; 2],
     },
-    Failed(String),
+    Failed(ImageLoadError),
 }
 
 pub(crate) fn strip_angle_brackets(raw: &str) -> &str {
@@ -226,39 +269,39 @@ fn policy_allows_loopback(policy: &RemoteImagePolicy) -> bool {
     }
 }
 
-fn validate_remote_image_url(url: &str, policy: &RemoteImagePolicy) -> Result<(), String> {
+fn validate_remote_image_url(url: &str, policy: &RemoteImagePolicy) -> Result<(), ImageLoadError> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
-        return Err("Empty remote image URL".to_owned());
+        return Err(ImageLoadError::EmptySource);
     }
     let without_fragment = trimmed
         .split_once('#')
         .map_or(trimmed, |(before, _)| before);
     let uri: ureq::http::Uri = without_fragment
-        .parse()
-        .map_err(|e| format!("Invalid remote image URL: {e}"))?;
+        .parse::<ureq::http::Uri>()
+        .map_err(|e| ImageLoadError::InvalidUrl(e.to_string()))?;
     let scheme = uri
         .scheme_str()
-        .ok_or_else(|| "Remote image URL missing scheme".to_owned())?;
+        .ok_or_else(|| ImageLoadError::InvalidUrl("missing scheme".to_owned()))?;
     if scheme.eq_ignore_ascii_case("https") {
         // allowed
     } else if scheme.eq_ignore_ascii_case("http") {
         if !policy.allow_http {
-            return Err("Only HTTPS remote images are allowed".to_owned());
+            return Err(ImageLoadError::HttpsRequired);
         }
     } else {
-        return Err(format!("Unsupported image URL scheme: {scheme}"));
+        return Err(ImageLoadError::UnsupportedScheme(scheme.to_owned()));
     }
 
     let authority = uri
         .authority()
-        .ok_or_else(|| "Remote image URL missing host".to_owned())?;
+        .ok_or_else(|| ImageLoadError::InvalidUrl("missing host".to_owned()))?;
     if authority.as_str().contains('@') {
-        return Err("Remote image URL must not contain credentials".to_owned());
+        return Err(ImageLoadError::CredentialsInUrl);
     }
     let raw_host = authority.host();
     if raw_host.is_empty() {
-        return Err("Remote image URL missing host".to_owned());
+        return Err(ImageLoadError::InvalidUrl("missing host".to_owned()));
     }
 
     // Strip brackets from IPv6 literals (http::Uri retains them) and trailing FQDN dot.
@@ -267,16 +310,16 @@ fn validate_remote_image_url(url: &str, policy: &RemoteImagePolicy) -> Result<()
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw_host);
     if unbracketed.is_empty() {
-        return Err("Remote image URL missing host".to_owned());
+        return Err(ImageLoadError::InvalidUrl("missing host".to_owned()));
     }
     // Reject IPv6 zone IDs (e.g. [fe80::1%25eth0]).
     if raw_host.starts_with('[') && unbracketed.contains('%') {
-        return Err(format!("Blocked non-public remote image host: {raw_host}"));
+        return Err(ImageLoadError::BlockedHost(raw_host.to_owned()));
     }
 
     let normalized_host = unbracketed.trim_end_matches('.').to_ascii_lowercase();
     if normalized_host.is_empty() {
-        return Err("Remote image URL missing host".to_owned());
+        return Err(ImageLoadError::InvalidUrl("missing host".to_owned()));
     }
 
     if normalized_host == "localhost"
@@ -284,13 +327,13 @@ fn validate_remote_image_url(url: &str, policy: &RemoteImagePolicy) -> Result<()
         || normalized_host.ends_with(".local")
         || normalized_host.ends_with(".internal")
     {
-        return Err(format!("Blocked non-public remote image host: {raw_host}"));
+        return Err(ImageLoadError::BlockedHost(raw_host.to_owned()));
     }
 
     if let Ok(ip) = normalized_host.parse::<IpAddr>()
         && is_blocked_remote_ip_with_loopback(ip, policy_allows_loopback(policy))
     {
-        return Err(format!("Blocked non-public remote image IP: {raw_host}"));
+        return Err(ImageLoadError::BlockedHost(raw_host.to_owned()));
     }
 
     Ok(())
@@ -300,10 +343,10 @@ pub(crate) fn resolve_image_source(
     raw_url: &str,
     doc_path: Option<&Path>,
     policy: &RemoteImagePolicy,
-) -> Result<ImageSourceKey, String> {
+) -> Result<ImageSourceKey, ImageLoadError> {
     let trimmed = strip_angle_brackets(raw_url);
     if trimmed.is_empty() {
-        return Err("Empty image source".to_owned());
+        return Err(ImageLoadError::EmptySource);
     }
 
     if let Some(scheme) = has_url_scheme(trimmed) {
@@ -331,7 +374,7 @@ pub(crate) fn resolve_image_source(
             };
             return Ok(ImageSourceKey::Local(PathBuf::from(local)));
         }
-        return Err(format!("Unsupported image URL scheme: {scheme}"));
+        return Err(ImageLoadError::UnsupportedScheme(scheme.to_owned()));
     }
 
     let decoded = decode_percent_spaces(trimmed);
@@ -513,6 +556,45 @@ impl ImageLoader {
         doc_path: Option<&Path>,
         wake_handle: Option<rune::AppHandle<State>>,
     ) -> ImageLoadState {
+        self.request_inner(raw_url, doc_path, wake_handle, false)
+    }
+
+    pub(crate) fn invalidate_failed(
+        &self,
+        raw_url: &str,
+        doc_path: Option<&Path>,
+    ) -> Option<ImageSourceKey> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let key = resolve_image_source(raw_url, doc_path, &inner.policy).ok()?;
+        let removed = matches!(inner.entries.get(&key), Some(ImageLoadState::Failed(_)));
+        if removed {
+            inner.entries.remove(&key);
+            inner.completed.retain(|res| res.key != key);
+            let rev = inner.revisions.entry(key.clone()).or_insert(0);
+            *rev = rev.wrapping_add(1);
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn retry(
+        &self,
+        raw_url: &str,
+        doc_path: Option<&Path>,
+        wake_handle: Option<rune::AppHandle<State>>,
+    ) -> ImageLoadState {
+        self.request_inner(raw_url, doc_path, wake_handle, true)
+    }
+
+    fn request_inner(
+        &self,
+        raw_url: &str,
+        doc_path: Option<&Path>,
+        wake_handle: Option<rune::AppHandle<State>>,
+        retry_failed: bool,
+    ) -> ImageLoadState {
         let mut fallback_job: Option<ImageLoadJob> = None;
         let state = {
             let (lock, cvar) = &*self.shared;
@@ -521,6 +603,12 @@ impl ImageLoader {
                 Ok(key) => key,
                 Err(err) => return ImageLoadState::Failed(err),
             };
+            if retry_failed && matches!(inner.entries.get(&key), Some(ImageLoadState::Failed(_))) {
+                inner.entries.remove(&key);
+                inner.completed.retain(|res| res.key != key);
+                let rev = inner.revisions.entry(key.clone()).or_insert(0);
+                *rev = rev.wrapping_add(1);
+            }
             if let Some(existing) = inner.entries.get(&key) {
                 return existing.clone();
             }
@@ -818,27 +906,34 @@ fn image_loader_worker_loop(
     }
 }
 
-fn read_local_image_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+fn map_local_io_error(err: std::io::Error) -> ImageLoadError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ImageLoadError::LocalNotFound,
+        std::io::ErrorKind::PermissionDenied => ImageLoadError::LocalPermissionDenied,
+        std::io::ErrorKind::IsADirectory => ImageLoadError::LocalNotAFile,
+        _ => ImageLoadError::LocalIo(err.to_string()),
+    }
+}
+
+fn read_local_image_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ImageLoadError> {
+    let meta = std::fs::metadata(path).map_err(map_local_io_error)?;
     if !meta.is_file() {
-        return Err("Path is not a file".to_owned());
+        return Err(ImageLoadError::LocalNotAFile);
     }
     if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "Image exceeds maximum size ({} MB)",
-            max_bytes / (1024 * 1024)
-        ));
+        return Err(ImageLoadError::FileTooLarge {
+            max_mb: (max_bytes / (1024 * 1024)).max(1),
+        });
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let file = std::fs::File::open(path).map_err(map_local_io_error)?;
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Cannot read file: {e}"))?;
+        .map_err(map_local_io_error)?;
     if bytes.len() > max_bytes {
-        return Err(format!(
-            "Image exceeds maximum size ({} MB)",
-            max_bytes / (1024 * 1024)
-        ));
+        return Err(ImageLoadError::FileTooLarge {
+            max_mb: (max_bytes / (1024 * 1024)).max(1),
+        });
     }
     Ok(bytes)
 }
@@ -858,16 +953,18 @@ impl ValidatedRemoteResolver {
     }
 }
 
-fn validate_resolved_addrs(addrs: &[SocketAddr], allow_loopback: bool) -> Result<(), String> {
+const BLOCKED_REMOTE_ADDR_PREFIX: &str = "Blocked non-public remote IP address: ";
+
+fn validate_resolved_addrs(
+    addrs: &[SocketAddr],
+    allow_loopback: bool,
+) -> Result<(), ImageLoadError> {
     if addrs.is_empty() {
-        return Err("Remote image host resolved to no addresses".to_owned());
+        return Err(ImageLoadError::BlockedHost("no addresses".to_owned()));
     }
     for addr in addrs {
         if is_blocked_remote_ip_with_loopback(addr.ip(), allow_loopback) {
-            return Err(format!(
-                "Blocked non-public remote IP address: {}",
-                addr.ip()
-            ));
+            return Err(ImageLoadError::BlockedHost(addr.ip().to_string()));
         }
     }
     Ok(())
@@ -881,7 +978,11 @@ impl ureq::unversioned::resolver::Resolver for ValidatedRemoteResolver {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let resolved = self.inner.resolve(uri, config, timeout)?;
-        validate_resolved_addrs(&resolved, self.allow_loopback).map_err(|msg| {
+        validate_resolved_addrs(&resolved, self.allow_loopback).map_err(|err| {
+            let msg = match err {
+                ImageLoadError::BlockedHost(host) => format!("{BLOCKED_REMOTE_ADDR_PREFIX}{host}"),
+                other => format!("{other:?}"),
+            };
             ureq::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 msg,
@@ -927,14 +1028,16 @@ fn normalize_url_path(path: &str) -> String {
     normalized
 }
 
-fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, ImageLoadError> {
     let raw_location = location.trim();
     let without_fragment = raw_location
         .split_once('#')
         .map_or(raw_location, |(before, _)| before)
         .trim();
     if without_fragment.is_empty() {
-        return Err("Redirect response has empty Location header".to_owned());
+        return Err(ImageLoadError::InvalidUrl(
+            "empty redirect Location header".to_owned(),
+        ));
     }
 
     let current_without_fragment = current_url
@@ -942,14 +1045,14 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Str
         .split_once('#')
         .map_or(current_url.trim(), |(before, _)| before);
     let current_uri: ureq::http::Uri = current_without_fragment
-        .parse()
-        .map_err(|e| format!("Invalid current remote image URL `{current_url}`: {e}"))?;
+        .parse::<ureq::http::Uri>()
+        .map_err(|e| ImageLoadError::InvalidUrl(e.to_string()))?;
     let current_scheme = current_uri
         .scheme_str()
-        .ok_or_else(|| format!("Current remote image URL missing scheme `{current_url}`"))?;
+        .ok_or_else(|| ImageLoadError::InvalidUrl("missing scheme".to_owned()))?;
     let current_authority = current_uri
         .authority()
-        .ok_or_else(|| format!("Current remote image URL missing authority `{current_url}`"))?;
+        .ok_or_else(|| ImageLoadError::InvalidUrl("missing authority".to_owned()))?;
 
     if let Some(rest) = without_fragment.strip_prefix("//") {
         return Ok(format!("{current_scheme}://{rest}"));
@@ -995,8 +1098,8 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Str
 fn follow_validated_image_redirects_with<T>(
     initial_url: &str,
     policy: &RemoteImagePolicy,
-    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, T), String>,
-) -> Result<T, String> {
+    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, T), ImageLoadError>,
+) -> Result<T, ImageLoadError> {
     let mut current_url = initial_url.trim().to_owned();
     validate_remote_image_url(&current_url, policy)?;
 
@@ -1006,34 +1109,53 @@ fn follow_validated_image_redirects_with<T>(
             return Ok(payload);
         }
         if hop == policy.max_redirects {
-            return Err(format!(
-                "Too many redirects while fetching remote image (max {})",
-                policy.max_redirects
-            ));
+            return Err(ImageLoadError::TooManyRedirects {
+                max_redirects: policy.max_redirects,
+            });
         }
-        let location =
-            location.ok_or_else(|| format!("Redirect ({status}) missing Location header"))?;
+        let location = location.ok_or_else(|| {
+            ImageLoadError::InvalidUrl(format!("redirect ({status}) missing Location header"))
+        })?;
         let next_url = resolve_redirect_url(&current_url, &location)?;
         validate_remote_image_url(&next_url, policy)?;
         current_url = next_url;
     }
 
-    Err(format!(
-        "Too many redirects while fetching remote image (max {})",
-        policy.max_redirects
-    ))
+    Err(ImageLoadError::TooManyRedirects {
+        max_redirects: policy.max_redirects,
+    })
+}
+
+fn map_ureq_error(err: ureq::Error) -> ImageLoadError {
+    match err {
+        ureq::Error::StatusCode(code) => ImageLoadError::HttpStatus(code),
+        ureq::Error::Timeout(_) => ImageLoadError::TimedOut,
+        ureq::Error::Io(io_err) => {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return ImageLoadError::TimedOut;
+            }
+            let msg = io_err.to_string();
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied
+                && let Some(host) = msg.strip_prefix(BLOCKED_REMOTE_ADDR_PREFIX)
+            {
+                return ImageLoadError::BlockedHost(host.to_owned());
+            }
+            ImageLoadError::Network(msg)
+        }
+        other => ImageLoadError::Network(other.to_string()),
+    }
 }
 
 fn fetch_remote_image_bytes(
     url: &str,
     policy: &RemoteImagePolicy,
     agent: &ureq::Agent,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ImageLoadError> {
     let deadline = Instant::now() + policy.timeout;
     let response = follow_validated_image_redirects_with(url, policy, |target_url| {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("Network fetch failed: timed out".to_owned());
+            return Err(ImageLoadError::TimedOut);
         }
         let response = agent
             .get(target_url)
@@ -1041,14 +1163,14 @@ fn fetch_remote_image_bytes(
             .timeout_global(Some(remaining))
             .build()
             .call()
-            .map_err(|e| format!("Network fetch failed: {e}"))?;
+            .map_err(map_ureq_error)?;
         let status = response.status().as_u16();
         let location = if is_redirect_status(status) {
             match response.headers().get("location") {
                 Some(val) => {
                     let s = val
                         .to_str()
-                        .map_err(|e| format!("Invalid Location header encoding: {e}"))?;
+                        .map_err(|e| ImageLoadError::InvalidUrl(e.to_string()))?;
                     Some(s.to_owned())
                 }
                 None => None,
@@ -1064,12 +1186,17 @@ fn fetch_remote_image_bytes(
         .into_reader()
         .take((policy.max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed reading remote image: {e}"))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                ImageLoadError::TimedOut
+            } else {
+                ImageLoadError::Network(e.to_string())
+            }
+        })?;
     if bytes.len() > policy.max_bytes {
-        return Err(format!(
-            "Remote image exceeds maximum size ({} MB)",
-            policy.max_bytes / (1024 * 1024)
-        ));
+        return Err(ImageLoadError::FileTooLarge {
+            max_mb: (policy.max_bytes / (1024 * 1024)).max(1),
+        });
     }
     Ok(bytes)
 }
@@ -1103,7 +1230,7 @@ fn execute_image_load(
                 intrinsic_size,
             }
         }
-        Err(err) => ImageLoadState::Failed(format!("Unsupported or invalid image: {}", err.0)),
+        Err(err) => ImageLoadState::Failed(ImageLoadError::DecodeFailed(err.0.to_string())),
     }
 }
 
@@ -1208,7 +1335,7 @@ mod tests {
         let loader = ImageLoader::new();
         let state = loader.get_or_request("http://example.com/pic.png", None, None);
         assert!(
-            matches!(state, ImageLoadState::Failed(ref msg) if msg.contains("HTTPS")),
+            matches!(state, ImageLoadState::Failed(ImageLoadError::HttpsRequired)),
             "default policy must reject insecure http:// URLs, got {state:?}"
         );
 
@@ -2007,7 +2134,7 @@ mod tests {
 
         for target in blocked_targets {
             let mut hops = 0usize;
-            let res: Result<&str, String> = follow_validated_image_redirects_with(
+            let res: Result<&str, ImageLoadError> = follow_validated_image_redirects_with(
                 "https://example.com/start.png",
                 &policy,
                 |_url| {
@@ -2090,8 +2217,11 @@ mod tests {
             loader.flush();
             assert!(!loader.apply_completed().is_empty());
             assert!(
-                matches!(loader.peek(&url, None), Some(ImageLoadState::Failed(ref msg)) if msg.contains("Blocked")),
-                "redirect #{i} to non-public target must fail with Blocked error, got {:?}",
+                matches!(
+                    loader.peek(&url, None),
+                    Some(ImageLoadState::Failed(ImageLoadError::BlockedHost(_)))
+                ),
+                "redirect #{i} to non-public target must fail with BlockedHost error, got {:?}",
                 loader.peek(&url, None)
             );
         }
@@ -2153,5 +2283,127 @@ mod tests {
             0,
             "ValidatedRemoteResolver must prevent TCP connection to loopback"
         );
+    }
+
+    #[test]
+    fn image_loader_retry_evicts_failed_entry_bumps_revision_and_reloads_when_available() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        let target_path = dir.path().join("recover.png");
+
+        let loader = ImageLoader::new();
+        assert!(matches!(
+            loader.get_or_request("recover.png", Some(&doc_path), None),
+            ImageLoadState::Loading
+        ));
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        assert!(matches!(
+            loader.peek("recover.png", Some(&doc_path)),
+            Some(ImageLoadState::Failed(ImageLoadError::LocalNotFound))
+        ));
+        let rev_after_fail = loader.revision_for("recover.png", Some(&doc_path));
+        assert!(rev_after_fail >= 1);
+
+        // Without retry, get_or_request continues returning the cached failure.
+        assert!(matches!(
+            loader.get_or_request("recover.png", Some(&doc_path), None),
+            ImageLoadState::Failed(ImageLoadError::LocalNotFound)
+        ));
+
+        // Create the file and invoke retry.
+        std::fs::write(&target_path, decode_b64(PNG_64X48_B64)).expect("write png");
+        let retry_state = loader.retry("recover.png", Some(&doc_path), None);
+        assert!(matches!(retry_state, ImageLoadState::Loading));
+        let rev_after_retry = loader.revision_for("recover.png", Some(&doc_path));
+        assert!(
+            rev_after_retry > rev_after_fail,
+            "retry must increment entry revision"
+        );
+        loader.flush();
+        assert!(!loader.apply_completed().is_empty());
+        assert!(matches!(
+            loader.peek("recover.png", Some(&doc_path)),
+            Some(ImageLoadState::Ready { intrinsic_size, .. }) if intrinsic_size == [64.0, 48.0]
+        ));
+    }
+
+    #[test]
+    fn image_loader_classifies_typed_errors_for_local_size_http_and_decode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("doc.md");
+        let subdir = dir.path().join("folder");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        let bad_bytes = dir.path().join("corrupt.png");
+        std::fs::write(&bad_bytes, b"not an image").expect("write corrupt");
+        let huge_file = dir.path().join("huge.png");
+        std::fs::write(&huge_file, vec![0u8; 2048]).expect("write huge");
+
+        let loader = ImageLoader::new();
+        loader.set_policy(RemoteImagePolicy {
+            allow_http: true,
+            allow_loopback: true,
+            max_bytes: 1024,
+            ..RemoteImagePolicy::default()
+        });
+
+        assert!(matches!(
+            loader.get_or_request("", Some(&doc_path), None),
+            ImageLoadState::Failed(ImageLoadError::EmptySource)
+        ));
+        assert!(matches!(
+            loader.get_or_request("ftp://example.com/a.png", Some(&doc_path), None),
+            ImageLoadState::Failed(ImageLoadError::UnsupportedScheme(_))
+        ));
+
+        for (rel, check) in [
+            (
+                "folder",
+                Box::new(|e: &ImageLoadError| matches!(e, ImageLoadError::LocalNotAFile))
+                    as Box<dyn Fn(&ImageLoadError) -> bool>,
+            ),
+            (
+                "corrupt.png",
+                Box::new(|e: &ImageLoadError| matches!(e, ImageLoadError::DecodeFailed(_))),
+            ),
+            (
+                "huge.png",
+                Box::new(|e: &ImageLoadError| matches!(e, ImageLoadError::FileTooLarge { .. })),
+            ),
+        ] {
+            let _ = loader.get_or_request(rel, Some(&doc_path), None);
+            loader.flush();
+            let _ = loader.apply_completed();
+            match loader.peek(rel, Some(&doc_path)) {
+                Some(ImageLoadState::Failed(ref err)) => {
+                    assert!(check(err), "unexpected error variant for {rel}: {err:?}");
+                }
+                other => panic!("expected Failed for {rel}, got {other:?}"),
+            }
+        }
+
+        // HTTP 404 maps to ImageLoadError::HttpStatus(404).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 404 server");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let url_404 = format!("http://{addr}/missing.png");
+        let _ = loader.get_or_request(&url_404, None, None);
+        loader.flush();
+        let _ = loader.apply_completed();
+        assert!(
+            matches!(
+                loader.peek(&url_404, None),
+                Some(ImageLoadState::Failed(ImageLoadError::HttpStatus(404)))
+            ),
+            "expected HttpStatus(404), got {:?}",
+            loader.peek(&url_404, None)
+        );
+        server.join().expect("join 404 server");
     }
 }

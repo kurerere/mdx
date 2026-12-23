@@ -8,6 +8,7 @@ use rune_kit::shell::TabWords;
 
 use crate::default_editor::DefaultEditorError;
 use crate::error::AppError;
+use crate::image_loader::ImageLoadError;
 use crate::updater::UpdateError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -348,6 +349,11 @@ pub struct Strings {
     pub frontmatter_placeholder: &'static str,
     pub math_block_title: &'static str,
     pub math_placeholder: &'static str,
+    pub math_error_title: &'static str,
+    pub math_error_hint: &'static str,
+    pub mermaid_placeholder: &'static str,
+    pub mermaid_error_title: &'static str,
+    pub mermaid_error_hint: &'static str,
     pub footnote_backref: &'static str,
     pub footnote_jump_def: &'static str,
     pub expand: &'static str,
@@ -372,6 +378,8 @@ pub struct Strings {
     pub image_generic: &'static str,
     pub image_loading: &'static str,
     pub image_load_failed: &'static str,
+    pub image_retry: &'static str,
+    pub image_error_hint: &'static str,
     pub image_alt_label: &'static str,
     pub image_alt_placeholder: &'static str,
     pub image_url_label: &'static str,
@@ -716,6 +724,11 @@ pub static ZH: Strings = Strings {
     frontmatter_placeholder: "title: 标题\ndate: 2026-01-01",
     math_block_title: "LaTeX 公式",
     math_placeholder: "点击输入 LaTeX 公式…",
+    math_error_title: "LaTeX 公式渲染失败",
+    math_error_hint: "点击公式块编辑并修正语法。",
+    mermaid_placeholder: "点击输入 Mermaid 图表…",
+    mermaid_error_title: "无法渲染 Mermaid 图表",
+    mermaid_error_hint: "点击图表编辑源码并修正语法。",
     footnote_backref: "返回正文引用",
     footnote_jump_def: "跳转到脚注定义",
     expand: "展开",
@@ -740,6 +753,8 @@ pub static ZH: Strings = Strings {
     image_generic: "图片",
     image_loading: "正在加载图片…",
     image_load_failed: "无法加载图片",
+    image_retry: "重试",
+    image_error_hint: "点击卡片修改图片地址，或点击重试重新加载。",
     image_alt_label: "替代文本",
     image_alt_placeholder: "输入图片描述 (alt)…",
     image_url_label: "图片地址",
@@ -1084,6 +1099,11 @@ pub static EN: Strings = Strings {
     frontmatter_placeholder: "title: Untitled\ndate: 2026-01-01",
     math_block_title: "LaTeX Math",
     math_placeholder: "Click to edit LaTeX equation…",
+    math_error_title: "Unable to render LaTeX equation",
+    math_error_hint: "Click to edit the equation and fix the syntax.",
+    mermaid_placeholder: "Click to edit Mermaid diagram…",
+    mermaid_error_title: "Unable to render Mermaid diagram",
+    mermaid_error_hint: "Click to edit the diagram source and fix the syntax.",
     footnote_backref: "Jump back to reference",
     footnote_jump_def: "Jump to footnote definition",
     expand: "Expand",
@@ -1108,6 +1128,8 @@ pub static EN: Strings = Strings {
     image_generic: "Image",
     image_loading: "Loading image…",
     image_load_failed: "Unable to load image",
+    image_retry: "Retry",
+    image_error_hint: "Click the card to edit the image URL, or click Retry to reload.",
     image_alt_label: "Alt text",
     image_alt_placeholder: "Image description (alt)…",
     image_url_label: "Image URL",
@@ -2151,6 +2173,121 @@ pub fn image_card_label(lang: Language, alt: &str, url: &str) -> String {
             Language::Zh => format!("{}{}", t.edit, t.image_generic),
             Language::En => format!("{} {}", t.edit, t.image_generic),
         },
+    }
+}
+
+pub(crate) fn image_load_error_message(lang: Language, err: &ImageLoadError) -> String {
+    match (lang, err) {
+        (Language::Zh, ImageLoadError::EmptySource) => "图片地址为空。".to_owned(),
+        (Language::En, ImageLoadError::EmptySource) => "Image source URL is empty.".to_owned(),
+        (Language::Zh, ImageLoadError::HttpsRequired) => "远程图片仅支持 HTTPS 链接。".to_owned(),
+        (Language::En, ImageLoadError::HttpsRequired) => {
+            "Only HTTPS remote images are allowed.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::UnsupportedScheme(scheme)) => {
+            format!("不支持的图片链接协议：{scheme}")
+        }
+        (Language::En, ImageLoadError::UnsupportedScheme(scheme)) => {
+            format!("Unsupported image URL scheme: {scheme}")
+        }
+        (Language::Zh, ImageLoadError::CredentialsInUrl) => {
+            "远程图片链接不能包含用户名或密码。".to_owned()
+        }
+        (Language::En, ImageLoadError::CredentialsInUrl) => {
+            "Remote image URL must not contain credentials.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::InvalidUrl(_)) => "图片链接格式无效。".to_owned(),
+        (Language::En, ImageLoadError::InvalidUrl(_)) => "Invalid image URL.".to_owned(),
+        (Language::Zh, ImageLoadError::BlockedHost(_)) => {
+            "出于安全限制，已阻止访问非公网图片地址。".to_owned()
+        }
+        (Language::En, ImageLoadError::BlockedHost(_)) => {
+            "Blocked non-public remote image host for security.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalNotFound) => {
+            "找不到本地图片文件，请检查路径是否正确。".to_owned()
+        }
+        (Language::En, ImageLoadError::LocalNotFound) => {
+            "Local image file not found. Check the file path.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalPermissionDenied) => {
+            "没有权限读取该本地图片文件。".to_owned()
+        }
+        (Language::En, ImageLoadError::LocalPermissionDenied) => {
+            "Permission denied while reading the local image file.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalNotAFile) => "指定的图片路径不是文件。".to_owned(),
+        (Language::En, ImageLoadError::LocalNotAFile) => {
+            "The specified image path is not a file.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalIo(_)) => "无法读取本地图片文件。".to_owned(),
+        (Language::En, ImageLoadError::LocalIo(_)) => {
+            "Could not read the local image file.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::FileTooLarge { max_mb }) => {
+            format!("图片大小超出上限（最大 {max_mb} MB）。")
+        }
+        (Language::En, ImageLoadError::FileTooLarge { max_mb }) => {
+            format!("Image exceeds the maximum size limit ({max_mb} MB).")
+        }
+        (Language::Zh, ImageLoadError::TooManyRedirects { max_redirects }) => {
+            format!("加载远程图片时重定向次数过多（最多 {max_redirects} 次）。")
+        }
+        (Language::En, ImageLoadError::TooManyRedirects { max_redirects }) => {
+            format!("Too many redirects while loading remote image (max {max_redirects}).")
+        }
+        (Language::Zh, ImageLoadError::HttpStatus(code)) => {
+            format!("远程图片请求失败（HTTP {code}）。")
+        }
+        (Language::En, ImageLoadError::HttpStatus(code)) => {
+            format!("Remote image request failed (HTTP {code}).")
+        }
+        (Language::Zh, ImageLoadError::TimedOut) => {
+            "加载远程图片超时，请检查网络后重试。".to_owned()
+        }
+        (Language::En, ImageLoadError::TimedOut) => {
+            "Timed out loading remote image. Check your connection and retry.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::Network(_)) => "网络请求失败，无法下载远程图片。".to_owned(),
+        (Language::En, ImageLoadError::Network(_)) => {
+            "Network error while fetching remote image.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::DecodeFailed(_)) => {
+            "图片格式不受支持或文件已损坏。".to_owned()
+        }
+        (Language::En, ImageLoadError::DecodeFailed(_)) => {
+            "Unsupported or corrupted image format.".to_owned()
+        }
+    }
+}
+
+pub(crate) fn math_error_summary(lang: Language, offset_1based: usize) -> String {
+    match lang {
+        Language::Zh => format!(
+            "{}（第 {offset_1based} 个字符）",
+            strings(lang).math_error_title
+        ),
+        Language::En => format!(
+            "{} at position {offset_1based}",
+            strings(lang).math_error_title
+        ),
+    }
+}
+
+pub(crate) fn inline_math_error_description(
+    lang: Language,
+    offset_1based: usize,
+    detail: &str,
+) -> String {
+    let summary = math_error_summary(lang, offset_1based);
+    let hint = strings(lang).math_error_hint;
+    if detail.trim().is_empty() {
+        format!("{summary}. {hint}")
+    } else {
+        match lang {
+            Language::Zh => format!("{summary}：{detail}。{hint}"),
+            Language::En => format!("{summary}: {detail}. {hint}"),
+        }
     }
 }
 
