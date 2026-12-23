@@ -35380,6 +35380,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.sidebar_mode = SidebarMode::Outline;
             open_document_mut(s).switch_to_source_with_tx(tx);
         });
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
         rt.frame(1.0 / 60.0);
 
         let initial_stats = open_document(&rt.state).text_stats();
@@ -40444,5 +40448,367 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.frame(1.0 / 60.0);
         assert!(rt.find("wikilink-menu").is_none());
         assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
+    }
+
+    #[test]
+    fn source_undo_redo_burst_above_8kb_debounces_metadata_when_outline_closed() {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Intro\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Section\n\nSome prose words for a large markdown buffer.\n\n");
+        }
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, tx| {
+            s.sidebar_open = false;
+            s.sidebar_mode = SidebarMode::Outline;
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        // Settle initial switch-to-source debounce before building history.
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Push K distinct (non-coalesced) Source edits onto history.
+        const STEPS: usize = 12;
+        for i in 0..STEPS {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                let end = doc.edit.text.len();
+                let chunk = format!("\n## Undo Step {i}\nword_{i}\n");
+                assert!(doc.replace_source_range(end..end, &chunk, false));
+                doc.schedule_source_metadata_debounce(tx);
+            });
+        }
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let stats_before_burst = open_document(&rt.state).text_stats();
+        assert_eq!(
+            stats_before_burst,
+            count_text_stats(&open_document(&rt.state).edit.text)
+        );
+
+        // Reset counters before the Undo/Redo burst.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.source_heading_parse_count = 0;
+            doc.source_stats_scan_count.set(0);
+        });
+
+        // Rapid Undo burst: render a frame per step and assert zero heading parses / stats scans.
+        for _ in 0..STEPS {
+            rt.update(|s, tx| {
+                assert!(open_document_mut(s).apply_undo(tx));
+            });
+            rt.frame(1.0 / 60.0);
+            let doc = open_document(&rt.state);
+            assert!(doc.source_metadata_debounce_at.is_some());
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert_eq!(doc.source_stats_scan_count.get(), 0);
+            assert_eq!(doc.text_stats(), stats_before_burst);
+        }
+
+        // Rapid Redo burst: render a frame per step and assert zero heading parses / stats scans.
+        for _ in 0..(STEPS / 2) {
+            rt.update(|s, tx| {
+                assert!(open_document_mut(s).apply_redo(tx));
+            });
+            rt.frame(1.0 / 60.0);
+            let doc = open_document(&rt.state);
+            assert!(doc.source_metadata_debounce_at.is_some());
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert_eq!(doc.source_stats_scan_count.get(), 0);
+            assert_eq!(doc.text_stats(), stats_before_burst);
+        }
+
+        // Advance past debounce deadline and poll_app once.
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            assert!(
+                poll_app(s, tx.clock(), tx),
+                "poll_app should fire once the Source metadata debounce expires"
+            );
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.source_stats_scan_count.get(), 1);
+        assert_eq!(doc.source_heading_parse_count, 0);
+        assert!(doc.cached_source_headings_dirty);
+        assert!(doc.source_metadata_debounce_at.is_none());
+        assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+    }
+
+    #[test]
+    fn preview_to_source_switch_above_8kb_defers_metadata_and_dirty_reconcile() {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Intro\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Section\n\nSome prose words for mode switch debounce.\n\n");
+        }
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.sidebar_mode = SidebarMode::Outline;
+            let doc = open_document_mut(s);
+            doc.source_heading_parse_count = 0;
+            doc.source_stats_scan_count.set(0);
+        });
+
+        rt.update(|s, tx| {
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert!(doc.source_metadata_debounce_at.is_some());
+            assert!(doc.cached_source_stats_dirty.get());
+            assert!(doc.cached_source_headings_dirty);
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert_eq!(doc.source_stats_scan_count.get(), 0);
+        }
+
+        // Advance past debounce expiry -> stats scan runs once, headings remain deferred (outline closed).
+        rt.frame(SOURCE_METADATA_DEBOUNCE_SECS + 0.05);
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert_eq!(doc.source_stats_scan_count.get(), 1);
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert!(doc.cached_source_headings_dirty);
+            assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+        }
+
+        // Opening outline refreshes headings on demand.
+        rt.update(toggle_outline);
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.source_heading_parse_count, 1);
+            assert!(!doc.cached_source_headings_dirty);
+        }
+
+        // Headless switch_to_source() without Tx still supports on-demand text_stats().
+        let mut headless_doc = OpenDocument::file(large_md, PathBuf::from("headless-large.md"));
+        headless_doc.switch_to_source();
+        assert!(headless_doc.source_metadata_debounce_at.is_none());
+        assert!(headless_doc.cached_source_headings_dirty);
+        assert_eq!(headless_doc.source_heading_parse_count, 0);
+        assert_eq!(headless_doc.source_stats_scan_count.get(), 0);
+        assert_eq!(
+            headless_doc.text_stats(),
+            count_text_stats(&headless_doc.edit.text)
+        );
+        assert_eq!(headless_doc.source_stats_scan_count.get(), 1);
+    }
+
+    #[test]
+    fn outline_click_in_source_mode_refreshes_dirty_headings_before_jumping() {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Top Heading\n\n");
+        large_md.push_str("## Jump Target\n\nTarget section paragraph.\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Filler\n\nSome filler words for large markdown document.\n\n");
+        }
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, _| {
+            s.sidebar_open = true;
+            s.sidebar_mode = SidebarMode::Outline;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Switch from Preview to Source with outline already open: headings are deferred
+        // (still carrying Preview's offset == 0) while cached_source_headings_dirty is true.
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.source_heading_parse_count = 0;
+            doc.switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let target_key = {
+            let doc = open_document(&rt.state);
+            assert!(doc.cached_source_headings_dirty);
+            assert_eq!(doc.source_heading_parse_count, 0);
+            let target = doc
+                .cached_headings
+                .iter()
+                .find(|h| h.text == "Jump Target")
+                .expect("Jump Target heading in outline");
+            assert_eq!(
+                target.offset, 0,
+                "Preview heading offset should still be 0 before Source heading refresh"
+            );
+            target.key.clone()
+        };
+
+        // Click the outline row while cached_source_headings_dirty is still true.
+        click(&mut rt, &format!("outline-row-{target_key}"));
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert!(!doc.cached_source_headings_dirty);
+        assert_eq!(doc.source_heading_parse_count, 1);
+        let expected_offset = doc
+            .edit
+            .text
+            .find("## Jump Target")
+            .expect("Jump Target substring in source");
+        assert!(expected_offset > 0);
+        assert_eq!(doc.edit.focus, expected_offset);
+    }
+
+    #[test]
+    fn undo_redo_across_mode_switch_boundary_above_8kb_defers_source_metadata() {
+        use crate::folder_tree::SidebarMode;
+        let mut large_md = String::with_capacity(12 * 1024);
+        large_md.push_str("# Boundary Doc\n\n");
+        while large_md.len() < INLINE_FINGERPRINT_MAX_BYTES + 2048 {
+            large_md.push_str("## Chapter\n\nParagraph text for mode-switch history test.\n\n");
+        }
+        let mut rt = runtime_with_markdown(&large_md);
+        rt.update(|s, tx| {
+            s.sidebar_open = false;
+            s.sidebar_mode = SidebarMode::Outline;
+            let doc = open_document_mut(s);
+            doc.switch_to_source_with_tx(tx);
+            let end = doc.edit.text.len();
+            assert!(doc.replace_source_range(end..end, "\n## Added In Source\n", false));
+            doc.switch_to_preview_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.source_heading_parse_count = 0;
+            doc.source_stats_scan_count.set(0);
+        });
+
+        // Undo from Preview crosses back into Source and undoes the Source edit without
+        // synchronously parsing headings or scanning text stats.
+        rt.update(|s, tx| {
+            assert!(open_document_mut(s).apply_undo(tx));
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert!(doc.source_metadata_debounce_at.is_some());
+            assert!(doc.cached_source_headings_dirty);
+            assert_eq!(doc.source_heading_parse_count, 0);
+            assert_eq!(doc.source_stats_scan_count.get(), 0);
+        }
+
+        // Small document (<= 8 KiB) stays synchronous on Undo/Redo and Preview -> Source.
+        let mut small_rt = runtime_with_markdown("# Small\n\nhello world\n");
+        small_rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source_with_tx(tx);
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert!(!doc.cached_source_headings_dirty);
+            let end = doc.edit.text.len();
+            assert!(doc.replace_source_range(end..end, "\n## Added\n", false));
+            assert!(doc.apply_undo(tx));
+            assert!(doc.source_metadata_debounce_at.is_none());
+            assert!(!doc.cached_source_headings_dirty);
+            assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+        });
+    }
+
+    #[test]
+    #[ignore = "repeatable Source undo/redo burst before-vs-after benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_source_large_doc_undo_redo_burst_before_vs_after() {
+        use crate::folder_tree::SidebarMode;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let line = "# Section Heading\n\nSome markdown paragraph content with words and `code` for benchmark.\n\n";
+        let mut base = String::with_capacity(256 * 1024 + 128);
+        while base.len() < 256 * 1024 {
+            base.push_str(line);
+        }
+        const STEPS: usize = 20;
+
+        let make_doc = |name: &str| {
+            let mut doc = OpenDocument::file(base.clone(), PathBuf::from(name));
+            doc.switch_to_source();
+            let _ = doc.text_stats();
+            for i in 0..STEPS {
+                let end = doc.edit.text.len();
+                let chunk = format!("\n## Bench Step {i}\nstep_{i}\n");
+                assert!(doc.replace_source_range(end..end, &chunk, false));
+            }
+            doc
+        };
+
+        // Baseline (before): every Undo/Redo step synchronously runs refresh_source_headings() and count_text_stats().
+        let mut before_doc = make_doc("bench-undo-before.md");
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+        for _ in 0..STEPS {
+            assert!(before_doc.apply_undo(&mut tx));
+            before_doc.refresh_source_headings();
+            black_box(count_text_stats(&before_doc.edit.text));
+        }
+        for _ in 0..STEPS {
+            assert!(before_doc.apply_redo(&mut tx));
+            before_doc.refresh_source_headings();
+            black_box(count_text_stats(&before_doc.edit.text));
+        }
+        let before_total = t0.elapsed();
+
+        // After (outline closed): 20 Undo + 20 Redo steps + text_stats() reads + 1 poll_app settle.
+        let after_doc = make_doc("bench-undo-after.md");
+        let mut st = State {
+            tabs: vec![Tab::document(1, after_doc)],
+            active: 0,
+            sidebar_open: false,
+            sidebar_mode: SidebarMode::Outline,
+            ..Default::default()
+        };
+        let mut tx_after = Tx::default();
+        let t1 = Instant::now();
+        for _ in 0..STEPS {
+            let doc = open_document_mut(&mut st);
+            assert!(doc.apply_undo(&mut tx_after));
+            black_box(doc.text_stats());
+        }
+        for _ in 0..STEPS {
+            let doc = open_document_mut(&mut st);
+            assert!(doc.apply_redo(&mut tx_after));
+            black_box(doc.text_stats());
+        }
+        let after_burst_only = t1.elapsed();
+        assert!(poll_app(
+            &mut st,
+            tx_after.clock() + SOURCE_METADATA_DEBOUNCE_SECS + 0.05,
+            &mut tx_after
+        ));
+        let after_with_settle = t1.elapsed();
+
+        println!(
+            "256 KiB Source 40-step Undo/Redo burst: before={:.2}ms ({:.3}ms/step) | after_burst={:.2}ms ({:.3}ms/step) | after_with_settle={:.2}ms",
+            before_total.as_secs_f64() * 1000.0,
+            before_total.as_secs_f64() * 1000.0 / (STEPS * 2) as f64,
+            after_burst_only.as_secs_f64() * 1000.0,
+            after_burst_only.as_secs_f64() * 1000.0 / (STEPS * 2) as f64,
+            after_with_settle.as_secs_f64() * 1000.0,
+        );
     }
 }
