@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::export::ExportError;
+use crate::export::{ExportError, ExportFormat};
 use crate::folder_tree::FileTreeOpKind;
 
 pub(crate) const MAX_ERROR_QUEUE: usize = 3;
@@ -54,7 +55,9 @@ pub enum AppError {
     },
     ExportDocument {
         path: PathBuf,
+        format: ExportFormat,
         error: ExportError,
+        fallback_html_path: Option<PathBuf>,
         tab_id: u64,
     },
     AutoSaveConflict {
@@ -108,6 +111,7 @@ enum ErrorDedupKey {
     },
     ExportDocument {
         path: PathBuf,
+        format: ExportFormat,
         tab_id: u64,
     },
     AutoSaveConflict {
@@ -188,10 +192,18 @@ impl AppError {
         }
     }
 
-    pub fn export_document(path: PathBuf, error: ExportError, tab_id: u64) -> Self {
+    pub(crate) fn export_document(
+        path: PathBuf,
+        format: ExportFormat,
+        error: ExportError,
+        fallback_html_path: Option<PathBuf>,
+        tab_id: u64,
+    ) -> Self {
         Self::ExportDocument {
             path,
+            format,
             error,
+            fallback_html_path,
             tab_id,
         }
     }
@@ -214,7 +226,7 @@ impl AppError {
         }
     }
 
-    pub fn detail(&self) -> Option<&str> {
+    pub fn detail(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::ReadFile { detail, .. }
             | Self::SaveFile { detail, .. }
@@ -225,14 +237,20 @@ impl AppError {
             | Self::FileTreeOp { detail, .. }
             | Self::OpenFolder { detail, .. } => {
                 let trimmed = detail.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
+                (!trimmed.is_empty()).then_some(Cow::Borrowed(trimmed))
             }
             Self::ExportDocument { error, .. } => match error {
-                ExportError::Io(detail)
-                | ExportError::BrowserLaunch(detail)
-                | ExportError::BrowserFailed { stderr: detail, .. } => {
+                ExportError::Io(detail) | ExportError::BrowserLaunch(detail) => {
                     let trimmed = detail.trim();
-                    (!trimmed.is_empty()).then_some(trimmed)
+                    (!trimmed.is_empty()).then_some(Cow::Borrowed(trimmed))
+                }
+                ExportError::BrowserFailed { code, stderr } => {
+                    let trimmed = stderr.trim();
+                    if !trimmed.is_empty() {
+                        Some(Cow::Borrowed(trimmed))
+                    } else {
+                        code.map(|c| Cow::Owned(format!("exit code {c}")))
+                    }
                 }
                 ExportError::BrowserTimeout | ExportError::EmptyOutput => None,
             },
@@ -252,7 +270,17 @@ impl AppError {
                 | Self::OpenDialog { .. }
                 | Self::SaveDialog { .. }
                 | Self::CreateFile { .. }
+                | Self::ExportDocument { .. }
         )
+    }
+
+    pub fn export_fallback_path(&self) -> Option<&Path> {
+        match self {
+            Self::ExportDocument {
+                fallback_html_path, ..
+            } => fallback_html_path.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn save_as_tab_id(&self) -> Option<u64> {
@@ -325,8 +353,14 @@ impl AppError {
             Self::PasteImageTargetGone { tab_id } => {
                 ErrorDedupKey::PasteImageTargetGone { tab_id: *tab_id }
             }
-            Self::ExportDocument { path, tab_id, .. } => ErrorDedupKey::ExportDocument {
+            Self::ExportDocument {
+                path,
+                format,
+                tab_id,
+                ..
+            } => ErrorDedupKey::ExportDocument {
                 path: path.clone(),
+                format: *format,
                 tab_id: *tab_id,
             },
             Self::AutoSaveConflict { path, tab_id } => ErrorDedupKey::AutoSaveConflict {

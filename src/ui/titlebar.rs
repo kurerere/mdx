@@ -4,7 +4,7 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n;
 use crate::i18n::{Language, strings, tab_words};
-use crate::input::toggle_document_mode;
+use crate::input::{toggle_document_mode, toggle_split_mode};
 use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
@@ -1083,7 +1083,10 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .item(
             MenuItem::new(t.export_html)
                 .key("tab-ctx-export-html")
-                .disabled(!is_document_tab)
+                .disabled(
+                    !is_document_tab
+                        || s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html),
+                )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Html, tx);
                 }),
@@ -1091,7 +1094,10 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .item(
             MenuItem::new(t.export_pdf)
                 .key("tab-ctx-export-pdf")
-                .disabled(!is_document_tab)
+                .disabled(
+                    !is_document_tab
+                        || s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf),
+                )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
                 }),
@@ -1216,6 +1222,45 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
         button = button.help_keys(help_keys);
     }
     accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
+}
+
+pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let split_mode = document.mode == DocumentMode::Split;
+    let label = t.split;
+    let fill = if split_mode {
+        c.layer_02
+    } else {
+        k.alpha(c.bg_base, 0.92)
+    };
+    let border = control_border(k);
+    let mut button = row()
+        .key("split-toggle")
+        .help(label)
+        .help_side(Side::Left)
+        .w(32.0)
+        .h(32.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .child(
+            icon(&SPLIT_VIEW_ICON, 16.0)
+                .color(if split_mode {
+                    c.text_base
+                } else {
+                    c.icon_muted
+                })
+                .a11y_hidden(),
+        );
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSplit);
+    if !help_keys.is_empty() {
+        button = button.help_keys(help_keys);
+    }
+    accessible_toggle_button(button, label, split_mode, true, k, toggle_split_mode)
 }
 
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
@@ -1344,6 +1389,8 @@ pub(crate) fn document_action_rail(
     let dirty = document.is_dirty();
     let saving = s.is_tab_saving(tab_id);
     let reloading = s.is_tab_reloading(tab_id);
+    let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
+    let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1432,14 +1479,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-export-html",
-            label: Cow::Borrowed(t.export_html),
+            label: Cow::Borrowed(if exporting_html {
+                t.exporting_html
+            } else {
+                t.export_html
+            }),
             action: ShortcutAction::ExportHtml,
             glyph: &EXPORT_HTML_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !exporting_html,
+            busy: exporting_html,
             attention_dot: false,
             reduced_motion,
         },
@@ -1453,14 +1504,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-export-pdf",
-            label: Cow::Borrowed(t.export_pdf),
+            label: Cow::Borrowed(if exporting_pdf {
+                t.exporting_pdf
+            } else {
+                t.export_pdf
+            }),
             action: ShortcutAction::ExportPdf,
             glyph: &EXPORT_PDF_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !exporting_pdf,
+            busy: exporting_pdf,
             attention_dot: false,
             reduced_motion,
         },
@@ -1474,6 +1529,7 @@ pub(crate) fn document_action_rail(
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
         .gap(6.0)
+        .child(split_toggle(s, document, lang, k))
         .child(find_btn)
         .child(save_btn)
         .child(reload_btn)
