@@ -131,6 +131,10 @@ pub(crate) struct PersistedWindow {
     pub(crate) key: String,
     pub(crate) active: usize,
     pub(crate) tabs: Vec<PersistedTab>,
+    #[serde(default)]
+    pub(crate) sidebar_open: bool,
+    #[serde(default)]
+    pub(crate) pinned_folder_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

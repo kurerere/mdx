@@ -75,6 +75,39 @@ pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
     (thumb, thumb_hover)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BlockCardPalette {
+    pub(crate) fill: Color,
+    pub(crate) header_fill: Color,
+    pub(crate) hairline: Color,
+}
+
+pub(crate) fn block_card_palette(k: &Kit) -> BlockCardPalette {
+    let c = &k.c;
+    BlockCardPalette {
+        fill: k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 }),
+        header_fill: k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 }),
+        hairline: k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 }),
+    }
+}
+
+pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &Kit) -> El {
+    let palette = block_card_palette(k);
+    let mut header = row()
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .px(10.0)
+        .py(3.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(palette.header_fill);
+    if show_divider {
+        header = header.border_sides([0.0, 0.0, 0.5, 0.0], palette.hairline);
+    }
+    header.child(left).child(controls)
+}
+
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
 
@@ -308,6 +341,15 @@ pub(crate) static REFRESH_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static FOLDER_PLUS_ICON: Icon = Icon {
+    name: "mdx-folder-plus",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4.2l1.8 2h8A1.5 1.5 0 0 1 20.5 8.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5v-11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+        r#"<path d="M12 10.5v5M9.5 13h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    ),
+};
+
 pub(crate) static OUTLINE_ICON: Icon = Icon {
     name: "mdx-outline",
     view: 24.0,
@@ -428,10 +470,6 @@ pub(crate) fn markdown_style_fluid_for_width(k: &Kit, prose_max_w: f32) -> Markd
         .list_margin(4.0, 14.0)
         .quote_margin(12.0, 18.0)
         .code_margin(12.0, 22.0)
-}
-
-pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
-    markdown_style_fluid_for_width(k, width).text_width(width)
 }
 
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
@@ -1001,13 +1039,17 @@ pub(crate) fn document_notice_bar(
                 );
             (msg, actions)
         }
-        DocumentNotice::FootnoteDefNotFound { label }
-        | DocumentNotice::FootnoteRefNotFound { label } => {
+        DocumentNotice::LinkOpenFailed { .. }
+        | DocumentNotice::FootnoteDefNotFound { .. }
+        | DocumentNotice::FootnoteRefNotFound { .. } => {
             let msg = match notice {
-                DocumentNotice::FootnoteDefNotFound { .. } => {
+                DocumentNotice::LinkOpenFailed { url, reason } => {
+                    crate::i18n::link_open_failed_notice(lang, url, reason)
+                }
+                DocumentNotice::FootnoteDefNotFound { label } => {
                     crate::i18n::footnote_def_not_found_notice(lang, label)
                 }
-                DocumentNotice::FootnoteRefNotFound { .. } => {
+                DocumentNotice::FootnoteRefNotFound { label } => {
                     crate::i18n::footnote_ref_not_found_notice(lang, label)
                 }
                 _ => unreachable!(),
@@ -1279,9 +1321,23 @@ pub(crate) fn config_alert_bar(
     alert_banner(banner)
 }
 
-pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
+pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: f32) -> Kit {
+    let dark = preset.is_dark();
     let mut k = Kit::neutral(dark);
-    if !dark {
+    if let Some(palette) = preset.native_palette() {
+        k.c.page = palette.page;
+        k.c.bg_base = palette.bg_base;
+        k.c.layer_01 = palette.layer_01;
+        k.c.layer_02 = palette.layer_02;
+        k.c.text_base = palette.text_base;
+        k.c.text_muted = palette.text_muted;
+        k.c.text_faint = palette.text_faint;
+        k.c.text_accent = palette.text_accent;
+        k.c.border_base = palette.border_base;
+        k.c.border_focus = palette.border_focus;
+        k.c.icon_accent = palette.text_accent;
+        k.c.icon_muted = palette.text_muted;
+    } else if !dark {
         k.c.page = k.c.bg_base;
         k.c.text_faint = rune::color::hex("#686c73").expect("valid hex color");
         let accent = rune::color::hex("#175cc0").expect("valid hex color");
@@ -1297,6 +1353,20 @@ pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
         padding: 12.0,
     });
     k.with_text_scale(text_scale)
+}
+
+#[cfg(test)]
+pub(crate) fn kit_for_preset(preset: crate::settings::ThemePreset) -> Kit {
+    kit_with_preset(preset, 1.0)
+}
+
+pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
+    let preset = if dark {
+        crate::settings::ThemePreset::Dark
+    } else {
+        crate::settings::ThemePreset::Light
+    };
+    kit_with_preset(preset, text_scale)
 }
 
 #[cfg(test)]
@@ -1518,12 +1588,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.updater.set_reduced_motion(cx.is_reduced_motion());
     let system_dark = cx.system_dark();
     s.set_system_dark(system_dark);
-    let dark = s.appearance.theme.is_dark(system_dark);
+    let preset = s.appearance.active_preset(system_dark);
     let system_text_scale = cx.system_text_scale();
     s.set_system_text_scale(system_text_scale);
     let text_scale =
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
-    let k = kit_with_scale(dark, text_scale);
+    let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
@@ -1579,18 +1649,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         });
     }
-    let base = base
-        .on_drop_files(|s: &mut State, files, _| {
-            handle_drop_files(s, files);
-        })
-        .on_paste(|s: &mut State, text, tx| {
-            if let Some(doc) = s.active_document_mut()
-                && doc.mode == DocumentMode::Preview
-                && doc.selection.is_some()
-            {
-                doc.replace_selection_with_text(text, tx);
-            }
-        });
+    let base = base.on_drop_files(|s: &mut State, files, _| {
+        handle_drop_files(s, files);
+    });
     format_toolbar_overlay(s, &k, cx, &mut overlays);
     table_toolbar_overlay(s, &k, &mut overlays);
     slash_menu_overlay(s, &k, &mut overlays);
@@ -1598,6 +1659,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
+    file_tree_context_menu_overlay(s, &k, &mut overlays);
     files_menu_overlay(s, &k, &mut overlays);
     let viewport = cx
         .layout_size("app")
@@ -1606,6 +1668,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         save_conflict_dialog(s, &k, viewport, &mut overlays);
     } else if s.unsaved_confirm.is_some() {
         unsaved_confirm_dialog(s, &k, viewport, &mut overlays);
+    } else if s.file_delete_confirm.is_some() {
+        file_delete_confirm_dialog(s, &k, viewport, &mut overlays);
     } else if s.recovery_prompt.is_some() {
         recovery_prompt_dialog(s, &k, viewport, &mut overlays);
     } else if s.settings.is_some() {
@@ -1625,5 +1689,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         updater::update_dialog(s, &k, viewport, &mut overlays);
     }
     drop_indicator_overlay(s, &k, &mut overlays);
-    rune_kit::root(base, overlays)
+    rune_kit::root(base, overlays).on_paste_content(|s: &mut State, content, tx| {
+        s.paste_into_preview_selection(content, tx);
+    })
 }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,14 +15,15 @@ use crate::i18n::{
     Language, error_export_browser_failed, error_export_browser_launch,
     error_export_browser_timeout, error_export_empty_output, error_export_write_file, strings,
 };
-use crate::rich_md::markdown_options;
+use crate::rich_md::{AlertKind, markdown_options};
 use crate::selection::sanitize_html_link_href;
-use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT};
+use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ThemePreset};
 use crate::ui::PROSE_MAX_WIDTH;
 use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const MAX_EXPORT_CSS_BYTES: u64 = 1024 * 1024;
 const EXPORT_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
 const PRINT_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
 const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -100,13 +101,23 @@ impl ExportNotice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportCssFallback {
+    Missing { path: PathBuf },
+    TooLarge { path: PathBuf, max_bytes: u64 },
+    Unreadable { path: PathBuf, error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HtmlExportOptions {
     pub(crate) title: String,
     pub(crate) dark: bool,
+    pub(crate) preset: ThemePreset,
     pub(crate) lang: Language,
     pub(crate) base_font: String,
     pub(crate) code_font: String,
     pub(crate) include_outline: bool,
+    pub(crate) custom_css: Option<String>,
+    pub(crate) custom_css_path: Option<PathBuf>,
     pub(crate) auto_print: bool,
     pub(crate) base_dir: Option<PathBuf>,
 }
@@ -132,9 +143,15 @@ impl HtmlExportOptions {
         base_font: Option<&str>,
         code_font: Option<&str>,
     ) -> Self {
+        let preset = if dark {
+            ThemePreset::Dark
+        } else {
+            ThemePreset::Light
+        };
         Self {
             title: title.into(),
             dark,
+            preset,
             lang,
             base_font: base_font
                 .map(sanitize_css_font_family)
@@ -147,9 +164,145 @@ impl HtmlExportOptions {
                 .map(|f| format!("\"{f}\", {DEFAULT_CODE_FONT}"))
                 .unwrap_or_else(|| DEFAULT_CODE_FONT.to_owned()),
             include_outline: true,
+            custom_css: None,
+            custom_css_path: None,
             auto_print: false,
             base_dir: None,
         }
+    }
+
+    pub(crate) fn with_preset(mut self, preset: ThemePreset) -> Self {
+        self.preset = preset;
+        self.dark = preset.is_dark();
+        self
+    }
+
+    pub(crate) fn with_custom_css_path(mut self, path: Option<PathBuf>) -> Self {
+        self.custom_css_path = path;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_custom_css(mut self, css: impl Into<String>) -> Self {
+        self.custom_css = Some(css.into());
+        self
+    }
+}
+
+pub(crate) fn sanitize_custom_export_css(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let bytes = css.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == 0 {
+            idx += 1;
+            continue;
+        }
+        if idx + 7 <= bytes.len()
+            && bytes[idx] == b'<'
+            && bytes[idx + 1] == b'/'
+            && bytes[idx + 2..idx + 7].eq_ignore_ascii_case(b"style")
+        {
+            out.push_str("<\\/");
+            idx += 2;
+            continue;
+        }
+        let ch = css[idx..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn load_custom_export_css(path: &Path) -> (Option<String>, Option<ExportCssFallback>) {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return (
+                None,
+                Some(ExportCssFallback::Missing {
+                    path: path.to_path_buf(),
+                }),
+            );
+        }
+        Err(err) => {
+            return (
+                None,
+                Some(ExportCssFallback::Unreadable {
+                    path: path.to_path_buf(),
+                    error: err.to_string(),
+                }),
+            );
+        }
+    };
+    if !meta.is_file() {
+        return (
+            None,
+            Some(ExportCssFallback::Unreadable {
+                path: path.to_path_buf(),
+                error: "not a regular file".to_owned(),
+            }),
+        );
+    }
+    if meta.len() > MAX_EXPORT_CSS_BYTES {
+        return (
+            None,
+            Some(ExportCssFallback::TooLarge {
+                path: path.to_path_buf(),
+                max_bytes: MAX_EXPORT_CSS_BYTES,
+            }),
+        );
+    }
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return (
+                None,
+                Some(ExportCssFallback::Missing {
+                    path: path.to_path_buf(),
+                }),
+            );
+        }
+        Err(err) => {
+            return (
+                None,
+                Some(ExportCssFallback::Unreadable {
+                    path: path.to_path_buf(),
+                    error: err.to_string(),
+                }),
+            );
+        }
+    };
+
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(MAX_EXPORT_CSS_BYTES + 1).read_to_end(&mut buf) {
+        return (
+            None,
+            Some(ExportCssFallback::Unreadable {
+                path: path.to_path_buf(),
+                error: err.to_string(),
+            }),
+        );
+    }
+    if buf.len() as u64 > MAX_EXPORT_CSS_BYTES {
+        return (
+            None,
+            Some(ExportCssFallback::TooLarge {
+                path: path.to_path_buf(),
+                max_bytes: MAX_EXPORT_CSS_BYTES,
+            }),
+        );
+    }
+    match String::from_utf8(buf) {
+        Ok(raw) => (Some(sanitize_custom_export_css(&raw)), None),
+        Err(err) => (
+            None,
+            Some(ExportCssFallback::Unreadable {
+                path: path.to_path_buf(),
+                error: err.to_string(),
+            }),
+        ),
     }
 }
 
@@ -448,7 +601,7 @@ pub(crate) fn render_markdown_to_html_document(
             "</html>\n",
         ),
         lang = html_lang,
-        theme = if options.dark { "dark" } else { "light" },
+        theme = options.preset.slug(),
         csp = csp,
         title = escaped_title,
         css = css,
@@ -701,6 +854,26 @@ fn task_item_plain_text(remaining_events: &[Event<'_>]) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn alert_svg_body(alert: AlertKind) -> &'static str {
+    match alert {
+        AlertKind::Note => {
+            r#"<circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.5"/><path d="M8 7.2V11.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r="0.9" fill="currentColor"/>"#
+        }
+        AlertKind::Tip => {
+            r#"<path d="M8 1.9a4.35 4.35 0 0 0-2.6 7.84c.42.32.7.8.75 1.33l.05.43h3.6l.05-.43c.05-.53.33-1.01.75-1.33A4.35 4.35 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M6.4 13.7h3.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>"#
+        }
+        AlertKind::Important => {
+            r#"<path d="M2.25 3.75A1.5 1.5 0 0 1 3.75 2.25h8.5a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5H6.5L3.5 14v-2.25h.25a1.5 1.5 0 0 1-1.5-1.5v-6.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 4.8v2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="9.7" r="0.85" fill="currentColor"/>"#
+        }
+        AlertKind::Warning => {
+            r#"<path d="M7.14 2.75a1 1 0 0 1 1.72 0l5.26 9.15a1 1 0 0 1-.86 1.5H2.74a1 1 0 0 1-.86-1.5l5.26-9.15Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 6.1v3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="11.35" r="0.85" fill="currentColor"/>"#
+        }
+        AlertKind::Caution => {
+            r#"<path d="M5.4 2.1h5.2l3.3 3.3v5.2l-3.3 3.3H5.4l-3.3-3.3V5.4l3.3-3.3Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 5.2v3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="10.9" r="0.85" fill="currentColor"/>"#
+        }
+    }
+}
+
 fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> Vec<Event<'a>> {
     let fallback_task_label = strings(lang).task_item;
     let mut labels: Vec<Option<String>> = vec![None; events.len()];
@@ -717,6 +890,7 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
     }
 
     let mut out = Vec::with_capacity(events.len());
+    let mut blockquote_is_alert: Vec<bool> = Vec::new();
     for (idx, event) in events.into_iter().enumerate() {
         match event {
             Event::TaskListMarker(checked) => {
@@ -732,6 +906,28 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
                     )
                 };
                 out.push(Event::InlineHtml(CowStr::from(input_html)));
+            }
+            Event::Start(Tag::BlockQuote(Some(bq_kind))) => {
+                blockquote_is_alert.push(true);
+                let alert = AlertKind::from_cmark(bq_kind);
+                let slug = alert.css_slug();
+                let title = escape_html(alert.label(lang));
+                let svg = alert_svg_body(alert);
+                let open_html = format!(
+                    "<div class=\"mdx-alert mdx-alert-{slug}\" role=\"note\">\n<p class=\"mdx-alert-title\"><svg class=\"mdx-alert-icon\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"none\" aria-hidden=\"true\">{svg}</svg><span>{title}</span></p>\n"
+                );
+                out.push(Event::Html(CowStr::from(open_html)));
+            }
+            Event::Start(Tag::BlockQuote(None)) => {
+                blockquote_is_alert.push(false);
+                out.push(Event::Start(Tag::BlockQuote(None)));
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                if blockquote_is_alert.pop() == Some(true) {
+                    out.push(Event::Html(CowStr::from("</div>\n")));
+                } else {
+                    out.push(Event::End(TagEnd::BlockQuote(None)));
+                }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 let open_html = match kind {
@@ -790,36 +986,75 @@ fn render_outline_nav(headings: &[OutlineHeading], lang: Language) -> String {
 
 fn build_export_css(options: &HtmlExportOptions) -> String {
     let prose_w = PROSE_MAX_WIDTH as u32;
-    let (bg, surface, fg, fg_muted, border, soft_fill, code_bg, inline_code_bg, link, quote_border) =
-        if options.dark {
-            (
-                "#18181b",
-                "#202024",
-                "#f4f4f5",
-                "#a1a1aa",
-                "rgba(244, 244, 245, 0.16)",
-                "rgba(244, 244, 245, 0.075)",
-                "rgba(244, 244, 245, 0.09)",
-                "rgba(244, 244, 245, 0.12)",
-                "#60a5fa",
-                "rgba(244, 244, 245, 0.28)",
-            )
-        } else {
-            (
-                "#ffffff",
-                "#fafafa",
-                "#18181b",
-                "#52525b",
-                "rgba(24, 24, 27, 0.11)",
-                "rgba(24, 24, 27, 0.04)",
-                "rgba(24, 24, 27, 0.036)",
-                "rgba(24, 24, 27, 0.06)",
-                "#2563eb",
-                "rgba(24, 24, 27, 0.22)",
-            )
-        };
+    let tokens = options.preset.export_tokens();
+    let (bg, surface, fg, fg_muted, border, soft_fill, code_bg, inline_code_bg, link, quote_border) = (
+        tokens.bg,
+        tokens.surface,
+        tokens.fg,
+        tokens.fg_muted,
+        tokens.border,
+        tokens.soft_fill,
+        tokens.code_bg,
+        tokens.inline_code_bg,
+        tokens.link,
+        tokens.quote_border,
+    );
 
-    format!(
+    let (
+        alert_note_accent,
+        alert_note_fg,
+        alert_note_bg,
+        alert_tip_accent,
+        alert_tip_fg,
+        alert_tip_bg,
+        alert_important_accent,
+        alert_important_fg,
+        alert_important_bg,
+        alert_warning_accent,
+        alert_warning_fg,
+        alert_warning_bg,
+        alert_caution_accent,
+        alert_caution_fg,
+        alert_caution_bg,
+    ) = if options.preset.is_dark() {
+        (
+            "#4493f8",
+            "#6cb6ff",
+            "rgba(68, 147, 248, 0.12)",
+            "#3fb950",
+            "#56d364",
+            "rgba(63, 185, 80, 0.12)",
+            "#a371f7",
+            "#d2b3ff",
+            "rgba(163, 113, 247, 0.12)",
+            "#d29922",
+            "#e3b341",
+            "rgba(210, 153, 34, 0.12)",
+            "#f85149",
+            "#ff7b72",
+            "rgba(248, 81, 73, 0.12)",
+        )
+    } else {
+        (
+            "#0969da",
+            "#0969da",
+            "rgba(9, 105, 218, 0.07)",
+            "#1a7f37",
+            "#1a7f37",
+            "rgba(26, 127, 55, 0.07)",
+            "#8250df",
+            "#8250df",
+            "rgba(130, 80, 223, 0.07)",
+            "#9a6700",
+            "#9a6700",
+            "rgba(154, 103, 0, 0.07)",
+            "#cf222e",
+            "#cf222e",
+            "rgba(207, 34, 46, 0.07)",
+        )
+    };
+
+    let mut css = format!(
         r#"    :root {{
       color-scheme: {scheme};
       --mdx-bg: {bg};
@@ -832,6 +1067,21 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       --mdx-inline-code-bg: {inline_code_bg};
       --mdx-link: {link};
       --mdx-quote-border: {quote_border};
+      --mdx-alert-note-accent: {alert_note_accent};
+      --mdx-alert-note-fg: {alert_note_fg};
+      --mdx-alert-note-bg: {alert_note_bg};
+      --mdx-alert-tip-accent: {alert_tip_accent};
+      --mdx-alert-tip-fg: {alert_tip_fg};
+      --mdx-alert-tip-bg: {alert_tip_bg};
+      --mdx-alert-important-accent: {alert_important_accent};
+      --mdx-alert-important-fg: {alert_important_fg};
+      --mdx-alert-important-bg: {alert_important_bg};
+      --mdx-alert-warning-accent: {alert_warning_accent};
+      --mdx-alert-warning-fg: {alert_warning_fg};
+      --mdx-alert-warning-bg: {alert_warning_bg};
+      --mdx-alert-caution-accent: {alert_caution_accent};
+      --mdx-alert-caution-fg: {alert_caution_fg};
+      --mdx-alert-caution-bg: {alert_caution_bg};
       --mdx-font-sans: {base_font};
       --mdx-font-mono: {code_font};
     }}
@@ -936,6 +1186,59 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     .mdx-prose blockquote > :last-child {{
       margin-bottom: 0;
     }}
+    .mdx-prose .mdx-alert {{
+      margin: 14px 0 18px;
+      padding: 12px 16px;
+      border-left: 3.5px solid var(--mdx-alert-accent, var(--mdx-quote-border));
+      border-radius: 6px;
+      background: var(--mdx-alert-bg, var(--mdx-soft-fill));
+      color: var(--mdx-fg);
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }}
+    .mdx-prose .mdx-alert > :last-child {{
+      margin-bottom: 0;
+    }}
+    .mdx-prose .mdx-alert-title {{
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin: 0 0 6px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      line-height: 1.4;
+      color: var(--mdx-alert-fg, var(--mdx-fg));
+    }}
+    .mdx-prose .mdx-alert-icon {{
+      flex-shrink: 0;
+      display: inline-block;
+      vertical-align: middle;
+    }}
+    .mdx-prose .mdx-alert-note {{
+      --mdx-alert-accent: var(--mdx-alert-note-accent);
+      --mdx-alert-fg: var(--mdx-alert-note-fg);
+      --mdx-alert-bg: var(--mdx-alert-note-bg);
+    }}
+    .mdx-prose .mdx-alert-tip {{
+      --mdx-alert-accent: var(--mdx-alert-tip-accent);
+      --mdx-alert-fg: var(--mdx-alert-tip-fg);
+      --mdx-alert-bg: var(--mdx-alert-tip-bg);
+    }}
+    .mdx-prose .mdx-alert-important {{
+      --mdx-alert-accent: var(--mdx-alert-important-accent);
+      --mdx-alert-fg: var(--mdx-alert-important-fg);
+      --mdx-alert-bg: var(--mdx-alert-important-bg);
+    }}
+    .mdx-prose .mdx-alert-warning {{
+      --mdx-alert-accent: var(--mdx-alert-warning-accent);
+      --mdx-alert-fg: var(--mdx-alert-warning-fg);
+      --mdx-alert-bg: var(--mdx-alert-warning-bg);
+    }}
+    .mdx-prose .mdx-alert-caution {{
+      --mdx-alert-accent: var(--mdx-alert-caution-accent);
+      --mdx-alert-fg: var(--mdx-alert-caution-fg);
+      --mdx-alert-bg: var(--mdx-alert-caution-bg);
+    }}
     .mdx-prose code {{
       font-family: var(--mdx-font-mono);
       font-size: 0.875em;
@@ -1017,10 +1320,14 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         break-after: avoid;
         page-break-after: avoid;
       }}
-      .mdx-prose pre, .mdx-prose blockquote, .mdx-prose table,
+      .mdx-prose pre, .mdx-prose blockquote, .mdx-prose .mdx-alert, .mdx-prose table,
       .mdx-prose figure, .mdx-prose img {{
         break-inside: avoid;
         page-break-inside: avoid;
+      }}
+      .mdx-prose .mdx-alert {{
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
       }}
       .mdx-prose thead {{
         display: table-header-group;
@@ -1034,7 +1341,11 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         word-break: break-word;
       }}
     }}"#,
-        scheme = if options.dark { "dark" } else { "light" },
+        scheme = if options.preset.is_dark() {
+            "dark"
+        } else {
+            "light"
+        },
         bg = bg,
         surface = surface,
         fg = fg,
@@ -1045,10 +1356,32 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         inline_code_bg = inline_code_bg,
         link = link,
         quote_border = quote_border,
+        alert_note_accent = alert_note_accent,
+        alert_note_fg = alert_note_fg,
+        alert_note_bg = alert_note_bg,
+        alert_tip_accent = alert_tip_accent,
+        alert_tip_fg = alert_tip_fg,
+        alert_tip_bg = alert_tip_bg,
+        alert_important_accent = alert_important_accent,
+        alert_important_fg = alert_important_fg,
+        alert_important_bg = alert_important_bg,
+        alert_warning_accent = alert_warning_accent,
+        alert_warning_fg = alert_warning_fg,
+        alert_warning_bg = alert_warning_bg,
+        alert_caution_accent = alert_caution_accent,
+        alert_caution_fg = alert_caution_fg,
+        alert_caution_bg = alert_caution_bg,
         base_font = options.base_font,
         code_font = options.code_font,
         prose_w = prose_w,
-    )
+    );
+    if let Some(custom_css) = options.custom_css.as_deref()
+        && !custom_css.trim().is_empty()
+    {
+        css.push_str("\n\n    /* Custom export CSS */\n");
+        css.push_str(&sanitize_custom_export_css(custom_css));
+    }
+    css
 }
 
 fn encode_file_uri_from_str(raw: &str) -> String {
@@ -1438,6 +1771,7 @@ pub(crate) struct ExportResult {
     pub(crate) kind: ExportJobKind,
     pub(crate) path: PathBuf,
     pub(crate) outcome: ExportOutcome,
+    pub(crate) css_fallback: Option<ExportCssFallback>,
 }
 
 pub(crate) struct ExportPolicy;
@@ -1477,11 +1811,20 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
         kind,
         path,
         snapshot,
-        options,
+        mut options,
         wake_handle,
         #[cfg(test)]
         browser_override,
     } = job;
+
+    let mut css_fallback = None;
+    if options.custom_css.is_none()
+        && let Some(css_path) = options.custom_css_path.as_deref()
+    {
+        let (loaded, fallback) = load_custom_export_css(css_path);
+        options.custom_css = loaded;
+        css_fallback = fallback;
+    }
 
     let outcome = (|| -> ExportOutcome {
         let markdown_bytes = match snapshot.write_io(Vec::new()) {
@@ -1539,6 +1882,7 @@ fn execute_export_job(job: ExportJob) -> (ExportResult, Option<rune::AppHandle<S
             kind,
             path,
             outcome,
+            css_fallback,
         },
         wake_handle,
     )
@@ -2164,6 +2508,72 @@ mod tests {
     }
 
     #[test]
+    fn html_export_renders_all_gfm_alerts_in_light_and_dark_themes() {
+        let md = concat!(
+            "> [!NOTE]\n> Note details.\n\n",
+            "> [!TIP]\n> Tip details.\n\n",
+            "> [!IMPORTANT]\n> Important details.\n\n",
+            "> [!WARNING]\n> Warning details.\n\n",
+            "> [!CAUTION]\n> Caution details.\n\n",
+            "> Ordinary blockquote.\n",
+        );
+
+        for (dark, lang) in [
+            (false, Language::En),
+            (true, Language::En),
+            (false, Language::Zh),
+            (true, Language::Zh),
+        ] {
+            let options = HtmlExportOptions {
+                title: "Alerts Test".to_owned(),
+                dark,
+                preset: if dark {
+                    ThemePreset::Dark
+                } else {
+                    ThemePreset::Light
+                },
+                lang,
+                base_font: DEFAULT_BASE_FONT.to_owned(),
+                code_font: DEFAULT_CODE_FONT.to_owned(),
+                include_outline: false,
+                base_dir: None,
+                auto_print: false,
+                custom_css: None,
+                custom_css_path: None,
+            };
+            let rendered = render_markdown_to_html_document(md, &options);
+            let html = &rendered.html;
+
+            for alert in [
+                AlertKind::Note,
+                AlertKind::Tip,
+                AlertKind::Important,
+                AlertKind::Warning,
+                AlertKind::Caution,
+            ] {
+                let expected_div = format!(
+                    "<div class=\"mdx-alert mdx-alert-{}\" role=\"note\">",
+                    alert.css_slug()
+                );
+                assert!(
+                    html.contains(&expected_div),
+                    "missing {expected_div} for dark={dark} lang={lang:?}"
+                );
+                let expected_title = format!("<span>{}</span>", alert.label(lang));
+                assert!(
+                    html.contains(&expected_title),
+                    "missing localized title {expected_title} for dark={dark} lang={lang:?}"
+                );
+            }
+
+            assert!(html.contains("<svg class=\"mdx-alert-icon\""));
+            assert!(html.contains("<blockquote>\n<p>Ordinary blockquote.</p>\n</blockquote>"));
+            assert!(html.contains("print-color-adjust: exact"));
+            assert!(html.contains(".mdx-prose .mdx-alert"));
+        }
+    }
+
+    #[test]
     fn raw_html_blocks_comments_and_inline_html_are_escaped_while_trusted_html_remains() {
         let md = concat!(
             "# Security Check <script>alert(1)</script>\n\n",
@@ -2364,6 +2774,159 @@ mod tests {
                 .html
                 .contains("http-equiv=\"Content-Security-Policy\"")
         );
+    }
+
+    #[test]
+    fn gfm_alerts_respect_html_escaping_and_url_allowlist() {
+        let md = concat!(
+            "> [!WARNING]\n",
+            "> <script>alert(1)</script> Inline <span data-x=\"1\">raw</span>.\n",
+            "> [bad-js](javascript:alert(1)) [bad-file](file:///etc/passwd) ![bad-img](data:text/html,hi)\n",
+            "> [good-link](https://example.com/safe)\n",
+        );
+        let opts = HtmlExportOptions::new("AlertSecurity", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(
+            rendered
+                .html
+                .contains("<div class=\"mdx-alert mdx-alert-warning\" role=\"note\">")
+        );
+        assert!(rendered.html.contains("<span>Warning</span>"));
+        assert!(!rendered.html.contains("<script>"));
+        assert!(!rendered.html.contains("<span data-x=\"1\">"));
+        assert!(
+            rendered
+                .html
+                .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("&lt;span data-x=\"1\"&gt;raw&lt;/span&gt;")
+        );
+        assert!(!rendered.html.contains("javascript:"));
+        assert!(!rendered.html.contains("file:///"));
+        assert!(!rendered.html.contains("data:text/html"));
+        assert!(rendered.html.contains("bad-js"));
+        assert!(rendered.html.contains("bad-file"));
+        assert!(rendered.html.contains("bad-img"));
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"https://example.com/safe\">good-link</a>")
+        );
+    }
+
+    #[test]
+    fn export_uses_preset_tokens_and_data_theme_slug() {
+        for preset in [
+            ThemePreset::Light,
+            ThemePreset::Dark,
+            ThemePreset::Sepia,
+            ThemePreset::Nord,
+            ThemePreset::SolarizedLight,
+            ThemePreset::SolarizedDark,
+        ] {
+            let opts = HtmlExportOptions::new("Themed", preset.is_dark(), Language::En, None, None)
+                .with_preset(preset);
+            let rendered = render_markdown_to_html_document("# Hello\n", &opts);
+            let tokens = preset.export_tokens();
+            assert!(
+                rendered
+                    .html
+                    .contains(&format!("data-theme=\"{}\"", preset.slug()))
+            );
+            assert!(rendered.html.contains(&format!("--mdx-bg: {};", tokens.bg)));
+            assert!(rendered.html.contains(&format!("--mdx-fg: {};", tokens.fg)));
+            assert!(
+                rendered
+                    .html
+                    .contains(&format!("--mdx-link: {};", tokens.link))
+            );
+        }
+    }
+
+    #[test]
+    fn custom_export_css_appends_after_base_rules_and_escapes_closing_style_tags() {
+        let custom = ":root { --mdx-bg: #112233; }\n/* </style><script>alert(1)</script> </STYLE> </Style > */";
+        let opts = HtmlExportOptions::new("Custom", false, Language::En, None, None)
+            .with_preset(ThemePreset::Sepia)
+            .with_custom_css(custom);
+        let rendered = render_markdown_to_html_document("# Brand\n", &opts);
+
+        let base_pos = rendered
+            .html
+            .find("--mdx-bg: #f6f0e4;")
+            .expect("base preset token present");
+        let custom_pos = rendered
+            .html
+            .find("--mdx-bg: #112233;")
+            .expect("custom css override appended");
+        assert!(
+            custom_pos > base_pos,
+            "custom CSS must appear after built-in preset rules"
+        );
+        // Only the single legitimate closing </style> tag should exist in the document.
+        assert_eq!(
+            rendered
+                .html
+                .to_ascii_lowercase()
+                .matches("</style")
+                .count(),
+            1
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<\\/style><script>alert(1)</script>")
+        );
+    }
+
+    #[test]
+    fn load_custom_export_css_handles_valid_missing_oversized_and_unreadable_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let valid_path = dir.path().join("brand.css");
+        std::fs::write(&valid_path, "body { font-size: 18px; } </STYLE>").expect("write css");
+        let (loaded, fallback) = load_custom_export_css(&valid_path);
+        assert!(fallback.is_none());
+        let css = loaded.expect("valid css loaded");
+        assert!(css.contains("font-size: 18px;"));
+        assert!(!css.to_ascii_lowercase().contains("</style"));
+
+        let missing_path = dir.path().join("missing.css");
+        let (loaded, fallback) = load_custom_export_css(&missing_path);
+        assert!(loaded.is_none());
+        assert_eq!(
+            fallback,
+            Some(ExportCssFallback::Missing { path: missing_path })
+        );
+
+        let oversized_path = dir.path().join("huge.css");
+        std::fs::write(
+            &oversized_path,
+            vec![b'a'; (MAX_EXPORT_CSS_BYTES + 1) as usize],
+        )
+        .expect("write oversized css");
+        let (loaded, fallback) = load_custom_export_css(&oversized_path);
+        assert!(loaded.is_none());
+        assert_eq!(
+            fallback,
+            Some(ExportCssFallback::TooLarge {
+                path: oversized_path,
+                max_bytes: MAX_EXPORT_CSS_BYTES,
+            })
+        );
+
+        let dir_path = dir.path().join("dir.css");
+        std::fs::create_dir_all(&dir_path).expect("create dir");
+        let (loaded, fallback) = load_custom_export_css(&dir_path);
+        assert!(loaded.is_none());
+        assert!(matches!(
+            fallback,
+            Some(ExportCssFallback::Unreadable { path, .. }) if path == dir_path
+        ));
     }
 
     #[test]

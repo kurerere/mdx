@@ -501,9 +501,17 @@ mod tests {
             }
         }));
         worker.wait_for_completed_results(1);
-        assert_eq!(worker.drain_completed(), vec![10]);
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let first_batch = worker.drain_completed();
+        for _ in 0..100 {
+            if wakes.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first_wakes = wakes.load(Ordering::SeqCst);
         release.wait();
+        assert_eq!(first_batch, vec![10]);
+        assert_eq!(first_wakes, 1);
         worker.flush();
         assert_eq!(worker.drain_completed(), vec![20]);
         assert_eq!(wakes.load(Ordering::SeqCst), 2);

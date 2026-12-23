@@ -1507,7 +1507,18 @@ fn render_node(node: &MathNode, ctx: RenderCtx, k: &Kit) -> El {
 }
 
 pub(crate) fn normalize_tex_label(tex: &str) -> String {
-    tex.split_whitespace().collect::<Vec<_>>().join(" ")
+    let trimmed = tex.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for (i, part) in trimmed.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 pub(crate) fn estimate_math_block_height(line_count: usize, scale: f32) -> f32 {
@@ -1531,8 +1542,7 @@ pub(crate) fn math_draw_count() -> usize {
 }
 
 pub(crate) fn math_error_position(source: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(source.len());
-    let boundary = source.floor_char_boundary(clamped);
+    let boundary = source.floor_char_boundary(byte_offset);
     source[..boundary].chars().count() + 1
 }
 
@@ -1560,7 +1570,11 @@ pub(crate) fn render_math_block_drawing(
             ));
     }
 
-    let nodes = parse_tex(trimmed)?;
+    let parsed = parse_tex_cached(trimmed);
+    let nodes = match parsed.as_ref() {
+        Ok(nodes) => nodes,
+        Err(err) => return Err(err.clone()),
+    };
     let normalized = normalize_tex_label(trimmed);
     let ctx = RenderCtx {
         font_size: k.text_size(17.5),
@@ -1568,7 +1582,7 @@ pub(crate) fn render_math_block_drawing(
         font: MathFont::Default,
         color: k.c.text_base,
     };
-    let rendered = render_nodes(&nodes, ctx, k).a11y_hidden();
+    let rendered = render_nodes(nodes, ctx, k).a11y_hidden();
     let content = row().px(18.0).py(16.0).center().child(rendered);
     let scroller = col()
         .w_full()
@@ -1592,11 +1606,11 @@ pub(crate) fn render_math_memo<V: Hash>(
     body: &str,
     lang: Language,
     k: &Kit,
-    extra_version: V,
+    content_version: V,
 ) -> El {
     memo(
         memo_key,
-        (body, k.dark, k.text_scale().to_bits(), lang, extra_version),
+        (content_version, k.dark, k.text_scale().to_bits(), lang),
         || match render_math_block_drawing(block_id, body, lang, k) {
             Ok(math_el) => col().w_full().child(math_el),
             Err(err) => render_math_error_fallback(block_id, body, &err, lang, k),
@@ -1939,7 +1953,7 @@ pub(crate) fn scan_rich_inline_tokens(
 
     while i < len {
         if let Some(code_end) = advance_code_cursor(&code_intervals, &mut code_cursor, i) {
-            let next = text.ceil_char_boundary(code_end.min(len));
+            let next = text.ceil_char_boundary(code_end);
             i = if next > i {
                 next
             } else {
@@ -2361,6 +2375,33 @@ mod tests {
         assert!(
             inline_tex_parse_cache_len_on_current_thread() <= INLINE_TEX_PARSE_CACHE_CAP,
             "inline TeX parse cache exceeded capacity bound"
+        );
+    }
+
+    #[test]
+    fn normalize_tex_label_collapses_whitespace_in_single_pass() {
+        assert_eq!(normalize_tex_label(""), "");
+        assert_eq!(normalize_tex_label("   \t\n  "), "");
+        assert_eq!(normalize_tex_label("E = mc^2"), "E = mc^2");
+        assert_eq!(
+            normalize_tex_label("  \\frac{1}{2}\n\t +   x^2  "),
+            "\\frac{1}{2} + x^2"
+        );
+    }
+
+    #[test]
+    fn render_math_block_drawing_reuses_parse_tex_cache() {
+        clear_inline_tex_parse_cache_on_current_thread();
+        reset_parse_tex_call_count_on_current_thread();
+
+        let k = Kit::neutral(false);
+        let body = "  \\sum_{i=1}^{n} i^2 = \\frac{n(n+1)(2n+1)}{6}  ";
+        assert!(render_math_block_drawing(1, body, Language::En, &k).is_ok());
+        assert!(render_math_block_drawing(1, body, Language::En, &k).is_ok());
+        assert_eq!(
+            parse_tex_call_count_on_current_thread(),
+            1,
+            "display math rendering should reuse parse_tex_cached for identical expressions"
         );
     }
 

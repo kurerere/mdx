@@ -15,7 +15,7 @@ use crate::blocks::{code_block_body, detect_fence_with_kind, extract_link_ref_de
 use crate::math::estimate_math_block_height;
 use crate::mermaid::{estimate_mermaid_height_lines, is_mermaid_language};
 use crate::rich_md::{
-    BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, RichBlockKind,
+    AlertKind, BlockKindTag, EditedBlockSnapshot, EditorBlock, LinkRefMap, RichBlockKind,
     collapsed_gap_for_tags, extract_display_math_body, extract_footnote_def_body,
     extract_frontmatter_body, line_start_at, markdown_options, new_rich_edit,
     parse_inline_markdown_with_refs, parse_link_ref_defs, trim_trailing_line_breaks,
@@ -489,6 +489,8 @@ pub(crate) fn estimate_rich_content_height_with_layout(
             24.0
         };
         ((lvl as f32) * 20.0 + marker_w).min(240.0)
+    } else if kind.alert_kind().is_some() {
+        31.5
     } else if kind.is_quote() {
         17.0
     } else {
@@ -496,7 +498,13 @@ pub(crate) fn estimate_rich_content_height_with_layout(
     };
     let avail_w = (prose_w - indent).max(120.0);
     let lines = estimate_wrapped_lines(text, font_size, avail_w);
-    let extra = if kind.is_quote() { 2.0 } else { 0.0 };
+    let extra = if kind.alert_kind().is_some() {
+        26.0 + 20.0 * scale
+    } else if kind.is_quote() {
+        2.0
+    } else {
+        0.0
+    };
     lines as f32 * lh + extra
 }
 
@@ -1322,9 +1330,16 @@ pub(crate) struct MetadataSpliceDelta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetadataSparseDelta {
+    pub(crate) indices: Vec<usize>,
+    pub(crate) removed_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMetadataDelta {
     None,
     Full,
+    Sparse(MetadataSparseDelta),
     Splice(MetadataSpliceDelta),
 }
 
@@ -1644,7 +1659,7 @@ impl BlockStore {
 
         let mut depth = 0usize;
         let mut top_start: Option<usize> = None;
-        let mut quote_depth = 0usize;
+        let mut quote_stack: Vec<(Option<AlertKind>, Option<usize>, bool)> = Vec::new();
         let mut list_stack: Vec<(bool, u8)> = Vec::new();
 
         let mut in_text_container: Option<RichBlockKind> = None;
@@ -1876,7 +1891,7 @@ impl BlockStore {
                     depth += 1;
 
                     match tag {
-                        Tag::BlockQuote(_) => {
+                        Tag::BlockQuote(bq_kind) => {
                             flush_pending_rich_slot(
                                 &mut in_text_container,
                                 &mut container_block_start,
@@ -1887,7 +1902,9 @@ impl BlockStore {
                                 &mut alloc_id,
                                 range.start,
                             );
-                            quote_depth += 1;
+                            let alert = bq_kind.map(AlertKind::from_cmark);
+                            let quote_start = alert.map(|_| line_start_at(src, range.start));
+                            quote_stack.push((alert, quote_start, false));
                         }
                         Tag::List(first_num) => {
                             flush_pending_rich_slot(
@@ -1935,10 +1952,19 @@ impl BlockStore {
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start));
                                 (kind, bs)
-                            } else if quote_depth > 0 {
+                            } else if let Some((alert, quote_start, emitted)) =
+                                quote_stack.last_mut()
+                            {
+                                *emitted = true;
+                                let bs = quote_start
+                                    .take()
+                                    .unwrap_or_else(|| line_start_at(src, range.start));
                                 (
-                                    RichBlockKind::Quote { heading: Some(h) },
-                                    line_start_at(src, range.start),
+                                    RichBlockKind::Quote {
+                                        heading: Some(h),
+                                        alert: *alert,
+                                    },
+                                    bs,
                                 )
                             } else {
                                 (RichBlockKind::Heading(h), line_start_at(src, range.start))
@@ -1954,6 +1980,7 @@ impl BlockStore {
                             para_has_non_display_math = false;
                             let is_primary_list_para = !list_stack.is_empty()
                                 && item_emitted_primary.last() != Some(&true);
+                            let mut alert_block_start = None;
                             let kind = if is_primary_list_para
                                 && let Some(&(ordered, lvl)) = list_stack.last()
                             {
@@ -1976,8 +2003,15 @@ impl BlockStore {
                                         heading: None,
                                     }
                                 }
-                            } else if quote_depth > 0 {
-                                RichBlockKind::Quote { heading: None }
+                            } else if let Some((alert, quote_start, emitted)) =
+                                quote_stack.last_mut()
+                            {
+                                *emitted = true;
+                                alert_block_start = quote_start.take();
+                                RichBlockKind::Quote {
+                                    heading: None,
+                                    alert: *alert,
+                                }
                             } else {
                                 RichBlockKind::Paragraph
                             };
@@ -1985,6 +2019,8 @@ impl BlockStore {
                                 item_line_start
                                     .take()
                                     .unwrap_or_else(|| line_start_at(src, range.start))
+                            } else if let Some(abs) = alert_block_start {
+                                abs
                             } else {
                                 line_start_at(src, range.start)
                             };
@@ -2307,7 +2343,27 @@ impl BlockStore {
                             list_stack.pop();
                         }
                         TagEnd::BlockQuote(_) => {
-                            quote_depth = quote_depth.saturating_sub(1);
+                            if let Some((Some(alert), quote_start, false)) = quote_stack.pop() {
+                                let bs =
+                                    quote_start.unwrap_or_else(|| line_start_at(src, range.start));
+                                let block_end = trim_trailing_line_breaks(src, bs, range.end);
+                                let kind = RichBlockKind::Quote {
+                                    heading: None,
+                                    alert: Some(alert),
+                                };
+                                let content_height =
+                                    estimate_rich_content_height(kind, "", 760.0, 1.0);
+                                slots.push(BlockSlot::Raw(RawBlockMeta {
+                                    id: alloc_id(),
+                                    summary: RawBlockSummary::Rich {
+                                        kind,
+                                        heading_text: None,
+                                    },
+                                    source_range: block_end..block_end,
+                                    block_range: bs..block_end,
+                                    content_height,
+                                }));
+                            }
                         }
                         _ => {}
                     }
@@ -2497,7 +2553,6 @@ impl BlockStore {
                             summary: RawBlockSummary::Html,
                             source_range,
                             block_range,
-                            content_height,
                             ..
                         })) = slots.last_mut()
                     {
@@ -2506,22 +2561,18 @@ impl BlockStore {
                             prev_range.end = end;
                             *source_range = prev_range.clone();
                             *block_range = prev_range.clone();
-                            let raw_chunk = src.get(prev_range.clone()).unwrap_or("");
-                            *content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                             continue;
                         }
                     }
                     if depth == 0 {
                         covered_ranges.push(start..end);
                     }
-                    let raw_chunk = src.get(start..end).unwrap_or("");
-                    let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                     slots.push(BlockSlot::Raw(RawBlockMeta {
                         id: alloc_id(),
                         summary: RawBlockSummary::Html,
                         source_range: start..end,
                         block_range: start..end,
-                        content_height,
+                        content_height: 0.0,
                     }));
                 }
             }
@@ -2531,7 +2582,13 @@ impl BlockStore {
         let ref_map = parse_link_ref_defs(&ref_defs);
         let mut id_to_index = HashMap::with_capacity(slots.len());
         let mut footnote_index = FootnoteIndex::default();
-        for (idx, slot) in slots.iter().enumerate() {
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let BlockSlot::Raw(meta) = slot
+                && matches!(meta.summary, RawBlockSummary::Html)
+            {
+                let raw_chunk = src.get(meta.source_range.clone()).unwrap_or("");
+                meta.content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+            }
             id_to_index.insert(slot.id(), idx);
             footnote_index.insert_slot(slot, src);
         }
@@ -2564,15 +2621,59 @@ impl BlockStore {
     }
 
     fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
+        let is_single_in_place = old_end == start + 1 && new_end == start + 1;
         match &mut self.pending_metadata_delta {
             PendingMetadataDelta::Full => {}
             PendingMetadataDelta::None => {
-                self.pending_metadata_delta = PendingMetadataDelta::Splice(MetadataSpliceDelta {
-                    start,
-                    old_end,
-                    new_end,
-                    removed_ids: removed_ids.to_vec(),
-                });
+                if is_single_in_place {
+                    self.pending_metadata_delta =
+                        PendingMetadataDelta::Sparse(MetadataSparseDelta {
+                            indices: vec![start],
+                            removed_ids: removed_ids.to_vec(),
+                        });
+                } else {
+                    self.pending_metadata_delta =
+                        PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                            start,
+                            old_end,
+                            new_end,
+                            removed_ids: removed_ids.to_vec(),
+                        });
+                }
+            }
+            PendingMetadataDelta::Sparse(sparse) => {
+                if is_single_in_place {
+                    sparse.indices.push(start);
+                    sparse.removed_ids.extend_from_slice(removed_ids);
+                } else {
+                    let mut combined_removed = std::mem::take(&mut sparse.removed_ids);
+                    combined_removed.extend_from_slice(removed_ids);
+                    if let (Some(&min_idx), Some(&max_idx)) =
+                        (sparse.indices.iter().min(), sparse.indices.iter().max())
+                    {
+                        let prev_start = min_idx;
+                        let prev_end = max_idx + 1;
+                        let c_start = prev_start.min(start);
+                        let l1_end = prev_end.max(old_end);
+                        let c_old_end = l1_end;
+                        let c_new_end = new_end + (l1_end - old_end);
+                        self.pending_metadata_delta =
+                            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                                start: c_start,
+                                old_end: c_old_end,
+                                new_end: c_new_end,
+                                removed_ids: combined_removed,
+                            });
+                    } else {
+                        self.pending_metadata_delta =
+                            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                                start,
+                                old_end,
+                                new_end,
+                                removed_ids: combined_removed,
+                            });
+                    }
+                }
             }
             PendingMetadataDelta::Splice(prev) => {
                 let c_start = prev.start.min(start);
@@ -2596,13 +2697,23 @@ impl BlockStore {
     }
 
     pub(crate) fn clear_matching_single_block_delta(&mut self, idx: usize) {
-        if let PendingMetadataDelta::Splice(delta) = &self.pending_metadata_delta
-            && delta.start == idx
-            && delta.old_end == idx + 1
-            && delta.new_end == idx + 1
-            && delta.removed_ids.is_empty()
-        {
-            self.pending_metadata_delta = PendingMetadataDelta::None;
+        match &self.pending_metadata_delta {
+            PendingMetadataDelta::Splice(delta)
+                if delta.start == idx
+                    && delta.old_end == idx + 1
+                    && delta.new_end == idx + 1
+                    && delta.removed_ids.is_empty() =>
+            {
+                self.pending_metadata_delta = PendingMetadataDelta::None;
+            }
+            PendingMetadataDelta::Sparse(delta)
+                if delta.removed_ids.is_empty()
+                    && !delta.indices.is_empty()
+                    && delta.indices.iter().all(|&i| i == idx) =>
+            {
+                self.pending_metadata_delta = PendingMetadataDelta::None;
+            }
+            _ => {}
         }
     }
 
@@ -3191,7 +3302,7 @@ impl BlockStore {
         nums: &mut [Option<usize>],
         start: usize,
         end: usize,
-    ) {
+    ) -> usize {
         let len = self.slots.len().min(nums.len());
         let mut run_start = start.min(len);
         while run_start > 0 && self.is_list_at(run_start - 1) {
@@ -3208,6 +3319,7 @@ impl BlockStore {
         {
             *num = Self::step_ordered_counter(slot, &mut counters);
         }
+        run_end
     }
 
     pub(crate) fn collapsed_gap_at(&self, idx: usize) -> f32 {
@@ -3509,6 +3621,22 @@ impl BlockStore {
     pub(crate) fn materialize_by_id_mut(&mut self, block_id: u64) -> Option<&mut EditorBlock> {
         let idx = self.position_by_id(block_id)?;
         self.materialize_mut(idx)
+    }
+
+    pub(crate) fn into_blocks(self) -> Vec<EditorBlock> {
+        let mut live = self.live_cache.into_inner().entries;
+        self.slots
+            .into_iter()
+            .map(|slot| match slot {
+                BlockSlot::Edited(block) => *block,
+                BlockSlot::Raw(meta) => live
+                    .remove(&meta.id)
+                    .map(|entry| entry.block)
+                    .unwrap_or_else(|| {
+                        materialize_raw_block(&meta, &self.raw_source, &self.ref_map)
+                    }),
+            })
+            .collect()
     }
 
     pub(crate) fn snapshot_block(&self, idx: usize) -> Option<EditorBlock> {
@@ -4042,6 +4170,23 @@ const _: fn() = || {
 };
 
 impl FingerprintSnapshot {
+    pub(crate) fn markdown_text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Source { text, .. } => std::borrow::Cow::Borrowed(text.as_ref()),
+            Self::UntouchedRaw { raw_source } => std::borrow::Cow::Borrowed(raw_source.as_ref()),
+            Self::Blocks {
+                raw_source,
+                ref_defs,
+                slots,
+                ..
+            } => {
+                let mut out = String::with_capacity(raw_source.len());
+                let _ = write_slots_markdown(&mut out, raw_source, ref_defs, slots);
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+
     pub(crate) fn compute(&self) -> ContentFingerprint {
         match self {
             Self::Source { text, line_ending } => fingerprint_str_with_ending(text, *line_ending),
@@ -4428,7 +4573,7 @@ fn markdown_rich_prefix_len(slice: &str) -> usize {
 }
 
 fn map_table_slice_offset(slice: &str, rel: usize) -> ((usize, usize), usize) {
-    let clamped_rel = slice.floor_char_boundary(rel.min(slice.len()));
+    let clamped_rel = slice.floor_char_boundary(rel);
     let mut line_idx = 0usize;
     let mut line_start = 0usize;
     for (idx, b) in slice.bytes().enumerate().take(clamped_rel) {
@@ -4570,7 +4715,7 @@ fn map_block_anchor_to_markdown_offset(
                 .min(end)
         }
     };
-    markdown.floor_char_boundary(raw_offset.min(markdown.len()))
+    markdown.floor_char_boundary(raw_offset)
 }
 
 fn is_focusable_block(block: &EditorBlock) -> bool {
@@ -4686,6 +4831,34 @@ fn strip_quote_continuation_markers(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn strip_alert_header_line(raw: &str) -> &str {
+    let first_line = raw.split('\n').next().unwrap_or("");
+    let trimmed = first_line.trim_end_matches('\r').trim_start_matches(' ');
+    let after_gt = trimmed
+        .strip_prefix('>')
+        .map(|s| s.trim_start_matches(' '))
+        .unwrap_or(trimmed);
+    let marker = after_gt.trim_end();
+    let is_alert_marker = marker.eq_ignore_ascii_case("[!NOTE]")
+        || marker.eq_ignore_ascii_case("[!TIP]")
+        || marker.eq_ignore_ascii_case("[!IMPORTANT]")
+        || marker.eq_ignore_ascii_case("[!WARNING]")
+        || marker.eq_ignore_ascii_case("[!CAUTION]");
+    if !is_alert_marker {
+        return raw;
+    }
+    let Some(nl) = raw.find('\n') else {
+        return "";
+    };
+    let rest = &raw[nl + 1..];
+    let rest_trimmed = rest.trim_start_matches(' ');
+    if let Some(after_gt) = rest_trimmed.strip_prefix('>') {
+        after_gt.strip_prefix(' ').unwrap_or(after_gt)
+    } else {
+        rest
+    }
+}
+
 fn materialize_raw_block(
     meta: &RawBlockMeta,
     raw_source: &str,
@@ -4696,9 +4869,22 @@ fn materialize_raw_block(
             let raw_slice = raw_source.get(meta.source_range.clone()).unwrap_or("");
             let edit = if raw_slice.is_empty() {
                 new_rich_edit("", Vec::new())
-            } else if *kind == (RichBlockKind::Quote { heading: None }) {
-                let cleaned = strip_quote_continuation_markers(raw_slice);
-                parse_inline_markdown_with_refs(&cleaned, ref_map)
+            } else if let RichBlockKind::Quote {
+                heading: None,
+                alert,
+            } = *kind
+            {
+                let without_header = if alert.is_some() {
+                    strip_alert_header_line(raw_slice)
+                } else {
+                    raw_slice
+                };
+                if without_header.is_empty() {
+                    new_rich_edit("", Vec::new())
+                } else {
+                    let cleaned = strip_quote_continuation_markers(without_header);
+                    parse_inline_markdown_with_refs(&cleaned, ref_map)
+                }
             } else {
                 parse_inline_markdown_with_refs(raw_slice, ref_map)
             };
@@ -6583,5 +6769,251 @@ let count = 42;
             count_text_stats("Updated caption")
         );
         assert_eq!(store.slot_text_stats(0).words, 2);
+    }
+
+    #[test]
+    fn lazy_store_parses_materializes_and_roundtrips_gfm_alerts() {
+        let md = concat!(
+            "> [!NOTE]\n> Note body.\n\n",
+            "> [!TIP]\n> Tip body.\n\n",
+            "> [!IMPORTANT]\n> Important body.\n\n",
+            "> [!WARNING]\n> Warning line 1.\n> Warning line 2.\n\n",
+            "> [!CAUTION]\n> Caution body.\n\n",
+            "> Plain quote body.\n",
+        );
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 6);
+
+        // Unmodified lazy serialization must preserve exact alert markers.
+        let unmodified = store.to_markdown();
+        assert!(unmodified.contains("> [!NOTE]\n> Note body."));
+        assert!(unmodified.contains("> [!CAUTION]\n> Caution body."));
+        assert!(unmodified.contains("> Plain quote body."));
+
+        let expected = [
+            (Some(AlertKind::Note), "Note body."),
+            (Some(AlertKind::Tip), "Tip body."),
+            (Some(AlertKind::Important), "Important body."),
+            (Some(AlertKind::Warning), "Warning line 1.\nWarning line 2."),
+            (Some(AlertKind::Caution), "Caution body."),
+            (None, "Plain quote body."),
+        ];
+
+        // Alert height must exceed plain quote height for identical text.
+        let plain_h = estimate_rich_content_height(
+            RichBlockKind::Quote {
+                heading: None,
+                alert: None,
+            },
+            "Same body text",
+            760.0,
+            1.0,
+        );
+        let alert_h = estimate_rich_content_height(
+            RichBlockKind::Quote {
+                heading: None,
+                alert: Some(AlertKind::Note),
+            },
+            "Same body text",
+            760.0,
+            1.0,
+        );
+        assert!(
+            alert_h > plain_h + 30.0,
+            "alert height ({alert_h}) must include header and padding over plain quote ({plain_h})"
+        );
+
+        // Edit only block 0 and mark touched while blocks 1..5 are still raw to verify
+        // both edited serialization and raw block_range preservation.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(0) {
+            assert_eq!(edit.text, "Note body.");
+            edit.text = "Edited note body.".to_owned();
+        }
+        store.mark_touched();
+        let saved = store.to_markdown();
+        assert!(saved.contains("> [!NOTE]\n> Edited note body."));
+        assert!(saved.contains("> [!TIP]\n> Tip body."));
+        assert!(saved.contains("> [!IMPORTANT]\n> Important body."));
+        assert!(saved.contains("> [!WARNING]\n> Warning line 1.\n> Warning line 2."));
+        assert!(saved.contains("> [!CAUTION]\n> Caution body."));
+        assert!(saved.contains("> Plain quote body."));
+
+        // Materialize every remaining block and verify alert kind and stripped body text.
+        for (idx, (expected_alert, expected_text)) in expected.into_iter().enumerate().skip(1) {
+            let block = store.materialize_mut(idx).expect("block should exist");
+            match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    assert_eq!(
+                        *kind,
+                        RichBlockKind::Quote {
+                            heading: None,
+                            alert: expected_alert,
+                        }
+                    );
+                    assert_eq!(edit.text, expected_text);
+                    assert!(!edit.text.contains("[!"));
+                }
+                other => panic!("expected rich block at {idx}, got {other:?}"),
+            }
+        }
+
+        // Direct unit check for strip_alert_header_line defensive handling.
+        assert_eq!(strip_alert_header_line("> [!NOTE]\n> Hello"), "Hello");
+        assert_eq!(strip_alert_header_line("[!tip]\r\n> World"), "World");
+        assert_eq!(strip_alert_header_line("> [!CAUTION]"), "");
+        assert_eq!(strip_alert_header_line("Plain line"), "Plain line");
+    }
+
+    #[test]
+    fn html_block_ranges_and_heights_match_single_multi_blank_crlf_and_nested() {
+        let assert_html_case = |label: &str, md: &str| {
+            let mut store_id = 1u64;
+            let store = BlockStore::from_markdown(md.to_owned(), &mut store_id);
+            let mut ref_id = 1u64;
+            let (expected_blocks, _) = crate::rich_md::markdown_to_blocks(md, &mut ref_id);
+
+            assert_eq!(
+                store.len(),
+                expected_blocks.len(),
+                "{label}: slot count mismatch with markdown_to_blocks"
+            );
+
+            let mut html_count = 0usize;
+            for (idx, (slot, expected)) in
+                store.slots.iter().zip(expected_blocks.iter()).enumerate()
+            {
+                if let BlockSlot::Raw(meta) = slot
+                    && matches!(meta.summary, RawBlockSummary::Html)
+                {
+                    html_count += 1;
+                    assert_eq!(
+                        meta.source_range, meta.block_range,
+                        "{label}[{idx}]: source_range != block_range"
+                    );
+                    let slice = md.get(meta.source_range.clone()).unwrap_or("");
+                    let expected_height = slice.lines().count().max(1) as f32 * 22.0 + 12.0;
+                    assert_eq!(
+                        meta.content_height, expected_height,
+                        "{label}[{idx}]: unexpected content_height"
+                    );
+                    match expected {
+                        EditorBlock::Html { raw, .. } => {
+                            assert_eq!(slice, raw.as_str(), "{label}[{idx}]: raw html mismatch");
+                        }
+                        other => panic!("{label}[{idx}]: expected Html block, got {other:?}"),
+                    }
+                }
+            }
+            assert!(html_count > 0, "{label}: expected at least one HTML slot");
+        };
+
+        // 1. Single-line HTML block (clamped to >= 1 line -> 34.0)
+        assert_html_case("single-line", "<div>hello</div>\n");
+
+        // 2. Multi-line HTML block
+        assert_html_case(
+            "multi-line",
+            "<div>\n  <p>line 1</p>\n  <p>line 2</p>\n</div>\n",
+        );
+
+        // 3. Blank-line-separated HTML blocks
+        assert_html_case("blank-separated", "<div>first</div>\n\n<div>second</div>\n");
+
+        // 4. CRLF multi-line HTML block
+        assert_html_case(
+            "crlf",
+            "<div>\r\n  <span>a</span>\r\n  <span>b</span>\r\n</div>\r\n",
+        );
+
+        // 5. Nested HTML block (depth > 0 inside a blockquote)
+        assert_html_case("nested", "> <div>\n>   <p>nested</p>\n> </div>\n");
+
+        // Explicit range and height spot checks for single-line and blank-line-separated blocks
+        let mut next_id = 1u64;
+        let single_store = BlockStore::from_markdown("<div>hello</div>\n".to_owned(), &mut next_id);
+        match &single_store.slots[0] {
+            BlockSlot::Raw(meta) => {
+                assert!(matches!(meta.summary, RawBlockSummary::Html));
+                assert_eq!(meta.source_range, 0..16);
+                assert_eq!(meta.block_range, 0..16);
+                assert_eq!(meta.content_height, 34.0);
+            }
+            _ => panic!("expected Raw Html slot"),
+        }
+
+        let separated_store = BlockStore::from_markdown(
+            "<div>first</div>\n\n<div>second</div>\n".to_owned(),
+            &mut next_id,
+        );
+        assert_eq!(separated_store.slots.len(), 2);
+        match (&separated_store.slots[0], &separated_store.slots[1]) {
+            (BlockSlot::Raw(a), BlockSlot::Raw(b)) => {
+                assert_eq!(a.source_range, 0..16);
+                assert_eq!(a.block_range, 0..16);
+                assert_eq!(a.content_height, 34.0);
+                assert_eq!(b.source_range, 18..35);
+                assert_eq!(b.block_range, 18..35);
+                assert_eq!(b.content_height, 34.0);
+            }
+            _ => panic!("expected two Raw Html slots"),
+        }
+    }
+
+    #[test]
+    fn from_markdown_multiline_html_block_scales_linearly() {
+        fn build_html_block(lines: usize) -> String {
+            let mut s = String::with_capacity(lines * 24 + 16);
+            s.push_str("<div>\n");
+            for i in 0..lines.saturating_sub(2) {
+                s.push_str(&format!("  <p>line {i}</p>\n"));
+            }
+            s.push_str("</div>\n");
+            s
+        }
+
+        let small_lines = 200usize;
+        let large_lines = 4_000usize;
+        let small_md = build_html_block(small_lines);
+        let large_md = build_html_block(large_lines);
+
+        // Warm up allocator / parser
+        let mut id = 1u64;
+        let warm = BlockStore::from_markdown(small_md.clone(), &mut id);
+        assert!(!warm.is_empty());
+
+        let t_small = std::time::Instant::now();
+        let small_store = BlockStore::from_markdown(small_md, &mut id);
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        let large_store = BlockStore::from_markdown(large_md, &mut id);
+        let large_elapsed = t_large.elapsed();
+
+        eprintln!(
+            "HTML parse timing: {small_lines} lines = {small_elapsed:?}, {large_lines} lines = {large_elapsed:?}"
+        );
+
+        assert!(!small_store.is_empty());
+        assert!(!large_store.is_empty());
+        for slot in &large_store.slots {
+            match slot {
+                BlockSlot::Raw(meta) => {
+                    assert!(matches!(meta.summary, RawBlockSummary::Html));
+                    assert!(meta.content_height >= 34.0);
+                }
+                _ => panic!("expected Raw Html slot"),
+            }
+        }
+
+        // 20x more lines should stay well below quadratic (400x) growth.
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(80)
+                    .max(std::time::Duration::from_millis(100)),
+            "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
     }
 }
