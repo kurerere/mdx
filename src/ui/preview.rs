@@ -2734,7 +2734,7 @@ fn render_footnote_def_block(
             col()
                 .key(format!("footnote-block-{block_id}"))
                 .role("button")
-                .label(format!("Footnote {label}"))
+                .label(crate::i18n::footnote_ref_label(lang, label))
                 .w_full()
                 .min_h(font_style.line_height)
                 .cursor(Cursor::Text)
@@ -3006,7 +3006,39 @@ fn render_image_block(
         t.image_generic.to_owned()
     };
 
-    let card_visual = match load_state {
+    let image_card_label = crate::i18n::image_card_label(lang, alt, url);
+    let make_interactive_body = |inner: El, is_failed: bool| {
+        accessible_interactive_card(
+            col()
+                .key(format!("rich-image-{block_id}"))
+                .w_full()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let (field, focus_key) = if is_failed {
+                        (ImageEditorField::Url, format!("image-url-input-{block_id}"))
+                    } else {
+                        (ImageEditorField::Alt, format!("image-alt-input-{block_id}"))
+                    };
+                    if let Some(doc) = s.active_document_mut()
+                        && doc.open_image_editor(block_id, field)
+                    {
+                        tx.focus(focus_key, false);
+                    }
+                })
+                .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.atomic_drag_start(block_id, d, tx);
+                    } else {
+                        tx.live_only();
+                    }
+                })
+                .child(inner),
+            image_card_label,
+            k,
+        )
+    };
+
+    let clickable_card = match load_state {
         crate::image_loader::ImageLoadState::Ready {
             image,
             intrinsic_size,
@@ -3033,7 +3065,7 @@ fn render_image_block(
                         .wrap_anywhere(),
                 );
             }
-            inner
+            make_interactive_body(inner, false)
         }
         crate::image_loader::ImageLoadState::Loading => {
             let mut placeholder = col()
@@ -3063,9 +3095,12 @@ fn render_image_block(
                         .wrap_anywhere(),
                 );
             }
-            accessible_image(
-                placeholder.key(format!("image-loading-{block_id}")),
-                accessible_alt,
+            make_interactive_body(
+                accessible_image(
+                    placeholder.key(format!("image-loading-{block_id}")),
+                    accessible_alt,
+                ),
+                false,
             )
         }
         crate::image_loader::ImageLoadState::Failed(err) => {
@@ -3135,21 +3170,9 @@ fn render_image_block(
                         .grow(1.0),
                 )
                 .child(retry_btn);
-            let mut fallback = col()
-                .key(format!("image-error-{block_id}"))
-                .label(err_label)
+            let mut details = col()
                 .w_full()
-                .min_h(crate::ui::scaled_height(
-                    k,
-                    crate::image_loader::IMAGE_ERROR_CARD_HEIGHT,
-                ))
-                .px(14.0)
-                .py(12.0)
                 .gap(4.0)
-                .fill(c.layer_01)
-                .border(1.0, err_border)
-                .radius(8.0)
-                .child(header)
                 .child(
                     text(err_reason)
                         .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
@@ -3167,7 +3190,7 @@ fn render_image_block(
                         .w_full(),
                 );
             if !alt.trim().is_empty() {
-                fallback = fallback.child(
+                details = details.child(
                     text(alt.to_owned())
                         .font(crate::ui::scaled_text_style(k, 12.0, 400.0, 17.0))
                         .color(c.text_muted)
@@ -3177,7 +3200,7 @@ fn render_image_block(
                 );
             }
             if !url.trim().is_empty() {
-                fallback = fallback.child(
+                details = details.child(
                     text(url.to_owned())
                         .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 16.0))
                         .color(c.text_faint)
@@ -3187,7 +3210,7 @@ fn render_image_block(
                 );
             }
             if let Some(detail) = err.detail() {
-                fallback = fallback.child(
+                details = details.child(
                     text(detail.to_owned())
                         .font(crate::ui::scaled_text_style(k, 11.0, 400.0, 15.0))
                         .color(c.text_faint)
@@ -3196,39 +3219,27 @@ fn render_image_block(
                         .w_full(),
                 );
             }
-            crate::ui::alert_banner(fallback)
+            let edit_body = make_interactive_body(details, true);
+            crate::ui::alert_banner(
+                col()
+                    .key(format!("image-error-{block_id}"))
+                    .label(err_label)
+                    .w_full()
+                    .min_h(crate::ui::scaled_height(
+                        k,
+                        crate::image_loader::IMAGE_ERROR_CARD_HEIGHT,
+                    ))
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(4.0)
+                    .fill(c.layer_01)
+                    .border(1.0, err_border)
+                    .radius(8.0)
+                    .child(header)
+                    .child(edit_body),
+            )
         }
     };
-
-    let is_failed = matches!(load_state, crate::image_loader::ImageLoadState::Failed(_));
-    let clickable_card = accessible_interactive_card(
-        col()
-            .key(format!("rich-image-{block_id}"))
-            .w_full()
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                let (field, focus_key) = if is_failed {
-                    (ImageEditorField::Url, format!("image-url-input-{block_id}"))
-                } else {
-                    (ImageEditorField::Alt, format!("image-alt-input-{block_id}"))
-                };
-                if let Some(doc) = s.active_document_mut()
-                    && doc.open_image_editor(block_id, field)
-                {
-                    tx.focus(focus_key, false);
-                }
-            })
-            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.atomic_drag_start(block_id, d, tx);
-                } else {
-                    tx.live_only();
-                }
-            })
-            .child(card_visual),
-        crate::i18n::image_card_label(lang, alt, url),
-        k,
-    );
 
     let mut container = col().w_full().gap(6.0).child(clickable_card);
 
@@ -3344,17 +3355,13 @@ pub(crate) fn render_block_with_gutter(
     let t = strings(lang);
     let c = &k.c;
 
-    let add_btn = crate::ui::focusable_button_ring(
+    let add_btn = accessible_button(
         hit_target(icon(&glyphs::PLUS, 12.0).color(c.icon_muted).a11y_hidden())
             .key(format!("block-add-{block_id}"))
-            .role("button")
-            .label(t.insert_block_below)
             .help(t.insert_block_below)
-            .focusable(true)
             .radius(5.0)
             .hover(c.hover)
             .press(c.pressed)
-            .cursor(Cursor::Pointer)
             .on_focus_change(move |s: &mut State, focused, _| {
                 if let Some(doc) = s.active_document_mut() {
                     if focused {
@@ -3363,15 +3370,17 @@ pub(crate) fn render_block_with_gutter(
                         doc.focused_gutter_block = None;
                     }
                 }
-            })
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut()
-                    && let Some(pos) = doc.blocks.position_by_id(block_id)
-                {
-                    doc.insert_paragraph_at(pos + 1, tx);
-                }
             }),
+        t.insert_block_below,
+        true,
         k,
+        move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.active_document_mut()
+                && let Some(pos) = doc.blocks.position_by_id(block_id)
+            {
+                doc.insert_paragraph_at(pos + 1, tx);
+            }
+        },
     );
 
     let pill_border = control_border(k);
@@ -3700,34 +3709,35 @@ pub(crate) fn markdown_document_with_options(
             .key("markdown-preview")
             .w_full()
             .instant_changes()
-            .child(crate::ui::focusable_button_ring(
-                apply_optional_max_w(
-                    col()
-                        .key("empty-doc-block")
-                        .role("button")
-                        .label(t.type_content)
-                        .focusable(true)
-                        .w_full()
-                        .self_center()
-                        .pl(GUTTER_WIDTH)
-                        .min_h(220.0)
-                        .py(8.0)
-                        .cursor(Cursor::Text)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.active_document_mut() {
-                                doc.append_new_block(tx);
-                            }
-                            s.sync_typewriter_scroll(tx);
-                        })
-                        .child(
-                            text(t.block_placeholder)
-                                .font(k.ty.body)
-                                .color(k.c.text_faint),
-                        ),
-                    column_max_w,
-                ),
-                k,
-            ));
+            .child(
+                accessible_button(
+                    apply_optional_max_w(
+                        col()
+                            .key("empty-doc-block")
+                            .w_full()
+                            .self_center()
+                            .pl(GUTTER_WIDTH)
+                            .min_h(220.0)
+                            .py(8.0)
+                            .child(
+                                text(t.block_placeholder)
+                                    .font(k.ty.body)
+                                    .color(k.c.text_faint),
+                            ),
+                        column_max_w,
+                    ),
+                    t.type_content,
+                    true,
+                    k,
+                    |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.append_new_block(tx);
+                        }
+                        s.sync_typewriter_scroll(tx);
+                    },
+                )
+                .cursor(Cursor::Text),
+            );
     }
 
     let prose_key = prose_w as u32;
@@ -3830,23 +3840,19 @@ pub(crate) fn markdown_document_with_options(
                         format!("doc-append-{doc_tab_id}"),
                         (drop_at_end, dark, lang, text_scale_bits, prose_width),
                         || {
-                            let append = row_kit.focus_ring(
-                                el().label(append_label)
-                                    .w_full()
-                                    .min_h(96.0)
-                                    .fill(Color::TRANSPARENT)
-                                    .cursor(Cursor::Text)
-                                    .focusable(true)
-                                    .press_on_return()
-                                    .on_press(|s: &mut State, tx: &mut Tx| {
-                                        if let Some(doc) = s.active_document_mut() {
-                                            doc.append_new_block(tx);
-                                        }
-                                        s.sync_typewriter_scroll(tx);
-                                    }),
-                                2.0,
-                                2.0,
-                            );
+                            let append = accessible_button(
+                                el().w_full().min_h(96.0).fill(Color::TRANSPARENT),
+                                append_label,
+                                true,
+                                &row_kit,
+                                |s: &mut State, tx: &mut Tx| {
+                                    if let Some(doc) = s.active_document_mut() {
+                                        doc.append_new_block(tx);
+                                    }
+                                    s.sync_typewriter_scroll(tx);
+                                },
+                            )
+                            .cursor(Cursor::Text);
                             if drop_at_end {
                                 col()
                                     .w_full()

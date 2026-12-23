@@ -3,9 +3,7 @@ use crate::i18n::{recent_folder_label, starter_template_label, strings};
 use crate::shortcuts::ShortcutAction;
 use crate::templates::StarterTemplate;
 use crate::ui::*;
-use rune::{
-    Color, Cursor, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text,
-};
+use rune::{Color, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, Loader, ScrollBar, glyphs};
 
 pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
@@ -87,10 +85,6 @@ pub(crate) fn empty_secondary_button<M>(
     let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
     let mut btn = row()
         .key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .w_full()
         .min_h(k.text_size(38.0).round())
         .px(14.0)
@@ -105,7 +99,6 @@ pub(crate) fn empty_secondary_button<M>(
         .press(c.pressed)
         .hover_border(hover_border)
         .press_border(hover_border)
-        .on_press(on_press)
         .child(
             row()
                 .center_y()
@@ -131,7 +124,7 @@ pub(crate) fn empty_secondary_button<M>(
             k,
         ));
     }
-    k.focus_ring(btn, 2.0, 2.0)
+    crate::ui::accessible_button(btn, label.to_owned(), true, k, on_press)
 }
 
 pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
@@ -142,10 +135,6 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     let open_shortcut = s.shortcuts.label(ShortcutAction::OpenFile);
     let mut open_btn = row()
         .key("open-button")
-        .role("button")
-        .label(t.open_file)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .w_full()
         .min_h(k.text_size(40.0).round())
         .px(14.0)
@@ -157,7 +146,6 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         .fill(primary.fill)
         .hover(primary.hover)
         .press(primary.pressed)
-        .on_press(request_open_file)
         .child(
             row()
                 .center_y()
@@ -183,7 +171,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
                 k,
             ));
     }
-    let open_btn = k.focus_ring(open_btn, 2.0, 2.0);
+    let open_btn = crate::ui::accessible_button(open_btn, t.open_file, true, k, request_open_file);
 
     let open_folder_shortcut = s.shortcuts.label(ShortcutAction::OpenFolder);
     let open_folder_btn = empty_secondary_button(

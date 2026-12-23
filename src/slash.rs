@@ -1,4 +1,4 @@
-use rune::{Align, Cursor, El, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
+use rune::{Align, El, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::State;
@@ -482,29 +482,20 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                       on_press: BlockActionCallback| {
         let fg = if danger { c.danger.fg } else { c.text_base };
         let ic = if danger { c.danger.fg } else { c.icon_muted };
-        crate::ui::focusable_button_ring(
-            crate::ui::scaled_row_height(
-                row()
-                    .key(key)
-                    .role("button")
-                    .label(label)
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full(),
-                k,
-                28.0,
-                3.0,
-            )
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(6.0)
-            .hover(c.hover)
-            .press(c.pressed)
-            .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
-            .child(icon(glyph, 14.0).color(ic).a11y_hidden())
-            .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden()),
+        crate::ui::accessible_button(
+            crate::ui::scaled_row_height(row().key(key).w_full(), k, 28.0, 3.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(icon(glyph, 14.0).color(ic).a11y_hidden())
+                .child(text(label).font(k.ty.ui_compact).color(fg).a11y_hidden()),
+            label,
+            true,
             k,
+            move |s: &mut State, tx: &mut Tx| on_press(s, tx),
         )
     };
 

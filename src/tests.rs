@@ -2161,7 +2161,7 @@ mod suite {
             .into_iter()
             .find(|e| e.key.as_deref() == Some("mode-toggle"))
             .expect("mode-toggle mounted in source");
-        assert_eq!(source_toggle.label.as_deref(), Some("预览"));
+        assert_eq!(source_toggle.label.as_deref(), Some("源码"));
         assert!(
             source_toggle
                 .help
@@ -45752,5 +45752,381 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(doc.pending_edit_snapshot.is_some());
         doc.commit_edit_snapshot(u64::MAX, None, false);
         assert!(doc.pending_edit_snapshot.is_none());
+    }
+
+    #[test]
+    fn custom_buttons_expose_button_role_and_activate_on_return() {
+        let mut rt = empty_runtime();
+        rt.frame(1.0 / 60.0);
+
+        let empty_tree = rt.accessibility_json();
+        for key in ["open-button", "open-folder-button", "new-document"] {
+            let node = find_a11y_node(&empty_tree, key)
+                .unwrap_or_else(|| panic!("expected {key} in empty-state a11y tree"));
+            assert_eq!(node["role"], "button", "{key} must expose role=button");
+        }
+
+        // Return activates open-button.
+        rt.update(|_, tx| tx.focus("open-button", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.file_dialog().is_some(),
+            "Return on open-button must request open-file dialog"
+        );
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.0);
+
+        // Return activates empty_secondary_button (open-folder-button and new-document).
+        rt.update(|_, tx| tx.focus("open-folder-button", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.file_dialog().is_some(),
+            "Return on open-folder-button must request open-folder dialog"
+        );
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.0);
+
+        rt.update(|_, tx| tx.focus("new-document", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.active_document().is_some(),
+            "Return on new-document must create a document"
+        );
+
+        // Empty document: empty-doc-block exposes role=button and activates on Return.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.switch_to_preview();
+            doc.blocks.clear();
+            doc.focused_block = None;
+            doc.structure_rev = doc.structure_rev.wrapping_add(1);
+        });
+        rt.frame(1.0 / 60.0);
+        let empty_doc_tree = rt.accessibility_json();
+        let empty_doc_node =
+            find_a11y_node(&empty_doc_tree, "empty-doc-block").expect("empty-doc-block node");
+        assert_eq!(empty_doc_node["role"], "button");
+
+        rt.update(|_, tx| tx.focus("empty-doc-block", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).blocks.len(),
+            1,
+            "Return on empty-doc-block must append a block"
+        );
+
+        // Populate a block so block-add-{block_id}, doc-append-{tab_id}, and block-menu action_row exist.
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "First paragraph.\n".into(),
+                PathBuf::from("buttons.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let add_key = format!("block-add-{block_id}");
+        let append_key = "append-block-area".to_owned();
+
+        let doc_tree = rt.accessibility_json();
+        let add_node = find_a11y_node(&doc_tree, &add_key).expect("block-add node");
+        assert_eq!(add_node["role"], "button");
+        let append_node = find_a11y_node(&doc_tree, &append_key).expect("append-block-area node");
+        assert_eq!(append_node["role"], "button");
+
+        // Return on doc-append (append-block-area) appends a block when trailing block is non-empty.
+        let count_before = open_document(&rt.state).blocks.len();
+        rt.update(move |_, tx| tx.focus(append_key, true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).blocks.len(),
+            count_before + 1,
+            "Return on doc-append must append a block"
+        );
+
+        // Return on block-add-{block_id} inserts a block below.
+        let count_before = open_document(&rt.state).blocks.len();
+        rt.update(move |_, tx| tx.focus(add_key, true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).blocks.len(),
+            count_before + 1,
+            "Return on block-add must insert a paragraph"
+        );
+
+        // Open block menu and verify action_row ("block-menu-duplicate") exposes role=button and activates on Return.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_block_menu(0);
+        });
+        rt.frame(1.0 / 60.0);
+        let menu_tree = rt.accessibility_json();
+        let dup_node =
+            find_a11y_node(&menu_tree, "block-menu-duplicate").expect("block-menu-duplicate");
+        assert_eq!(dup_node["role"], "button");
+
+        let count_before = open_document(&rt.state).blocks.len();
+        rt.update(|_, tx| tx.focus("block-menu-duplicate", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).blocks.len(),
+            count_before + 1,
+            "Return on action_row (block-menu-duplicate) must duplicate the block"
+        );
+    }
+
+    #[test]
+    fn code_mermaid_and_failed_image_cards_have_no_nested_buttons_or_alerts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("cards.md");
+        let long_code = (0..30)
+            .map(|i| format!("let x_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let md = format!(
+            "```rust\n{long_code}\n```\n\n```mermaid\ngraph TD\n  A --> B\n```\n\n![Missing diagram](assets/missing.png)\n"
+        );
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(md.clone(), doc_path.clone());
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.state.image_loader.flush();
+        rt.state.mermaid_worker.flush();
+        rt.update(|s, tx| {
+            let _ = poll_app(s, tx.clock(), tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        let code_id = doc.blocks.id_at(0).unwrap();
+        let mermaid_id = doc.blocks.id_at(1).unwrap();
+        let img_id = doc.blocks.id_at(2).unwrap();
+
+        let tree = rt.accessibility_json();
+
+        fn assert_no_nested_button_or_alert(node: &serde_json::Value, inside_button: Option<&str>) {
+            let role = node.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let key = node.get("key").and_then(|v| v.as_str()).unwrap_or("<anon>");
+            if let Some(ancestor) = inside_button {
+                assert!(
+                    role != "button" && role != "alert",
+                    "node {key:?} with role {role:?} must not be nested inside button {ancestor:?}"
+                );
+            }
+            let next_button = if role == "button" {
+                Some(key)
+            } else {
+                inside_button
+            };
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    assert_no_nested_button_or_alert(child, next_button);
+                }
+            }
+        }
+
+        for card_key in [
+            "code-frame-0".to_owned(),
+            "code-frame-1".to_owned(),
+            format!("image-error-{img_id}"),
+        ] {
+            let card_root = find_a11y_node(&tree, &card_key)
+                .unwrap_or_else(|| panic!("expected card root {card_key}"));
+            assert_no_nested_button_or_alert(card_root, None);
+        }
+
+        // Verify expected sibling controls exist with proper roles.
+        assert_eq!(
+            find_a11y_node(&tree, &format!("code-block-{code_id}")).expect("code body")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, &format!("code-lang-{code_id}")).expect("code lang")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, "expand-code-0").expect("expand code")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, "copy-code-0").expect("copy code")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, &format!("code-block-{mermaid_id}")).expect("mermaid body")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, "edit-code-1").expect("edit mermaid")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, "copy-code-1").expect("copy mermaid")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, &format!("image-error-{img_id}")).expect("image error")["role"],
+            "alert"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, &format!("image-retry-{img_id}")).expect("image retry")["role"],
+            "button"
+        );
+        assert_eq!(
+            find_a11y_node(&tree, &format!("rich-image-{img_id}")).expect("image edit body")["role"],
+            "button"
+        );
+    }
+
+    #[test]
+    fn mode_toggle_keeps_static_source_label_across_modes() {
+        for lang in [Language::En, Language::Zh] {
+            let mut rt = runtime();
+            rt.update(|s, _| s.appearance.language = lang);
+            rt.frame(1.0 / 60.0);
+
+            let expected = crate::i18n::strings(lang).source;
+            let preview_tree = rt.accessibility_json();
+            let toggle_preview =
+                find_a11y_node(&preview_tree, "mode-toggle").expect("mode-toggle in preview");
+            assert_eq!(toggle_preview["role"], "button");
+            assert_eq!(toggle_preview["name"], expected);
+            assert!(a11y_states(toggle_preview).contains(&"unchecked"));
+
+            click(&mut rt, "mode-toggle");
+            let source_tree = rt.accessibility_json();
+            let toggle_source =
+                find_a11y_node(&source_tree, "mode-toggle").expect("mode-toggle in source");
+            assert_eq!(toggle_source["role"], "button");
+            assert_eq!(toggle_source["name"], expected);
+            assert!(a11y_states(toggle_source).contains(&"checked"));
+        }
+    }
+
+    #[test]
+    fn settings_sidebar_exposes_vertical_tablist_and_tabpanel_semantics() {
+        let mut rt = runtime();
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "settings-button");
+        let tree = rt.accessibility_json();
+
+        let sidebar = find_a11y_node(&tree, "settings-sidebar").expect("settings-sidebar");
+        assert_eq!(sidebar["role"], "tab-list");
+
+        let panel = find_a11y_node(&tree, "settings-content").expect("settings-content");
+        assert_eq!(panel["role"], "tab-panel");
+
+        for (key, selected) in [
+            ("settings-nav-appearance", true),
+            ("settings-nav-general", false),
+            ("settings-nav-shortcuts", false),
+        ] {
+            let tab = find_a11y_node(&tree, key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(tab["role"], "tab", "{key} must have role=tab");
+            let states = a11y_states(tab);
+            if selected {
+                assert!(states.contains(&"selected"), "{key} should be selected");
+            } else {
+                assert!(states.contains(&"unselected"), "{key} should be unselected");
+            }
+            assert_eq!(
+                tab["controls"],
+                serde_json::json!(["settings-content"]),
+                "{key} must control settings-content"
+            );
+        }
+
+        // Keyboard Return switches active settings tab.
+        rt.update(|_, tx| tx.focus("settings-nav-general", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_after = rt.accessibility_json();
+        let nav_gen =
+            find_a11y_node(&tree_after, "settings-nav-general").expect("settings-nav-general");
+        assert!(a11y_states(nav_gen).contains(&"selected"));
+    }
+
+    #[test]
+    fn unfocused_footnote_block_uses_localized_label() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            let mut doc = OpenDocument::file(
+                "Body text[^note].\n\n[^note]: Footnote content.\n".into(),
+                PathBuf::from("footnote.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        let fn_id = (0..doc.blocks.len())
+            .find_map(|i| {
+                let id = doc.blocks.id_at(i)?;
+                doc.blocks
+                    .with_block(i, doc.focused_block, |b| {
+                        matches!(b, EditorBlock::FootnoteDef { .. }).then_some(id)
+                    })
+                    .flatten()
+            })
+            .expect("footnote def block");
+
+        let tree = rt.accessibility_json();
+        let fn_node = find_a11y_node(&tree, &format!("footnote-block-{fn_id}"))
+            .expect("unfocused footnote block");
+        assert_eq!(fn_node["role"], "button");
+        assert_eq!(
+            fn_node["name"],
+            crate::i18n::footnote_ref_label(Language::Zh, "note")
+        );
     }
 }

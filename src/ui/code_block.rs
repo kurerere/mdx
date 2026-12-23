@@ -170,6 +170,43 @@ pub(crate) fn wrap_code_frame(
     } else {
         card
     };
+    let card_label = crate::i18n::code_block_card_label(lang, language, is_mermaid);
+    let interactive_body = crate::ui::accessible_interactive_card(
+        col()
+            .key(format!("code-block-{block_id}"))
+            .w_full()
+            .cursor(if is_mermaid {
+                Cursor::Pointer
+            } else {
+                Cursor::Text
+            })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.atomic_drag_start(block_id, d, tx);
+                } else {
+                    tx.live_only();
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if tx.mods().shift {
+                    return;
+                }
+                if let Some(doc) = s.active_document_mut() {
+                    doc.selection = None;
+                    doc.selection_drag = None;
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(block_id);
+                    doc.focused_block = Some(block_id);
+                    if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
+                        edit.focused = true;
+                    }
+                    tx.focus(format!("code-editor-{block_id}/input"), false);
+                }
+            })
+            .child(body),
+        card_label,
+        k,
+    );
 
     col().w_full().child(
         col()
@@ -180,7 +217,7 @@ pub(crate) fn wrap_code_frame(
             .radius(8.0)
             .clip_rounded(8.0)
             .child(header)
-            .child(body),
+            .child(interactive_body),
     )
 }
 
@@ -275,7 +312,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         lang,
         full_lines,
     };
-    let inner = if is_mermaid {
+    let card = if is_mermaid {
         let card_content = if body.trim().is_empty() {
             row()
                 .key(format!("mermaid-empty-{block_id}"))
@@ -357,40 +394,6 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         );
         wrap_code_frame(code_view, language, meta, k)
     };
-    let wrapper = col()
-        .key(format!("code-block-{block_id}"))
-        .w_full()
-        .cursor(if is_mermaid {
-            Cursor::Pointer
-        } else {
-            Cursor::Text
-        })
-        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.atomic_drag_start(block_id, d, tx);
-            } else {
-                tx.live_only();
-            }
-        })
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if tx.mods().shift {
-                return;
-            }
-            if let Some(doc) = s.active_document_mut() {
-                doc.selection = None;
-                doc.selection_drag = None;
-                doc.clear_editor_focus();
-                doc.active_code_block = Some(block_id);
-                doc.focused_block = Some(block_id);
-                if let Some(edit) = find_code_block_mut(&mut doc.blocks, block_id) {
-                    edit.focused = true;
-                }
-                tx.focus(format!("code-editor-{block_id}/input"), false);
-            }
-        })
-        .child(inner);
-    let card_label = crate::i18n::code_block_card_label(lang, language, is_mermaid);
-    let card = crate::ui::accessible_interactive_card(wrapper, card_label, k);
     #[cfg(test)]
     CODE_CARD_BUILD_NANOS.with(|c| c.set(c.get() + build_start.elapsed().as_nanos()));
     card

@@ -1309,7 +1309,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     let t = strings(lang);
     let c = &k.c;
     let source_mode = document.mode == DocumentMode::Source;
-    let (label, glyph) = if source_mode {
+    let (help_label, glyph) = if source_mode {
         (t.preview, &PREVIEW_EYE_ICON)
     } else {
         (t.source, &SOURCE_CODE_ICON)
@@ -1322,7 +1322,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     let border = control_border(k);
     let mut button = row()
         .key("mode-toggle")
-        .help(label)
+        .help(help_label)
         .help_side(Side::Left)
         .pin(None, Some(10.0), Some(14.0), None)
         .w(32.0)
@@ -1346,7 +1346,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    accessible_toggle_button(button, label, source_mode, true, k, toggle_document_mode)
+    accessible_toggle_button(button, t.source, source_mode, true, k, toggle_document_mode)
 }
 
 pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
