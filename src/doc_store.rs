@@ -2497,7 +2497,6 @@ impl BlockStore {
                             summary: RawBlockSummary::Html,
                             source_range,
                             block_range,
-                            content_height,
                             ..
                         })) = slots.last_mut()
                     {
@@ -2506,22 +2505,18 @@ impl BlockStore {
                             prev_range.end = end;
                             *source_range = prev_range.clone();
                             *block_range = prev_range.clone();
-                            let raw_chunk = src.get(prev_range.clone()).unwrap_or("");
-                            *content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                             continue;
                         }
                     }
                     if depth == 0 {
                         covered_ranges.push(start..end);
                     }
-                    let raw_chunk = src.get(start..end).unwrap_or("");
-                    let content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
                     slots.push(BlockSlot::Raw(RawBlockMeta {
                         id: alloc_id(),
                         summary: RawBlockSummary::Html,
                         source_range: start..end,
                         block_range: start..end,
-                        content_height,
+                        content_height: 0.0,
                     }));
                 }
             }
@@ -2531,7 +2526,13 @@ impl BlockStore {
         let ref_map = parse_link_ref_defs(&ref_defs);
         let mut id_to_index = HashMap::with_capacity(slots.len());
         let mut footnote_index = FootnoteIndex::default();
-        for (idx, slot) in slots.iter().enumerate() {
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let BlockSlot::Raw(meta) = slot
+                && matches!(meta.summary, RawBlockSummary::Html)
+            {
+                let raw_chunk = src.get(meta.source_range.clone()).unwrap_or("");
+                meta.content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
+            }
             id_to_index.insert(slot.id(), idx);
             footnote_index.insert_slot(slot, src);
         }
@@ -6583,5 +6584,156 @@ let count = 42;
             count_text_stats("Updated caption")
         );
         assert_eq!(store.slot_text_stats(0).words, 2);
+    }
+
+    #[test]
+    fn html_block_ranges_and_heights_match_single_multi_blank_crlf_and_nested() {
+        let assert_html_case = |label: &str, md: &str| {
+            let mut store_id = 1u64;
+            let store = BlockStore::from_markdown(md.to_owned(), &mut store_id);
+            let mut ref_id = 1u64;
+            let (expected_blocks, _) = crate::rich_md::markdown_to_blocks(md, &mut ref_id);
+
+            assert_eq!(
+                store.len(),
+                expected_blocks.len(),
+                "{label}: slot count mismatch with markdown_to_blocks"
+            );
+
+            let mut html_count = 0usize;
+            for (idx, (slot, expected)) in
+                store.slots.iter().zip(expected_blocks.iter()).enumerate()
+            {
+                if let BlockSlot::Raw(meta) = slot
+                    && matches!(meta.summary, RawBlockSummary::Html)
+                {
+                    html_count += 1;
+                    assert_eq!(
+                        meta.source_range, meta.block_range,
+                        "{label}[{idx}]: source_range != block_range"
+                    );
+                    let slice = md.get(meta.source_range.clone()).unwrap_or("");
+                    let expected_height = slice.lines().count().max(1) as f32 * 22.0 + 12.0;
+                    assert_eq!(
+                        meta.content_height, expected_height,
+                        "{label}[{idx}]: unexpected content_height"
+                    );
+                    match expected {
+                        EditorBlock::Html { raw, .. } => {
+                            assert_eq!(slice, raw.as_str(), "{label}[{idx}]: raw html mismatch");
+                        }
+                        other => panic!("{label}[{idx}]: expected Html block, got {other:?}"),
+                    }
+                }
+            }
+            assert!(html_count > 0, "{label}: expected at least one HTML slot");
+        };
+
+        // 1. Single-line HTML block (clamped to >= 1 line -> 34.0)
+        assert_html_case("single-line", "<div>hello</div>\n");
+
+        // 2. Multi-line HTML block
+        assert_html_case(
+            "multi-line",
+            "<div>\n  <p>line 1</p>\n  <p>line 2</p>\n</div>\n",
+        );
+
+        // 3. Blank-line-separated HTML blocks
+        assert_html_case("blank-separated", "<div>first</div>\n\n<div>second</div>\n");
+
+        // 4. CRLF multi-line HTML block
+        assert_html_case(
+            "crlf",
+            "<div>\r\n  <span>a</span>\r\n  <span>b</span>\r\n</div>\r\n",
+        );
+
+        // 5. Nested HTML block (depth > 0 inside a blockquote)
+        assert_html_case("nested", "> <div>\n>   <p>nested</p>\n> </div>\n");
+
+        // Explicit range and height spot checks for single-line and blank-line-separated blocks
+        let mut next_id = 1u64;
+        let single_store = BlockStore::from_markdown("<div>hello</div>\n".to_owned(), &mut next_id);
+        match &single_store.slots[0] {
+            BlockSlot::Raw(meta) => {
+                assert!(matches!(meta.summary, RawBlockSummary::Html));
+                assert_eq!(meta.source_range, 0..16);
+                assert_eq!(meta.block_range, 0..16);
+                assert_eq!(meta.content_height, 34.0);
+            }
+            _ => panic!("expected Raw Html slot"),
+        }
+
+        let separated_store = BlockStore::from_markdown(
+            "<div>first</div>\n\n<div>second</div>\n".to_owned(),
+            &mut next_id,
+        );
+        assert_eq!(separated_store.slots.len(), 2);
+        match (&separated_store.slots[0], &separated_store.slots[1]) {
+            (BlockSlot::Raw(a), BlockSlot::Raw(b)) => {
+                assert_eq!(a.source_range, 0..16);
+                assert_eq!(a.block_range, 0..16);
+                assert_eq!(a.content_height, 34.0);
+                assert_eq!(b.source_range, 18..35);
+                assert_eq!(b.block_range, 18..35);
+                assert_eq!(b.content_height, 34.0);
+            }
+            _ => panic!("expected two Raw Html slots"),
+        }
+    }
+
+    #[test]
+    fn from_markdown_multiline_html_block_scales_linearly() {
+        fn build_html_block(lines: usize) -> String {
+            let mut s = String::with_capacity(lines * 24 + 16);
+            s.push_str("<div>\n");
+            for i in 0..lines.saturating_sub(2) {
+                s.push_str(&format!("  <p>line {i}</p>\n"));
+            }
+            s.push_str("</div>\n");
+            s
+        }
+
+        let small_lines = 200usize;
+        let large_lines = 4_000usize;
+        let small_md = build_html_block(small_lines);
+        let large_md = build_html_block(large_lines);
+
+        // Warm up allocator / parser
+        let mut id = 1u64;
+        let warm = BlockStore::from_markdown(small_md.clone(), &mut id);
+        assert!(!warm.is_empty());
+
+        let t_small = std::time::Instant::now();
+        let small_store = BlockStore::from_markdown(small_md, &mut id);
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        let large_store = BlockStore::from_markdown(large_md, &mut id);
+        let large_elapsed = t_large.elapsed();
+
+        eprintln!(
+            "HTML parse timing: {small_lines} lines = {small_elapsed:?}, {large_lines} lines = {large_elapsed:?}"
+        );
+
+        assert!(!small_store.is_empty());
+        assert!(!large_store.is_empty());
+        for slot in &large_store.slots {
+            match slot {
+                BlockSlot::Raw(meta) => {
+                    assert!(matches!(meta.summary, RawBlockSummary::Html));
+                    assert!(meta.content_height >= 34.0);
+                }
+                _ => panic!("expected Raw Html slot"),
+            }
+        }
+
+        // 20x more lines should stay well below quadratic (400x) growth.
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(80)
+                    .max(std::time::Duration::from_millis(100)),
+            "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
     }
 }
