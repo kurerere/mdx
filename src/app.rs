@@ -5350,6 +5350,51 @@ impl State {
         changed
     }
 
+    pub(crate) fn paste_into_preview_selection(
+        &mut self,
+        content: &rune::ClipboardContent,
+        tx: &mut Tx,
+    ) -> bool {
+        let tab_id = self.active_tab().id;
+        let doc_path = self
+            .active_document()
+            .and_then(|d| d.path().map(ToOwned::to_owned));
+        let outcome = {
+            let Some(doc) = self.active_document_mut() else {
+                return false;
+            };
+            if doc.mode != DocumentMode::Preview || doc.selection.is_none() {
+                return false;
+            }
+            doc.replace_selection_with_clipboard(content, doc_path.as_deref(), tx)
+        };
+        match outcome {
+            crate::document::PreviewPasteOutcome::NotHandled => false,
+            crate::document::PreviewPasteOutcome::Applied => {
+                self.errors.clear_for_clipboard_image(tab_id);
+                true
+            }
+            crate::document::PreviewPasteOutcome::DeferredImageSave {
+                target,
+                insert_offset,
+                doc_path,
+                image,
+            } => {
+                self.enqueue_pasted_image_save(
+                    PendingImageSave {
+                        tab_id,
+                        target,
+                        insert_offset,
+                        doc_path,
+                        image,
+                    },
+                    tx,
+                );
+                true
+            }
+        }
+    }
+
     pub(crate) fn enqueue_pasted_image_save(&mut self, req: PendingImageSave, tx: &mut Tx) {
         self.start_image_save_job(req.tab_id);
         let wake_handle = self.primary_handle.clone();
