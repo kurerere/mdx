@@ -8,7 +8,7 @@ use std::time::Instant;
 use rune::TextEdit;
 
 use crate::app::State;
-use crate::find_replace::PreparedQuery;
+use crate::find_replace::{PreparedQuery, RegexError};
 use crate::folder_tree::{is_hidden_name, is_markdown_file};
 
 pub(crate) const WORKSPACE_SEARCH_DEBOUNCE_SECS: f64 = 0.15;
@@ -68,7 +68,7 @@ pub(crate) struct WorkspaceSearchState {
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
     pub(crate) use_regex: bool,
-    pub(crate) regex_error: Option<String>,
+    pub(crate) regex_error: Option<RegexError>,
     pub(crate) debounce_at: Option<f64>,
     pub(crate) active_gen: u64,
     pub(crate) cancel_token: Arc<AtomicU64>,
@@ -264,7 +264,7 @@ pub(crate) enum WorkspaceSearchUpdateKind {
         groups: Vec<WorkspaceSearchFileGroup>,
         files_scanned: usize,
         truncated: bool,
-        regex_error: Option<String>,
+        regex_error: Option<RegexError>,
     },
 }
 
@@ -531,7 +531,7 @@ fn execute_workspace_search_job(
                     groups: Vec::new(),
                     files_scanned: 0,
                     truncated: false,
-                    regex_error: Some(err.to_owned()),
+                    regex_error: Some(err.clone()),
                 },
             },
             job.wake_handle.as_ref(),

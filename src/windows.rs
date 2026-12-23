@@ -7,9 +7,9 @@ use rune::{
 use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
-    DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope, OutlineDragState,
-    OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState, State,
-    TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
+    DEFAULT_WINDOW_SIZE, FilesMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
+    OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState,
+    State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
     handle_window_placement, load_file_with_persist_policy_and_scope, logical_window_size,
     poll_app,
 };
@@ -30,6 +30,7 @@ pub(crate) struct WindowSlot {
     pub(crate) active: usize,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) folder_tree: FolderTreeState,
     pub(crate) workspace_search: WorkspaceSearchState,
@@ -64,6 +65,7 @@ impl WindowSlot {
             active,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            files_menu: None,
             sidebar_open: false,
             folder_tree: FolderTreeState::default(),
             workspace_search: WorkspaceSearchState::default(),
@@ -157,6 +159,7 @@ impl State {
             active: self.active,
             tab_drag: std::mem::take(&mut self.tab_drag),
             tab_context_menu: self.tab_context_menu.take(),
+            files_menu: self.files_menu.take(),
             sidebar_open: self.sidebar_open,
             folder_tree: std::mem::take(&mut self.folder_tree),
             workspace_search: std::mem::take(&mut self.workspace_search),
@@ -184,6 +187,7 @@ impl State {
         self.active = incoming.active;
         self.tab_drag = incoming.tab_drag;
         self.tab_context_menu = incoming.tab_context_menu;
+        self.files_menu = incoming.files_menu;
         self.sidebar_open = incoming.sidebar_open;
         self.folder_tree = incoming.folder_tree;
         self.workspace_search = incoming.workspace_search;

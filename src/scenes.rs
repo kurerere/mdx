@@ -169,6 +169,56 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 }
             }
         }),
+        ("files-recent-menu", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                let _ = s.folder_tree.apply_scan_result(
+                    cwd.clone(),
+                    std::fs::canonicalize(&cwd).ok(),
+                    s.folder_tree.scan_gen,
+                    crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
+                );
+            }
+            s.recent_folders = vec![
+                PathBuf::from("/workspace/mdx-docs"),
+                PathBuf::from("/workspace/design-system"),
+                PathBuf::from("/workspace/notes"),
+            ];
+            s.files_menu = Some(FilesMenuState {
+                kind: FilesMenuKind::RecentFolders,
+                x: 8.0,
+                y: 112.0,
+            });
+        }),
+        ("empty-recents", |s| {
+            s.reset_to_empty();
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            s.recent_folders = vec![
+                PathBuf::from("/workspace/mdx-docs"),
+                PathBuf::from("/workspace/engineering-specs"),
+            ];
+            s.recent = vec![
+                PathBuf::from("/workspace/mdx-docs/README.md"),
+                PathBuf::from("/workspace/engineering-specs/architecture.md"),
+            ];
+        }),
+        ("empty-recents-dark", |s| {
+            s.reset_to_empty();
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Dark;
+            s.recent_folders = vec![
+                PathBuf::from("/workspace/mdx-docs"),
+                PathBuf::from("/workspace/engineering-specs"),
+            ];
+            s.recent = vec![
+                PathBuf::from("/workspace/mdx-docs/README.md"),
+                PathBuf::from("/workspace/engineering-specs/architecture.md"),
+            ];
+        }),
         ("source", |s| {
             load_scene_doc(s);
             if let Some(document) = s.active_document_mut() {
