@@ -77,7 +77,6 @@ pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
 
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
-pub(crate) const COLUMN_MAX_WIDTH: f32 = PROSE_MAX_WIDTH + GUTTER_WIDTH;
 
 pub(crate) const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../assets/icon-light.png");
 pub(crate) const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../../assets/icon-dark.png");
@@ -144,6 +143,15 @@ pub(crate) static OUTLINE_ICON: Icon = Icon {
     body: r#"<path d="M4 6.5H20M4 12H15M4 17.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub(crate) static TEMPLATE_ICON: Icon = Icon {
+    name: "mdx-template",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="4" y="4" width="16" height="16" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M4 9.5H20M10.5 9.5V20" stroke="currentColor" stroke-width="1.8"/>"#,
+    ),
+};
+
 pub(crate) static EXPORT_HTML_ICON: Icon = Icon {
     name: "mdx-export-html",
     view: 24.0,
@@ -203,13 +211,23 @@ pub(crate) fn quantize_preview_width(prose_w: f32) -> f32 {
     quantize_width_bucket(prose_w, 200.0, PROSE_MAX_WIDTH)
 }
 
-pub(crate) fn markdown_style_fluid(k: &Kit) -> MarkdownStyle {
+pub(crate) fn quantize_preview_width_for(
+    prose_w: f32,
+    prose_width: crate::settings::ProseWidth,
+) -> f32 {
+    let max_w = prose_width
+        .max_width()
+        .unwrap_or_else(|| prose_w.max(200.0));
+    quantize_width_bucket(prose_w, 200.0, max_w)
+}
+
+pub(crate) fn markdown_style_fluid_for_width(k: &Kit, prose_max_w: f32) -> MarkdownStyle {
     let hairline = k.alpha(k.c.text_base, if k.dark { 0.18 } else { 0.09 });
     let soft_fill = k.alpha(k.c.text_base, if k.dark { 0.075 } else { 0.04 });
     let code_fill = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.032 });
     let (thumb, thumb_hover) = scrollbar_thumb_colors(k);
     MarkdownStyle::from_kit(k)
-        .prose_width(760.0)
+        .prose_width(prose_max_w)
         .prose_center(true)
         .table_full_width(true)
         .table_outline(Some(hairline))
@@ -232,7 +250,7 @@ pub(crate) fn markdown_style_fluid(k: &Kit) -> MarkdownStyle {
 }
 
 pub(crate) fn markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
-    markdown_style_fluid(k).text_width(width)
+    markdown_style_fluid_for_width(k, width).text_width(width)
 }
 
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
@@ -286,16 +304,30 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     }
 
     let tab_id = s.active_tab().id;
+    let layout_spec = PreviewLayoutSpec {
+        prose_width: s.appearance.prose_width,
+        line_height: crate::settings::sanitize_line_height(s.appearance.line_height),
+        focus_mode: s.focus_mode,
+        typewriter_mode: s.typewriter_mode,
+        viewport_h: body_h,
+    };
     let main_pane = if let Some(document) = s.active_document() {
         match document.mode {
-            DocumentMode::Preview => {
-                preview_content(document, tab_id, lang, k, pane_w, drawer_spring)
-            }
+            DocumentMode::Preview => preview_content(
+                document,
+                tab_id,
+                lang,
+                k,
+                pane_w,
+                layout_spec,
+                drawer_spring,
+            ),
             DocumentMode::Source => source_content(
                 document,
                 lang,
                 k,
                 height,
+                s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
             ),
@@ -1202,6 +1234,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
+    files_menu_overlay(s, &k, &mut overlays);
     let viewport = cx
         .layout_size("app")
         .unwrap_or([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]);
