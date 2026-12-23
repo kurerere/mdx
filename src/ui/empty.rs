@@ -34,7 +34,7 @@ pub(crate) fn empty_primary_tokens(k: &Kit) -> EmptyPrimaryTokens {
             icon: k.c.page,
             kbd_fill: k.alpha(k.c.black, 0.08),
             kbd_border: k.alpha(k.c.black, 0.14),
-            kbd_ink: k.alpha(k.c.page, 0.76),
+            kbd_ink: k.alpha(k.c.page, 0.92),
         }
     } else {
         EmptyPrimaryTokens {
@@ -45,7 +45,7 @@ pub(crate) fn empty_primary_tokens(k: &Kit) -> EmptyPrimaryTokens {
             icon: k.c.text_contrast,
             kbd_fill: k.alpha(k.c.white, 0.12),
             kbd_border: k.alpha(k.c.white, 0.16),
-            kbd_ink: k.alpha(k.c.text_contrast, 0.78),
+            kbd_ink: k.alpha(k.c.text_contrast, 0.88),
         }
     }
 }

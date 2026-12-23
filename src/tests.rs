@@ -15264,26 +15264,462 @@ let c = 3;
             "light text hierarchy must stay text_base ({base_ratio:.2}) > text_muted ({muted_ratio:.2}) > text_faint ({faint_ratio:.2})"
         );
 
-        // Preserve dark theme text tokens from Kit::neutral(true) and confirm >= 4.5:1.
+        // Verify dark theme text tokens meet >= 4.5:1 across surfaces and preserve hierarchy.
         let dark = kit(true);
-        let neutral_dark = rune_kit::Kit::neutral(true);
-        assert!(colors_close(dark.c.text_faint, neutral_dark.c.text_faint));
-        assert!(colors_close(dark.c.text_accent, neutral_dark.c.text_accent));
-        assert!(colors_close(
-            dark.c.border_focus,
-            neutral_dark.c.border_focus
-        ));
         for (token_name, color) in [
             ("text_faint", dark.c.text_faint),
+            ("text_muted", dark.c.text_muted),
             ("text_accent", dark.c.text_accent),
             ("border_focus", dark.c.border_focus),
         ] {
-            let fg = composite_srgb_over(color, dark.c.page);
-            let ratio = wcag_contrast_ratio(fg, dark.c.page);
+            for (surface_name, surface) in [
+                ("page", dark.c.page),
+                ("bg_base", dark.c.bg_base),
+                ("layer_01", dark.c.layer_01),
+                ("layer_02", dark.c.layer_02),
+            ] {
+                let fg = composite_srgb_over(color, surface);
+                let ratio = wcag_contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "dark {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+        }
+        let dark_base_ratio = wcag_contrast_ratio(
+            composite_srgb_over(dark.c.text_base, dark.c.page),
+            dark.c.page,
+        );
+        let dark_muted_ratio = wcag_contrast_ratio(
+            composite_srgb_over(dark.c.text_muted, dark.c.page),
+            dark.c.page,
+        );
+        let dark_faint_ratio = wcag_contrast_ratio(
+            composite_srgb_over(dark.c.text_faint, dark.c.page),
+            dark.c.page,
+        );
+        assert!(
+            dark_base_ratio > dark_muted_ratio && dark_muted_ratio > dark_faint_ratio,
+            "dark text hierarchy must stay text_base ({dark_base_ratio:.2}) > text_muted ({dark_muted_ratio:.2}) > text_faint ({dark_faint_ratio:.2})"
+        );
+    }
+
+    fn parse_css_color(raw: &str) -> Color {
+        let s = raw.trim();
+        if s.starts_with('#') {
+            return rune::color::hex(s)
+                .unwrap_or_else(|| panic!("invalid CSS hex color in export: {s}"));
+        }
+        if let Some(inner) = s
+            .strip_prefix("rgba(")
+            .or_else(|| s.strip_prefix("rgb("))
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let parts: Vec<f32> = inner
+                .split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<f32>()
+                        .unwrap_or_else(|e| panic!("invalid CSS channel '{p}' in '{s}': {e}"))
+                })
+                .collect();
             assert!(
-                ratio >= 4.5,
-                "dark {token_name} over page must be >= 4.5:1, got {ratio:.2}:1"
+                parts.len() == 3 || parts.len() == 4,
+                "unexpected rgb/rgba channel count in '{s}'"
             );
+            let a = if parts.len() == 4 { parts[3] } else { 1.0 };
+            return Color {
+                r: rune::color::srgb_decode(parts[0] / 255.0),
+                g: rune::color::srgb_decode(parts[1] / 255.0),
+                b: rune::color::srgb_decode(parts[2] / 255.0),
+                a,
+            };
+        }
+        panic!("unsupported CSS color format: {s}");
+    }
+
+    fn extract_css_var<'a>(html: &'a str, var_name: &str) -> &'a str {
+        let needle = format!("{var_name}: ");
+        let start = html
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing CSS variable {var_name}"))
+            + needle.len();
+        let rest = &html[start..];
+        let end = rest
+            .find(';')
+            .unwrap_or_else(|| panic!("unterminated CSS variable {var_name}"));
+        rest[..end].trim()
+    }
+
+    #[test]
+    fn all_presets_native_text_and_hierarchy_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            assert_eq!(
+                crate::settings::ThemePreset::from_kit(&k),
+                preset,
+                "ThemePreset::from_kit must resolve {preset:?}"
+            );
+
+            let card = crate::ui::block_card_palette(&k);
+            let block_card_fill = composite_srgb_over(card.fill, k.c.page);
+            let block_card_header = composite_srgb_over(card.header_fill, k.c.page);
+            let active_bg = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.11 } else { 0.06 }),
+                k.c.bg_base,
+            );
+            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+
+            let surfaces = [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+                ("layer_02", k.c.layer_02),
+                ("block_card_fill", block_card_fill),
+                ("block_card_header", block_card_header),
+                ("active_bg", active_bg),
+                ("outline_surface_bg", outline_bg),
+            ];
+            let text_tokens = [
+                ("text_base", k.c.text_base),
+                ("text_muted", k.c.text_muted),
+                ("text_faint", k.c.text_faint),
+                ("text_accent", k.c.text_accent),
+                ("border_focus", k.c.border_focus),
+            ];
+
+            for (token_name, fg) in text_tokens {
+                for (surface_name, bg) in surfaces {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(fg, bg), bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            let base_ratio = wcag_contrast_ratio(k.c.text_base, k.c.page);
+            let muted_ratio = wcag_contrast_ratio(k.c.text_muted, k.c.page);
+            let faint_ratio = wcag_contrast_ratio(k.c.text_faint, k.c.page);
+            assert!(
+                base_ratio > muted_ratio && muted_ratio > faint_ratio,
+                "{preset:?} text hierarchy must preserve base ({base_ratio:.2}) > muted ({muted_ratio:.2}) > faint ({faint_ratio:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn all_presets_gfm_alerts_meet_wcag_aa_in_native_and_export() {
+        let alerts = [
+            (crate::rich_md::AlertKind::Note, "note"),
+            (crate::rich_md::AlertKind::Tip, "tip"),
+            (crate::rich_md::AlertKind::Important, "important"),
+            (crate::rich_md::AlertKind::Warning, "warning"),
+            (crate::rich_md::AlertKind::Caution, "caution"),
+        ];
+
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let opts = crate::export::HtmlExportOptions::new(
+                "Alerts",
+                preset.is_dark(),
+                Language::En,
+                None,
+                None,
+            )
+            .with_preset(preset);
+            let rendered = crate::export::render_markdown_to_html_document(
+                "> [!NOTE]\n> Sample alert body.\n",
+                &opts,
+            );
+            let export_bg = parse_css_color(extract_css_var(&rendered.html, "--mdx-bg"));
+            let export_fg = parse_css_color(extract_css_var(&rendered.html, "--mdx-fg"));
+
+            for (alert, slug) in alerts {
+                // Native preview alert contrast
+                let (accent, bg, title_fg) = crate::ui::preview::alert_palette(alert, &k);
+                let native_eff_bg = composite_srgb_over(bg, k.c.page);
+                let native_title_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(title_fg, native_eff_bg),
+                    native_eff_bg,
+                );
+                let native_body_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(k.c.text_base, native_eff_bg),
+                    native_eff_bg,
+                );
+                let native_border_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(accent, native_eff_bg), native_eff_bg);
+                let native_border_page_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(accent, k.c.page), k.c.page);
+                assert!(
+                    native_title_ratio >= 4.5,
+                    "{preset:?} native alert {alert:?} title must be >= 4.5:1, got {native_title_ratio:.2}:1"
+                );
+                assert!(
+                    native_body_ratio >= 4.5,
+                    "{preset:?} native alert {alert:?} body must be >= 4.5:1, got {native_body_ratio:.2}:1"
+                );
+                assert!(
+                    native_border_ratio >= 3.0 && native_border_page_ratio >= 3.0,
+                    "{preset:?} native alert {alert:?} accent border must be >= 3.0:1, got {native_border_ratio:.2}:1 (bg) / {native_border_page_ratio:.2}:1 (page)"
+                );
+
+                // Export HTML/PDF CSS alert contrast & parity with native
+                let css_accent = parse_css_color(extract_css_var(
+                    &rendered.html,
+                    &format!("--mdx-alert-{slug}-accent"),
+                ));
+                let css_fg = parse_css_color(extract_css_var(
+                    &rendered.html,
+                    &format!("--mdx-alert-{slug}-fg"),
+                ));
+                let css_bg = parse_css_color(extract_css_var(
+                    &rendered.html,
+                    &format!("--mdx-alert-{slug}-bg"),
+                ));
+                assert!(
+                    colors_close(accent, css_accent)
+                        && colors_close(title_fg, css_fg)
+                        && colors_close(bg, css_bg),
+                    "{preset:?} alert {alert:?} must stay synchronized between native preview and export CSS"
+                );
+
+                let export_eff_bg = composite_srgb_over(css_bg, export_bg);
+                let export_title_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(css_fg, export_eff_bg), export_eff_bg);
+                let export_body_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(export_fg, export_eff_bg),
+                    export_eff_bg,
+                );
+                let export_border_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(css_accent, export_eff_bg),
+                    export_eff_bg,
+                );
+                assert!(
+                    export_title_ratio >= 4.5,
+                    "{preset:?} export alert {alert:?} title must be >= 4.5:1, got {export_title_ratio:.2}:1"
+                );
+                assert!(
+                    export_body_ratio >= 4.5,
+                    "{preset:?} export alert {alert:?} body must be >= 4.5:1, got {export_body_ratio:.2}:1"
+                );
+                assert!(
+                    export_border_ratio >= 3.0,
+                    "{preset:?} export alert {alert:?} accent border must be >= 3.0:1, got {export_border_ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_badges_diffs_and_empty_shortcut_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+
+            // System Active badge (on layer_01) and Command Palette Open badge (on bg_base & active_bg).
+            let badge = crate::ui::accent_badge_palette(&k);
+            let active_bg = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.11 } else { 0.06 }),
+                k.c.bg_base,
+            );
+            for (surface_name, surface) in [
+                ("layer_01", k.c.layer_01),
+                ("bg_base", k.c.bg_base),
+                ("active_bg", active_bg),
+            ] {
+                let eff_bg = composite_srgb_over(badge.bg, surface);
+                let ratio = wcag_contrast_ratio(composite_srgb_over(badge.fg, eff_bg), eff_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?} accent_badge over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Save Conflict diff labels and diff rows.
+            let diff = crate::ui::diff_palette(&k);
+            let surface_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
+            let header_bg = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
+            let added_row_bg = composite_srgb_over(diff.added_bg, surface_bg);
+            let removed_row_bg = composite_srgb_over(diff.removed_bg, surface_bg);
+            for (label, fg, bg) in [
+                ("added_fg on surface_bg", diff.added_fg, surface_bg),
+                ("added_fg on header_bg", diff.added_fg, header_bg),
+                ("added_fg on added_row_bg", diff.added_fg, added_row_bg),
+                ("removed_fg on surface_bg", diff.removed_fg, surface_bg),
+                ("removed_fg on header_bg", diff.removed_fg, header_bg),
+                (
+                    "removed_fg on removed_row_bg",
+                    diff.removed_fg,
+                    removed_row_bg,
+                ),
+                ("text_base on added_row_bg", k.c.text_base, added_row_bg),
+                ("text_base on removed_row_bg", k.c.text_base, removed_row_bg),
+            ] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(fg, bg), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?} save conflict {label} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Empty-state primary button and shortcut badge.
+            let primary = crate::ui::empty::empty_primary_tokens(&k);
+            let btn_ink_ratio =
+                wcag_contrast_ratio(composite_srgb_over(primary.ink, primary.fill), primary.fill);
+            assert!(
+                btn_ink_ratio >= 4.5,
+                "{preset:?} empty primary button ink must be >= 4.5:1, got {btn_ink_ratio:.2}:1"
+            );
+            let kbd_bg = composite_srgb_over(primary.kbd_fill, primary.fill);
+            let kbd_ink_ratio =
+                wcag_contrast_ratio(composite_srgb_over(primary.kbd_ink, kbd_bg), kbd_bg);
+            assert!(
+                kbd_ink_ratio >= 4.5,
+                "{preset:?} empty primary shortcut badge must be >= 4.5:1, got {kbd_ink_ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn all_presets_non_text_controls_and_borders_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let surfaces = [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+                ("layer_02", k.c.layer_02),
+            ];
+
+            // Unselected theme_card border (border_base), icon_faint, control_border, control_border_strong.
+            let cb = crate::ui::control_border(&k);
+            let cbs = crate::ui::control_border_strong(&k);
+            let (thumb, thumb_hover) = crate::ui::scrollbar_thumb_colors(&k);
+            for (token_name, token) in [
+                ("border_base", k.c.border_base),
+                ("icon_faint", k.c.icon_faint),
+                ("control_border", cb),
+                ("control_border_strong", cbs),
+                ("scrollbar_thumb", thumb),
+                ("scrollbar_thumb_hover", thumb_hover),
+            ] {
+                for (surface_name, surface) in surfaces {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(token, surface), surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{preset:?} {token_name} over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            // Block card hairline over page, fill, and header_fill.
+            let card = crate::ui::block_card_palette(&k);
+            let card_fill = composite_srgb_over(card.fill, k.c.page);
+            let card_hdr = composite_srgb_over(card.header_fill, k.c.page);
+            for (surface_name, surface) in [
+                ("page", k.c.page),
+                ("block_card_fill", card_fill),
+                ("block_card_header", card_hdr),
+            ] {
+                let ratio =
+                    wcag_contrast_ratio(composite_srgb_over(card.hairline, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} block_card hairline over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Minimap dashes over page and outline_surface_bg.
+            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+            let (h1_dash, sub_dash) = crate::ui::outline::minimap_dash_colors(&k);
+            for (surface_name, surface) in [("page", k.c.page), ("outline_surface_bg", outline_bg)]
+            {
+                let h1_ratio = wcag_contrast_ratio(composite_srgb_over(h1_dash, surface), surface);
+                let sub_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(sub_dash, surface), surface);
+                assert!(
+                    h1_ratio >= 3.0 && sub_ratio >= 3.0 && h1_ratio > sub_ratio,
+                    "{preset:?} minimap dashes over {surface_name} must be >= 3.0:1 with h1 ({h1_ratio:.2}) > sub ({sub_ratio:.2})"
+                );
+            }
+
+            // Mermaid node_border.
+            let node_border = crate::mermaid::mermaid_node_border(&k);
+            let node_fill = if k.dark {
+                composite_srgb_over(k.c.layer_02, k.c.bg_base)
+            } else {
+                k.c.bg_base
+            };
+            for (surface_name, surface) in [("node_fill", node_fill), ("bg_base", k.c.bg_base)] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(node_border, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} mermaid node_border over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_export_css_tokens_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let opts = crate::export::HtmlExportOptions::new(
+                "Export Contrast",
+                preset.is_dark(),
+                Language::En,
+                None,
+                None,
+            )
+            .with_preset(preset);
+            let rendered =
+                crate::export::render_markdown_to_html_document("# Heading\n\nBody.\n", &opts);
+
+            let bg = parse_css_color(extract_css_var(&rendered.html, "--mdx-bg"));
+            let surface = parse_css_color(extract_css_var(&rendered.html, "--mdx-surface"));
+            let fg = parse_css_color(extract_css_var(&rendered.html, "--mdx-fg"));
+            let fg_muted = parse_css_color(extract_css_var(&rendered.html, "--mdx-fg-muted"));
+            let link = parse_css_color(extract_css_var(&rendered.html, "--mdx-link"));
+            let border = parse_css_color(extract_css_var(&rendered.html, "--mdx-border"));
+            let quote_border =
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-quote-border"));
+            let soft_fill = composite_srgb_over(
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-soft-fill")),
+                bg,
+            );
+            let code_bg = composite_srgb_over(
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-code-bg")),
+                bg,
+            );
+            let inline_code_bg = composite_srgb_over(
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-inline-code-bg")),
+                bg,
+            );
+
+            for (token_name, color) in [("fg", fg), ("fg_muted", fg_muted), ("link", link)] {
+                for (surface_name, surf) in [
+                    ("bg", bg),
+                    ("surface", surface),
+                    ("soft_fill", soft_fill),
+                    ("code_bg", code_bg),
+                    ("inline_code_bg", inline_code_bg),
+                ] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(color, surf), surf);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} export {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            for (token_name, color) in [("border", border), ("quote_border", quote_border)] {
+                for (surface_name, surf) in [("bg", bg), ("surface", surface)] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(color, surf), surf);
+                    assert!(
+                        ratio >= 3.0,
+                        "{preset:?} export {token_name} over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                    );
+                }
+            }
         }
     }
 
@@ -39662,6 +40098,347 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn split_mode_inline_divider_geometry_a11y_range_and_tab_order() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Split A11y\n\n```rust\nfn main() {}\n```\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let source_pane = element_info(&rt, "split-source-pane");
+        let handle = element_info(&rt, "split-resize-handle");
+        let divider = element_info(&rt, "split-divider");
+        let preview_pane = element_info(&rt, "split-preview-pane");
+
+        // Inline 24px handle sits between source and preview without overlapping either pane.
+        assert!(
+            handle.rect[2] >= 24.0 - 0.5,
+            "expected split-resize-handle width >= 24px, got {}",
+            handle.rect[2]
+        );
+        assert!(
+            source_pane.rect[0] + source_pane.rect[2] <= handle.rect[0] + 0.5,
+            "source pane overlaps split-resize-handle"
+        );
+        assert!(
+            handle.rect[0] + handle.rect[2] <= preview_pane.rect[0] + 0.5,
+            "split-resize-handle overlaps preview pane"
+        );
+        let handle_center = handle.rect[0] + handle.rect[2] * 0.5;
+        let divider_center = divider.rect[0] + divider.rect[2] * 0.5;
+        assert!(
+            (handle_center - divider_center).abs() <= 1.0,
+            "1px divider rule should be centered inside 24px handle"
+        );
+
+        // Tree order places split-resize-handle between split-source-pane and split-preview-pane.
+        let elements = rt.elements();
+        let pos_of = |key: &str| {
+            elements
+                .iter()
+                .position(|el| el.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+        };
+        assert!(pos_of("split-source-pane") < pos_of("split-resize-handle"));
+        assert!(pos_of("split-resize-handle") < pos_of("split-preview-pane"));
+
+        // Shift+Tab from split-resize-handle moves back to source editor input.
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("split-resize-handle"));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        // Accessibility tree exposes separator role, vertical orientation, range_value, and value text.
+        let body_w = element_info(&rt, "document-body").rect[2];
+        let available = (body_w - crate::ui::SPLIT_HANDLE_WIDTH).max(1.0);
+        let min_w = crate::ui::SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
+        let max_source = (available - min_w).max(min_w);
+        let expected_min =
+            f64::from(((min_w / available).max(crate::settings::SPLIT_RATIO_MIN) * 100.0).round());
+        let expected_max = f64::from(
+            ((max_source / available).min(crate::settings::SPLIT_RATIO_MAX) * 100.0).round(),
+        );
+
+        let tree = rt.accessibility_json();
+        let sep =
+            find_a11y_node(&tree, "split-resize-handle").expect("split-resize-handle a11y node");
+        assert_eq!(sep["role"], "splitter");
+        assert_eq!(sep["orientation"], "vertical");
+        assert_eq!(sep["range"][0], 50.0);
+        assert_eq!(sep["range"][1], expected_min);
+        assert_eq!(sep["range"][2], expected_max);
+        assert_eq!(sep["value"], "50% source, 50% preview");
+
+        // Resizing via Home updates live range_value and value text to min_pct.
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_after = rt.accessibility_json();
+        let sep_after = find_a11y_node(&tree_after, "split-resize-handle")
+            .expect("split-resize-handle a11y node after Home");
+        assert_eq!(sep_after["range"][0], expected_min);
+        assert_eq!(
+            sep_after["value"],
+            crate::i18n::split_ratio_value_text(Language::En, expected_min as u32)
+        );
+    }
+
+    #[test]
+    fn split_mode_ratio_presets_single_click_resize_and_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.config_path = Some(cfg_path.clone());
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Presets\n\nSingle-pointer split resizing.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Presets are hidden outside active Split mode.
+        assert!(rt.find("split-ratio-30").is_none());
+        assert!(rt.find("split-ratio-50").is_none());
+        assert!(rt.find("split-ratio-70").is_none());
+
+        // Enter Split mode.
+        click(&mut rt, "split-toggle");
+        rt.frame(1.0 / 60.0);
+
+        for key in ["split-ratio-30", "split-ratio-50", "split-ratio-70"] {
+            let btn = element_info(&rt, key);
+            assert!(
+                btn.rect[2] >= 24.0 && btn.rect[3] >= 24.0,
+                "{key} hit target must be at least 24x24, got {}x{}",
+                btn.rect[2],
+                btn.rect[3]
+            );
+        }
+
+        // Single-click 30% preset: updates split_ratio, resizes panes, persists config.
+        click(&mut rt, "split-ratio-30");
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.30).abs() < 1e-4);
+        let src_30 = element_info(&rt, "split-source-pane").rect[2];
+        let prev_30 = element_info(&rt, "split-preview-pane").rect[2];
+        assert!(src_30 < prev_30);
+        let tree_30 = rt.accessibility_json();
+        let node_30 = find_a11y_node(&tree_30, "split-ratio-30").expect("split-ratio-30 node");
+        assert!(a11y_states(node_30).contains(&"checked"));
+
+        // Single-click 70% preset: updates split_ratio and flips pane dominance.
+        click(&mut rt, "split-ratio-70");
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.70).abs() < 1e-4);
+        let src_70 = element_info(&rt, "split-source-pane").rect[2];
+        let prev_70 = element_info(&rt, "split-preview-pane").rect[2];
+        assert!(src_70 > prev_70);
+
+        // Verify persisted config reflects 0.70.
+        rt.state.flush_config_sync();
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config should persist after preset click");
+        assert!((loaded.split_ratio - 0.70).abs() < 1e-4);
+
+        // Single-click 50% preset resets to balanced split.
+        click(&mut rt, "split-ratio-50");
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.50).abs() < 1e-4);
+
+        // Narrow viewport fallback hides split ratio presets.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state.open_document_in_tab(OpenDocument::new(
+            TEST_SAMPLE.to_owned(),
+            DocumentOrigin::Untitled,
+        ));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert!(narrow_rt.find("split-ratio-30").is_none());
+        assert!(narrow_rt.find("split-ratio-50").is_none());
+        assert!(narrow_rt.find("split-ratio-70").is_none());
+    }
+
+    #[test]
+    fn split_mode_overlay_dismissal_restores_exact_focus_target() {
+        let md = concat!(
+            "# Heading\n\n",
+            "Paragraph with footnote[^1].\n\n",
+            "```rust\nfn demo() {}\n```\n\n",
+            "| A | B |\n| - | - |\n| 1 | 2 |\n\n",
+            "[^1]: Footnote body.\n",
+        );
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (rich_id, code_id, table_id, footnote_id) = {
+            let doc = rt.state.active_document().unwrap();
+            let mut rich = None;
+            let mut code = None;
+            let mut table = None;
+            let mut footnote = None;
+            for idx in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(idx).unwrap();
+                doc.blocks
+                    .with_block_by_id(id, doc.focused_block, |b| match b {
+                        crate::rich_md::EditorBlock::Rich { .. } if rich.is_none() => {
+                            rich = Some(id);
+                        }
+                        crate::rich_md::EditorBlock::Code { .. } if code.is_none() => {
+                            code = Some(id);
+                        }
+                        crate::rich_md::EditorBlock::Table { .. } if table.is_none() => {
+                            table = Some(id);
+                        }
+                        crate::rich_md::EditorBlock::FootnoteDef { .. } if footnote.is_none() => {
+                            footnote = Some(id);
+                        }
+                        _ => {}
+                    });
+            }
+            (
+                rich.expect("rich block"),
+                code.expect("code block"),
+                table.expect("table block"),
+                footnote.expect("footnote block"),
+            )
+        };
+
+        // is_focus_key_valid accepts source-editor, split-resize-handle, presets, and preview blocks in Split mode.
+        assert!(rt.state.is_focus_key_valid("source-editor"));
+        assert!(rt.state.is_focus_key_valid("split-resize-handle"));
+        assert!(rt.state.is_focus_key_valid("split-ratio-30"));
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("block-drag-{rich_id}"))
+        );
+        assert!(rt.state.is_focus_key_valid(&format!("code-lang-{code_id}")));
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("code-editor-{code_id}/input"))
+        );
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("rich-block-{rich_id}"))
+        );
+        assert!(
+            rt.state
+                .is_focus_key_valid(&format!("footnote-block-{footnote_id}"))
+        );
+        assert!(
+            rt.state
+                .is_focus_key_valid(&crate::table::cell_key(table_id, 0, 0))
+        );
+
+        // Opening and dismissing Settings restores exact saved focus key in Split mode.
+        let rich_key = format!("rich-block-{rich_id}");
+        for (saved_key, expected_focus) in [
+            ("split-resize-handle", "split-resize-handle"),
+            ("source-editor", "input"),
+            (rich_key.as_str(), rich_key.as_str()),
+        ] {
+            rt.update(|s, _| {
+                s.push_overlay_focus(OverlayKind::Settings, saved_key, true);
+                s.open_settings();
+            });
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, tx| {
+                s.close_settings(tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected_focus),
+                "dismissing Settings in Split mode should restore focus to {expected_focus}"
+            );
+        }
+
+        // Narrow viewport fallback: split-resize-handle and preview block keys are invalid, falling back to source-editor.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state
+            .open_document_in_tab(OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert!(narrow_rt.state.is_focus_key_valid("source-editor"));
+        assert!(!narrow_rt.state.is_focus_key_valid("split-resize-handle"));
+        assert!(!narrow_rt.state.is_focus_key_valid("split-ratio-50"));
+        assert!(
+            !narrow_rt
+                .state
+                .is_focus_key_valid(&format!("rich-block-{rich_id}"))
+        );
+    }
+
+    #[test]
     fn split_mode_preview_is_read_only_and_does_not_steal_source_focus() {
         let mut rt = runtime();
         rt.update(|s, tx| {
@@ -42920,6 +43697,136 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn settings_theme_cards_and_system_badge_scale_to_200_percent_and_align_rows() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+
+        click(&mut rt, "settings-button");
+        click(&mut rt, "theme-system");
+
+        let badge_1x = element_info(&rt, "theme-card-light-system-active");
+        let heading_1x = element_info(&rt, "theme-card-light-preview-heading");
+
+        while rt.state.appearance.text_scale < settings::TEXT_SCALE_MAX - 1e-4 {
+            click(&mut rt, "text-scale-increase");
+        }
+        assert!((rt.state.appearance.text_scale - settings::TEXT_SCALE_MAX).abs() < 1e-4);
+
+        let light_card = element_info(&rt, "theme-card-light");
+        let sepia_card = element_info(&rt, "theme-card-sepia");
+        let solarized_card = element_info(&rt, "theme-card-solarized-light");
+        let badge_2x = element_info(&rt, "theme-card-light-system-active");
+        let heading_2x = element_info(&rt, "theme-card-light-preview-heading");
+
+        assert!(
+            heading_2x.rect[3] >= heading_1x.rect[3] * 1.75,
+            "preview heading height should scale near 200% (1x={:?}, 2x={:?})",
+            heading_1x.rect,
+            heading_2x.rect
+        );
+        assert!(
+            badge_2x.rect[3] >= badge_1x.rect[3] * 1.5,
+            "system active badge should scale without 133% clamp (1x={:?}, 2x={:?})",
+            badge_1x.rect,
+            badge_2x.rect
+        );
+        let card_right = light_card.rect[0] + light_card.rect[2];
+        assert!(
+            badge_2x.rect[0] >= light_card.rect[0] - 0.5
+                && badge_2x.rect[0] + badge_2x.rect[2] <= card_right + 0.5,
+            "system active badge {:?} must stay within theme card {:?} horizontal bounds at 200%",
+            badge_2x.rect,
+            light_card.rect
+        );
+        assert!(
+            (light_card.rect[3] - sepia_card.rect[3]).abs() < 1.0
+                && (light_card.rect[3] - solarized_card.rect[3]).abs() < 1.0,
+            "cards in the same row must stay vertically aligned (light={:?}, sepia={:?}, solarized={:?})",
+            light_card.rect,
+            sepia_card.rect,
+            solarized_card.rect
+        );
+    }
+
+    #[test]
+    fn preview_gutter_badge_and_source_exit_hint_scale_at_200_percent_without_overlap() {
+        let md = "# Heading\n\n```rust\nfn main() {}\n```\n\nParagraph.\n";
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                md.to_owned(),
+                PathBuf::from("scale-200.md"),
+            ));
+        });
+        rt.frame(0.0);
+
+        let drag0_1x = element_info(&rt, &block_drag_key(&rt.state, 0));
+
+        // Switch to source mode and focus input to measure source-editor-exit-hint at 1x.
+        click(&mut rt, "mode-toggle");
+        click(&mut rt, "input");
+        let hint_1x = element_info(&rt, "source-editor-exit-hint");
+
+        // Scale to 200%.
+        rt.update(|s, _| {
+            s.appearance.text_scale = settings::TEXT_SCALE_MAX;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let hint_2x = element_info(&rt, "source-editor-exit-hint");
+        assert!(
+            hint_2x.rect[3] >= hint_1x.rect[3] * 1.75,
+            "source-editor-exit-hint should scale to 200% (1x={:?}, 2x={:?})",
+            hint_1x.rect,
+            hint_2x.rect
+        );
+
+        // Switch back to preview mode and verify gutter drag badge scales and does not overlap prose.
+        click(&mut rt, "mode-toggle");
+        let tab_id = rt.state.active_tab().id;
+        let drag0_2x = element_info(&rt, &block_drag_key(&rt.state, 0));
+        assert!(
+            drag0_2x.rect[2] > drag0_1x.rect[2] + 8.0 && drag0_2x.rect[3] >= 24.0,
+            "block gutter drag badge should grow at 200% (1x={:?}, 2x={:?})",
+            drag0_1x.rect,
+            drag0_2x.rect
+        );
+        for idx in 0..3 {
+            let block_id = block_id_at(&rt.state, idx);
+            let add = element_info(&rt, &block_add_key(&rt.state, idx));
+            let drag = element_info(&rt, &block_drag_key(&rt.state, idx));
+            let center = element_info(&rt, &format!("center-{tab_id}-{block_id}"));
+            assert!(
+                add.rect[0] + add.rect[2] <= drag.rect[0] + 0.1,
+                "block-add-{idx} {:?} must not overlap block-drag-{idx} {:?} at 200%",
+                add.rect,
+                drag.rect
+            );
+            assert!(
+                drag.rect[0] + drag.rect[2] <= center.rect[0] + 0.1,
+                "block-drag-{idx} {:?} must not overlap prose {:?} at 200%",
+                drag.rect,
+                center.rect
+            );
+        }
+    }
+
+    #[test]
     fn settings_appearance_shows_font_loading_indicator_until_loaded() {
         struct OverrideGuard;
         impl Drop for OverrideGuard {
@@ -45752,6 +46659,304 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert!(doc.pending_edit_snapshot.is_some());
         doc.commit_edit_snapshot(u64::MAX, None, false);
         assert!(doc.pending_edit_snapshot.is_none());
+    }
+
+    #[test]
+    fn save_conflict_dialog_exposes_pressed_states_diff_signs_and_focusable_scroll() {
+        let mut rt = runtime();
+        let path = PathBuf::from("conflict-a11y.md");
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("# Hello\nline in editor\n".to_owned(), path.clone()),
+            )];
+            s.active = 0;
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# External\nline on disk\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
+                1,
+                path.clone(),
+                Some(&disk),
+                "# Hello\nline in editor\n",
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Unified view starts pressed; Side-by-side starts unpressed; scroll region is focusable.
+        let diff_info = element_info(&rt, "save-conflict-diff");
+        assert!(
+            diff_info.focusable,
+            "save-conflict-diff must be keyboard-focusable"
+        );
+        let unified_tree = rt.accessibility_json();
+        let diff_node = find_a11y_node(&unified_tree, "save-conflict-diff")
+            .expect("save-conflict-diff a11y node");
+        assert_eq!(diff_node["name"], crate::i18n::EN.save_conflict_diff_label);
+        let unified_btn = find_a11y_node(&unified_tree, "save-conflict-view-unified")
+            .expect("save-conflict-view-unified");
+        let side_btn = find_a11y_node(&unified_tree, "save-conflict-view-side-by-side")
+            .expect("save-conflict-view-side-by-side");
+        assert!(a11y_states(unified_btn).contains(&"checked"));
+        assert!(a11y_states(side_btn).contains(&"unchecked"));
+
+        // Switch to side-by-side view and verify pressed states flip and `-`/`+` prefixes render.
+        click(&mut rt, "save-conflict-view-side-by-side");
+        let sbs_tree = rt.accessibility_json();
+        let unified_btn2 = find_a11y_node(&sbs_tree, "save-conflict-view-unified")
+            .expect("save-conflict-view-unified after toggle");
+        let side_btn2 = find_a11y_node(&sbs_tree, "save-conflict-view-side-by-side")
+            .expect("save-conflict-view-side-by-side after toggle");
+        assert!(a11y_states(unified_btn2).contains(&"unchecked"));
+        assert!(a11y_states(side_btn2).contains(&"checked"));
+
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts.iter().any(|t| t == "-"),
+            "side-by-side diff must render explicit '-' sign for removed lines"
+        );
+        assert!(
+            texts.iter().any(|t| t == "+"),
+            "side-by-side diff must render explicit '+' sign for added lines"
+        );
+    }
+
+    #[test]
+    fn recovery_prompt_exposes_focusable_list_alert_warning_and_discard_focus_transfer() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                10,
+                OpenDocument::file("# Draft\n".to_owned(), PathBuf::from("draft.md")),
+            )];
+            s.active = 0;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![RecoveredTabRef {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: 10,
+                    draft_id: "draft-1".to_owned(),
+                    is_untitled: false,
+                }],
+                conflicts: vec![],
+                confirming_discard: false,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Draft list is focusable and labeled.
+        assert!(
+            element_info(&rt, "recovery-prompt-draft-list").focusable,
+            "recovery-prompt-draft-list must be keyboard-focusable"
+        );
+        let initial_tree = rt.accessibility_json();
+        let list_node = find_a11y_node(&initial_tree, "recovery-prompt-draft-list")
+            .expect("recovery-prompt-draft-list a11y node");
+        assert_eq!(
+            list_node["name"],
+            crate::i18n::EN.recovery_prompt_draft_list_label
+        );
+
+        // Activating Discard shows alert-role warning and shifts focus to cancel-discard.
+        click(&mut rt, "recovery-prompt-discard");
+        let confirm_tree = rt.accessibility_json();
+        let warning_node = find_a11y_node(&confirm_tree, "recovery-prompt-discard-warning")
+            .expect("recovery-prompt-discard-warning a11y node");
+        assert_eq!(warning_node["role"], "alert");
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("recovery-prompt-cancel-discard"),
+            "entering discard confirmation must move focus to cancel-discard"
+        );
+
+        // Canceling discard returns focus to recovery-prompt-discard.
+        click(&mut rt, "recovery-prompt-cancel-discard");
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("recovery-prompt-discard"),
+            "canceling discard confirmation must return focus to discard"
+        );
+    }
+
+    #[test]
+    fn find_replace_compact_layout_controls_and_tab_order() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("Alpha beta Alpha\n".to_owned(), PathBuf::from("compact.md")),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.open_find_replace(true, tx);
+                doc.find_replace.query = rune::TextEdit::new("Alpha");
+                doc.find_replace.query.focused = true;
+                doc.find_replace.replacement.focused = false;
+                doc.refresh_find_matches();
+                tx.focus("find-input", false);
+            }
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            rt.find("find-controls-row").is_some(),
+            "expected compact layout at MIN_WINDOW_SIZE"
+        );
+        let a11y = rt.accessibility_json();
+        let toggle =
+            find_a11y_node(&a11y, "find-toggle-replace").expect("find-toggle-replace node");
+        assert_eq!(toggle["controls"], serde_json::json!(["replace-row"]));
+        assert!(a11y_states(toggle).contains(&"expanded"));
+
+        assert_eq!(focused_key(&rt).as_deref(), Some("find-input"));
+        let expected_order = [
+            "find-case-toggle",
+            "find-word-toggle",
+            "find-regex-toggle",
+            "find-prev",
+            "find-next",
+            "find-close",
+            "replace-input",
+        ];
+        for expected in expected_order {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(expected),
+                "compact Tab order should visit {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_error_details_surfaces_render_status_without_moving_focus() {
+        let mut rt = runtime();
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.errors.push(crate::error::AppError::save_file(
+                PathBuf::from("missing.md"),
+                &io_err,
+                1,
+            ));
+            s.config_alert = Some(ConfigAlert::SaveFailed {
+                error: "permission denied writing config".into(),
+            });
+            s.config_alert_details_expanded = true;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Error banner copy details.
+        click(&mut rt, "error-bar-details");
+        assert!(
+            rt.state.errors.items()[0].details_expanded,
+            "clicking error-bar-details should expand error details"
+        );
+        rt.update(|_, tx| tx.focus("error-bar-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "error-bar-copy-details");
+        let err_tree = rt.accessibility_json();
+        let err_status = find_a11y_node(&err_tree, "error-bar-copy-details-status")
+            .expect("error-bar copy status");
+        assert_eq!(err_status["role"], "status");
+        assert_eq!(err_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("error-bar-copy-details"),
+            "copying error banner details must keep focus on the button"
+        );
+
+        // 2. Config alert copy details.
+        rt.update(|_, tx| tx.focus("config-alert-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "config-alert-copy-details");
+        let cfg_tree = rt.accessibility_json();
+        let cfg_status = find_a11y_node(&cfg_tree, "config-alert-copy-details-status")
+            .expect("config-alert copy status");
+        assert_eq!(cfg_status["role"], "status");
+        assert_eq!(cfg_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("config-alert-copy-details"),
+            "copying config alert details must keep focus on the button"
+        );
+
+        // 3. Settings dialog default-md-editor copy details.
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        rt.update(|s, _| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.default_editor.feedback =
+                    Some(crate::settings::DefaultEditorFeedback::Failed(
+                        crate::default_editor::DefaultEditorError::RegistryWrite {
+                            detail: "registry access denied".into(),
+                        },
+                    ));
+                dialog.default_editor.error_details_open = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.focus("default-md-editor-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "default-md-editor-copy-details");
+        let settings_tree = rt.accessibility_json();
+        let settings_status =
+            find_a11y_node(&settings_tree, "default-md-editor-copy-details-status")
+                .expect("settings copy status");
+        assert_eq!(settings_status["role"], "status");
+        assert_eq!(settings_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("default-md-editor-copy-details"),
+            "copying settings error details must keep focus on the button"
+        );
+
+        // 4. Updater dialog error copy details.
+        rt.update(|s, _| {
+            s.settings = None;
+            s.updater.phase = crate::updater::UpdatePhase::Failed {
+                release: crate::scenes::scene_release_info(),
+                error: crate::updater::UpdateError::Other {
+                    detail: "tls handshake failed".into(),
+                },
+            };
+            s.updater.dialog = Some(crate::updater::UpdateDialogKind::Error);
+            s.updater.error_details_open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.focus("update-error-copy-details", true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "update-error-copy-details");
+        let upd_tree = rt.accessibility_json();
+        let upd_status = find_a11y_node(&upd_tree, "update-error-copy-details-status")
+            .expect("updater copy status");
+        assert_eq!(upd_status["role"], "status");
+        assert_eq!(upd_status["name"], crate::i18n::EN.copied);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("update-error-copy-details"),
+            "copying updater error details must keep focus on the button"
+        );
     }
 
     #[test]

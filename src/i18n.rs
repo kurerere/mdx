@@ -246,6 +246,7 @@ pub struct Strings {
     pub outline_no_document: &'static str,
     pub resize_outline: &'static str,
     pub resize_split: &'static str,
+    pub split_ratio_presets: &'static str,
     pub narrow_sidebar: &'static str,
     pub widen_sidebar: &'static str,
     pub copy: &'static str,
@@ -437,6 +438,7 @@ pub struct Strings {
     pub table_exit_hint: &'static str,
     pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
+    pub export_table_region_label: &'static str,
     pub source_editor_exit_hint: &'static str,
     pub source_editor_a11y_description: &'static str,
 
@@ -513,6 +515,7 @@ pub struct Strings {
     pub recovery_confirm_discard_conflicts: &'static str,
     pub recovery_confirm_discard_drafts_warning: &'static str,
     pub recovery_confirm_discard_conflicts_warning: &'static str,
+    pub recovery_prompt_draft_list_label: &'static str,
 
     pub find_placeholder: &'static str,
     pub replace_placeholder: &'static str,
@@ -541,6 +544,7 @@ pub struct Strings {
     pub save_conflict_diff_non_utf8: &'static str,
     pub save_conflict_diff_unreadable: &'static str,
     pub save_conflict_diff_identical: &'static str,
+    pub save_conflict_diff_label: &'static str,
     pub external_change_notice: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
@@ -677,6 +681,7 @@ pub static ZH: Strings = Strings {
     outline_no_document: "未打开文档",
     resize_outline: "调整大纲宽度",
     resize_split: "调整分屏比例",
+    split_ratio_presets: "分屏比例预设",
     narrow_sidebar: "缩小侧边栏",
     widen_sidebar: "加宽侧边栏",
     copy: "复制",
@@ -868,6 +873,7 @@ pub static ZH: Strings = Strings {
     table_exit_hint: "Esc 退出",
     table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
+    export_table_region_label: "可滚动表格",
     source_editor_exit_hint: "Esc 退出",
     source_editor_a11y_description: "按 Esc 退出源码编辑器",
 
@@ -944,6 +950,7 @@ pub static ZH: Strings = Strings {
     recovery_confirm_discard_conflicts: "永久删除冲突草稿",
     recovery_confirm_discard_drafts_warning: "确定要永久删除这些未保存草稿吗？此操作无法撤销。",
     recovery_confirm_discard_conflicts_warning: "确定要永久删除冲突文件的恢复草稿并保留磁盘版本吗？此操作无法撤销。",
+    recovery_prompt_draft_list_label: "已恢复的草稿列表",
 
     find_placeholder: "查找",
     replace_placeholder: "替换",
@@ -972,6 +979,7 @@ pub static ZH: Strings = Strings {
     save_conflict_diff_non_utf8: "磁盘文件包含非 UTF-8 内容，无法显示文本差异预览。",
     save_conflict_diff_unreadable: "无法读取磁盘文件内容以生成差异预览。",
     save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
+    save_conflict_diff_label: "文件差异预览",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
@@ -1110,6 +1118,7 @@ pub static EN: Strings = Strings {
     outline_no_document: "No document open",
     resize_outline: "Resize outline",
     resize_split: "Resize split panes",
+    split_ratio_presets: "Split ratio presets",
     narrow_sidebar: "Narrow sidebar",
     widen_sidebar: "Widen sidebar",
     copy: "Copy",
@@ -1301,6 +1310,7 @@ pub static EN: Strings = Strings {
     table_exit_hint: "Esc to exit",
     table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
+    export_table_region_label: "Scrollable table",
     source_editor_exit_hint: "Esc to exit",
     source_editor_a11y_description: "Press Escape to exit source editor",
 
@@ -1377,6 +1387,7 @@ pub static EN: Strings = Strings {
     recovery_confirm_discard_conflicts: "Delete Conflicted Drafts",
     recovery_confirm_discard_drafts_warning: "Permanently delete these unsaved drafts? This cannot be undone.",
     recovery_confirm_discard_conflicts_warning: "Permanently delete the conflicted recovery drafts and keep the disk versions? This cannot be undone.",
+    recovery_prompt_draft_list_label: "Recovered drafts",
 
     find_placeholder: "Find",
     replace_placeholder: "Replace",
@@ -1405,6 +1416,7 @@ pub static EN: Strings = Strings {
     save_conflict_diff_non_utf8: "Disk file is not valid UTF-8; text diff preview is unavailable.",
     save_conflict_diff_unreadable: "Unable to read disk file for diff preview.",
     save_conflict_diff_identical: "No line differences between disk and editor content.",
+    save_conflict_diff_label: "File differences",
     external_change_notice: "This file changed on disk outside mdx.",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",
@@ -1577,6 +1589,24 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
     match lang {
         Language::Zh => format!("跳转到 {heading}"),
         Language::En => format!("Jump to {heading}"),
+    }
+}
+
+pub fn split_ratio_value_text(lang: Language, source_pct: u32) -> String {
+    let source = source_pct.min(100);
+    let preview = 100 - source;
+    match lang {
+        Language::Zh => format!("源码 {source}%，预览 {preview}%"),
+        Language::En => format!("{source}% source, {preview}% preview"),
+    }
+}
+
+pub fn split_ratio_preset_label(lang: Language, source_pct: u32) -> String {
+    let source = source_pct.min(100);
+    let preview = 100 - source;
+    match lang {
+        Language::Zh => format!("分屏 {source}% / {preview}%"),
+        Language::En => format!("Split {source}% / {preview}%"),
     }
 }
 

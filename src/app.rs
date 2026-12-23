@@ -888,6 +888,7 @@ pub(crate) struct State {
     pub(crate) config_writer: settings::ConfigWriter,
     pub(crate) config_alert: Option<ConfigAlert>,
     pub(crate) config_alert_details_expanded: bool,
+    pub(crate) copy_status: crate::ui::CopyStatusTracker,
     pub(crate) window_size: Option<(f32, f32)>,
     pub(crate) window_maximized: bool,
     pub(crate) window_config_save_at: Option<f64>,
@@ -905,6 +906,7 @@ pub(crate) struct State {
     pub(crate) auto_pair_enabled: bool,
     pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) last_system_dark: AtomicBool,
+    pub(crate) last_body_width: AtomicU32,
     pub(crate) shortcuts: ShortcutConfig,
     pub(crate) settings: Option<SettingsDialogState>,
     pub(crate) command_palette: Option<CommandPaletteState>,
@@ -2295,6 +2297,7 @@ impl Default for State {
             config_writer: settings::ConfigWriter::new(),
             config_alert: None,
             config_alert_details_expanded: false,
+            copy_status: crate::ui::CopyStatusTracker::default(),
             window_size: None,
             window_maximized: false,
             window_config_save_at: None,
@@ -2312,6 +2315,7 @@ impl Default for State {
             auto_pair_enabled: true,
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             last_system_dark: AtomicBool::new(false),
+            last_body_width: AtomicU32::new(DEFAULT_WINDOW_WIDTH.to_bits()),
             shortcuts: ShortcutConfig::default(),
             settings: None,
             command_palette: None,
@@ -2941,6 +2945,8 @@ impl State {
         {
             let first_default_sync = self.window_size.is_none() && size == DEFAULT_WINDOW_SIZE;
             self.window_size = Some(size);
+            self.last_body_width
+                .store(size.0.to_bits(), Ordering::Relaxed);
             if !first_default_sync {
                 should_save = true;
             }
@@ -3049,6 +3055,24 @@ impl State {
             || (key.starts_with("table-") && key.contains("-cell-"))
     }
 
+    pub(crate) fn is_split_layout_active(&self) -> bool {
+        if !self
+            .active_document()
+            .is_some_and(|doc| doc.mode == DocumentMode::Split)
+        {
+            return false;
+        }
+        let body_w = f32::from_bits(self.last_body_width.load(Ordering::Relaxed));
+        let outline_w = crate::ui::outline::clamp_outline_width(self.outline_width, body_w);
+        let slot_w = if self.sidebar_open {
+            outline_w + crate::ui::outline::OUTLINE_DIVIDER_WIDTH
+        } else {
+            0.0
+        };
+        let pane_w = (body_w - slot_w).max(crate::ui::outline::OUTLINE_MIN_CONTENT_WIDTH);
+        pane_w >= crate::ui::SPLIT_MIN_TOTAL_WIDTH
+    }
+
     pub(crate) fn is_focus_key_valid(&self, key: &str) -> bool {
         if key.is_empty() {
             return false;
@@ -3086,7 +3110,12 @@ impl State {
         if key == "source-editor" {
             return self
                 .active_document()
-                .is_some_and(|doc| doc.mode == DocumentMode::Source);
+                .is_some_and(|doc| matches!(doc.mode, DocumentMode::Source | DocumentMode::Split));
+        }
+        if key == "split-resize-handle"
+            || matches!(key, "split-ratio-30" | "split-ratio-50" | "split-ratio-70")
+        {
+            return self.is_split_layout_active();
         }
         if key == "outline-minimap" {
             return !self.sidebar_open
@@ -3099,18 +3128,21 @@ impl State {
                 .active_document()
                 .is_some_and(OpenDocument::has_rich_format_selection);
         }
+        let preview_rendered = |doc: &OpenDocument| {
+            doc.mode == DocumentMode::Preview
+                || (doc.mode == DocumentMode::Split && self.is_split_layout_active())
+        };
         if let Some(rest) = key.strip_prefix("block-drag-") {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
-                    doc.mode == DocumentMode::Preview
-                        && doc.blocks.position_by_id(block_id).is_some()
+                    preview_rendered(doc) && doc.blocks.position_by_id(block_id).is_some()
                 })
             });
         }
         if let Some(rest) = key.strip_prefix("code-lang-") {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
-                    doc.mode == DocumentMode::Preview
+                    preview_rendered(doc)
                         && doc
                             .blocks
                             .with_block_by_id(block_id, doc.focused_block, |b| {
@@ -3126,7 +3158,7 @@ impl State {
         {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
-                    doc.mode == DocumentMode::Preview
+                    preview_rendered(doc)
                         && doc
                             .blocks
                             .with_block_by_id(block_id, doc.focused_block, |b| {
@@ -3139,7 +3171,7 @@ impl State {
         if let Some(rest) = key.strip_prefix("rich-block-") {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
-                    doc.mode == DocumentMode::Preview
+                    preview_rendered(doc)
                         && doc
                             .blocks
                             .with_block_by_id(block_id, doc.focused_block, |b| {
@@ -3152,7 +3184,7 @@ impl State {
         if let Some(rest) = key.strip_prefix("footnote-block-") {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
-                    doc.mode == DocumentMode::Preview && doc.blocks.is_footnote_def_id(block_id)
+                    preview_rendered(doc) && doc.blocks.is_footnote_def_id(block_id)
                 })
             });
         }
@@ -3166,7 +3198,7 @@ impl State {
             )
         {
             return self.active_document().is_some_and(|doc| {
-                doc.mode == DocumentMode::Preview
+                preview_rendered(doc)
                     && doc
                         .blocks
                         .with_block_by_id(block_id, doc.focused_block, |b| match b {
@@ -6855,15 +6887,17 @@ impl State {
         }
     }
 
-    pub(crate) fn begin_discard_recovery_prompt(&mut self) {
+    pub(crate) fn begin_discard_recovery_prompt(&mut self, tx: &mut Tx) {
         if let Some(prompt) = &mut self.recovery_prompt {
             prompt.confirming_discard = true;
+            crate::ui::focus_after_action(tx, "recovery-prompt-cancel-discard");
         }
     }
 
-    pub(crate) fn cancel_discard_recovery_prompt(&mut self) {
+    pub(crate) fn cancel_discard_recovery_prompt(&mut self, tx: &mut Tx) {
         if let Some(prompt) = &mut self.recovery_prompt {
             prompt.confirming_discard = false;
+            crate::ui::focus_after_action(tx, "recovery-prompt-discard");
         }
     }
 

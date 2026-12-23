@@ -62,17 +62,42 @@ pub(crate) fn scaled_text_style(k: &Kit, size: f32, weight: f32, line_height: f3
 }
 
 pub(crate) fn control_border(k: &Kit) -> Color {
-    k.alpha(k.c.text_base, if k.dark { 0.48 } else { 0.52 })
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => 0.56,
+        ThemePreset::Dark => 0.52,
+        ThemePreset::Sepia => 0.60,
+        ThemePreset::Nord => 0.60,
+        ThemePreset::SolarizedLight => 0.64,
+        ThemePreset::SolarizedDark => 0.58,
+    };
+    k.alpha(k.c.text_base, alpha)
 }
 
 pub(crate) fn control_border_strong(k: &Kit) -> Color {
-    k.alpha(k.c.text_base, if k.dark { 0.62 } else { 0.66 })
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => 0.68,
+        ThemePreset::Dark => 0.66,
+        ThemePreset::Sepia => 0.72,
+        ThemePreset::Nord => 0.72,
+        ThemePreset::SolarizedLight => 0.76,
+        ThemePreset::SolarizedDark => 0.70,
+    };
+    k.alpha(k.c.text_base, alpha)
 }
 
 pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
-    let thumb = k.alpha(k.c.text_base, if k.dark { 0.45 } else { 0.50 });
-    let thumb_hover = k.alpha(k.c.text_base, if k.dark { 0.60 } else { 0.64 });
-    (thumb, thumb_hover)
+    use crate::settings::ThemePreset;
+    let (rest, hover) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (0.54, 0.68),
+        ThemePreset::Dark => (0.50, 0.64),
+        ThemePreset::Sepia => (0.58, 0.70),
+        ThemePreset::Nord => (0.58, 0.70),
+        ThemePreset::SolarizedLight => (0.62, 0.74),
+        ThemePreset::SolarizedDark => (0.56, 0.68),
+    };
+    (k.alpha(k.c.text_base, rest), k.alpha(k.c.text_base, hover))
 }
 
 #[derive(Clone, Copy)]
@@ -85,9 +110,59 @@ pub(crate) struct BlockCardPalette {
 pub(crate) fn block_card_palette(k: &Kit) -> BlockCardPalette {
     let c = &k.c;
     BlockCardPalette {
-        fill: k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 }),
-        header_fill: k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 }),
-        hairline: k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 }),
+        fill: k.alpha(c.text_base, if k.dark { 0.08 } else { 0.032 }),
+        header_fill: k.alpha(c.text_base, if k.dark { 0.11 } else { 0.052 }),
+        hairline: control_border(k),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AccentBadgePalette {
+    pub(crate) bg: Color,
+    pub(crate) fg: Color,
+}
+
+pub(crate) fn accent_badge_palette(k: &Kit) -> AccentBadgePalette {
+    use crate::settings::ThemePreset;
+    let hex = |s: &str| rune::color::hex(s).expect("valid badge hex color");
+    let (fg, bg_alpha) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (hex("#134fa8"), 0.10),
+        ThemePreset::Dark => (hex("#8ec5ff"), 0.16),
+        ThemePreset::Sepia => (hex("#7f3b0e"), 0.10),
+        ThemePreset::Nord => (hex("#bce4ef"), 0.16),
+        ThemePreset::SolarizedLight => (hex("#105482"), 0.10),
+        ThemePreset::SolarizedDark => (hex("#9ad0f7"), 0.16),
+    };
+    AccentBadgePalette {
+        bg: k.alpha(k.c.text_accent, bg_alpha),
+        fg,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiffPalette {
+    pub(crate) added_fg: Color,
+    pub(crate) added_bg: Color,
+    pub(crate) removed_fg: Color,
+    pub(crate) removed_bg: Color,
+}
+
+pub(crate) fn diff_palette(k: &Kit) -> DiffPalette {
+    use crate::settings::ThemePreset;
+    let hex = |s: &str| rune::color::hex(s).expect("valid diff hex color");
+    let (added_fg, added_a, removed_fg, removed_a) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (hex("#146c32"), 0.10, hex("#a61d24"), 0.10),
+        ThemePreset::Dark => (hex("#56d364"), 0.14, hex("#ff847d"), 0.14),
+        ThemePreset::Sepia => (hex("#17662e"), 0.10, hex("#9f1d22"), 0.10),
+        ThemePreset::Nord => (hex("#a6e3a1"), 0.12, hex("#ffb3b5"), 0.12),
+        ThemePreset::SolarizedLight => (hex("#156930"), 0.10, hex("#a31f24"), 0.10),
+        ThemePreset::SolarizedDark => (hex("#74d482"), 0.14, hex("#ff958e"), 0.14),
+    };
+    DiffPalette {
+        added_fg,
+        added_bg: k.alpha(added_fg, added_a),
+        removed_fg,
+        removed_bg: k.alpha(removed_fg, removed_a),
     }
 }
 
@@ -110,6 +185,10 @@ pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &
 
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
+
+pub(crate) fn gutter_width(k: &Kit) -> f32 {
+    (GUTTER_WIDTH + (k.text_size(36.0) - 36.0).max(0.0)).round()
+}
 
 pub(crate) const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../assets/icon-light.png");
 pub(crate) const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../../assets/icon-dark.png");
@@ -151,13 +230,13 @@ pub(crate) static SPLIT_VIEW_ICON: Icon = Icon {
 pub(crate) const SPLIT_MIN_PANE_WIDTH: f32 = 260.0;
 pub(crate) const SPLIT_MIN_TOTAL_WIDTH: f32 = 560.0;
 pub(crate) const SPLIT_DIVIDER_WIDTH: f32 = 1.0;
-pub(crate) const SPLIT_HANDLE_WIDTH: f32 = 10.0;
+pub(crate) const SPLIT_HANDLE_WIDTH: f32 = 24.0;
 pub(crate) const SPLIT_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 pub(crate) const SPLIT_KEY_STEP_PX: f32 = 24.0;
 pub(crate) const SPLIT_KEY_STEP_LARGE_PX: f32 = 64.0;
 
 pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
-    let available = (pane_w - SPLIT_DIVIDER_WIDTH).max(0.0);
+    let available = (pane_w - SPLIT_HANDLE_WIDTH).max(0.0);
     let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
     let max_source = (available - min_w).max(min_w);
     let desired = available * crate::settings::sanitize_split_ratio(ratio);
@@ -168,8 +247,7 @@ pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn split_resize_handle(
-    slot_w: f32,
-    source_w: f32,
+    split_ratio: f32,
     pane_w: f32,
     dragging: bool,
     motion_spring: Spring,
@@ -177,15 +255,30 @@ pub(crate) fn split_resize_handle(
     lang: Language,
     k: &Kit,
 ) -> El {
-    let overhang = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_WIDTH) * 0.5;
-    let inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_ACTIVE_WIDTH) * 0.5;
-    let available = (pane_w - SPLIT_DIVIDER_WIDTH).max(1.0);
+    let rule_inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_WIDTH) * 0.5;
+    let active_inset = (SPLIT_HANDLE_WIDTH - SPLIT_DIVIDER_ACTIVE_WIDTH) * 0.5;
+    let available = (pane_w - SPLIT_HANDLE_WIDTH).max(1.0);
     let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
     let max_source = (available - min_w).max(min_w);
+    let (cur_w, _) = clamp_split_pane_widths(split_ratio, pane_w);
+    let effective_min_ratio = (min_w / available).max(crate::settings::SPLIT_RATIO_MIN);
+    let effective_max_ratio = (max_source / available)
+        .min(crate::settings::SPLIT_RATIO_MAX)
+        .max(effective_min_ratio);
+    let min_pct = f64::from((effective_min_ratio * 100.0).round());
+    let max_pct = f64::from((effective_max_ratio * 100.0).round());
+    let cur_pct = f64::from(((cur_w / available) * 100.0).round()).clamp(min_pct, max_pct);
+
+    let idle_rule = el()
+        .key("split-divider")
+        .pin(Some(rule_inset), Some(0.0), None, Some(0.0))
+        .w(SPLIT_DIVIDER_WIDTH)
+        .fill(k.c.border_muted)
+        .a11y_hidden();
 
     let mut indicator = el()
         .key("split-resize-indicator")
-        .pin(Some(inset), Some(0.0), None, Some(0.0))
+        .pin(Some(active_inset), Some(0.0), None, Some(0.0))
         .w(SPLIT_DIVIDER_ACTIVE_WIDTH)
         .fill(k.c.border_focus)
         .a11y_hidden()
@@ -205,15 +298,12 @@ pub(crate) fn split_resize_handle(
         .role("separator")
         .orientation(Orientation::Vertical)
         .label(strings(lang).resize_split)
+        .range_value(cur_pct, min_pct, max_pct)
+        .a11y_value(crate::i18n::split_ratio_value_text(lang, cur_pct as u32))
         .focusable(true)
         .cursor(Cursor::ResizeColumn)
-        .pin(
-            Some(slot_w + source_w - overhang),
-            Some(0.0),
-            None,
-            Some(0.0),
-        )
         .w(SPLIT_HANDLE_WIDTH)
+        .h_full()
         .fill(Color::TRANSPARENT)
         .hover_group_pointer()
         .motion(motion_spring)
@@ -296,6 +386,7 @@ pub(crate) fn split_resize_handle(
             s.split_ratio = crate::settings::SPLIT_RATIO_DEFAULT;
             s.persist_config();
         })
+        .child(idle_rule)
         .child(indicator);
     k.focus_ring(handle, 2.0, 2.0)
 }
@@ -477,6 +568,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         DEFAULT_WINDOW_WIDTH,
         DEFAULT_WINDOW_HEIGHT - scaled_titlebar_height(k.text_scale()) - 1.0,
     ]);
+    s.last_body_width
+        .store(body_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let outline_w = clamp_outline_width(s.outline_width, body_w);
     let dragging_outline = s.outline_drag.is_some();
     let dragging_split = s.split_drag.is_some();
@@ -582,7 +675,15 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             "split-source-pane",
                         )),
                 )
-                .child(vertical_rule(k).key("split-divider"))
+                .child(split_resize_handle(
+                    s.split_ratio,
+                    pane_w,
+                    dragging_split,
+                    drawer_spring,
+                    cx.is_reduced_motion(),
+                    lang,
+                    k,
+                ))
                 .child(
                     col()
                         .key("split-preview-pane-wrap")
@@ -649,18 +750,6 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             k,
         ));
     }
-    if split_active {
-        body = body.child(split_resize_handle(
-            slot_w,
-            split_source_w,
-            pane_w,
-            dragging_split,
-            drawer_spring,
-            cx.is_reduced_motion(),
-            lang,
-            k,
-        ));
-    }
     body = body.child(outline_toggle(s, lang, k));
     if let Some(document) = s.active_document() {
         body = body
@@ -668,6 +757,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             .child(document_action_rail(
                 s,
                 document,
+                split_active,
                 lang,
                 k,
                 cx.is_reduced_motion(),
@@ -700,6 +790,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
 pub(crate) fn error_banner_item(
     item: &ErrorBannerItem,
     index: usize,
+    copy_status: &CopyStatusTracker,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -815,6 +906,7 @@ pub(crate) fn error_banner_item(
     let detail = item.error.detail().map(|d| d.into_owned());
     if let Some(ref detail_str) = detail {
         has_actions = true;
+        let clear_copy_key = copy_details_key.clone();
         actions = actions.child(accessible_disclosure_button(
             Button::new(if item.details_expanded {
                 t.error_hide_details
@@ -825,6 +917,7 @@ pub(crate) fn error_banner_item(
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut State| {
                 s.errors.toggle_details(id);
+                s.copy_status.clear_if(&clear_copy_key);
             })
             .build(k)
             .key(details_key),
@@ -832,17 +925,16 @@ pub(crate) fn error_banner_item(
             Some(detail_text_key.as_str()),
         ));
         if item.details_expanded {
-            let copy_detail = detail_str.clone();
-            actions = actions.child(
-                Button::new(t.error_copy_details)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |_: &mut State, tx: &mut Tx| {
-                        tx.copy(&copy_detail);
-                    })
-                    .build(k)
-                    .key(copy_details_key),
-            );
+            let copied = copy_status.is_copied(&copy_details_key);
+            actions = actions.child(copy_details_with_status(
+                copy_details_key,
+                t.error_copy_details,
+                t.copied,
+                detail_str.clone(),
+                copied,
+                k,
+                |s: &mut State, key| s.copy_status.mark_copied(key),
+            ));
         }
     }
 
@@ -906,13 +998,18 @@ pub(crate) fn error_banner_item(
     alert_banner(banner)
 }
 
-pub(crate) fn error_bar_stack(items: &[ErrorBannerItem], lang: Language, k: &Kit) -> El {
+pub(crate) fn error_bar_stack(
+    items: &[ErrorBannerItem],
+    copy_status: &CopyStatusTracker,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let mut stack = col().key("error-bar-stack").w_full();
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             stack = stack.child(horizontal_rule(k));
         }
-        stack = stack.child(error_banner_item(item, idx, lang, k));
+        stack = stack.child(error_banner_item(item, idx, copy_status, lang, k));
     }
     stack
 }
@@ -1188,6 +1285,7 @@ pub(crate) fn export_notice_bar(
 pub(crate) fn config_alert_bar(
     alert: &ConfigAlert,
     details_expanded: bool,
+    copy_status: &CopyStatusTracker,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -1244,6 +1342,9 @@ pub(crate) fn config_alert_bar(
             .control_size(ControlSize::Small)
             .on_press(|s: &mut State| {
                 s.config_alert_details_expanded = !s.config_alert_details_expanded;
+                if !s.config_alert_details_expanded {
+                    s.copy_status.clear_if("config-alert-copy-details");
+                }
             })
             .build(k)
             .key("config-alert-details"),
@@ -1251,17 +1352,15 @@ pub(crate) fn config_alert_bar(
             Some("config-alert-detail-text"),
         ));
         if details_expanded {
-            let copy_detail = detail_str.clone();
-            actions = actions.child(
-                Button::new(t.error_copy_details)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |_: &mut State, tx: &mut Tx| {
-                        tx.copy(&copy_detail);
-                    })
-                    .build(k)
-                    .key("config-alert-copy-details"),
-            );
+            actions = actions.child(copy_details_with_status(
+                "config-alert-copy-details",
+                t.error_copy_details,
+                t.copied,
+                detail_str.clone(),
+                copy_status.is_copied("config-alert-copy-details"),
+                k,
+                |s: &mut State, key| s.copy_status.mark_copied(key),
+            ));
         }
     }
 
@@ -1324,26 +1423,20 @@ pub(crate) fn config_alert_bar(
 pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: f32) -> Kit {
     let dark = preset.is_dark();
     let mut k = Kit::neutral(dark);
-    if let Some(palette) = preset.native_palette() {
-        k.c.page = palette.page;
-        k.c.bg_base = palette.bg_base;
-        k.c.layer_01 = palette.layer_01;
-        k.c.layer_02 = palette.layer_02;
-        k.c.text_base = palette.text_base;
-        k.c.text_muted = palette.text_muted;
-        k.c.text_faint = palette.text_faint;
-        k.c.text_accent = palette.text_accent;
-        k.c.border_base = palette.border_base;
-        k.c.border_focus = palette.border_focus;
-        k.c.icon_accent = palette.text_accent;
-        k.c.icon_muted = palette.text_muted;
-    } else if !dark {
-        k.c.page = k.c.bg_base;
-        k.c.text_faint = rune::color::hex("#686c73").expect("valid hex color");
-        let accent = rune::color::hex("#175cc0").expect("valid hex color");
-        k.c.text_accent = accent;
-        k.c.border_focus = accent;
-    }
+    let palette = preset.native_palette();
+    k.c.page = palette.page;
+    k.c.bg_base = palette.bg_base;
+    k.c.layer_01 = palette.layer_01;
+    k.c.layer_02 = palette.layer_02;
+    k.c.text_base = palette.text_base;
+    k.c.text_muted = palette.text_muted;
+    k.c.text_faint = palette.text_faint;
+    k.c.text_accent = palette.text_accent;
+    k.c.border_base = palette.border_base;
+    k.c.border_focus = palette.border_focus;
+    k.c.icon_accent = palette.text_accent;
+    k.c.icon_muted = palette.text_muted;
+    k.c.icon_faint = palette.icon_faint;
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
         ..DialogMetrics::kit(&k)
@@ -1606,7 +1699,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(horizontal_rule(&k));
     if !s.errors.is_empty() {
         root = root
-            .child(error_bar_stack(s.errors.items(), s.appearance.language, &k))
+            .child(error_bar_stack(
+                s.errors.items(),
+                &s.copy_status,
+                s.appearance.language,
+                &k,
+            ))
             .child(horizontal_rule(&k));
     }
     if let Some(notice) = &s.export_notice {
@@ -1624,6 +1722,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(config_alert_bar(
                 alert,
                 s.config_alert_details_expanded,
+                &s.copy_status,
                 s.appearance.language,
                 &k,
             ))

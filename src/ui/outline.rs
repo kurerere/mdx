@@ -50,17 +50,31 @@ pub(crate) fn clamp_outline_width(width: f32, body_w: f32) -> f32 {
 }
 
 pub(crate) fn outline_surface_bg(k: &Kit) -> Color {
-    if k.dark {
-        rune::oklch(0.215, 0.004, 265.0)
-    } else {
-        rune::oklch(0.985, 0.0, 0.0)
+    use crate::settings::ThemePreset;
+    match ThemePreset::from_kit(k) {
+        ThemePreset::Dark => rune::oklch(0.215, 0.004, 265.0),
+        ThemePreset::Light => rune::oklch(0.985, 0.0, 0.0),
+        ThemePreset::Sepia
+        | ThemePreset::Nord
+        | ThemePreset::SolarizedLight
+        | ThemePreset::SolarizedDark => k.c.bg_base,
     }
 }
 
 pub(crate) fn minimap_dash_colors(k: &Kit) -> (Color, Color) {
-    let h1_dash = k.alpha(k.c.text_base, if k.dark { 0.56 } else { 0.62 });
-    let sub_dash = k.alpha(k.c.text_base, if k.dark { 0.42 } else { 0.50 });
-    (h1_dash, sub_dash)
+    use crate::settings::ThemePreset;
+    let (h1_alpha, sub_alpha) = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (0.64, 0.52),
+        ThemePreset::Dark => (0.58, 0.46),
+        ThemePreset::Sepia => (0.66, 0.56),
+        ThemePreset::Nord => (0.64, 0.52),
+        ThemePreset::SolarizedLight => (0.70, 0.60),
+        ThemePreset::SolarizedDark => (0.62, 0.50),
+    };
+    (
+        k.alpha(k.c.text_base, h1_alpha),
+        k.alpha(k.c.text_base, sub_alpha),
+    )
 }
 
 fn sidebar_mode_tab(
