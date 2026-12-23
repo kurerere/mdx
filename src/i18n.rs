@@ -1120,6 +1120,71 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     }
 }
 
+pub(crate) fn link_target_error_message(
+    lang: Language,
+    err: &crate::document::LinkTargetError,
+) -> String {
+    use crate::document::LinkTargetError;
+    match (lang, err) {
+        (Language::Zh, LinkTargetError::Empty) => "请输入链接地址。".to_owned(),
+        (Language::En, LinkTargetError::Empty) => "Enter a link URL.".to_owned(),
+        (Language::Zh, LinkTargetError::InvalidCharacters) => "链接包含无效的控制字符。".to_owned(),
+        (Language::En, LinkTargetError::InvalidCharacters) => {
+            "Link contains invalid control characters.".to_owned()
+        }
+        (Language::Zh, LinkTargetError::UnsupportedScheme(scheme)) => {
+            format!("不支持“{scheme}:”协议；仅支持 http(s)、mailto 或相对 .md 文件。")
+        }
+        (Language::En, LinkTargetError::UnsupportedScheme(scheme)) => {
+            format!("Unsupported “{scheme}:” scheme; use http(s), mailto, or a relative .md file.")
+        }
+        (Language::Zh, LinkTargetError::MissingScheme) => {
+            "缺少协议前缀，请添加 https://（或 http://）。".to_owned()
+        }
+        (Language::En, LinkTargetError::MissingScheme) => {
+            "Add https:// (or http://) before the web address to open it.".to_owned()
+        }
+        (Language::Zh, LinkTargetError::RelativeRequiresSavedDocument) => {
+            "请先保存当前文档，再打开相对 Markdown 文件链接。".to_owned()
+        }
+        (Language::En, LinkTargetError::RelativeRequiresSavedDocument) => {
+            "Save this document first to open relative Markdown links.".to_owned()
+        }
+        (Language::Zh, LinkTargetError::MissingRelativeMarkdown(path)) => {
+            format!("找不到相对 Markdown 文件“{path}”。")
+        }
+        (Language::En, LinkTargetError::MissingRelativeMarkdown(path)) => {
+            format!("Relative Markdown file “{path}” was not found.")
+        }
+        (Language::Zh, LinkTargetError::UnsupportedTarget) => {
+            "无法打开此目标；仅支持 http(s)、mailto 或相对 .md/.markdown 文件。".to_owned()
+        }
+        (Language::En, LinkTargetError::UnsupportedTarget) => {
+            "Cannot open this target; use http(s), mailto, or a relative .md/.markdown file."
+                .to_owned()
+        }
+    }
+}
+
+pub(crate) fn link_open_failed_notice(
+    lang: Language,
+    url: &str,
+    err: &crate::document::LinkTargetError,
+) -> String {
+    let reason = link_target_error_message(lang, err);
+    if url.is_empty() {
+        match lang {
+            Language::Zh => format!("无法打开链接：{reason}"),
+            Language::En => format!("Could not open link: {reason}"),
+        }
+    } else {
+        match lang {
+            Language::Zh => format!("无法打开链接“{url}”：{reason}"),
+            Language::En => format!("Could not open link “{url}”: {reason}"),
+        }
+    }
+}
+
 pub const fn strings(lang: Language) -> &'static Strings {
     match lang {
         Language::Zh => &ZH,

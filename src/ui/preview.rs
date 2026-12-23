@@ -153,8 +153,9 @@ fn rich_unfocused_field(
                             .map(str::to_owned)
                     })
                     .flatten();
-                let opened = url.is_some_and(|url| open_link(s, &url, tx));
-                if !opened {
+                if let Some(url) = url {
+                    let _ = open_link(s, &url, tx);
+                } else {
                     tx.live_only();
                 }
                 return;
@@ -1482,109 +1483,121 @@ fn summarize_frontmatter_keys(yaml: &str) -> String {
     keys.join(" · ")
 }
 
+fn frontmatter_indent_columns(line: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 2,
+            _ => break,
+        }
+    }
+    cols
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frontmatter_card(
     block_id: u64,
     edit: &TextEdit,
     active: bool,
     collapsed: bool,
+    copied: bool,
     find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let card_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.032 });
-    let header_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.052 });
+    let palette = block_card_palette(k);
     let border = if active {
         c.border_focus
     } else {
-        control_border(k)
+        palette.hairline
     };
     let summary = summarize_frontmatter_keys(&edit.text);
 
     let toggle_label = if collapsed { t.expand } else { t.collapse };
-    let toggle_btn = accessible_expandable_button(
+    let toggle_btn = accessible_disclosure_button(
         ensure_min_target(
-            row()
-                .key(format!("frontmatter-toggle-{block_id}"))
-                .center()
-                .px(7.0)
-                .py(3.0)
-                .radius(5.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    text(toggle_label)
-                        .font(k.ty.ui_compact)
-                        .color(c.text_muted)
-                        .a11y_hidden(),
-                ),
+            Button::new(toggle_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.toggle_frontmatter_collapsed(block_id);
+                    }
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("frontmatter-toggle-{block_id}")),
         ),
-        toggle_label,
         !collapsed,
-        true,
-        k,
-        move |s: &mut State| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.toggle_frontmatter_collapsed(block_id);
-            }
-        },
+        None,
     );
 
     let edit_label = if active { t.done } else { t.edit };
-    let edit_btn = accessible_button(
-        ensure_min_target(
-            row()
-                .key(format!("frontmatter-edit-{block_id}"))
-                .center()
-                .px(7.0)
-                .py(3.0)
-                .radius(5.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    text(edit_label)
-                        .font(k.ty.ui_compact)
-                        .color(if active { c.border_focus } else { c.text_muted })
-                        .a11y_hidden(),
-                ),
-        ),
-        edit_label,
-        true,
-        k,
-        move |s: &mut State, tx: &mut Tx| {
-            if let Some(doc) = s.active_document_mut() {
-                if active {
-                    doc.active_frontmatter_block = None;
-                    doc.focused_block = None;
-                    doc.blocks.clear_focus();
-                    doc.bump_block_rev(block_id);
-                    tx.blur();
-                } else {
-                    doc.collapsed_frontmatter.retain(|id| *id != block_id);
-                    doc.clear_editor_focus();
-                    if let Some(EditorBlock::Frontmatter { edit, .. }) =
-                        doc.blocks.materialize_by_id_mut(block_id)
-                    {
-                        edit.focused = true;
+    let edit_btn = ensure_min_target(
+        Button::new(edit_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    if active {
+                        doc.active_frontmatter_block = None;
+                        doc.focused_block = None;
+                        doc.blocks.clear_focus();
+                        doc.bump_block_rev(block_id);
+                        tx.blur();
+                    } else {
+                        doc.collapsed_frontmatter.retain(|id| *id != block_id);
+                        doc.clear_editor_focus();
+                        if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            edit.focused = true;
+                        }
+                        doc.focused_block = Some(block_id);
+                        doc.active_frontmatter_block = Some(block_id);
+                        doc.bump_block_rev(block_id);
+                        tx.focus(format!("frontmatter-editor-{block_id}/input"), false);
                     }
-                    doc.focused_block = Some(block_id);
-                    doc.active_frontmatter_block = Some(block_id);
-                    doc.bump_block_rev(block_id);
-                    tx.focus(format!("frontmatter-editor-{block_id}/input"), false);
                 }
-            }
-        },
+            })
+            .build(k)
+            .press_on_return()
+            .key(format!("frontmatter-edit-{block_id}")),
     );
 
-    let mut header = row()
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(8.0)
+    let copy_label = if copied { t.copied } else { t.copy };
+    let copy_btn = ensure_min_target(
+        Button::new(copy_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    let copied_text = doc
+                        .blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                            EditorBlock::Frontmatter { edit, .. } => Some(edit.text.clone()),
+                            _ => None,
+                        })
+                        .flatten();
+                    if let Some(text) = copied_text {
+                        tx.copy(&text);
+                        doc.copied_block = Some(block_id);
+                    }
+                }
+            })
+            .build(k)
+            .press_on_return()
+            .key(format!("frontmatter-copy-{block_id}")),
+    );
+
+    let mut left = row()
         .center_y()
-        .fill(header_bg)
+        .gap(8.0)
+        .grow(1.0)
+        .min_w(0.0)
         .child(
             row()
                 .px(6.0)
@@ -1613,7 +1626,7 @@ fn render_frontmatter_card(
                 .color(c.text_muted),
         );
     if collapsed && !summary.is_empty() {
-        header = header.child(
+        left = left.child(
             text(&summary)
                 .font(TextStyle {
                     size: k.text_size(11.5),
@@ -1625,17 +1638,21 @@ fn render_frontmatter_card(
                 .grow(1.0)
                 .min_w(0.0),
         );
-    } else {
-        header = header.child(el().grow(1.0));
     }
-    header = header.child(edit_btn).child(toggle_btn);
+    let controls = row()
+        .center_y()
+        .gap(4.0)
+        .child(edit_btn)
+        .child(copy_btn)
+        .child(toggle_btn);
+    let header = block_card_header(left, controls, !collapsed, k);
 
     let mut card = col()
         .key(format!("frontmatter-card-{block_id}"))
         .w_full()
         .radius(8.0)
-        .fill(card_bg)
-        .border(if active { 1.25 } else { 0.75 }, border)
+        .fill(palette.fill)
+        .border(if active { 1.25 } else { 0.5 }, border)
         .clip_rounded(8.0)
         .child(header);
 
@@ -1708,14 +1725,7 @@ fn render_frontmatter_card(
             if !hls.is_empty() {
                 field = field.text_highlights(hls);
             }
-            card = card.child(
-                col()
-                    .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
-                    .child(field),
-            );
+            card = card.child(col().w_full().px(12.0).py(10.0).child(field));
         } else {
             let body_label = if summary.is_empty() {
                 t.frontmatter_title.to_owned()
@@ -1730,7 +1740,6 @@ fn render_frontmatter_card(
                 .px(12.0)
                 .py(8.0)
                 .gap(4.0)
-                .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
                 .cursor(Cursor::Text)
                 .focusable(true)
                 .press_on_return()
@@ -1762,47 +1771,126 @@ fn render_frontmatter_card(
                         .color(c.text_faint),
                 );
             } else {
-                for line in edit.text.lines() {
+                for (line_idx, line) in edit.text.lines().enumerate() {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if !trimmed.starts_with('#')
-                        && !trimmed.starts_with('-')
-                        && let Some((key, val)) = line.split_once(':')
-                        && !key.trim().is_empty()
-                    {
+                    let indent_cols = frontmatter_indent_columns(line);
+                    let indent_px =
+                        ((indent_cols as f32) * k.text_size(8.0)).min(k.text_size(120.0));
+                    let line_key = format!("frontmatter-line-{block_id}-{line_idx}");
+                    let key_key = format!("frontmatter-key-{block_id}-{line_idx}");
+                    let item_key = format!("frontmatter-item-{block_id}-{line_idx}");
+
+                    if trimmed.starts_with('#') {
                         body_col = body_col.child(
-                            row()
-                                .w_full()
-                                .gap(10.0)
-                                .child(
-                                    text(key.trim().to_owned())
-                                        .font(TextStyle {
-                                            weight: 500.0,
-                                            ..mono_style
-                                        })
-                                        .color(c.text_muted)
-                                        .min_w(k.text_size(84.0)),
-                                )
-                                .child(
-                                    text(val.trim().to_owned())
+                            row().key(line_key).w_full().pl(indent_px).child(
+                                text(trimmed.to_owned())
+                                    .font(mono_style)
+                                    .color(c.text_muted)
+                                    .wrap()
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                        );
+                    } else if trimmed == "-"
+                        || trimmed.starts_with("- ")
+                        || trimmed.starts_with("-\t")
+                    {
+                        let item_rest = trimmed.strip_prefix('-').unwrap_or("").trim();
+                        let mut item_row =
+                            row().key(line_key).w_full().pl(indent_px).gap(6.0).child(
+                                text("-")
+                                    .font(TextStyle {
+                                        weight: 500.0,
+                                        ..mono_style
+                                    })
+                                    .color(c.text_muted),
+                            );
+                        if let Some((k_part, v_part)) = item_rest.split_once(':')
+                            && !k_part.trim().is_empty()
+                            && (v_part.is_empty()
+                                || v_part.starts_with(' ')
+                                || v_part.starts_with('\t'))
+                        {
+                            let mut kv = row().key(item_key).gap(6.0).grow(1.0).min_w(0.0).child(
+                                text(format!("{}:", k_part.trim()))
+                                    .font(TextStyle {
+                                        weight: 500.0,
+                                        ..mono_style
+                                    })
+                                    .color(c.text_muted),
+                            );
+                            if !v_part.trim().is_empty() {
+                                kv = kv.child(
+                                    text(v_part.trim().to_owned())
                                         .font(mono_style)
                                         .color(c.text_base)
                                         .wrap()
                                         .wrap_anywhere()
                                         .grow(1.0)
                                         .min_w(0.0),
-                                ),
-                        );
+                                );
+                            }
+                            item_row = item_row.child(kv);
+                        } else {
+                            item_row = item_row.child(
+                                text(item_rest.to_owned())
+                                    .key(item_key)
+                                    .font(mono_style)
+                                    .color(c.text_base)
+                                    .wrap()
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            );
+                        }
+                        body_col = body_col.child(item_row);
+                    } else if let Some((key, val)) = trimmed.split_once(':')
+                        && !key.trim().is_empty()
+                    {
+                        let key_min_w = if indent_cols == 0 {
+                            k.text_size(84.0)
+                        } else {
+                            k.text_size(64.0)
+                        };
+                        let val_trimmed = val.trim();
+                        let mut kv_row =
+                            row().key(line_key).w_full().pl(indent_px).gap(10.0).child(
+                                text(key.trim().to_owned())
+                                    .key(key_key)
+                                    .font(TextStyle {
+                                        weight: 500.0,
+                                        ..mono_style
+                                    })
+                                    .color(c.text_muted)
+                                    .min_w(key_min_w),
+                            );
+                        if !val_trimmed.is_empty() {
+                            kv_row = kv_row.child(
+                                text(val_trimmed.to_owned())
+                                    .font(mono_style)
+                                    .color(c.text_base)
+                                    .wrap()
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            );
+                        }
+                        body_col = body_col.child(kv_row);
                     } else {
                         body_col = body_col.child(
-                            text(line.to_owned())
-                                .font(mono_style)
-                                .color(c.text_muted)
-                                .wrap()
-                                .wrap_anywhere()
-                                .w_full(),
+                            row().key(line_key).w_full().pl(indent_px).child(
+                                text(trimmed.to_owned())
+                                    .font(mono_style)
+                                    .color(c.text_base)
+                                    .wrap()
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
                         );
                     }
                 }
@@ -1819,18 +1907,53 @@ fn render_math_block_card(
     block_id: u64,
     edit: &TextEdit,
     active: bool,
+    copied: bool,
     find_ranges: &[(usize, usize, bool)],
     lang: Language,
     k: &Kit,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let card_bg = k.alpha(c.text_base, if k.dark { 0.06 } else { 0.025 });
+    let palette = block_card_palette(k);
     let border = if active {
         c.border_focus
     } else {
-        control_border(k)
+        palette.hairline
     };
+
+    let title_el = text(t.math_block_title)
+        .font(TextStyle {
+            size: k.text_size(11.5),
+            weight: 600.0,
+            line_height: k.text_size(16.0),
+            ..k.ty.mono
+        })
+        .color(c.text_muted);
+
+    let copy_label = if copied { t.copied } else { t.copy };
+    let copy_btn = ensure_min_target(
+        Button::new(copy_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    let copied_text = doc
+                        .blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                            EditorBlock::MathBlock { edit, .. } => Some(edit.text.clone()),
+                            _ => None,
+                        })
+                        .flatten();
+                    if let Some(text) = copied_text {
+                        tx.copy(&text);
+                        doc.copied_block = Some(block_id);
+                    }
+                }
+            })
+            .build(k)
+            .press_on_return()
+            .key(format!("math-copy-{block_id}")),
+    );
 
     if active {
         let mono_style = TextStyle {
@@ -1838,49 +1961,11 @@ fn render_math_block_card(
             line_height: k.text_size(20.0),
             ..k.ty.mono
         };
-        let header = row()
-            .w_full()
-            .px(12.0)
-            .py(5.0)
-            .gap(8.0)
-            .center_y()
-            .fill(if k.dark {
-                k.alpha(c.text_base, 0.04)
-            } else {
-                k.alpha(c.text_base, 0.03)
-            })
-            .child(
-                text(t.math_block_title)
-                    .font(TextStyle {
-                        size: k.text_size(11.5),
-                        weight: 600.0,
-                        line_height: k.text_size(16.0),
-                        ..k.ty.mono
-                    })
-                    .color(c.text_muted),
-            )
-            .child(el().grow(1.0))
-            .child(accessible_button(
-                ensure_min_target(
-                    row()
-                        .key(format!("math-done-{block_id}"))
-                        .center()
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(5.0)
-                        .hover(c.hover)
-                        .press(c.pressed)
-                        .child(
-                            text(t.done)
-                                .font(k.ty.ui_compact)
-                                .color(c.border_focus)
-                                .a11y_hidden(),
-                        ),
-                ),
-                t.done,
-                true,
-                k,
-                move |s: &mut State, tx: &mut Tx| {
+        let done_btn = ensure_min_target(
+            Button::new(t.done)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(doc) = s.active_document_mut() {
                         doc.active_math_block = None;
                         doc.focused_block = None;
@@ -1888,8 +1973,17 @@ fn render_math_block_card(
                         doc.bump_block_rev(block_id);
                     }
                     tx.blur();
-                },
-            ));
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("math-done-{block_id}")),
+        );
+        let header = block_card_header(
+            title_el,
+            row().center_y().gap(4.0).child(done_btn).child(copy_btn),
+            true,
+            k,
+        );
 
         let mut field = text_input(edit, mono_style)
             .key(format!("math-editor-{block_id}/input"))
@@ -1967,25 +2061,46 @@ fn render_math_block_card(
             .key(format!("math-card-edit-{block_id}"))
             .w_full()
             .radius(8.0)
-            .fill(card_bg)
+            .fill(palette.fill)
             .border(1.25, border)
             .clip_rounded(8.0)
             .child(header)
+            .child(col().w_full().px(12.0).py(10.0).child(field))
             .child(
                 col()
                     .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
-                    .child(field),
-            )
-            .child(
-                col()
-                    .w_full()
-                    .border_sides([0.5, 0.0, 0.0, 0.0], control_border(k))
+                    .border_sides([0.5, 0.0, 0.0, 0.0], palette.hairline)
                     .child(live_preview),
             )
     } else {
+        let edit_btn = ensure_min_target(
+            Button::new(t.edit)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.clear_editor_focus();
+                        if let Some(EditorBlock::MathBlock { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            edit.focused = true;
+                        }
+                        doc.focused_block = Some(block_id);
+                        doc.active_math_block = Some(block_id);
+                        doc.bump_block_rev(block_id);
+                        tx.focus(format!("math-editor-{block_id}/input"), false);
+                    }
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("math-edit-{block_id}")),
+        );
+        let header = block_card_header(
+            title_el,
+            row().center_y().gap(4.0).child(edit_btn).child(copy_btn),
+            true,
+            k,
+        );
         let preview = math::render_math_memo(
             format!("math-view-{block_id}"),
             block_id,
@@ -2002,12 +2117,9 @@ fn render_math_block_card(
                 format!("{}: {normalized}", t.math_block_title)
             }
         };
-        let mut card = col()
+        let body = col()
             .key(format!("math-card-{block_id}"))
             .w_full()
-            .radius(8.0)
-            .fill(card_bg)
-            .border(0.75, border)
             .hover(k.alpha(c.text_base, if k.dark { 0.10 } else { 0.045 }))
             .cursor(Cursor::Pointer)
             .role("button")
@@ -2036,11 +2148,20 @@ fn render_math_block_card(
                 }
             })
             .child(preview);
+        let mut frame = col()
+            .key(format!("math-card-frame-{block_id}"))
+            .w_full()
+            .radius(8.0)
+            .fill(palette.fill)
+            .border(0.5, border)
+            .clip_rounded(8.0)
+            .child(header)
+            .child(k.focus_ring(body, 2.0, -2.0));
         if !find_ranges.is_empty() {
             let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
-            card = card.border(1.25, active_border);
+            frame = frame.border(1.25, active_border);
         }
-        k.focus_ring(card, 2.0, 2.0)
+        frame
     }
 }
 
@@ -3401,6 +3522,7 @@ pub(crate) fn markdown_document(
                                         edit,
                                         active_frontmatter_here,
                                         collapsed_frontmatter_here,
+                                        copied_here,
                                         &find_linear,
                                         lang,
                                         &row_kit,
@@ -3413,6 +3535,7 @@ pub(crate) fn markdown_document(
                                         block_id,
                                         edit,
                                         active_math_here,
+                                        copied_here,
                                         &find_linear,
                                         lang,
                                         &row_kit,
@@ -3630,7 +3753,8 @@ pub(crate) fn preview_content(
                             )
                         });
                         if let Some(url) = hit_url {
-                            opened = open_link(s, &url, tx);
+                            let _ = open_link(s, &url, tx);
+                            opened = true;
                         }
                     }
                     if !opened {

@@ -17656,10 +17656,15 @@ let c = 3;
                 "format-block-* rows must not overlap vertically"
             );
 
-            // Open link popover from format toolbar.
+            // Open link popover on an existing link so all controls (including Remove) are tested at 200% scale.
             rt.update(|s, tx| {
                 let doc = s.active_document_mut().unwrap();
                 doc.format_block_picker = false;
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(para_id)
+                {
+                    edit.set_link(Some("https://example.com"));
+                }
                 doc.open_link_popover(para_id, None, tx);
             });
             rt.frame(1.0 / 60.0);
@@ -36272,5 +36277,401 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             state.active_document().unwrap().notice.is_none(),
             "auto-save self-write must not trigger ExternalChange notice"
         );
+    }
+
+    #[test]
+    fn resolve_link_target_result_distinguishes_typed_errors() {
+        use crate::document::{LinkTargetError, resolve_link_target_result};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let active_doc = dir.path().join("index.md");
+        let pic = dir.path().join("pic.png");
+        std::fs::write(&active_doc, "# Index\n").expect("write index");
+        std::fs::write(&pic, b"png").expect("write pic");
+
+        assert_eq!(
+            resolve_link_target_result("   ", Some(&active_doc)),
+            Err(LinkTargetError::Empty)
+        );
+        assert_eq!(
+            resolve_link_target_result("https://example.com/\nfoo", Some(&active_doc)),
+            Err(LinkTargetError::InvalidCharacters)
+        );
+        assert_eq!(
+            resolve_link_target_result("javascript:alert(1)", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedScheme("javascript".to_owned()))
+        );
+        assert_eq!(
+            resolve_link_target_result("file:///etc/passwd", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedScheme("file".to_owned()))
+        );
+        assert_eq!(
+            resolve_link_target_result("example.com", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("www.example.com/docs", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("localhost:3000/test", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("//example.com/path", Some(&active_doc)),
+            Err(LinkTargetError::MissingScheme)
+        );
+        assert_eq!(
+            resolve_link_target_result("guide.md", None),
+            Err(LinkTargetError::RelativeRequiresSavedDocument)
+        );
+        assert_eq!(
+            resolve_link_target_result("missing.md#intro", Some(&active_doc)),
+            Err(LinkTargetError::MissingRelativeMarkdown(
+                "missing.md".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolve_link_target_result("pic.png", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+        assert_eq!(
+            resolve_link_target_result("#section", Some(&active_doc)),
+            Err(LinkTargetError::UnsupportedTarget)
+        );
+    }
+
+    #[test]
+    fn link_popover_create_vs_edit_mode_and_inline_validation_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        std::fs::write(&index_path, "Plain text for link.\n").expect("write index");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &index_path);
+        });
+        rt.frame(0.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focus_rich_block(block_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id)
+            {
+                edit.set_selection(0, 5);
+                edit.focused = true;
+            }
+            doc.open_link_popover(block_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Creating a new link on plain text hides link-remove and shows no hint while empty.
+        assert!(rt.find("link-popover").is_some());
+        assert!(
+            rt.find("link-remove").is_none(),
+            "new link popover must omit link-remove"
+        );
+        assert!(
+            rt.find("link-url-hint").is_none(),
+            "empty URL should not display a validation hint"
+        );
+        assert!(!element_info(&rt, "link-open").focusable);
+
+        // Bare domain displays an inline hint in English and Chinese.
+        rt.update(|s, _| {
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("example.com".to_owned());
+        });
+        rt.frame(1.0 / 60.0);
+        let hint_en = element_info(&rt, "link-url-hint");
+        assert!(
+            hint_en
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("https://")),
+            "expected missing-scheme hint in EN, got {:?}",
+            hint_en.label
+        );
+        assert!(!element_info(&rt, "link-open").focusable);
+
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        let hint_zh = element_info(&rt, "link-url-hint");
+        assert!(
+            hint_zh
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("https://") && l.contains("协议")),
+            "expected missing-scheme hint in ZH, got {:?}",
+            hint_zh.label
+        );
+
+        // Missing relative .md path shows hint, wraps within viewport at narrow width & 2.0x scale,
+        // and apply_link_popover remains non-blocking for draft links.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.text_scale = 2.0;
+            let lp = s
+                .active_document_mut()
+                .unwrap()
+                .link_popover
+                .as_mut()
+                .unwrap();
+            lp.url_edit = rune::TextEdit::new("draft-guide.md".to_owned());
+        });
+        rt.set_viewport(MIN_WINDOW_SIZE, 1.0);
+        rt.frame(1.0 / 60.0);
+        let hint_missing = element_info(&rt, "link-url-hint");
+        assert!(
+            hint_missing
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("draft-guide.md")),
+            "expected missing file hint, got {:?}",
+            hint_missing.label
+        );
+        assert_in_viewport(&element_info(&rt, "link-popover"), MIN_WINDOW_SIZE);
+
+        rt.update(|s, tx| {
+            s.appearance.text_scale = 1.0;
+            s.active_document_mut().unwrap().apply_link_popover(tx);
+        });
+        rt.set_viewport(DEFAULT_WINDOW_SIZE, 1.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("link-popover").is_none());
+
+        // Re-opening popover on the existing link now shows link-remove.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id)
+            {
+                edit.set_selection(0, 5);
+                edit.focused = true;
+            }
+            doc.open_link_popover(block_id, None, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("link-remove").is_some(),
+            "existing link popover must show link-remove"
+        );
+        click(&mut rt, "link-remove");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("link-popover").is_none());
+        let markdown = open_document(&rt.state).markdown_text();
+        assert!(
+            !markdown.contains("draft-guide.md"),
+            "removing link should strip markdown link target, got {markdown:?}"
+        );
+    }
+
+    #[test]
+    fn unopenable_link_sets_dismissible_document_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().join("index.md");
+        std::fs::write(
+            &index_path,
+            "See [Missing](missing-target.md) or [Bad](javascript:alert(1)).\n",
+        )
+        .expect("write index");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &index_path);
+        });
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            assert!(!crate::document::open_link(s, "missing-target.md", tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(matches!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::LinkOpenFailed {
+                reason: crate::document::LinkTargetError::MissingRelativeMarkdown(_),
+                ..
+            })
+        ));
+        let bar = element_info(&rt, "document-notice-bar");
+        assert!(
+            bar.label
+                .as_deref()
+                .is_some_and(|l| l.contains("missing-target.md")),
+            "notice bar should explain missing relative file, got {:?}",
+            bar.label
+        );
+        assert!(rt.find("notice-dismiss").is_some());
+
+        click(&mut rt, "notice-dismiss");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).notice.is_none());
+        assert!(rt.find("document-notice-bar").is_none());
+    }
+
+    #[test]
+    fn unfocused_frontmatter_preserves_nested_yaml_indentation_and_list_items() {
+        let md = concat!(
+            "---\n",
+            "title: Guide\n",
+            "author:\n",
+            "  name: Ada\n",
+            "  team:\n",
+            "    lead: Grace\n",
+            "tags:\n",
+            "  - rust\n",
+            "  - markdown\n",
+            "---\n\n",
+            "Body.\n",
+        );
+
+        let path = temp_markdown("indented-frontmatter.md", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let fm_id = open_document(&rt.state)
+            .blocks
+            .id_at(0)
+            .expect("frontmatter block");
+        let author_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-1"));
+        let name_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-2"));
+        let lead_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-4"));
+        let tags_key = element_info(&rt, &format!("frontmatter-key-{fm_id}-5"));
+        let tag_item_1 = element_info(&rt, &format!("frontmatter-item-{fm_id}-6"));
+        let tag_item_2 = element_info(&rt, &format!("frontmatter-item-{fm_id}-7"));
+
+        assert!(
+            name_key.rect[0] > author_key.rect[0] + 8.0,
+            "nested `name` key must be indented right of `author` (author_x={}, name_x={})",
+            author_key.rect[0],
+            name_key.rect[0]
+        );
+        assert!(
+            lead_key.rect[0] > name_key.rect[0] + 8.0,
+            "doubly nested `lead` key must be indented right of `name` (name_x={}, lead_x={})",
+            name_key.rect[0],
+            lead_key.rect[0]
+        );
+        assert!(
+            tag_item_1.rect[0] > tags_key.rect[0] + 8.0,
+            "list item `- rust` must be indented right of `tags` (tags_x={}, item_x={})",
+            tags_key.rect[0],
+            tag_item_1.rect[0]
+        );
+        assert!(
+            (tag_item_1.rect[0] - tag_item_2.rect[0]).abs() <= 1.0,
+            "sibling list items should align horizontally ({} vs {})",
+            tag_item_1.rect[0],
+            tag_item_2.rect[0]
+        );
+    }
+
+    #[test]
+    fn frontmatter_and_math_cards_share_persistent_header_and_copy_feedback() {
+        let md = concat!(
+            "---\n",
+            "title: Notes\n",
+            "---\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n",
+        );
+
+        let path = temp_markdown("unified-card-chrome.md", md);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (fm_id, math_id) = {
+            let doc = open_document(&rt.state);
+            let mut fm = None;
+            let mut math = None;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).unwrap();
+                match doc.blocks.kind_tag_at(i) {
+                    Some(crate::rich_md::BlockKindTag::Frontmatter) => fm = Some(id),
+                    Some(crate::rich_md::BlockKindTag::MathBlock) => math = Some(id),
+                    _ => {}
+                }
+            }
+            (fm.expect("frontmatter"), math.expect("math"))
+        };
+
+        let fm_copy_key = format!("frontmatter-copy-{fm_id}");
+        let fm_edit_key = format!("frontmatter-edit-{fm_id}");
+        let fm_toggle_key = format!("frontmatter-toggle-{fm_id}");
+        let math_edit_key = format!("math-edit-{math_id}");
+        let math_copy_key = format!("math-copy-{math_id}");
+        let math_done_key = format!("math-done-{math_id}");
+
+        // All header controls exist in unfocused state and meet minimum hit targets.
+        for key in [
+            &fm_edit_key,
+            &fm_copy_key,
+            &fm_toggle_key,
+            &math_edit_key,
+            &math_copy_key,
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                    && info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                "{key} must be at least 24x24px, got {:?}",
+                info.rect
+            );
+        }
+
+        // Frontmatter Copy button copies YAML and flips label Copy -> Copied.
+        let t_en = crate::i18n::strings(Language::En);
+        click(&mut rt, &fm_copy_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, Some(fm_id));
+        let tree_after_fm_copy = rt.accessibility_json();
+        let fm_copy_node =
+            find_a11y_node(&tree_after_fm_copy, &fm_copy_key).expect("frontmatter copy node");
+        assert_eq!(fm_copy_node["name"], t_en.copied);
+
+        // Math Copy button copies LaTeX, flips Math Copy -> Copied, and resets Frontmatter -> Copy.
+        click(&mut rt, &math_copy_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).copied_block, Some(math_id));
+        let tree_after_math_copy = rt.accessibility_json();
+        let math_copy_node =
+            find_a11y_node(&tree_after_math_copy, &math_copy_key).expect("math copy node");
+        assert_eq!(math_copy_node["name"], t_en.copied);
+        let fm_copy_reset =
+            find_a11y_node(&tree_after_math_copy, &fm_copy_key).expect("frontmatter copy reset");
+        assert_eq!(fm_copy_reset["name"], t_en.copy);
+
+        // Math header Edit button enters active edit mode with Done + Copy; Done exits cleanly.
+        click(&mut rt, &math_edit_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).active_math_block, Some(math_id));
+        assert!(rt.find(&math_done_key).is_some());
+        assert!(rt.find(&math_copy_key).is_some());
+
+        click(&mut rt, &math_done_key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).active_math_block, None);
+        assert!(rt.find(&math_edit_key).is_some());
     }
 }

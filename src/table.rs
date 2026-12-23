@@ -1475,8 +1475,9 @@ fn table_cell_widget(
                         _ => None,
                     })
                     .flatten();
-                let opened = url.is_some_and(|url| crate::document::open_link(s, &url, tx));
-                if !opened {
+                if let Some(url) = url {
+                    let _ = crate::document::open_link(s, &url, tx);
+                } else {
                     tx.live_only();
                 }
                 return;

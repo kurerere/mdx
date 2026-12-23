@@ -57,13 +57,63 @@ pub(crate) fn link_at_offset(edit: &TextEdit, offset: usize) -> Option<&str> {
     })
 }
 
-pub(crate) fn resolve_link_target(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkTargetError {
+    Empty,
+    InvalidCharacters,
+    UnsupportedScheme(String),
+    MissingScheme,
+    RelativeRequiresSavedDocument,
+    MissingRelativeMarkdown(String),
+    UnsupportedTarget,
+}
+
+fn looks_like_bare_host(path_part: &str) -> bool {
+    if path_part.starts_with('.') || path_part.contains(char::is_whitespace) {
+        return false;
+    }
+    let first_seg = path_part.split('/').next().unwrap_or("");
+    if first_seg.is_empty() {
+        return false;
+    }
+    if first_seg.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some((host_head, tld)) = first_seg.rsplit_once('.') else {
+        return false;
+    };
+    if host_head.is_empty()
+        || tld.len() < 2
+        || !tld.chars().all(|c| c.is_ascii_alphabetic())
+        || !first_seg.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    {
+        return false;
+    }
+    const LOCAL_FILE_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "pdf", "txt", "csv", "json",
+        "xml", "yaml", "yml", "toml", "zip", "tar", "gz", "mp4", "mp3", "wav", "docx", "xlsx",
+        "pptx",
+    ];
+    !LOCAL_FILE_EXTS
+        .iter()
+        .any(|ext| tld.eq_ignore_ascii_case(ext))
+}
+
+pub(crate) fn resolve_link_target_result(
     raw_url: &str,
     active_doc_path: Option<&Path>,
-) -> Option<LinkTarget> {
+) -> Result<LinkTarget, LinkTargetError> {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return None;
+    if trimmed.is_empty() {
+        return Err(LinkTargetError::Empty);
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(LinkTargetError::InvalidCharacters);
     }
     let prefix = match trimmed.find(['/', '?', '#']) {
         Some(idx) => &trimmed[..idx],
@@ -75,41 +125,83 @@ pub(crate) fn resolve_link_target(
             || scheme.eq_ignore_ascii_case("https")
             || scheme.eq_ignore_ascii_case("mailto")
         {
-            return Some(LinkTarget::ExternalUrl(trimmed.to_owned()));
+            return Ok(LinkTarget::ExternalUrl(trimmed.to_owned()));
         }
-        return None;
+        let port = &prefix[colon_idx + 1..];
+        if !scheme.is_empty()
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && (scheme.eq_ignore_ascii_case("localhost") || looks_like_bare_host(scheme))
+        {
+            return Err(LinkTargetError::MissingScheme);
+        }
+        return Err(LinkTargetError::UnsupportedScheme(
+            scheme.to_ascii_lowercase(),
+        ));
     }
     let path_part = match trimmed.find(['?', '#']) {
         Some(idx) => &trimmed[..idx],
         None => trimmed,
     };
-    if path_part.is_empty() || path_part.starts_with("//") {
-        return None;
+    if path_part.is_empty() {
+        return Err(LinkTargetError::UnsupportedTarget);
+    }
+    if path_part.starts_with("//") {
+        return Err(LinkTargetError::MissingScheme);
     }
     let rel_path = Path::new(path_part);
     if rel_path.is_absolute() {
-        return None;
+        return Err(LinkTargetError::UnsupportedTarget);
     }
     let is_markdown = rel_path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
     if !is_markdown {
-        return None;
+        if let Some(base_dir) = active_doc_path.and_then(Path::parent)
+            && base_dir.join(rel_path).is_file()
+        {
+            return Err(LinkTargetError::UnsupportedTarget);
+        }
+        if looks_like_bare_host(path_part) {
+            return Err(LinkTargetError::MissingScheme);
+        }
+        return Err(LinkTargetError::UnsupportedTarget);
     }
-    let base_dir = active_doc_path?.parent()?;
+    let Some(base_dir) = active_doc_path.and_then(Path::parent) else {
+        return Err(LinkTargetError::RelativeRequiresSavedDocument);
+    };
     let resolved = base_dir.join(rel_path);
     if !resolved.is_file() {
-        return None;
+        return Err(LinkTargetError::MissingRelativeMarkdown(
+            path_part.to_owned(),
+        ));
     }
     let canonical = crate::windows::canonicalize_path(&resolved).unwrap_or(resolved);
-    Some(LinkTarget::LocalMarkdown(canonical))
+    Ok(LinkTarget::LocalMarkdown(canonical))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_link_target(
+    raw_url: &str,
+    active_doc_path: Option<&Path>,
+) -> Option<LinkTarget> {
+    resolve_link_target_result(raw_url, active_doc_path).ok()
 }
 
 pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
     let active_path = s.active_document().and_then(OpenDocument::path);
-    let Some(target) = resolve_link_target(raw_url, active_path) else {
-        return false;
+    let target = match resolve_link_target_result(raw_url, active_path) {
+        Ok(target) => target,
+        Err(reason) => {
+            if let Some(doc) = s.active_document_mut() {
+                doc.notice = Some(DocumentNotice::LinkOpenFailed {
+                    url: raw_url.trim().to_owned(),
+                    reason,
+                });
+            }
+            return false;
+        }
     };
     match target {
         LinkTarget::ExternalUrl(url) => {
@@ -551,6 +643,10 @@ pub(crate) enum DocumentNotice {
     ReloadSkipped,
     DetachedDuplicate {
         original_path: PathBuf,
+    },
+    LinkOpenFailed {
+        url: String,
+        reason: LinkTargetError,
     },
 }
 
@@ -5504,12 +5600,20 @@ impl OpenDocument {
         let Some(range) = selection_range(edit) else {
             return;
         };
-        let existing = edit.active_link().unwrap_or("").to_owned();
+        let active_link = edit.active_link();
+        let has_existing_link = active_link.is_some();
+        let existing = active_link.unwrap_or("").to_owned();
         let mut url_edit = TextEdit::new(existing);
         url_edit.set_selection(0, url_edit.text.len());
         url_edit.focused = true;
         self.format_block_picker = false;
-        self.link_popover = Some(LinkPopoverState::new(block_id, table_cell, range, url_edit));
+        self.link_popover = Some(LinkPopoverState::new(
+            block_id,
+            table_cell,
+            range,
+            url_edit,
+            has_existing_link,
+        ));
         tx.focus("link-url-input", true);
     }
 
