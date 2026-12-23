@@ -313,6 +313,16 @@ pub(crate) static GRIP_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static MORE_HORIZONTAL_ICON: Icon = Icon {
+    name: "mdx-more-horizontal",
+    view: 16.0,
+    body: concat!(
+        r#"<circle cx="3.5" cy="8" r="1.25" fill="currentColor"/>"#,
+        r#"<circle cx="8" cy="8" r="1.25" fill="currentColor"/>"#,
+        r#"<circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>"#,
+    ),
+};
+
 pub(crate) static SAVE_ICON: Icon = Icon {
     name: "mdx-save",
     view: 24.0,
@@ -363,6 +373,16 @@ pub(crate) static EXPORT_PDF_ICON: Icon = Icon {
         r#"<path d="M6.5 3.5h7l4 4v13h-11z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
         r#"<path d="M13.5 3.5v4h4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
         r#"<path d="M12 10.5v6M9.5 14l2.5 2.5 2.5-2.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
+pub(crate) static PRINT_ICON: Icon = Icon {
+    name: "mdx-print",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M7 8.5V4.5h10v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M6 16.5H4.5a1.5 1.5 0 0 1-1.5-1.5v-5a1.5 1.5 0 0 1 1.5-1.5h15A1.5 1.5 0 0 1 21 10v5a1.5 1.5 0 0 1-1.5 1.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M7 13.5h10v6.5H7z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
     ),
 };
 
@@ -1014,8 +1034,21 @@ pub(crate) fn document_notice_bar(
                 );
             (msg, actions)
         }
-        DocumentNotice::LinkOpenFailed { url, reason } => {
-            let msg = crate::i18n::link_open_failed_notice(lang, url, reason);
+        DocumentNotice::LinkOpenFailed { .. }
+        | DocumentNotice::FootnoteDefNotFound { .. }
+        | DocumentNotice::FootnoteRefNotFound { .. } => {
+            let msg = match notice {
+                DocumentNotice::LinkOpenFailed { url, reason } => {
+                    crate::i18n::link_open_failed_notice(lang, url, reason)
+                }
+                DocumentNotice::FootnoteDefNotFound { label } => {
+                    crate::i18n::footnote_def_not_found_notice(lang, label)
+                }
+                DocumentNotice::FootnoteRefNotFound { label } => {
+                    crate::i18n::footnote_ref_not_found_notice(lang, label)
+                }
+                _ => unreachable!(),
+            };
             let actions = row().gap(6.0).center_y().child(
                 IconButton::new(k.glyph.close)
                     .variant(IconButtonVariant::Ghost)
@@ -1089,8 +1122,11 @@ pub(crate) fn export_notice_bar(
     let mut actions = row().gap(6.0).center_y();
     if let Some(open_path) = notice.open_path.clone() {
         let file_uri = crate::export::file_path_to_uri(&open_path);
-        let (open_label, open_key) = if notice.kind == crate::export::ExportNoticeKind::PdfFallback
-        {
+        let (open_label, open_key) = if matches!(
+            notice.kind,
+            crate::export::ExportNoticeKind::PdfFallback
+                | crate::export::ExportNoticeKind::PrintReady
+        ) {
             (t.open_in_browser, "export-notice-open-browser")
         } else {
             (t.export_open_file, "export-notice-open")

@@ -11,8 +11,7 @@ use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 use crate::doc_store::BlockStore;
 use crate::find_replace::highlights_for_ranges;
 use crate::format::{
-    SmartPasteOutcome, apply_rich_format, format_shortcut_for_key, handle_smart_paste,
-    selection_range,
+    copy_rich_target, handle_rich_format_shortcut, handle_rich_target_paste, selection_range,
 };
 use crate::i18n::{Language, strings, table_cell_label, table_column_header, table_label};
 use crate::rich_md::{EditorBlock, parse_inline_markdown, serialize_inline_markdown};
@@ -1633,18 +1632,7 @@ fn table_cell_widget(
             }
         })
         .on_input_selection(|_: &mut State, _| {})
-        .on_input_copy(move |s: &mut State, _, _| {
-            let doc = s.active_document()?;
-            doc.blocks
-                .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                    EditorBlock::Table { table, .. } => {
-                        let cell = table.cell(r, c_idx)?;
-                        crate::selection::rich_selection_clipboard(cell, cell.anchor, cell.focus)
-                    }
-                    _ => None,
-                })
-                .flatten()
-        })
+        .on_input_copy(move |s: &mut State, _, _| copy_rich_target(s, block_id, Some((r, c_idx))))
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
@@ -1657,64 +1645,7 @@ fn table_cell_widget(
             }
         })
         .on_input_paste(move |s: &mut State, content, tx| {
-            let lang = s.appearance.language;
-            let tab_id = s.active_tab().id;
-            let doc_path = s
-                .active_document()
-                .and_then(|d| d.path().map(ToOwned::to_owned));
-            let Some(doc) = s.active_document_mut() else {
-                return false;
-            };
-            doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
-            let (outcome, insert_offset) = {
-                let Some(table) = find_table_mut(&mut doc.blocks, block_id) else {
-                    return false;
-                };
-                let Some(edit) = table.cell_mut(r, c_idx) else {
-                    return false;
-                };
-                let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
-                (
-                    handle_smart_paste(edit, content, doc_path.as_deref(), lang),
-                    insert_offset,
-                )
-            };
-            match outcome {
-                SmartPasteOutcome::NotHandled => false,
-                SmartPasteOutcome::Applied => {
-                    if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
-                        table.mark_cell_dirty(r, c_idx);
-                    }
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_single_block_metadata(block_id);
-                    doc.mark_block_modified(block_id);
-                    doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
-                    s.errors.clear_for_clipboard_image(tab_id);
-                    true
-                }
-                SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
-                    s.enqueue_pasted_image_save(
-                        crate::app::PendingImageSave {
-                            tab_id,
-                            target: crate::app::ImageSaveTarget::TableCell {
-                                block_id,
-                                cell: (r, c_idx),
-                            },
-                            insert_offset,
-                            doc_path,
-                            image,
-                        },
-                        tx,
-                    );
-                    true
-                }
-                SmartPasteOutcome::RequiresSavedDocument => {
-                    s.push_error(crate::error::AppError::paste_image_requires_saved_doc(
-                        tab_id,
-                    ));
-                    true
-                }
-            }
+            handle_rich_target_paste(s, block_id, Some((r, c_idx)), content, tx)
         })
         .on_input_key(move |s: &mut State, ev, tx| {
             let Some(doc) = s.active_document_mut() else {
@@ -1907,28 +1838,8 @@ fn table_cell_widget(
                 doc.exit_table_focus(block_id, true, tx);
                 return true;
             }
-            if let Some(fmt) = format_shortcut_for_key(ev) {
-                if matches!(fmt, crate::format::InlineFormat::Link) {
-                    doc.open_link_popover(block_id, Some((r, c_idx)), tx);
-                    return true;
-                }
-                doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
-                let applied = find_table_mut(&mut doc.blocks, block_id).is_some_and(|t| {
-                    let ok = t
-                        .cell_mut(r, c_idx)
-                        .is_some_and(|cell| apply_rich_format(cell, fmt));
-                    if ok {
-                        t.mark_cell_dirty(r, c_idx);
-                    }
-                    ok
-                });
-                if applied {
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_single_block_metadata(block_id);
-                    doc.mark_block_modified(block_id);
-                    doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
-                    return true;
-                }
+            if handle_rich_format_shortcut(doc, block_id, Some((r, c_idx)), ev, tx) {
+                return true;
             }
             false
         })
