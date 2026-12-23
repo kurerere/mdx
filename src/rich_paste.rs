@@ -1127,3 +1127,76 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
 
     blocks
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_html_to_blocks_drops_protocol_relative_and_unc_urls() {
+        let disallowed = [
+            "//example.invalid/mdx-marker",
+            r"\\example.invalid\mdx-marker",
+            r"/\example.invalid/mdx-marker",
+            r"\/example.invalid/mdx-marker",
+            r"\example.invalid\mdx-marker",
+        ];
+
+        for url in disallowed {
+            let html = format!(
+                "<p><a href=\"{url}\">link</a></p><img src=\"{url}\" alt=\"blockimg\"><p>before <img src=\"{url}\" alt=\"inlineimg\"> after</p>"
+            );
+            let mut next_id = 1;
+            let blocks = parse_html_to_blocks(&html, &mut next_id);
+
+            assert!(
+                !blocks
+                    .iter()
+                    .any(|b| matches!(b, EditorBlock::Image { .. })),
+                "disallowed image URL {url:?} created an Image block: {blocks:?}"
+            );
+
+            for block in &blocks {
+                if let EditorBlock::Rich { edit, .. } = block {
+                    assert!(
+                        !edit.marks().iter().any(|m| matches!(m.mark, Mark::Link(_))),
+                        "disallowed link URL {url:?} created a Link mark: {:?}",
+                        edit.marks()
+                    );
+                    assert!(
+                        !edit.text.contains("example.invalid"),
+                        "disallowed inline image URL {url:?} leaked into text: {:?}",
+                        edit.text
+                    );
+                }
+            }
+        }
+
+        let safe_html = concat!(
+            "<p><a href=\"/docs/guide\">root</a> <a href=\"./page.md\">rel</a> <a href=\"https://example.com\">ext</a></p>",
+            "<img src=\"/docs/diagram.png\" alt=\"diagram\">",
+        );
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks(safe_html, &mut next_id);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            EditorBlock::Image { url, .. } if url == "/docs/diagram.png"
+        )));
+        let links: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                EditorBlock::Rich { edit, .. } => Some(edit.marks()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|m| match &m.mark {
+                Mark::Link(url) => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec!["/docs/guide", "./page.md", "https://example.com"]
+        );
+    }
+}

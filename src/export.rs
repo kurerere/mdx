@@ -2275,6 +2275,38 @@ mod tests {
     }
 
     #[test]
+    fn export_html_strips_protocol_relative_and_unc_links() {
+        let md = concat!(
+            "[proto](//example.invalid/mdx-marker)\n\n",
+            r"[unc](\\\\example.invalid\\mdx-marker)",
+            "\n\n",
+            r"[slashback](/\example.invalid/mdx-marker)",
+            "\n\n",
+            r"[backslash](\\/example.invalid/mdx-marker)",
+            "\n\n",
+            r"[singleback](\example.invalid/mdx-marker)",
+            "\n\n",
+            "[root](/docs/guide) and [rel](./page.md) and [ok](https://example.com)\n",
+        );
+        let opts = HtmlExportOptions::new("Verify", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+
+        assert!(!rendered.html.contains("example.invalid"));
+        assert!(rendered.html.contains("<p>proto</p>"));
+        assert!(rendered.html.contains("<p>unc</p>"));
+        assert!(rendered.html.contains("<p>slashback</p>"));
+        assert!(rendered.html.contains("<p>backslash</p>"));
+        assert!(rendered.html.contains("<p>singleback</p>"));
+        assert!(rendered.html.contains("<a href=\"/docs/guide\">root</a>"));
+        assert!(rendered.html.contains("<a href=\"./page.md\">rel</a>"));
+        assert!(
+            rendered
+                .html
+                .contains("<a href=\"https://example.com\">ok</a>")
+        );
+    }
+
+    #[test]
     fn export_html_inlines_only_validated_local_images_within_base_dir() {
         let root = tempfile::tempdir().expect("tempdir");
         let docs = root.path().join("docs");
