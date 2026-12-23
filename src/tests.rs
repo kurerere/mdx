@@ -44057,6 +44057,105 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn empty_state_recent_and_starter_templates_layout_is_compact_and_aligned() {
+        for lang in [Language::Zh, Language::En] {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 2.0,
+                },
+            );
+            rt.update(|s, _| {
+                s.reset_to_empty();
+                s.appearance.language = lang;
+                s.recent = vec![
+                    PathBuf::from("/workspace/mdx-docs/README.md"),
+                    PathBuf::from("/workspace/engineering-specs/architecture.md"),
+                ];
+                s.recent_folders = vec![
+                    PathBuf::from("/workspace/mdx-docs"),
+                    PathBuf::from("/workspace/engineering-specs"),
+                ];
+            });
+            rt.frame(1.0 / 60.0);
+
+            let recent_files = element_info(&rt, "recent-files");
+            let recent_folders = element_info(&rt, "recent-folders");
+            let templates = element_info(&rt, "starter-templates");
+
+            // All secondary sections align on the same horizontal axis and width.
+            assert!(
+                (recent_files.rect[0] - recent_folders.rect[0]).abs() <= 0.5
+                    && (recent_files.rect[0] - templates.rect[0]).abs() <= 0.5,
+                "secondary sections must align horizontally ({lang:?}): files={:?} folders={:?} templates={:?}",
+                recent_files.rect,
+                recent_folders.rect,
+                templates.rect
+            );
+            assert!(
+                (recent_files.rect[2] - recent_folders.rect[2]).abs() <= 0.5
+                    && (recent_files.rect[2] - templates.rect[2]).abs() <= 0.5,
+                "secondary sections must share equal width ({lang:?})"
+            );
+
+            // Recent file & folder rows use tight, consistent spacing.
+            let r0 = element_info(&rt, "recent-0");
+            let r1 = element_info(&rt, "recent-1");
+            let f0 = element_info(&rt, "recent-folder-0");
+            let f1 = element_info(&rt, "recent-folder-1");
+            let file_gap = r1.rect[1] - (r0.rect[1] + r0.rect[3]);
+            let folder_gap = f1.rect[1] - (f0.rect[1] + f0.rect[3]);
+            assert!(
+                (1.0..=3.0).contains(&file_gap),
+                "recent file row gap should be tight (1..=3 pt), got {file_gap} ({lang:?})"
+            );
+            assert!(
+                (1.0..=3.0).contains(&folder_gap),
+                "recent folder row gap should be tight (1..=3 pt), got {folder_gap} ({lang:?})"
+            );
+
+            // Starter template chips are compact single-line controls inside the default viewport.
+            let t0 = element_info(&rt, "starter-template-meeting-notes");
+            let t1 = element_info(&rt, "starter-template-technical-spec");
+            let t2 = element_info(&rt, "starter-template-daily-note");
+            let t3 = element_info(&rt, "starter-template-project-readme");
+            for chip in [&t0, &t1, &t2, &t3] {
+                assert_eq!(chip.role, "button");
+                assert!(chip.focusable);
+                assert!(
+                    chip.rect[3] <= 38.0,
+                    "starter template chip should stay compact single-line (<= 38 pt), got {:?} ({lang:?})",
+                    chip.rect
+                );
+                assert_in_viewport(chip, DEFAULT_WINDOW_SIZE);
+            }
+            assert!(
+                t0.rect[0] + t0.rect[2] < t1.rect[0],
+                "top row starter template chips must not overlap horizontally"
+            );
+            assert!(
+                t0.rect[1] + t0.rect[3] < t2.rect[1],
+                "starter template grid rows must not overlap vertically"
+            );
+
+            // Narrow window width: secondary sections stay horizontally within MIN_WINDOW_SIZE.
+            rt.set_viewport(MIN_WINDOW_SIZE, 1.0);
+            rt.frame(1.0 / 60.0);
+            for key in ["recent-files", "recent-folders", "starter-templates"] {
+                let info = element_info(&rt, key);
+                assert!(
+                    info.rect[0] >= 0.0 && info.rect[0] + info.rect[2] <= MIN_WINDOW_SIZE.0 + 0.5,
+                    "{key} must fit horizontally in MIN_WINDOW_SIZE: {:?} ({lang:?})",
+                    info.rect
+                );
+            }
+        }
+    }
+
+    #[test]
     fn missing_recent_folder_shows_error_and_prunes_persisted_history() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
