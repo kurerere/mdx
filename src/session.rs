@@ -1,14 +1,15 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::DocumentMode;
+use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 pub(crate) const SESSION_MANIFEST_VERSION: u32 = 1;
 pub(crate) const RECOVERY_SNAPSHOT_DEBOUNCE_SECS: f64 = 2.0;
@@ -242,147 +243,62 @@ pub(crate) enum SessionRecoveryJob {
     },
 }
 
-struct SessionRecoveryWorkerInner {
-    pending: VecDeque<SessionRecoveryJob>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-}
+pub(crate) struct SessionRecoveryPolicy;
 
-pub(crate) struct SessionRecoveryWorker {
-    shared: Arc<(Mutex<SessionRecoveryWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for SessionRecoveryPolicy {
+    type Queue = VecDeque<SessionRecoveryJob>;
+    type Job = SessionRecoveryJob;
+    type EnqueueOutput = ();
+    type Result = ();
+    type Wake = ();
 
-impl Default for SessionRecoveryWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+    const THREAD_NAME: &'static str = "mdx-session-recovery";
+    const CLEAR_PENDING_ON_DROP: bool = false;
 
-impl SessionRecoveryWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(SessionRecoveryWorkerInner {
-                    pending: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: SessionRecoveryJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            match &job {
-                SessionRecoveryJob::WriteDraft { path, .. } => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            SessionRecoveryJob::WriteDraft { path: p, .. }
-                                | SessionRecoveryJob::DeleteDraft { path: p }
-                                if p == path
-                        )
-                    });
-                }
-                SessionRecoveryJob::DeleteDraft { path } => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            SessionRecoveryJob::WriteDraft { path: p, .. }
-                                | SessionRecoveryJob::DeleteDraft { path: p }
-                                if p == path
-                        )
-                    });
-                }
-                SessionRecoveryJob::WriteManifest { path, .. } => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            SessionRecoveryJob::WriteManifest { path: p, .. } if p == path
-                        )
-                    });
-                }
-                SessionRecoveryJob::PruneRecoveryDir { dir, .. } => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            SessionRecoveryJob::PruneRecoveryDir { dir: d, .. } if d == dir
-                        )
-                    });
-                }
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        match &job {
+            SessionRecoveryJob::WriteDraft { path, .. }
+            | SessionRecoveryJob::DeleteDraft { path } => {
+                queue.retain(|existing| {
+                    !matches!(
+                        existing,
+                        SessionRecoveryJob::WriteDraft { path: p, .. }
+                            | SessionRecoveryJob::DeleteDraft { path: p }
+                            if p == path
+                    )
+                });
             }
-            inner.pending.push_back(job);
-
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-session-recovery".to_owned())
-                    .spawn(move || session_recovery_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
+            SessionRecoveryJob::WriteManifest { path, .. } => {
+                queue.retain(|existing| {
+                    !matches!(
+                        existing,
+                        SessionRecoveryJob::WriteManifest { path: p, .. } if p == path
+                    )
+                });
             }
-            cvar.notify_all();
-        }
-
-        if let Some(job) = fallback {
-            execute_session_recovery_job(job);
-            #[cfg(test)]
-            {
-                let (lock, _) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
+            SessionRecoveryJob::PruneRecoveryDir { dir, .. } => {
+                queue.retain(|existing| {
+                    !matches!(
+                        existing,
+                        SessionRecoveryJob::PruneRecoveryDir { dir: d, .. } if d == dir
+                    )
+                });
             }
         }
+        queue.push_back(job);
     }
 
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        execute_session_recovery_job(job);
+        Some(((), ()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn jobs_completed(&self) -> usize {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs_completed
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
+    fn should_record_result(_queue: &Self::Queue, _result: &Self::Result) -> bool {
+        false
     }
 }
+
+pub(crate) type SessionRecoveryWorker = SingleThreadWorker<SessionRecoveryPolicy>;
 
 fn execute_session_recovery_job(job: SessionRecoveryJob) {
     match job {
@@ -401,53 +317,5 @@ fn execute_session_recovery_job(job: SessionRecoveryJob) {
         } => {
             prune_stale_recovery_files(&dir, &keep_file_names);
         }
-    }
-}
-
-fn session_recovery_worker_loop(shared: Arc<(Mutex<SessionRecoveryWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = inner.pending.pop_front() {
-                    inner.in_flight = true;
-                    break Some(job);
-                }
-                if inner.shutdown {
-                    break None;
-                }
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        execute_session_recovery_job(job);
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight = false;
-        #[cfg(test)]
-        {
-            inner.jobs_completed += 1;
-            inner.last_worker_thread_id = Some(std::thread::current().id());
-        }
-        if inner.pending.is_empty() {
-            cvar.notify_all();
-        }
-    }
-}
-
-impl Drop for SessionRecoveryWorker {
-    fn drop(&mut self) {
-        let Some(handle) = self.worker.take() else {
-            return;
-        };
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            cvar.notify_all();
-        }
-        let _ = handle.join();
     }
 }
