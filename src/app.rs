@@ -277,8 +277,34 @@ pub(crate) struct SaveConflictDiff {
     pub(crate) fallback: Option<SaveConflictDiffFallback>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAVE_CONFLICT_DIFF_COMPUTE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+static SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn save_conflict_diff_compute_count_on_current_thread() -> usize {
+    SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn save_conflict_diff_worker_compute_count() -> usize {
+    SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
+}
+
 impl SaveConflictDiff {
     pub(crate) fn compute(disk: Option<&ConflictDiskContent>, memory_text: &str) -> Self {
+        #[cfg(test)]
+        {
+            SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
+            if std::thread::current().name() == Some(DocumentSavePolicy::THREAD_NAME) {
+                SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let Some(disk) = disk else {
             return Self {
                 fallback: Some(SaveConflictDiffFallback::Unreadable),
@@ -648,10 +674,18 @@ impl SaveConflictDialogState {
         disk_content: Option<&ConflictDiskContent>,
         memory_text: &str,
     ) -> Self {
+        Self::with_diff(
+            tab_id,
+            path,
+            SaveConflictDiff::compute(disk_content, memory_text),
+        )
+    }
+
+    pub(crate) fn with_diff(tab_id: u64, path: PathBuf, diff: SaveConflictDiff) -> Self {
         Self {
             tab_id,
             path,
-            diff: SaveConflictDiff::compute(disk_content, memory_text),
+            diff,
             view_mode: SaveConflictDiffView::Unified,
         }
     }
@@ -1865,7 +1899,7 @@ pub(crate) enum DocumentSaveOutcome {
     Conflict {
         disk_fingerprint: Option<ContentFingerprint>,
         disk_metadata: Option<DiskMetadata>,
-        disk_content: Option<ConflictDiskContent>,
+        diff: Option<SaveConflictDiff>,
     },
     IoError(std::io::Error),
 }
@@ -2031,10 +2065,12 @@ pub(crate) fn execute_document_save_job_at(
                 fingerprint: disk_fingerprint,
                 metadata: disk_meta,
             }) if disk_fingerprint != effective_expected => {
-                let disk_content = if is_auto_save {
+                let diff = if is_auto_save {
                     None
                 } else {
-                    Some(read_bounded_conflict_disk_content(&target_path))
+                    let disk_content = read_bounded_conflict_disk_content(&target_path);
+                    let memory_text = snapshot.markdown_text();
+                    Some(SaveConflictDiff::compute(Some(&disk_content), &memory_text))
                 };
                 return (
                     DocumentSaveResult {
@@ -2048,7 +2084,7 @@ pub(crate) fn execute_document_save_job_at(
                         outcome: DocumentSaveOutcome::Conflict {
                             disk_fingerprint: Some(disk_fingerprint),
                             disk_metadata: Some(disk_meta),
-                            disk_content,
+                            diff,
                         },
                     },
                     wake_handle,
@@ -2068,7 +2104,7 @@ pub(crate) fn execute_document_save_job_at(
                         outcome: DocumentSaveOutcome::Conflict {
                             disk_fingerprint: None,
                             disk_metadata: None,
-                            disk_content: None,
+                            diff: None,
                         },
                     },
                     wake_handle,
@@ -5082,9 +5118,10 @@ impl State {
                     }
                 }
                 let is_auto_save = res.is_auto_save;
+                let outcome = res.outcome;
                 let mut draft_to_delete: Option<String> = None;
                 let mut conflict_snapshot: Option<(String, Arc<FingerprintSnapshot>)> = None;
-                let saved_clean = self.with_window_slot(&win_key, |s| match &res.outcome {
+                let saved_clean = self.with_window_slot(&win_key, |s| match outcome {
                     DocumentSaveOutcome::Saved {
                         fingerprint,
                         disk_metadata,
@@ -5102,8 +5139,8 @@ impl State {
                                     .collect();
                                 doc.rewrite_staged_image_urls(&replacements);
                             }
-                            doc.saved_fingerprint = *fingerprint;
-                            doc.disk_metadata = *disk_metadata;
+                            doc.saved_fingerprint = fingerprint;
+                            doc.disk_metadata = disk_metadata;
                             doc.notice = None;
                             doc.dismissed_external_fingerprint = None;
                             doc.set_file_path(path.clone(), canonical_path.clone());
@@ -5203,15 +5240,11 @@ impl State {
                     DocumentSaveOutcome::Conflict {
                         disk_fingerprint,
                         disk_metadata,
-                        disk_content,
+                        diff,
                     } => {
-                        let mut memory_text = String::new();
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
-                            if !is_auto_save {
-                                memory_text = doc.markdown_text();
-                            }
                             doc.auto_save_in_flight_rev = None;
                             doc.auto_save_at = None;
                             doc.auto_save_conflict_rev = Some(doc.edit_rev);
@@ -5220,19 +5253,19 @@ impl State {
                                 doc.recovery_snapshot_at = None;
                                 conflict_snapshot =
                                     Some((doc.recovery_id.clone(), doc.fingerprint_snapshot()));
-                                if let Some(disk_fp) = *disk_fingerprint
+                                if let Some(disk_fp) = disk_fingerprint
                                     && doc.dismissed_external_fingerprint != Some(disk_fp)
                                 {
                                     doc.notice = Some(DocumentNotice::ExternalChange {
                                         disk_fingerprint: disk_fp,
-                                        disk_metadata: *disk_metadata,
+                                        disk_metadata,
                                     });
                                 }
-                            } else if let Some(disk_fp) = *disk_fingerprint {
+                            } else if let Some(disk_fp) = disk_fingerprint {
                                 doc.dismissed_external_fingerprint = None;
                                 doc.notice = Some(DocumentNotice::ExternalChange {
                                     disk_fingerprint: disk_fp,
-                                    disk_metadata: *disk_metadata,
+                                    disk_metadata,
                                 });
                             }
                         }
@@ -5241,11 +5274,14 @@ impl State {
                                 s.push_error(err);
                             }
                         } else if s.save_conflict.is_none() {
-                            s.open_save_conflict(SaveConflictDialogState::new(
+                            let precomputed = diff.unwrap_or_else(|| SaveConflictDiff {
+                                fallback: Some(SaveConflictDiffFallback::Unreadable),
+                                ..SaveConflictDiff::default()
+                            });
+                            s.open_save_conflict(SaveConflictDialogState::with_diff(
                                 tab_id,
                                 path.clone(),
-                                disk_content.as_ref(),
-                                &memory_text,
+                                precomputed,
                             ));
                         }
                         false
