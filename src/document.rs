@@ -6739,6 +6739,15 @@ impl OpenDocument {
         Self::new(String::new(), DocumentOrigin::Untitled)
     }
 
+    pub(crate) fn from_template(contents: String, text_scale: f32) -> Self {
+        let mut doc = Self::new_with_text_scale(contents, DocumentOrigin::Untitled, text_scale);
+        doc.switch_to_preview();
+        doc.saved_fingerprint = ContentFingerprint::of_str("");
+        doc.saved_rev = None;
+        doc.cached_dirty = true;
+        doc
+    }
+
     pub(crate) fn file(contents: String, path: PathBuf) -> Self {
         Self::file_with_text_scale(contents, path, 1.0)
     }
