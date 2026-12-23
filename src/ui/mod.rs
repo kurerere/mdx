@@ -75,6 +75,39 @@ pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
     (thumb, thumb_hover)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BlockCardPalette {
+    pub(crate) fill: Color,
+    pub(crate) header_fill: Color,
+    pub(crate) hairline: Color,
+}
+
+pub(crate) fn block_card_palette(k: &Kit) -> BlockCardPalette {
+    let c = &k.c;
+    BlockCardPalette {
+        fill: k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 }),
+        header_fill: k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 }),
+        hairline: k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 }),
+    }
+}
+
+pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &Kit) -> El {
+    let palette = block_card_palette(k);
+    let mut header = row()
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .px(10.0)
+        .py(3.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(palette.header_fill);
+    if show_divider {
+        header = header.border_sides([0.0, 0.0, 0.5, 0.0], palette.hairline);
+    }
+    header.child(left).child(controls)
+}
+
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
 
@@ -1001,13 +1034,17 @@ pub(crate) fn document_notice_bar(
                 );
             (msg, actions)
         }
-        DocumentNotice::FootnoteDefNotFound { label }
-        | DocumentNotice::FootnoteRefNotFound { label } => {
+        DocumentNotice::LinkOpenFailed { .. }
+        | DocumentNotice::FootnoteDefNotFound { .. }
+        | DocumentNotice::FootnoteRefNotFound { .. } => {
             let msg = match notice {
-                DocumentNotice::FootnoteDefNotFound { .. } => {
+                DocumentNotice::LinkOpenFailed { url, reason } => {
+                    crate::i18n::link_open_failed_notice(lang, url, reason)
+                }
+                DocumentNotice::FootnoteDefNotFound { label } => {
                     crate::i18n::footnote_def_not_found_notice(lang, label)
                 }
-                DocumentNotice::FootnoteRefNotFound { .. } => {
+                DocumentNotice::FootnoteRefNotFound { label } => {
                     crate::i18n::footnote_ref_not_found_notice(lang, label)
                 }
                 _ => unreachable!(),

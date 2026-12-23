@@ -34,7 +34,7 @@ struct CachedLinkOpen {
     active_doc_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     link_index_rev: u64,
-    can_open: bool,
+    error: Option<crate::document::LinkTargetError>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +43,7 @@ pub(crate) struct LinkPopoverState {
     pub(crate) table_cell: Option<(usize, usize)>,
     pub(crate) range: Range<usize>,
     pub(crate) url_edit: TextEdit,
+    pub(crate) has_existing_link: bool,
     pub(crate) is_wikilink: bool,
     cached_can_open: RefCell<Option<CachedLinkOpen>>,
 }
@@ -53,6 +54,7 @@ impl LinkPopoverState {
         table_cell: Option<(usize, usize)>,
         range: Range<usize>,
         url_edit: TextEdit,
+        has_existing_link: bool,
         is_wikilink: bool,
     ) -> Self {
         Self {
@@ -60,6 +62,7 @@ impl LinkPopoverState {
             table_cell,
             range,
             url_edit,
+            has_existing_link,
             is_wikilink,
             cached_can_open: RefCell::new(None),
         }
@@ -82,14 +85,14 @@ impl LinkPopoverState {
         trimmed.to_owned()
     }
 
-    pub(crate) fn can_open_in_workspace(
+    pub(crate) fn link_error_in_workspace(
         &self,
         active_doc_path: Option<&Path>,
         workspace_root: Option<&Path>,
         workspace_root_canonical: Option<&Path>,
         workspace_notes: &[crate::wikilink::WorkspaceNote],
         link_index_rev: u64,
-    ) -> bool {
+    ) -> Option<crate::document::LinkTargetError> {
         let effective = self.effective_url();
         if let Some(cached) = self.cached_can_open.borrow().as_ref()
             && cached.raw_url == effective
@@ -97,24 +100,31 @@ impl LinkPopoverState {
             && cached.workspace_root.as_deref() == workspace_root
             && cached.link_index_rev == link_index_rev
         {
-            return cached.can_open;
+            return cached.error.clone();
         }
-        let can_open = crate::document::resolve_link_target_in_workspace(
+        let error = crate::document::resolve_link_target_in_workspace_result(
             &effective,
             active_doc_path,
             workspace_root,
             workspace_root_canonical,
             workspace_notes,
         )
-        .is_some();
+        .err();
         *self.cached_can_open.borrow_mut() = Some(CachedLinkOpen {
             raw_url: effective,
             active_doc_path: active_doc_path.map(Path::to_path_buf),
             workspace_root: workspace_root.map(Path::to_path_buf),
             link_index_rev,
-            can_open,
+            error: error.clone(),
         });
-        can_open
+        error
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn can_open(&self, active_doc_path: Option<&Path>) -> bool {
+        self.link_error_in_workspace(active_doc_path, None, None, &[], 0)
+            .is_none()
     }
 }
 
@@ -1500,6 +1510,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         crate::ui::scaled_width(k, 210.0).min((win_w - reserved_w).max(160.0))
     };
 
+    let max_overlay_w = (win_w - 32.0).max(180.0);
+    let mut link_hint_visible = false;
+
     if let Some(lp) = &doc.link_popover {
         let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
         let url_field = crate::ui::scaled_row_height(
@@ -1575,13 +1588,14 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let can_open = lp.can_open_in_workspace(
+        let link_error = lp.link_error_in_workspace(
             doc.path(),
             s.folder_tree.root.as_deref(),
             s.folder_tree.root_canonical.as_deref(),
             &s.folder_tree.link_index.notes,
             s.folder_tree.link_index.rev,
         );
+        let can_open = link_error.is_none();
         let mut open_row = crate::ui::scaled_row_height(row().key("link-open"), k, 26.0, 3.0)
             .px(8.0)
             .center()
@@ -1610,41 +1624,73 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let remove_btn = crate::ui::accessible_button(
-            crate::ui::scaled_row_height(row().key("link-remove"), k, 26.0, 3.0)
-                .px(8.0)
-                .center()
-                .radius(6.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    text(t.remove)
-                        .font(k.ty.ui_compact)
-                        .color(c.text_muted)
-                        .a11y_hidden(),
-                ),
-            t.remove,
-            true,
-            k,
-            |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.remove_link_popover(tx);
-                }
-            },
-        );
-
-        let pop_card = row()
-            .key("link-popover")
-            .padding(6.0)
+        let mut controls_row = row()
             .gap(6.0)
             .center_y()
+            .child(url_field)
+            .child(apply_btn)
+            .child(open_btn);
+
+        if lp.has_existing_link {
+            let remove_btn = crate::ui::accessible_button(
+                crate::ui::scaled_row_height(row().key("link-remove"), k, 26.0, 3.0)
+                    .px(8.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .child(
+                        text(t.remove)
+                            .font(k.ty.ui_compact)
+                            .color(c.text_muted)
+                            .a11y_hidden(),
+                    ),
+                t.remove,
+                true,
+                k,
+                |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.remove_link_popover(tx);
+                    }
+                },
+            );
+            controls_row = controls_row.child(remove_btn);
+        }
+
+        let mut pop_card = col()
+            .key("link-popover")
+            .max_w(max_overlay_w)
+            .padding(6.0)
+            .gap(4.0)
             .radius(9.0)
             .fill(c.bg_base)
             .border(1.0, hairline)
-            .child(url_field)
-            .child(apply_btn)
-            .child(open_btn)
-            .child(remove_btn);
+            .child(controls_row);
+
+        if let Some(err) = link_error
+            && err != crate::document::LinkTargetError::Empty
+        {
+            link_hint_visible = true;
+            let hint_msg = crate::i18n::link_target_error_message(s.appearance.language, &err);
+            let hint_max_w = (link_input_w + crate::ui::scaled_width(k, 160.0))
+                .min((max_overlay_w - 12.0).max(160.0));
+            pop_card = pop_card.child(crate::ui::status_region(
+                row()
+                    .key("link-url-hint")
+                    .label(hint_msg.clone())
+                    .max_w(hint_max_w)
+                    .px(2.0)
+                    .child(
+                        text(hint_msg)
+                            .font(crate::ui::scaled_text_style(k, 11.5, 400.0, 15.0))
+                            .color(c.warning.fg)
+                            .wrap()
+                            .max_w(hint_max_w - 4.0)
+                            .a11y_hidden(),
+                    ),
+            ));
+        }
+
         stack = stack.child(k.elevate(pop_card, &k.elevation.overlay));
     }
 
@@ -1653,7 +1699,6 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         && caret[3] > 0.0
     {
         let bar_h = crate::ui::scaled_height(k, 26.0) + 12.0;
-        let max_overlay_w = (win_w - 32.0).max(180.0);
         let bar_w: f32 =
             crate::ui::scaled_width(k, if rich_kind.is_some() { 230.0 } else { 180.0 })
                 .min(max_overlay_w);
@@ -1665,7 +1710,12 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         let est_h = if doc.format_block_picker && rich_kind.is_some() {
             bar_h + 6.0 + 264.0
         } else if doc.link_popover.is_some() {
-            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0
+            let hint_h = if link_hint_visible {
+                crate::ui::scaled_height(k, 20.0) + 4.0
+            } else {
+                0.0
+            };
+            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0 + hint_h
         } else {
             bar_h
         };
