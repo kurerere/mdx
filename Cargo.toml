@@ -9,6 +9,7 @@ dev-scenes = []
 
 [dependencies]
 flate2 = "1"
+notify = "9"
 pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 regex = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "8e1b520d4b2a3127c18b0819eafb609ee5cfe5fe", features = ["native-file-dialog", "segmenter-dictionaries"] }

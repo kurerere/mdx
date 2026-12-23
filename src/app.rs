@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::BufWriter;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,6 +12,7 @@ use crate::export::{
     ExportFormat, ExportJob, ExportNotice, ExportOutcome, ExportWorker, HtmlExportOptions,
     default_export_file_name,
 };
+use crate::file_watcher::FileWatcher;
 use crate::folder_tree::{
     FolderScanJob, FolderScanWorker, FolderTreeState, MAX_INDEXED_FILES, RecursiveIndexJob,
     SidebarMode, create_new_markdown_file,
@@ -189,10 +190,446 @@ pub(crate) enum OverlayKind {
     UpdaterChangelog,
 }
 
+pub(crate) const MAX_CONFLICT_DIFF_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CONFLICT_DIFF_INPUT_LINES: usize = 2_000;
+pub(crate) const MAX_CONFLICT_DIFF_ROWS: usize = 400;
+const CONFLICT_DIFF_CONTEXT_LINES: usize = 3;
+const MAX_CONFLICT_LCS_CELLS: usize = 250_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictDiskContent {
+    Utf8 { text: String, truncated: bool },
+    NonUtf8,
+    Unreadable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SaveConflictDiffView {
+    #[default]
+    Unified,
+    SideBySide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveConflictDiffRowKind {
+    Context,
+    Removed,
+    Added,
+    Separator { skipped_lines: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SaveConflictDiffRow {
+    pub(crate) kind: SaveConflictDiffRowKind,
+    pub(crate) disk_line: Option<usize>,
+    pub(crate) memory_line: Option<usize>,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SideBySideDiffRow {
+    pub(crate) separator_skipped: Option<usize>,
+    pub(crate) disk_line: Option<usize>,
+    pub(crate) disk_text: Option<String>,
+    pub(crate) disk_removed: bool,
+    pub(crate) memory_line: Option<usize>,
+    pub(crate) memory_text: Option<String>,
+    pub(crate) memory_added: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveConflictDiffFallback {
+    NonUtf8,
+    Unreadable,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SaveConflictDiff {
+    pub(crate) rows: Vec<SaveConflictDiffRow>,
+    pub(crate) added_lines: usize,
+    pub(crate) removed_lines: usize,
+    pub(crate) truncated: bool,
+    pub(crate) fallback: Option<SaveConflictDiffFallback>,
+}
+
+impl SaveConflictDiff {
+    pub(crate) fn compute(disk: Option<&ConflictDiskContent>, memory_text: &str) -> Self {
+        let Some(disk) = disk else {
+            return Self {
+                fallback: Some(SaveConflictDiffFallback::Unreadable),
+                ..Self::default()
+            };
+        };
+        let (disk_text, mut truncated) = match disk {
+            ConflictDiskContent::Utf8 { text, truncated } => (text.as_str(), *truncated),
+            ConflictDiskContent::NonUtf8 => {
+                return Self {
+                    fallback: Some(SaveConflictDiffFallback::NonUtf8),
+                    ..Self::default()
+                };
+            }
+            ConflictDiskContent::Unreadable => {
+                return Self {
+                    fallback: Some(SaveConflictDiffFallback::Unreadable),
+                    ..Self::default()
+                };
+            }
+        };
+
+        let mut disk_lines: Vec<&str> = split_diff_lines(disk_text);
+        let mut memory_lines: Vec<&str> = split_diff_lines(memory_text);
+        if disk_lines.len() > MAX_CONFLICT_DIFF_INPUT_LINES {
+            disk_lines.truncate(MAX_CONFLICT_DIFF_INPUT_LINES);
+            truncated = true;
+        }
+        if memory_lines.len() > MAX_CONFLICT_DIFF_INPUT_LINES {
+            memory_lines.truncate(MAX_CONFLICT_DIFF_INPUT_LINES);
+            truncated = true;
+        }
+
+        let (raw_ops, lcs_truncated) = diff_lines_ops(&disk_lines, &memory_lines);
+        truncated |= lcs_truncated;
+
+        let mut added_lines = 0usize;
+        let mut removed_lines = 0usize;
+        for row in &raw_ops {
+            match row.kind {
+                SaveConflictDiffRowKind::Added => added_lines += 1,
+                SaveConflictDiffRowKind::Removed => removed_lines += 1,
+                SaveConflictDiffRowKind::Context | SaveConflictDiffRowKind::Separator { .. } => {}
+            }
+        }
+
+        if added_lines == 0 && removed_lines == 0 {
+            return Self {
+                rows: Vec::new(),
+                added_lines: 0,
+                removed_lines: 0,
+                truncated,
+                fallback: None,
+            };
+        }
+
+        let collapsed = collapse_diff_context(&raw_ops, CONFLICT_DIFF_CONTEXT_LINES);
+        let mut rows = collapsed;
+        if rows.len() > MAX_CONFLICT_DIFF_ROWS {
+            rows.truncate(MAX_CONFLICT_DIFF_ROWS);
+            truncated = true;
+        }
+
+        Self {
+            rows,
+            added_lines,
+            removed_lines,
+            truncated,
+            fallback: None,
+        }
+    }
+
+    pub(crate) fn side_by_side_rows(&self) -> Vec<SideBySideDiffRow> {
+        let mut out = Vec::with_capacity(self.rows.len());
+        let mut idx = 0usize;
+        while idx < self.rows.len() {
+            match self.rows[idx].kind {
+                SaveConflictDiffRowKind::Separator { skipped_lines } => {
+                    out.push(SideBySideDiffRow {
+                        separator_skipped: Some(skipped_lines),
+                        disk_line: None,
+                        disk_text: None,
+                        disk_removed: false,
+                        memory_line: None,
+                        memory_text: None,
+                        memory_added: false,
+                    });
+                    idx += 1;
+                }
+                SaveConflictDiffRowKind::Context => {
+                    let row = &self.rows[idx];
+                    out.push(SideBySideDiffRow {
+                        separator_skipped: None,
+                        disk_line: row.disk_line,
+                        disk_text: Some(row.text.clone()),
+                        disk_removed: false,
+                        memory_line: row.memory_line,
+                        memory_text: Some(row.text.clone()),
+                        memory_added: false,
+                    });
+                    idx += 1;
+                }
+                SaveConflictDiffRowKind::Removed | SaveConflictDiffRowKind::Added => {
+                    let mut removed = Vec::new();
+                    let mut added = Vec::new();
+                    while idx < self.rows.len()
+                        && matches!(
+                            self.rows[idx].kind,
+                            SaveConflictDiffRowKind::Removed | SaveConflictDiffRowKind::Added
+                        )
+                    {
+                        match self.rows[idx].kind {
+                            SaveConflictDiffRowKind::Removed => removed.push(&self.rows[idx]),
+                            SaveConflictDiffRowKind::Added => added.push(&self.rows[idx]),
+                            _ => unreachable!(),
+                        }
+                        idx += 1;
+                    }
+                    let count = removed.len().max(added.len());
+                    for pair_idx in 0..count {
+                        let left = removed.get(pair_idx).copied();
+                        let right = added.get(pair_idx).copied();
+                        out.push(SideBySideDiffRow {
+                            separator_skipped: None,
+                            disk_line: left.and_then(|r| r.disk_line),
+                            disk_text: left.map(|r| r.text.clone()),
+                            disk_removed: left.is_some(),
+                            memory_line: right.and_then(|r| r.memory_line),
+                            memory_text: right.map(|r| r.text.clone()),
+                            memory_added: right.is_some(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn split_diff_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+fn diff_lines_ops(disk: &[&str], memory: &[&str]) -> (Vec<SaveConflictDiffRow>, bool) {
+    let mut prefix = 0usize;
+    let min_len = disk.len().min(memory.len());
+    while prefix < min_len && disk[prefix] == memory[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (disk.len() - prefix)
+        && suffix < (memory.len() - prefix)
+        && disk[disk.len() - 1 - suffix] == memory[memory.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut rows = Vec::with_capacity(disk.len().max(memory.len()));
+    for (i, line) in disk[..prefix].iter().enumerate() {
+        rows.push(SaveConflictDiffRow {
+            kind: SaveConflictDiffRowKind::Context,
+            disk_line: Some(i + 1),
+            memory_line: Some(i + 1),
+            text: (*line).to_owned(),
+        });
+    }
+
+    let mid_disk = &disk[prefix..disk.len() - suffix];
+    let mid_mem = &memory[prefix..memory.len() - suffix];
+    let mut truncated = false;
+
+    if !mid_disk.is_empty() || !mid_mem.is_empty() {
+        if mid_disk.len().saturating_mul(mid_mem.len()) <= MAX_CONFLICT_LCS_CELLS {
+            let m = mid_disk.len();
+            let n = mid_mem.len();
+            let cols = n + 1;
+            let mut dp = vec![0u32; (m + 1) * cols];
+            for i in (0..m).rev() {
+                for j in (0..n).rev() {
+                    dp[i * cols + j] = if mid_disk[i] == mid_mem[j] {
+                        dp[(i + 1) * cols + (j + 1)] + 1
+                    } else {
+                        dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                    };
+                }
+            }
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < m && j < n {
+                if mid_disk[i] == mid_mem[j] {
+                    rows.push(SaveConflictDiffRow {
+                        kind: SaveConflictDiffRowKind::Context,
+                        disk_line: Some(prefix + i + 1),
+                        memory_line: Some(prefix + j + 1),
+                        text: mid_disk[i].to_owned(),
+                    });
+                    i += 1;
+                    j += 1;
+                } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                    rows.push(SaveConflictDiffRow {
+                        kind: SaveConflictDiffRowKind::Removed,
+                        disk_line: Some(prefix + i + 1),
+                        memory_line: None,
+                        text: mid_disk[i].to_owned(),
+                    });
+                    i += 1;
+                } else {
+                    rows.push(SaveConflictDiffRow {
+                        kind: SaveConflictDiffRowKind::Added,
+                        disk_line: None,
+                        memory_line: Some(prefix + j + 1),
+                        text: mid_mem[j].to_owned(),
+                    });
+                    j += 1;
+                }
+            }
+            while i < m {
+                rows.push(SaveConflictDiffRow {
+                    kind: SaveConflictDiffRowKind::Removed,
+                    disk_line: Some(prefix + i + 1),
+                    memory_line: None,
+                    text: mid_disk[i].to_owned(),
+                });
+                i += 1;
+            }
+            while j < n {
+                rows.push(SaveConflictDiffRow {
+                    kind: SaveConflictDiffRowKind::Added,
+                    disk_line: None,
+                    memory_line: Some(prefix + j + 1),
+                    text: mid_mem[j].to_owned(),
+                });
+                j += 1;
+            }
+        } else {
+            // Bounded fallback for very large rewrites to avoid O(m*n) memory/time spikes.
+            truncated = true;
+            let limit = MAX_CONFLICT_DIFF_ROWS / 2;
+            for (i, line) in mid_disk.iter().take(limit).enumerate() {
+                rows.push(SaveConflictDiffRow {
+                    kind: SaveConflictDiffRowKind::Removed,
+                    disk_line: Some(prefix + i + 1),
+                    memory_line: None,
+                    text: (*line).to_owned(),
+                });
+            }
+            for (j, line) in mid_mem.iter().take(limit).enumerate() {
+                rows.push(SaveConflictDiffRow {
+                    kind: SaveConflictDiffRowKind::Added,
+                    disk_line: None,
+                    memory_line: Some(prefix + j + 1),
+                    text: (*line).to_owned(),
+                });
+            }
+        }
+    }
+
+    let disk_suffix_start = disk.len() - suffix;
+    let mem_suffix_start = memory.len() - suffix;
+    for s in 0..suffix {
+        rows.push(SaveConflictDiffRow {
+            kind: SaveConflictDiffRowKind::Context,
+            disk_line: Some(disk_suffix_start + s + 1),
+            memory_line: Some(mem_suffix_start + s + 1),
+            text: disk[disk_suffix_start + s].to_owned(),
+        });
+    }
+
+    (rows, truncated)
+}
+
+fn collapse_diff_context(rows: &[SaveConflictDiffRow], context: usize) -> Vec<SaveConflictDiffRow> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut keep = vec![false; rows.len()];
+    for (idx, row) in rows.iter().enumerate() {
+        if !matches!(row.kind, SaveConflictDiffRowKind::Context) {
+            let start = idx.saturating_sub(context);
+            let end = (idx + context + 1).min(rows.len());
+            for slot in &mut keep[start..end] {
+                *slot = true;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < rows.len() {
+        if keep[idx] {
+            out.push(rows[idx].clone());
+            idx += 1;
+        } else {
+            let start = idx;
+            while idx < rows.len() && !keep[idx] {
+                idx += 1;
+            }
+            let skipped = idx - start;
+            if skipped == 1 {
+                out.push(rows[start].clone());
+            } else {
+                out.push(SaveConflictDiffRow {
+                    kind: SaveConflictDiffRowKind::Separator {
+                        skipped_lines: skipped,
+                    },
+                    disk_line: None,
+                    memory_line: None,
+                    text: String::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn read_bounded_conflict_disk_content(path: &Path) -> ConflictDiskContent {
+    let Ok(file) = std::fs::File::open(path) else {
+        return ConflictDiskContent::Unreadable;
+    };
+    let mut buf = Vec::new();
+    let cap = (MAX_CONFLICT_DIFF_BYTES as u64).saturating_add(1);
+    if file.take(cap).read_to_end(&mut buf).is_err() {
+        return ConflictDiskContent::Unreadable;
+    }
+    let truncated = buf.len() > MAX_CONFLICT_DIFF_BYTES;
+    if truncated {
+        buf.truncate(MAX_CONFLICT_DIFF_BYTES);
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => ConflictDiskContent::Utf8 { text, truncated },
+        Err(err) => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let bytes = err.into_bytes();
+            // If truncated mid-UTF-8-sequence at the byte cap, trim the trailing incomplete bytes.
+            if truncated
+                && bytes.len().saturating_sub(valid_up_to) < 4
+                && let Ok(text) = String::from_utf8(bytes[..valid_up_to].to_vec())
+            {
+                return ConflictDiskContent::Utf8 {
+                    text,
+                    truncated: true,
+                };
+            }
+            ConflictDiskContent::NonUtf8
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SaveConflictDialogState {
     pub(crate) tab_id: u64,
     pub(crate) path: PathBuf,
+    pub(crate) diff: SaveConflictDiff,
+    pub(crate) view_mode: SaveConflictDiffView,
+}
+
+impl SaveConflictDialogState {
+    pub(crate) fn new(
+        tab_id: u64,
+        path: PathBuf,
+        disk_content: Option<&ConflictDiskContent>,
+        memory_text: &str,
+    ) -> Self {
+        Self {
+            tab_id,
+            path,
+            diff: SaveConflictDiff::compute(disk_content, memory_text),
+            view_mode: SaveConflictDiffView::Unified,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,6 +845,7 @@ pub(crate) struct State {
     pub(crate) last_closed_session: Option<SessionManifest>,
     pub(crate) recovery_prompt: Option<RecoveryPromptState>,
     pub(crate) folder_scan_worker: FolderScanWorker,
+    pub(crate) file_watcher: FileWatcher,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
     pub(crate) io_activity: IoActivityState,
@@ -1360,6 +1798,7 @@ pub(crate) enum DocumentSaveOutcome {
     Conflict {
         disk_fingerprint: Option<ContentFingerprint>,
         disk_metadata: Option<DiskMetadata>,
+        disk_content: Option<ConflictDiskContent>,
     },
     IoError(std::io::Error),
 }
@@ -1525,6 +1964,11 @@ pub(crate) fn execute_document_save_job_at(
                 fingerprint: disk_fingerprint,
                 metadata: disk_meta,
             }) if disk_fingerprint != effective_expected => {
+                let disk_content = if is_auto_save {
+                    None
+                } else {
+                    Some(read_bounded_conflict_disk_content(&target_path))
+                };
                 return (
                     DocumentSaveResult {
                         job_id,
@@ -1537,6 +1981,7 @@ pub(crate) fn execute_document_save_job_at(
                         outcome: DocumentSaveOutcome::Conflict {
                             disk_fingerprint: Some(disk_fingerprint),
                             disk_metadata: Some(disk_meta),
+                            disk_content,
                         },
                     },
                     wake_handle,
@@ -1556,6 +2001,7 @@ pub(crate) fn execute_document_save_job_at(
                         outcome: DocumentSaveOutcome::Conflict {
                             disk_fingerprint: None,
                             disk_metadata: None,
+                            disk_content: None,
                         },
                     },
                     wake_handle,
@@ -1844,6 +2290,7 @@ impl Default for State {
             last_closed_session: None,
             recovery_prompt: None,
             folder_scan_worker: FolderScanWorker::new(),
+            file_watcher: FileWatcher::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
             io_activity: IoActivityState::default(),
@@ -3019,6 +3466,240 @@ impl State {
         }
     }
 
+    pub(crate) fn reconcile_file_watcher(&mut self) {
+        let mut desired: BTreeSet<PathBuf> = BTreeSet::new();
+        let collect_tab_parents = |tabs: &[Tab], out: &mut BTreeSet<PathBuf>| {
+            for tab in tabs {
+                let Some(doc) = tab.as_document() else {
+                    continue;
+                };
+                let Some(path) = doc.path() else {
+                    continue;
+                };
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    out.insert(parent.to_path_buf());
+                }
+                if let Some(canon) = doc.canonical_path() {
+                    if let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        out.insert(parent.to_path_buf());
+                    }
+                } else if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+                    && let Some(canon) = crate::windows::canonicalize_path(path)
+                    && let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty())
+                {
+                    out.insert(parent.to_path_buf());
+                }
+            }
+        };
+        let collect_folder_dirs = |sidebar_open: bool,
+                                   sidebar_mode: SidebarMode,
+                                   tree: &FolderTreeState,
+                                   out: &mut BTreeSet<PathBuf>| {
+            if !sidebar_open || sidebar_mode != SidebarMode::Files {
+                return;
+            }
+            if let Some(root) = &tree.root {
+                out.insert(root.clone());
+            }
+            for dir in &tree.expanded {
+                out.insert(dir.clone());
+            }
+        };
+
+        if self.is_window_open(&self.loaded_window) {
+            collect_tab_parents(&self.tabs, &mut desired);
+            collect_folder_dirs(
+                self.sidebar_open,
+                self.sidebar_mode,
+                &self.folder_tree,
+                &mut desired,
+            );
+        }
+        for (key, slot) in &self.other_windows {
+            if !self.is_window_open(key) {
+                continue;
+            }
+            collect_tab_parents(&slot.tabs, &mut desired);
+            collect_folder_dirs(
+                slot.sidebar_open,
+                self.sidebar_mode,
+                &slot.folder_tree,
+                &mut desired,
+            );
+        }
+
+        self.file_watcher
+            .sync_watches(desired, self.primary_handle.clone());
+    }
+
+    pub(crate) fn check_document_freshness_for_paths(
+        &mut self,
+        paths: &[PathBuf],
+        tx: &mut Tx,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let changed_canonicals: Vec<Option<PathBuf>> = paths
+            .iter()
+            .map(|p| crate::windows::canonicalize_path(p))
+            .collect();
+        let wake_handle = self.primary_handle.clone();
+        let mut jobs: Vec<DocumentIoJob> = Vec::new();
+        let mut seen_tabs: HashSet<u64> = HashSet::new();
+
+        let matches_doc = |doc: &OpenDocument, doc_path: &Path| -> bool {
+            let doc_parent = doc_path.parent();
+            let doc_canon = doc.canonical_path().map(Path::to_path_buf).or_else(|| {
+                if std::fs::symlink_metadata(doc_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate::windows::canonicalize_path(doc_path)
+                } else {
+                    None
+                }
+            });
+            let doc_canon_parent = doc_canon.as_deref().and_then(Path::parent);
+
+            for (changed, changed_canon) in paths.iter().zip(changed_canonicals.iter()) {
+                if changed == doc_path || doc_parent == Some(changed.as_path()) {
+                    return true;
+                }
+                if let Some(dc) = doc_canon.as_deref() {
+                    if changed == dc || doc_canon_parent == Some(changed.as_path()) {
+                        return true;
+                    }
+                    if let Some(cc) = changed_canon.as_deref()
+                        && (cc == dc || doc_canon_parent == Some(cc))
+                    {
+                        return true;
+                    }
+                } else if let Some(cc) = changed_canon.as_deref()
+                    && (cc == doc_path || doc_parent == Some(cc))
+                {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut collect_tabs = |tabs: &[Tab]| {
+            for tab in tabs {
+                if !seen_tabs.insert(tab.id) {
+                    continue;
+                }
+                let Some(doc) = tab.as_document() else {
+                    continue;
+                };
+                let Some(path) = doc.path() else {
+                    continue;
+                };
+                if matches_doc(doc, path) {
+                    jobs.push(DocumentIoJob::CheckFreshness {
+                        tab_id: tab.id,
+                        path: path.to_path_buf(),
+                        expected_fingerprint: doc.saved_fingerprint,
+                        expected_disk_metadata: doc.disk_metadata,
+                        reload_gen: doc.reload_gen,
+                        wake_handle: wake_handle.clone(),
+                    });
+                }
+            }
+        };
+
+        if self.is_window_open(&self.loaded_window) {
+            collect_tabs(&self.tabs);
+        }
+        for (key, slot) in &self.other_windows {
+            if self.is_window_open(key) {
+                collect_tabs(&slot.tabs);
+            }
+        }
+
+        let enqueued = !jobs.is_empty();
+        for job in jobs {
+            self.doc_io_worker.enqueue(job);
+        }
+        if enqueued && self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        enqueued
+    }
+
+    pub(crate) fn apply_file_watcher_events(&mut self, tx: &mut Tx) -> bool {
+        let paths = self.file_watcher.drain_events();
+        if paths.is_empty() {
+            return false;
+        }
+        let freshness_enqueued = self.check_document_freshness_for_paths(&paths, tx);
+
+        let mut folder_refreshed = false;
+        if self.sidebar_mode == SidebarMode::Files {
+            let mut internal_paths: Vec<PathBuf> = Vec::new();
+            if let Some(cfg_path) = self.config_path.as_deref() {
+                for p in [
+                    cfg_path.to_path_buf(),
+                    session::session_manifest_path(cfg_path),
+                    session::recovery_dir_path(cfg_path),
+                ] {
+                    if let Some(canon) = crate::windows::canonicalize_path(&p)
+                        && canon != p
+                    {
+                        internal_paths.push(canon);
+                    }
+                    internal_paths.push(p);
+                }
+            }
+            let dir_needs_refresh =
+                |tree: &FolderTreeState, dir: &Path, dir_canon: Option<&Path>| -> bool {
+                    folder_dir_needs_refresh(tree, dir, dir_canon, &paths, &internal_paths)
+                };
+
+            let mut windows_to_refresh: Vec<String> = Vec::new();
+            if self.is_window_open(&self.loaded_window) && self.sidebar_open {
+                let root_canon = self.folder_tree.root_canonical.as_deref();
+                let root_match = self
+                    .folder_tree
+                    .root
+                    .as_deref()
+                    .is_some_and(|r| dir_needs_refresh(&self.folder_tree, r, root_canon));
+                let expanded_match = self
+                    .folder_tree
+                    .expanded
+                    .iter()
+                    .any(|d| dir_needs_refresh(&self.folder_tree, d, None));
+                if root_match || expanded_match {
+                    windows_to_refresh.push(self.loaded_window.clone());
+                }
+            }
+            for (key, slot) in &self.other_windows {
+                if !self.is_window_open(key) || !slot.sidebar_open {
+                    continue;
+                }
+                let root_canon = slot.folder_tree.root_canonical.as_deref();
+                let root_match = slot
+                    .folder_tree
+                    .root
+                    .as_deref()
+                    .is_some_and(|r| dir_needs_refresh(&slot.folder_tree, r, root_canon));
+                let expanded_match = slot
+                    .folder_tree
+                    .expanded
+                    .iter()
+                    .any(|d| dir_needs_refresh(&slot.folder_tree, d, None));
+                if root_match || expanded_match {
+                    windows_to_refresh.push(key.clone());
+                }
+            }
+            for win_key in windows_to_refresh {
+                self.with_window_slot(&win_key, |s| {
+                    s.refresh_folder_tree();
+                });
+                folder_refreshed = true;
+            }
+        }
+
+        freshness_enqueued || folder_refreshed
+    }
+
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
         if self.settings.take().is_some() {
             self.restore_overlay_focus(OverlayKind::Settings, None, tx);
@@ -3292,6 +3973,7 @@ impl State {
             self.errors.clear_for_tab_save(closing_tab_id);
             self.mark_session_manifest_dirty();
         }
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn close_other_tabs(&mut self, id: &str) {
@@ -3323,6 +4005,7 @@ impl State {
             }
         }
         self.mark_session_manifest_dirty();
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
@@ -3352,6 +4035,7 @@ impl State {
             }
         }
         self.mark_session_manifest_dirty();
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
@@ -3381,6 +4065,7 @@ impl State {
             }
         }
         self.mark_session_manifest_dirty();
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
@@ -3858,6 +4543,9 @@ impl State {
                 }
             }
         }
+        if changed {
+            self.reconcile_file_watcher();
+        }
         changed
     }
 
@@ -4052,6 +4740,7 @@ impl State {
                         if !is_auto_save || path_changed {
                             s.refresh_folder_tree();
                         }
+                        s.reconcile_file_watcher();
                         s.persist_config();
                         s.errors.clear_for_tab_save(tab_id);
                         clean_save
@@ -4059,10 +4748,15 @@ impl State {
                     DocumentSaveOutcome::Conflict {
                         disk_fingerprint,
                         disk_metadata,
+                        disk_content,
                     } => {
+                        let mut memory_text = String::new();
                         if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
                             && let Some(doc) = s.tabs[tab_idx].as_document_mut()
                         {
+                            if !is_auto_save {
+                                memory_text = doc.markdown_text();
+                            }
                             doc.auto_save_in_flight_rev = None;
                             doc.auto_save_at = None;
                             doc.auto_save_conflict_rev = Some(doc.edit_rev);
@@ -4092,10 +4786,12 @@ impl State {
                                 s.push_error(err);
                             }
                         } else if s.save_conflict.is_none() {
-                            s.open_save_conflict(SaveConflictDialogState {
+                            s.open_save_conflict(SaveConflictDialogState::new(
                                 tab_id,
-                                path: path.clone(),
-                            });
+                                path.clone(),
+                                disk_content.as_ref(),
+                                &memory_text,
+                            ));
                         }
                         false
                     }
@@ -5347,6 +6043,9 @@ impl State {
                 }
             }
         }
+        if changed {
+            self.reconcile_file_watcher();
+        }
         changed
     }
 
@@ -5749,6 +6448,7 @@ impl State {
             self.mark_session_manifest_dirty();
             self.sync_active_document_text_scale();
             self.sync_auto_folder_root();
+            self.reconcile_file_watcher();
             return;
         }
         self.commit_active_document_block();
@@ -5762,6 +6462,7 @@ impl State {
         self.mark_session_manifest_dirty();
         self.sync_active_document_text_scale();
         self.sync_auto_folder_root();
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn toggle_sidebar(&mut self, _tx: &mut Tx) {
@@ -5769,6 +6470,7 @@ impl State {
         self.reset_outline_minimap_state();
         if self.sidebar_open {
             self.sidebar_open = false;
+            self.reconcile_file_watcher();
             return;
         }
         self.sidebar_open = true;
@@ -5783,6 +6485,7 @@ impl State {
         {
             document.refresh_source_headings_if_dirty();
         }
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn set_sidebar_mode(&mut self, mode: SidebarMode) {
@@ -5801,6 +6504,7 @@ impl State {
         {
             document.refresh_source_headings_if_dirty();
         }
+        self.reconcile_file_watcher();
         self.persist_config();
     }
 
@@ -5828,6 +6532,7 @@ impl State {
             self.persist_config();
         }
         self.errors.clear_open_dialog();
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn sync_auto_folder_root(&mut self) {
@@ -5857,6 +6562,7 @@ impl State {
         self.folder_tree.set_root(parent_dir.clone(), false);
         let ancestors = self.folder_tree.ancestor_canonicals_for(&parent_dir);
         self.enqueue_folder_scan_job(parent_dir, ancestors);
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn toggle_folder_expand(&mut self, dir: &Path) {
@@ -5864,6 +6570,7 @@ impl State {
             let ancestors = self.folder_tree.ancestor_canonicals_for(dir);
             self.enqueue_folder_scan_job(dir.to_path_buf(), ancestors);
         }
+        self.reconcile_file_watcher();
     }
 
     pub(crate) fn toggle_folder_show_all(&mut self) {
@@ -6765,6 +7472,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let watcher_changed = s.apply_file_watcher_events(tx);
+    if s.primary_handle.is_none() && s.file_watcher.has_pending() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let dirty_changed = s.poll_dirty_reconciles(now, tx);
     let saved_badges_changed = s.poll_saved_tab_badges(now, tx);
     let auto_save_changed = s.poll_auto_save_and_recovery(now, tx);
@@ -6781,6 +7492,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || folder_scan_changed
+        || watcher_changed
         || dirty_changed
         || saved_badges_changed
         || auto_save_changed
@@ -6788,4 +7500,70 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || source_metadata_changed
         || default_editor_changed
         || updater_changed
+}
+
+fn is_mdx_temp_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            (name.starts_with(".mdx-save-")
+                || name.starts_with(".mdx-cfg-")
+                || name.starts_with(".mdx-session-")
+                || name.starts_with(".mdx-recovery-"))
+                && name.ends_with(".tmp")
+        })
+}
+
+fn folder_dir_needs_refresh(
+    tree: &FolderTreeState,
+    dir: &Path,
+    dir_canon: Option<&Path>,
+    paths: &[PathBuf],
+    internal_paths: &[PathBuf],
+) -> bool {
+    for p in paths {
+        let is_dir_self = p == dir || dir_canon.is_some_and(|dc| p == dc);
+        let is_direct_child =
+            p.parent() == Some(dir) || dir_canon.is_some_and(|dc| p.parent() == Some(dc));
+        if !is_dir_self && !is_direct_child {
+            continue;
+        }
+        if is_dir_self {
+            return true;
+        }
+        if is_mdx_temp_file(p) {
+            continue;
+        }
+        if internal_paths.iter().any(|internal| p == internal) {
+            continue;
+        }
+        let Some(crate::folder_tree::DirScanState::Loaded(entries)) = tree.entries.get(dir) else {
+            return true;
+        };
+        let existing = p.file_name().and_then(|name| {
+            entries
+                .iter()
+                .find(|entry| entry.path.file_name() == Some(name))
+        });
+        match (existing, std::fs::symlink_metadata(p)) {
+            // New entry appeared on disk that is not in the cached listing.
+            (None, Ok(_)) => return true,
+            // Transient file created and already removed/renamed before debounce flushed.
+            (None, Err(_)) => {}
+            // Previously listed entry was removed or renamed away.
+            (Some(_), Err(_)) => return true,
+            // Existing entry still exists: only rescan if its file/dir kind changed.
+            (Some(entry), Ok(sym_meta)) => {
+                let current_is_dir = if sym_meta.file_type().is_symlink() {
+                    std::fs::metadata(p).is_ok_and(|m| m.is_dir())
+                } else {
+                    sym_meta.is_dir()
+                };
+                if current_is_dir != entry.is_dir {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

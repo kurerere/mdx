@@ -455,5 +455,116 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 )),
             });
         }),
+        ("save-conflict", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: concat!(
+                    "# Project Roadmap\n",
+                    "\n",
+                    "## Milestones\n",
+                    "- [x] Core Markdown parser\n",
+                    "- [ ] Watch open files on disk\n",
+                    "- [ ] Publish v0.3 release notes\n",
+                    "\n",
+                    "Updated externally by git pull.\n",
+                )
+                .to_owned(),
+                truncated: false,
+            };
+            let memory = concat!(
+                "# Project Roadmap\n",
+                "\n",
+                "## Milestones\n",
+                "- [x] Core Markdown parser\n",
+                "- [x] Watch open files on disk with debounce\n",
+                "- [x] Add conflict diff preview modal\n",
+                "- [ ] Publish v0.3 release notes\n",
+                "\n",
+                "Edited locally in mdx.\n",
+            );
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("ROADMAP.md"),
+                Some(&disk),
+                memory,
+            ));
+        }),
+        ("save-conflict-side-by-side", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: concat!(
+                    "# Project Roadmap\n",
+                    "\n",
+                    "## Milestones\n",
+                    "- [x] Core Markdown parser\n",
+                    "- [ ] Watch open files on disk\n",
+                    "- [ ] Publish v0.3 release notes\n",
+                    "\n",
+                    "Updated externally by git pull.\n",
+                )
+                .to_owned(),
+                truncated: false,
+            };
+            let memory = concat!(
+                "# Project Roadmap\n",
+                "\n",
+                "## Milestones\n",
+                "- [x] Core Markdown parser\n",
+                "- [x] Watch open files on disk with debounce\n",
+                "- [x] Add conflict diff preview modal\n",
+                "- [ ] Publish v0.3 release notes\n",
+                "\n",
+                "Edited locally in mdx.\n",
+            );
+            let mut dialog = SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("ROADMAP.md"),
+                Some(&disk),
+                memory,
+            );
+            dialog.view_mode = SaveConflictDiffView::SideBySide;
+            s.open_save_conflict(dialog);
+        }),
+        ("save-conflict-dark", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Dark;
+            s.appearance.language = Language::En;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: concat!(
+                    "# Project Roadmap\n",
+                    "\n",
+                    "## Milestones\n",
+                    "- [x] Core Markdown parser\n",
+                    "- [ ] Watch open files on disk\n",
+                    "- [ ] Publish v0.3 release notes\n",
+                    "\n",
+                    "Updated externally by git pull.\n",
+                )
+                .to_owned(),
+                truncated: false,
+            };
+            let memory = concat!(
+                "# Project Roadmap\n",
+                "\n",
+                "## Milestones\n",
+                "- [x] Core Markdown parser\n",
+                "- [x] Watch open files on disk with debounce\n",
+                "- [x] Add conflict diff preview modal\n",
+                "- [ ] Publish v0.3 release notes\n",
+                "\n",
+                "Edited locally in mdx.\n",
+            );
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("ROADMAP.md"),
+                Some(&disk),
+                memory,
+            ));
+        }),
     ]
 }
