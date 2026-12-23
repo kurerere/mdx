@@ -6,15 +6,14 @@ use crate::find_replace::highlights_for_ranges;
 use crate::i18n::{Language, expand_lines, strings};
 use crate::mermaid;
 use crate::table::subtle_scrollbar_style;
-use crate::ui::markdown_style;
+use crate::ui::markdown_style_fluid_for_width;
 use rune::{Color, Cursor, Drag, El, Key, TextEdit, TextStyle, Tx, col, el, memo, row};
-use rune_kit::{
-    Button, ButtonVariant, CodeEditor, CodeFrame, CodeView, ControlSize, Kit, Markdown,
-};
+use rune_kit::{Button, ButtonVariant, CodeEditor, CodeView, ControlSize, Kit, Markdown};
 
 #[cfg(test)]
 std::thread_local! {
     static CODE_SOURCE_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIFF_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CODE_CARD_BUILD_NANOS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
 }
 
@@ -27,6 +26,16 @@ pub(crate) fn reset_code_source_view_build_counter() {
 #[cfg(test)]
 pub(crate) fn code_source_view_build_count() -> usize {
     CODE_SOURCE_VIEW_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_diff_view_build_counter() {
+    DIFF_VIEW_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn diff_view_build_count() -> usize {
+    DIFF_VIEW_BUILDS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -80,7 +89,6 @@ pub(crate) fn wrap_code_frame(
         full_lines,
     } = meta;
     let t = strings(lang);
-    let c = &k.c;
     let lines = full_lines;
     let collapsible = !is_mermaid && lines > COLLAPSE_LINE_COUNT;
 
@@ -149,20 +157,13 @@ pub(crate) fn wrap_code_frame(
     }
     controls = controls.child(copy);
 
-    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
-    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
-    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
-    let header = row()
-        .w_full()
-        .min_h(k.text_size(32.0).round())
-        .px(10.0)
-        .py(3.0)
-        .center_y()
-        .justify_between()
-        .fill(header_fill)
-        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
-        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
-        .child(controls);
+    let palette = crate::ui::block_card_palette(k);
+    let header = crate::ui::block_card_header(
+        code_lang_trigger(block_id, language, picker_open, lang, k),
+        controls,
+        true,
+        k,
+    );
     let body = if collapsible && !expanded {
         card.max_h(crate::ui::scaled_height(k, COLLAPSED_CODE_HEIGHT))
             .clip_soft(18.0)
@@ -174,21 +175,13 @@ pub(crate) fn wrap_code_frame(
         col()
             .key(format!("code-frame-{index}"))
             .w_full()
-            .fill(fill)
-            .border(0.5, hairline)
+            .fill(palette.fill)
+            .border(0.5, palette.hairline)
             .radius(8.0)
             .clip_rounded(8.0)
             .child(header)
             .child(body),
     )
-}
-
-pub(crate) fn code_frame(card: El, frame: &CodeFrame<'_>, meta: CodeFrameMeta, k: &Kit) -> El {
-    let card = card
-        .fill(Color::TRANSPARENT)
-        .border(0.0, Color::TRANSPARENT)
-        .radius(0.0);
-    wrap_code_frame(card, frame.language, meta, k)
 }
 
 pub(crate) struct CodeCardSpec<'a> {
@@ -305,32 +298,39 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
         };
         wrap_code_frame(card_content, language, meta, k)
     } else if language.is_some_and(|l| l.eq_ignore_ascii_case("diff")) && find_ranges.is_empty() {
-        let style = markdown_style(
-            k,
-            crate::ui::quantize_preview_width_for(prose_w, prose_width),
-        )
-        .prose_center(false);
-        let raw = blocks::serialize_code_block(fence, display_body);
-        let lang_owned = language.map(str::to_owned);
-        let frame_kit = k.clone();
-        Markdown::new(raw)
-            .selectable(true)
-            .scroll_wide(true)
-            .wrap_anywhere(true)
-            .style(style)
-            .code_frame_key((
+        let diff_view = memo(
+            format!("diff-view-{tab_id}-{block_id}"),
+            (
+                reload_gen,
+                block_rev,
+                language,
+                expanded,
                 k.dark,
                 k.text_scale().to_bits(),
-                expanded,
-                copied,
-                code_index,
-                lang_owned,
-                picker_open,
-                lang,
-                full_lines,
-            ))
-            .code_frame(move |card, frame| code_frame(card, frame, meta, &frame_kit))
-            .build(k)
+                prose_width,
+            ),
+            || {
+                #[cfg(test)]
+                DIFF_VIEW_BUILDS.with(|c| c.set(c.get() + 1));
+                let diff_prose_w = prose_width.max_width().unwrap_or(prose_w);
+                let style = markdown_style_fluid_for_width(k, diff_prose_w)
+                    .prose_center(false)
+                    .code_margin(0.0, 0.0);
+                let raw = blocks::serialize_code_block(fence, display_body);
+                Markdown::new(raw)
+                    .selectable(true)
+                    .scroll_wide(true)
+                    .wrap_anywhere(true)
+                    .style(style)
+                    .code_frame(|card, _frame| {
+                        card.fill(Color::TRANSPARENT)
+                            .border(0.0, Color::TRANSPARENT)
+                            .radius(0.0)
+                    })
+                    .build(k)
+            },
+        );
+        wrap_code_frame(diff_view, language, meta, k)
     } else {
         let code_view = memo(
             format!("code-view-{tab_id}-{block_id}"),
@@ -403,11 +403,10 @@ pub(crate) fn render_code_editor_card(
     lang: Language,
 ) -> El {
     let t = strings(lang);
-    let c = &k.c;
     let is_mermaid = mermaid::is_mermaid_language(language);
-    let hairline = k.alpha(c.text_base, if k.dark { 0.18 } else { 0.09 });
-    let fill = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 });
-    let header_fill = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.052 });
+    let palette = crate::ui::block_card_palette(k);
+    let fill = palette.fill;
+    let hairline = palette.hairline;
     let copy_label = if copied { t.copied } else { t.copy };
     let copy_btn = Button::new(copy_label)
         .variant(ButtonVariant::Ghost)
@@ -432,17 +431,12 @@ pub(crate) fn render_code_editor_card(
         })
         .build(k)
         .key("finish-code-edit");
-    let header = row()
-        .w_full()
-        .min_h(k.text_size(32.0).round())
-        .px(10.0)
-        .py(3.0)
-        .center_y()
-        .justify_between()
-        .fill(header_fill)
-        .border_sides([0.0, 0.0, 0.5, 0.0], hairline)
-        .child(code_lang_trigger(block_id, language, picker_open, lang, k))
-        .child(row().center_y().gap(4.0).child(finish_btn).child(copy_btn));
+    let header = crate::ui::block_card_header(
+        code_lang_trigger(block_id, language, picker_open, lang, k),
+        row().center_y().gap(4.0).child(finish_btn).child(copy_btn),
+        true,
+        k,
+    );
     let lines = edit.text.split('\n').take(24).count().clamp(3, 24);
     let editor_w = (prose_w.min(760.0) - 1.0).max(120.0);
     let editor = CodeEditor::new(edit)

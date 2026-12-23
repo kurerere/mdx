@@ -784,6 +784,37 @@ impl TableEditState {
         }
     }
 
+    pub(crate) fn from_grid(mut grid: Vec<Vec<TextEdit>>) -> Option<Self> {
+        if grid.is_empty() {
+            return None;
+        }
+        let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if cols == 0 {
+            return None;
+        }
+        for row in &mut grid {
+            for cell in row.iter_mut() {
+                cell.focused = false;
+            }
+            while row.len() < cols {
+                row.push(new_cell_edit("", false));
+            }
+        }
+        let headers = grid.remove(0);
+        let row_revs = vec![0; 1 + grid.len()];
+        Some(Self {
+            alignments: vec![TableAlign::None; cols],
+            headers,
+            rows: grid,
+            active_cell: (0, 0),
+            row_revs,
+            committed_header_label_rev: std::cell::Cell::new(0),
+            dirty_cells: std::cell::RefCell::new(Vec::new()),
+            cached_metrics: std::cell::RefCell::new(None),
+            cached_heights: std::cell::RefCell::new(None),
+        })
+    }
+
     fn sync_row_revs_len(&mut self) {
         let total = self.total_rows();
         if self.row_revs.len() != total {
@@ -872,6 +903,40 @@ impl TableEditState {
         1 + self.rows.len()
     }
 
+    pub(crate) fn ensure_size(&mut self, min_rows: usize, min_cols: usize) {
+        let target_cols = min_cols.max(self.col_count());
+        let target_rows = min_rows.max(self.total_rows());
+        let mut resized = false;
+
+        if self.headers.len() < target_cols {
+            let add = target_cols - self.headers.len();
+            self.alignments.resize(target_cols, TableAlign::Left);
+            for _ in 0..add {
+                self.headers.push(new_cell_edit("", false));
+            }
+            for row in &mut self.rows {
+                while row.len() < target_cols {
+                    row.push(new_cell_edit("", false));
+                }
+            }
+            resized = true;
+        }
+
+        while self.total_rows() < target_rows {
+            let cols = self.col_count();
+            self.rows
+                .push((0..cols).map(|_| new_cell_edit("", false)).collect());
+            resized = true;
+        }
+
+        if resized {
+            self.sync_row_revs_len();
+            self.bump_row_revs_from(0);
+            *self.cached_metrics.borrow_mut() = None;
+            *self.cached_heights.borrow_mut() = None;
+        }
+    }
+
     pub(crate) fn cell(&self, r: usize, c: usize) -> Option<&TextEdit> {
         if r == 0 {
             self.headers.get(c)
@@ -910,9 +975,7 @@ impl TableEditState {
         let col_idx = c.min(self.col_count() - 1);
         self.clear_focus();
         if let Some(target) = self.cell_mut(row_idx, col_idx) {
-            let clamped = target
-                .text
-                .floor_char_boundary(caret.min(target.text.len()));
+            let clamped = target.text.floor_char_boundary(caret);
             target.set_caret(clamped);
             target.focused = true;
         }
@@ -1474,8 +1537,9 @@ fn table_cell_widget(
                         _ => None,
                     })
                     .flatten();
-                let opened = url.is_some_and(|url| crate::document::open_link(s, &url, tx));
-                if !opened {
+                if let Some(url) = url {
+                    let _ = crate::document::open_link(s, &url, tx);
+                } else {
                     tx.live_only();
                 }
                 return;

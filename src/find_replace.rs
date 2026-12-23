@@ -441,6 +441,48 @@ impl FindReplaceState {
         };
     }
 
+    pub(crate) fn replace_blocks_matches(&mut self, mut updates: Vec<(usize, Vec<MatchLocation>)>) {
+        if updates.is_empty() {
+            return;
+        }
+        updates.sort_by_key(|(bi, _)| *bi);
+        let mut deduped: Vec<(usize, Vec<MatchLocation>)> = Vec::with_capacity(updates.len());
+        for (bi, locs) in updates {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == bi
+            {
+                last.1 = locs;
+            } else {
+                deduped.push((bi, locs));
+            }
+        }
+
+        let old_matches = std::mem::take(&mut self.matches);
+        let mut merged = Vec::with_capacity(old_matches.len());
+        let mut old_iter = old_matches.into_iter().peekable();
+
+        for (upd_bi, upd_locs) in deduped {
+            while let Some(loc) = old_iter.peek() {
+                if loc.block_index().is_some_and(|bi| bi < upd_bi) {
+                    merged.push(old_iter.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            while let Some(loc) = old_iter.peek() {
+                if loc.block_index() == Some(upd_bi) {
+                    old_iter.next();
+                } else {
+                    break;
+                }
+            }
+            merged.extend(upd_locs);
+        }
+        merged.extend(old_iter);
+
+        self.set_matches(merged);
+    }
+
     pub(crate) fn splice_source_matches(
         &mut self,
         window_start: usize,
@@ -686,8 +728,8 @@ fn contains_html_entity(raw: &str) -> bool {
 
 #[inline]
 fn contains_html_br_tag(raw: &str) -> bool {
-    raw.as_bytes().windows(3).any(|w| {
-        w[0] == b'<' && w[1].eq_ignore_ascii_case(&b'b') && w[2].eq_ignore_ascii_case(&b'r')
+    raw.as_bytes().array_windows().any(|&[a, b, c]| {
+        a == b'<' && b.eq_ignore_ascii_case(&b'b') && c.eq_ignore_ascii_case(&b'r')
     })
 }
 
@@ -3130,6 +3172,120 @@ mod tests {
         fr.splice_block_matches(10, 0, Vec::new());
         fr.splice_block_matches(30, 2, Vec::new());
         fr.splice_block_matches(40, 3, Vec::new());
+        assert!(fr.matches.is_empty());
+        assert_eq!(fr.current, 0);
+        assert_matches_rebuilt(&fr, &all_blocks);
+    }
+
+    #[test]
+    fn replace_blocks_matches_merges_and_keeps_block_index_in_sync() {
+        let assert_matches_rebuilt = |fr: &FindReplaceState, all_blocks: &[u64]| {
+            let mut rebuilt = FindReplaceState {
+                open: fr.open,
+                current: fr.current,
+                ..Default::default()
+            };
+            rebuilt.set_matches(fr.matches.clone());
+            assert_eq!(fr.current, rebuilt.current);
+            for &bid in all_blocks {
+                assert_eq!(
+                    fr.block_find_sig(bid),
+                    rebuilt.block_find_sig(bid),
+                    "block_find_sig mismatch for block {bid}"
+                );
+                assert_eq!(
+                    fr.rich_or_code_ranges_for(bid),
+                    rebuilt.rich_or_code_ranges_for(bid),
+                    "rich_or_code_ranges_for mismatch for block {bid}"
+                );
+                assert_eq!(
+                    fr.table_ranges_for(bid),
+                    rebuilt.table_ranges_for(bid),
+                    "table_ranges_for mismatch for block {bid}"
+                );
+            }
+        };
+
+        let all_blocks = [10u64, 20, 30, 40, 50, 99];
+        let mut fr = FindReplaceState {
+            open: true,
+            ..Default::default()
+        };
+        fr.set_matches(vec![
+            MatchLocation::Rich {
+                block_id: 10,
+                block_index: 0,
+                range: 0..3,
+            },
+            MatchLocation::Code {
+                block_id: 30,
+                block_index: 2,
+                range: 4..7,
+            },
+            MatchLocation::TableCell {
+                block_id: 40,
+                block_index: 3,
+                row: 0,
+                col: 1,
+                range: 2..5,
+            },
+        ]);
+        fr.current = 2;
+
+        // Unsorted + duplicate block_index + new block_id replacing block 30 at index 2 + clear block 0.
+        fr.replace_blocks_matches(vec![
+            (
+                4,
+                vec![MatchLocation::Rich {
+                    block_id: 50,
+                    block_index: 4,
+                    range: 1..4,
+                }],
+            ),
+            (
+                2,
+                vec![MatchLocation::Code {
+                    block_id: 30,
+                    block_index: 2,
+                    range: 0..1,
+                }],
+            ),
+            (
+                2,
+                vec![MatchLocation::Code {
+                    block_id: 99,
+                    block_index: 2,
+                    range: 8..11,
+                }],
+            ),
+            (0, Vec::new()),
+            (
+                1,
+                vec![
+                    MatchLocation::Rich {
+                        block_id: 20,
+                        block_index: 1,
+                        range: 0..2,
+                    },
+                    MatchLocation::Rich {
+                        block_id: 20,
+                        block_index: 1,
+                        range: 5..7,
+                    },
+                ],
+            ),
+        ]);
+        assert_eq!(fr.matches.len(), 5);
+        assert_eq!(fr.block_find_sig(30), 0);
+        assert_matches_rebuilt(&fr, &all_blocks);
+
+        // Clear all blocks in one batch.
+        fr.replace_blocks_matches(vec![
+            (1, Vec::new()),
+            (2, Vec::new()),
+            (3, Vec::new()),
+            (4, Vec::new()),
+        ]);
         assert!(fr.matches.is_empty());
         assert_eq!(fr.current, 0);
         assert_matches_rebuilt(&fr, &all_blocks);
