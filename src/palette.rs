@@ -568,6 +568,9 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                         | ShortcutAction::Save
                         | ShortcutAction::ExportHtml
                         | ShortcutAction::ExportPdf
+                        | ShortcutAction::Print
+                        | ShortcutAction::CopyAsHtml
+                        | ShortcutAction::CopyAsMarkdown
                         | ShortcutAction::Reload
                 );
                 if preserves_previous_focus
@@ -1303,7 +1306,7 @@ mod tests {
         execute_palette_item(&mut s, toggle, &mut tx);
         let expected_mode = match initial_mode {
             DocumentMode::Preview => DocumentMode::Source,
-            DocumentMode::Source => DocumentMode::Preview,
+            DocumentMode::Source | DocumentMode::Split => DocumentMode::Preview,
         };
         assert_eq!(s.active_document().unwrap().mode, expected_mode);
         assert!(s.command_palette.is_none());

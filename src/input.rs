@@ -17,7 +17,11 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::SaveAs
         | ShortcutAction::ExportHtml
         | ShortcutAction::ExportPdf
+        | ShortcutAction::Print
+        | ShortcutAction::CopyAsHtml
+        | ShortcutAction::CopyAsMarkdown
         | ShortcutAction::ToggleMode
+        | ShortcutAction::ToggleSplit
         | ShortcutAction::ToggleOutline => s.active_document().is_some(),
         ShortcutAction::Reload => s.active_document().is_some_and(|d| d.path().is_some()),
         ShortcutAction::FindNext | ShortcutAction::FindPrev => s
@@ -25,6 +29,7 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
             .is_some_and(OpenDocument::find_replace_open),
         ShortcutAction::QuickSwitcher
         | ShortcutAction::CommandPalette
+        | ShortcutAction::FindInFolder
         | ShortcutAction::OpenFile
         | ShortcutAction::OpenFolder
         | ShortcutAction::NewDocument
@@ -66,6 +71,10 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             } else {
                 false
             }
+        }
+        ShortcutAction::FindInFolder => {
+            s.open_workspace_search(tx);
+            true
         }
         ShortcutAction::Replace => {
             if s.active_document().is_some() {
@@ -110,7 +119,10 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::ExportHtml => {
             if s.active_document().is_some() {
-                request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+                let tab_id = s.active_tab().id;
+                if !s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html) {
+                    request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+                }
                 true
             } else {
                 false
@@ -118,8 +130,32 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::ExportPdf => {
             if s.active_document().is_some() {
-                request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+                let tab_id = s.active_tab().id;
+                if !s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf) {
+                    request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+                }
                 true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::Print => {
+            if s.active_document().is_some() {
+                request_print_active_document(s, tx)
+            } else {
+                false
+            }
+        }
+        ShortcutAction::CopyAsHtml => {
+            if s.active_document().is_some() {
+                copy_active_as_html(s, tx)
+            } else {
+                false
+            }
+        }
+        ShortcutAction::CopyAsMarkdown => {
+            if s.active_document().is_some() {
+                copy_active_as_markdown(s, tx)
             } else {
                 false
             }
@@ -152,6 +188,14 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         ShortcutAction::ToggleMode => {
             if s.active_document().is_some() {
                 toggle_document_mode(s, tx);
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::ToggleSplit => {
+            if s.active_document().is_some() {
+                toggle_split_mode(s, tx);
                 true
             } else {
                 false
@@ -215,11 +259,25 @@ fn is_inline_link_editor_focused(s: &State, tx: &Tx) -> bool {
 
 pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
     s.outline_drag = None;
+    s.split_drag = None;
     s.reset_outline_minimap_state();
     if let Some(document) = s.active_document_mut() {
         match document.mode {
             DocumentMode::Preview => document.switch_to_source_with_tx(tx),
-            DocumentMode::Source => document.switch_to_preview_with_tx(tx),
+            DocumentMode::Source | DocumentMode::Split => document.switch_to_preview_with_tx(tx),
+        }
+        s.mark_session_manifest_dirty();
+    }
+}
+
+pub(crate) fn toggle_split_mode(s: &mut State, tx: &mut Tx) {
+    s.outline_drag = None;
+    s.split_drag = None;
+    s.reset_outline_minimap_state();
+    if let Some(document) = s.active_document_mut() {
+        match document.mode {
+            DocumentMode::Split => document.switch_to_preview_with_tx(tx),
+            DocumentMode::Preview | DocumentMode::Source => document.switch_to_split_with_tx(tx),
         }
         s.mark_session_manifest_dirty();
     }
@@ -227,6 +285,7 @@ pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
 
 pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
     s.outline_drag = None;
+    s.split_drag = None;
     s.reset_outline_minimap_state();
     if s.active_document().is_none() {
         return;
@@ -237,7 +296,7 @@ pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
         s.sidebar_mode = SidebarMode::Outline;
         s.sidebar_open = true;
         if let Some(document) = s.active_document_mut()
-            && document.mode == DocumentMode::Source
+            && document.mode.uses_source_buffer()
         {
             document.refresh_source_headings_if_dirty();
         }
@@ -376,6 +435,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if s.shortcuts.matches(ShortcutAction::FindInFolder, ev, tx) {
+        return dispatch_shortcut_action(s, ShortcutAction::FindInFolder, tx);
+    }
     if s.shortcuts.matches(ShortcutAction::Find, ev, tx) && s.active_document().is_some() {
         return dispatch_shortcut_action(s, ShortcutAction::Find, tx);
     }
@@ -407,8 +469,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     let cmd_ch = format::command_char(&ev.key);
+    let search_input_focused = s.workspace_search.query.focused;
     if ev.mods.cmd
         && !ev.mods.alt
+        && !search_input_focused
         && let Some(doc) = s.active_document_mut()
         && !doc.find_replace_input_focused()
         && doc.link_popover.is_none()
@@ -426,7 +490,8 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if let Some(doc) = s.active_document_mut()
+    if !search_input_focused
+        && let Some(doc) = s.active_document_mut()
         && doc.mode == DocumentMode::Preview
         && !doc.find_replace_input_focused()
     {
@@ -601,6 +666,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::SaveAs,
         ShortcutAction::ExportHtml,
         ShortcutAction::ExportPdf,
+        ShortcutAction::Print,
+        ShortcutAction::CopyAsHtml,
+        ShortcutAction::CopyAsMarkdown,
         ShortcutAction::Save,
         ShortcutAction::OpenFile,
         ShortcutAction::OpenFolder,
@@ -608,6 +676,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::NewTab,
         ShortcutAction::CloseTab,
         ShortcutAction::ToggleMode,
+        ShortcutAction::ToggleSplit,
         ShortcutAction::ToggleSidebar,
         ShortcutAction::ToggleOutline,
         ShortcutAction::ToggleFocusMode,

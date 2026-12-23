@@ -35,8 +35,10 @@ mod templates;
 mod tests;
 mod ui;
 mod updater;
+mod wikilink;
 mod windows;
 mod worker;
+mod workspace_search;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,9 +56,9 @@ pub(crate) use document::{COLLAPSE_LINE_COUNT, COLLAPSED_CODE_HEIGHT, DocumentMo
 pub(crate) use hit_test::hit_test_rich_edit;
 #[cfg(test)]
 pub(crate) use tests::TEST_SAMPLE;
-pub(crate) use ui::{
-    APP_ICON_DARK_PNG, APP_ICON_LIGHT_PNG, horizontal_rule, kit, vertical_rule, view,
-};
+#[cfg(test)]
+pub(crate) use ui::kit;
+pub(crate) use ui::{APP_ICON_DARK_PNG, APP_ICON_LIGHT_PNG, horizontal_rule, vertical_rule, view};
 
 fn is_headless_cli() -> bool {
     std::env::args().skip(1).any(|arg| {

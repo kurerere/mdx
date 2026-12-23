@@ -197,8 +197,21 @@ pub struct Strings {
     pub close_settings: &'static str,
     pub preview: &'static str,
     pub source: &'static str,
+    pub split: &'static str,
     pub outline: &'static str,
     pub files: &'static str,
+    pub search: &'static str,
+    pub search_in_folder_placeholder: &'static str,
+    pub search_prompt: &'static str,
+    pub search_scanning: &'static str,
+    pub search_no_results: &'static str,
+    pub search_clear: &'static str,
+    pub backlinks: &'static str,
+    pub no_backlinks: &'static str,
+    pub backlinks_loading: &'static str,
+    pub backlinks_open_folder_hint: &'static str,
+    pub no_matching_notes: &'static str,
+    pub wikilink_autocomplete_label: &'static str,
     pub open_folder: &'static str,
     pub open_folder_title: &'static str,
     pub new_file_in_folder: &'static str,
@@ -211,6 +224,7 @@ pub struct Strings {
     pub outline_minimap: &'static str,
     pub no_headings: &'static str,
     pub resize_outline: &'static str,
+    pub resize_split: &'static str,
     pub narrow_sidebar: &'static str,
     pub widen_sidebar: &'static str,
     pub copy: &'static str,
@@ -251,6 +265,16 @@ pub struct Strings {
     pub export_pdf_title: &'static str,
     pub export_html: &'static str,
     pub export_pdf: &'static str,
+    pub print_document: &'static str,
+    pub copy_as_html: &'static str,
+    pub copy_as_markdown: &'static str,
+    pub copied_as_html: &'static str,
+    pub copied_as_markdown: &'static str,
+    pub exporting_html: &'static str,
+    pub exporting_pdf: &'static str,
+    pub export_open_file: &'static str,
+    pub export_reveal_folder: &'static str,
+    pub open_print_html: &'static str,
     pub open_in_browser: &'static str,
     pub dismiss_notice: &'static str,
     pub all_files_filter: &'static str,
@@ -265,8 +289,10 @@ pub struct Strings {
     pub default_md_editor_unsupported: &'static str,
     pub default_md_editor_opened_settings: &'static str,
     pub auto_save: &'static str,
+    pub auto_save_description: &'static str,
     pub auto_save_interval: &'static str,
     pub restore_session: &'static str,
+    pub restore_session_description: &'static str,
     pub toggle_on: &'static str,
     pub toggle_off: &'static str,
     pub language: &'static str,
@@ -277,6 +303,7 @@ pub struct Strings {
     pub theme_light: &'static str,
     pub theme_dark: &'static str,
     pub markdown_preview_sample: &'static str,
+    pub markdown_preview_body: &'static str,
     pub text_size: &'static str,
     pub prose_width: &'static str,
     pub prose_width_narrow: &'static str,
@@ -293,6 +320,7 @@ pub struct Strings {
     pub base_font: &'static str,
     pub font_default: &'static str,
     pub font_monospace: &'static str,
+    pub loading_system_fonts: &'static str,
     pub search_fonts: &'static str,
     pub no_fonts_found: &'static str,
 
@@ -438,6 +466,13 @@ pub struct Strings {
     pub recovery_apply_recovered: &'static str,
     pub recovery_keep_disk: &'static str,
     pub recovery_discard_drafts: &'static str,
+    pub recovery_close: &'static str,
+    pub recovery_status_conflict: &'static str,
+    pub recovery_status_recovered: &'static str,
+    pub recovery_confirm_discard_drafts: &'static str,
+    pub recovery_confirm_discard_conflicts: &'static str,
+    pub recovery_confirm_discard_drafts_warning: &'static str,
+    pub recovery_confirm_discard_conflicts_warning: &'static str,
 
     pub find_placeholder: &'static str,
     pub replace_placeholder: &'static str,
@@ -477,6 +512,7 @@ pub struct Strings {
     pub shortcut_quick_switcher: &'static str,
     pub shortcut_command_palette: &'static str,
     pub shortcut_find: &'static str,
+    pub shortcut_find_in_folder: &'static str,
     pub shortcut_replace: &'static str,
     pub shortcut_reload: &'static str,
     pub shortcut_find_next: &'static str,
@@ -484,6 +520,7 @@ pub struct Strings {
     pub shortcut_save: &'static str,
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
+    pub shortcut_toggle_split: &'static str,
     pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
@@ -524,7 +561,7 @@ pub static ZH: Strings = Strings {
     move_tab_left: "向左移动标签页",
     move_tab_right: "向右移动标签页",
     move_tab_new_window: "移动标签页到新窗口",
-    tab_context_menu: "标签页操作",
+    tab_context_menu: "当前标签页操作",
     tab_busy: "处理中",
     tab_attention: "有未保存修改",
     tab_unread: "未读",
@@ -535,8 +572,21 @@ pub static ZH: Strings = Strings {
     close_settings: "关闭设置",
     preview: "预览",
     source: "源码",
+    split: "分屏",
     outline: "大纲",
     files: "文件",
+    search: "搜索",
+    search_in_folder_placeholder: "在文件夹中搜索…",
+    search_prompt: "输入关键词以搜索文件夹中的 Markdown 文件",
+    search_scanning: "正在搜索…",
+    search_no_results: "未找到匹配结果",
+    search_clear: "清除搜索",
+    backlinks: "反向链接",
+    no_backlinks: "暂无反向链接",
+    backlinks_loading: "正在索引链接…",
+    backlinks_open_folder_hint: "打开文件夹中的文档以查看反向链接",
+    no_matching_notes: "无匹配笔记",
+    wikilink_autocomplete_label: "笔记链接补全",
     open_folder: "打开文件夹",
     open_folder_title: "打开文件夹",
     new_file_in_folder: "新建 Markdown 文件",
@@ -549,6 +599,7 @@ pub static ZH: Strings = Strings {
     outline_minimap: "文档大纲",
     no_headings: "暂无标题",
     resize_outline: "调整大纲宽度",
+    resize_split: "调整分屏比例",
     narrow_sidebar: "缩小侧边栏",
     widen_sidebar: "加宽侧边栏",
     copy: "复制",
@@ -589,6 +640,16 @@ pub static ZH: Strings = Strings {
     export_pdf_title: "导出 PDF",
     export_html: "导出 HTML",
     export_pdf: "导出 PDF",
+    print_document: "打印",
+    copy_as_html: "复制为 HTML",
+    copy_as_markdown: "复制为 Markdown",
+    copied_as_html: "已复制 HTML 到剪贴板",
+    copied_as_markdown: "已复制 Markdown 到剪贴板",
+    exporting_html: "正在导出 HTML…",
+    exporting_pdf: "正在导出 PDF…",
+    export_open_file: "打开",
+    export_reveal_folder: "打开所在文件夹",
+    open_print_html: "打开可打印 HTML",
     open_in_browser: "在浏览器中打开",
     dismiss_notice: "关闭提示",
     all_files_filter: "所有文件",
@@ -603,8 +664,10 @@ pub static ZH: Strings = Strings {
     default_md_editor_unsupported: "当前系统不支持",
     default_md_editor_opened_settings: "已打开系统默认应用设置，请选择 mdx。",
     auto_save: "定时自动保存",
+    auto_save_description: "按所选间隔自动保存已修改的本地文件，未命名草稿不会自动保存。",
     auto_save_interval: "自动保存间隔",
     restore_session: "启动时恢复上次标签页",
+    restore_session_description: "正常启动时重新打开上次的标签页；关闭后，异常退出时的崩溃恢复仍会生效。",
     toggle_on: "已开启",
     toggle_off: "已关闭",
     language: "语言",
@@ -615,6 +678,7 @@ pub static ZH: Strings = Strings {
     theme_light: "浅色",
     theme_dark: "深色",
     markdown_preview_sample: "Markdown 预览",
+    markdown_preview_body: "清晰排版，专注阅读与写作。",
     text_size: "字体大小",
     prose_width: "正文宽度",
     prose_width_narrow: "窄",
@@ -631,6 +695,7 @@ pub static ZH: Strings = Strings {
     base_font: "基础字体",
     font_default: "默认",
     font_monospace: "等宽",
+    loading_system_fonts: "正在加载系统字体…",
     search_fonts: "搜索字体…",
     no_fonts_found: "未找到字体",
 
@@ -776,6 +841,13 @@ pub static ZH: Strings = Strings {
     recovery_apply_recovered: "应用恢复的修改",
     recovery_keep_disk: "保留磁盘版本",
     recovery_discard_drafts: "丢弃草稿",
+    recovery_close: "关闭",
+    recovery_status_conflict: "冲突",
+    recovery_status_recovered: "已恢复",
+    recovery_confirm_discard_drafts: "永久删除草稿",
+    recovery_confirm_discard_conflicts: "永久删除冲突草稿",
+    recovery_confirm_discard_drafts_warning: "确定要永久删除这些未保存草稿吗？此操作无法撤销。",
+    recovery_confirm_discard_conflicts_warning: "确定要永久删除冲突文件的恢复草稿并保留磁盘版本吗？此操作无法撤销。",
 
     find_placeholder: "查找",
     replace_placeholder: "替换",
@@ -815,6 +887,7 @@ pub static ZH: Strings = Strings {
     shortcut_quick_switcher: "快速切换文件",
     shortcut_command_palette: "命令面板",
     shortcut_find: "查找",
+    shortcut_find_in_folder: "在文件夹中查找",
     shortcut_replace: "替换",
     shortcut_reload: "刷新文档",
     shortcut_find_next: "下一个匹配",
@@ -822,6 +895,7 @@ pub static ZH: Strings = Strings {
     shortcut_save: "保存",
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
+    shortcut_toggle_split: "切换分屏视图",
     shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
@@ -862,7 +936,7 @@ pub static EN: Strings = Strings {
     move_tab_left: "Move Tab Left",
     move_tab_right: "Move Tab Right",
     move_tab_new_window: "Move Tab to New Window",
-    tab_context_menu: "Tab Actions",
+    tab_context_menu: "Active Tab Actions",
     tab_busy: "Working",
     tab_attention: "Unsaved changes",
     tab_unread: "Unread",
@@ -873,8 +947,21 @@ pub static EN: Strings = Strings {
     close_settings: "Close Settings",
     preview: "Preview",
     source: "Source",
+    split: "Split",
     outline: "Outline",
     files: "Files",
+    search: "Search",
+    search_in_folder_placeholder: "Search in folder…",
+    search_prompt: "Type to search Markdown files in this folder",
+    search_scanning: "Searching…",
+    search_no_results: "No results found",
+    search_clear: "Clear search",
+    backlinks: "Backlinks",
+    no_backlinks: "No backlinks",
+    backlinks_loading: "Indexing links…",
+    backlinks_open_folder_hint: "Open a note in a folder to see backlinks",
+    no_matching_notes: "No matching notes",
+    wikilink_autocomplete_label: "Wiki-link note suggestions",
     open_folder: "Open Folder",
     open_folder_title: "Open Folder",
     new_file_in_folder: "New Markdown File",
@@ -887,6 +974,7 @@ pub static EN: Strings = Strings {
     outline_minimap: "Document outline",
     no_headings: "No headings",
     resize_outline: "Resize outline",
+    resize_split: "Resize split panes",
     narrow_sidebar: "Narrow sidebar",
     widen_sidebar: "Widen sidebar",
     copy: "Copy",
@@ -927,6 +1015,16 @@ pub static EN: Strings = Strings {
     export_pdf_title: "Export PDF",
     export_html: "Export HTML",
     export_pdf: "Export PDF",
+    print_document: "Print",
+    copy_as_html: "Copy as HTML",
+    copy_as_markdown: "Copy as Markdown",
+    copied_as_html: "Copied HTML to clipboard",
+    copied_as_markdown: "Copied Markdown to clipboard",
+    exporting_html: "Exporting HTML…",
+    exporting_pdf: "Exporting PDF…",
+    export_open_file: "Open",
+    export_reveal_folder: "Reveal Folder",
+    open_print_html: "Open Print HTML",
     open_in_browser: "Open in Browser",
     dismiss_notice: "Dismiss notice",
     all_files_filter: "All Files",
@@ -941,8 +1039,10 @@ pub static EN: Strings = Strings {
     default_md_editor_unsupported: "Unavailable",
     default_md_editor_opened_settings: "Opened system Default Apps settings. Select mdx there.",
     auto_save: "Auto Save",
+    auto_save_description: "Automatically saves modified files at the chosen interval. Untitled drafts are skipped.",
     auto_save_interval: "Auto Save Interval",
     restore_session: "Restore Session on Startup",
+    restore_session_description: "Reopens your previous tabs on normal startup. Crash recovery stays active even when turned off.",
     toggle_on: "On",
     toggle_off: "Off",
     language: "Language",
@@ -953,6 +1053,7 @@ pub static EN: Strings = Strings {
     theme_light: "Light",
     theme_dark: "Dark",
     markdown_preview_sample: "Markdown Preview",
+    markdown_preview_body: "Clear typography for reading.",
     text_size: "Text Size",
     prose_width: "Prose Width",
     prose_width_narrow: "Narrow",
@@ -969,6 +1070,7 @@ pub static EN: Strings = Strings {
     base_font: "Base Font",
     font_default: "Default",
     font_monospace: "Monospace",
+    loading_system_fonts: "Loading system fonts…",
     search_fonts: "Search fonts…",
     no_fonts_found: "No fonts found",
 
@@ -1114,6 +1216,13 @@ pub static EN: Strings = Strings {
     recovery_apply_recovered: "Apply Recovered Edits",
     recovery_keep_disk: "Keep Disk Version",
     recovery_discard_drafts: "Discard Drafts",
+    recovery_close: "Close",
+    recovery_status_conflict: "Conflict",
+    recovery_status_recovered: "Recovered",
+    recovery_confirm_discard_drafts: "Delete Drafts Permanently",
+    recovery_confirm_discard_conflicts: "Delete Conflicted Drafts",
+    recovery_confirm_discard_drafts_warning: "Permanently delete these unsaved drafts? This cannot be undone.",
+    recovery_confirm_discard_conflicts_warning: "Permanently delete the conflicted recovery drafts and keep the disk versions? This cannot be undone.",
 
     find_placeholder: "Find",
     replace_placeholder: "Replace",
@@ -1153,6 +1262,7 @@ pub static EN: Strings = Strings {
     shortcut_quick_switcher: "Quick Switcher",
     shortcut_command_palette: "Command Palette",
     shortcut_find: "Find",
+    shortcut_find_in_folder: "Find in Folder",
     shortcut_replace: "Replace",
     shortcut_reload: "Reload from Disk",
     shortcut_find_next: "Find Next",
@@ -1160,6 +1270,7 @@ pub static EN: Strings = Strings {
     shortcut_save: "Save",
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
+    shortcut_toggle_split: "Toggle Split View",
     shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
@@ -1203,6 +1314,39 @@ pub const fn strings(lang: Language) -> &'static Strings {
     }
 }
 
+pub fn workspace_search_summary(
+    lang: Language,
+    matches: usize,
+    files: usize,
+    scanning: bool,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if scanning {
+                format!("{matches} 个结果，{files} 个文件（搜索中…）")
+            } else {
+                format!("{matches} 个结果，{files} 个文件")
+            }
+        }
+        Language::En => {
+            let match_word = if matches == 1 { "result" } else { "results" };
+            let file_word = if files == 1 { "file" } else { "files" };
+            if scanning {
+                format!("{matches} {match_word} in {files} {file_word} (searching…)")
+            } else {
+                format!("{matches} {match_word} in {files} {file_word}")
+            }
+        }
+    }
+}
+
+pub fn workspace_search_truncated_notice(lang: Language, limit: usize) -> String {
+    match lang {
+        Language::Zh => format!("结果已达上限，仅显示前 {limit} 条匹配"),
+        Language::En => format!("Showing first {limit} matches (limit reached)"),
+    }
+}
+
 pub fn expand_lines(lang: Language, lines: usize) -> String {
     match lang {
         Language::Zh => format!("展开 {lines} 行"),
@@ -1220,6 +1364,41 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
 pub fn footnote_backref_label(lang: Language, label: &str) -> String {
     let base = strings(lang).footnote_backref;
     format!("{base} {label}")
+}
+
+pub fn footnote_ref_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("脚注 {label}"),
+        Language::En => format!("Footnote {label}"),
+    }
+}
+
+pub fn footnote_missing_def_tooltip(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("缺少脚注定义 [^{label}]"),
+        Language::En => format!("Missing footnote definition [^{label}]"),
+    }
+}
+
+pub fn footnote_unreferenced_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正文中未引用脚注 [^{label}]"),
+        Language::En => format!("Footnote [^{label}] has no inline reference"),
+    }
+}
+
+pub fn footnote_def_not_found_notice(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("未找到脚注 [^{label}] 的定义。"),
+        Language::En => format!("Footnote definition [^{label}] was not found."),
+    }
+}
+
+pub fn footnote_ref_not_found_notice(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正文中未找到脚注 [^{label}] 的引用。"),
+        Language::En => format!("No inline reference to footnote [^{label}] was found."),
+    }
 }
 
 pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
@@ -1442,7 +1621,32 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
         AppError::DropImageRequiresOpenDoc => strings(lang).drop_image_open_doc_first.to_owned(),
         AppError::DropMixedImagesSkipped => strings(lang).drop_mixed_images_skipped.to_owned(),
         AppError::PasteImageTargetGone { .. } => strings(lang).paste_image_target_gone.to_owned(),
-        AppError::ExportDocument { path, error, .. } => error.localized_message(lang, path),
+        AppError::ExportDocument {
+            path,
+            error,
+            fallback_html_path,
+            ..
+        } => {
+            let base = error.localized_message(lang, path);
+            match fallback_html_path {
+                Some(fallback_path) => {
+                    let fb_name = display_file_name(fallback_path);
+                    match lang {
+                        Language::Zh => {
+                            format!(
+                                "{base}。已生成可打印 HTML（{fb_name}），可重试导出 PDF 或打开可打印 HTML。"
+                            )
+                        }
+                        Language::En => {
+                            format!(
+                                "{base}. Saved print-ready HTML ({fb_name}) — retry PDF export or open the print-ready HTML."
+                            )
+                        }
+                    }
+                }
+                None => base,
+            }
+        }
         AppError::AutoSaveConflict { path, .. } => {
             error_auto_save_conflict(lang, &display_file_name(path))
         }
@@ -1556,30 +1760,24 @@ pub fn default_editor_error_message(lang: Language, error: &DefaultEditorError) 
     }
 }
 
-pub fn error_export_write_file(lang: Language, name: &str, err: &str) -> String {
+pub fn error_export_write_file(lang: Language, name: &str) -> String {
     match lang {
-        Language::Zh => format!("无法导出 {name}：{err}"),
-        Language::En => format!("Failed to export {name}: {err}"),
+        Language::Zh => format!("无法导出 {name}"),
+        Language::En => format!("Failed to export {name}"),
     }
 }
 
-pub fn error_export_browser_launch(lang: Language, err: &str) -> String {
+pub fn error_export_browser_launch(lang: Language) -> String {
     match lang {
-        Language::Zh => format!("无法启动浏览器以生成 PDF：{err}"),
-        Language::En => format!("Failed to launch browser for PDF export: {err}"),
+        Language::Zh => "无法启动浏览器以生成 PDF".to_owned(),
+        Language::En => "Failed to launch browser for PDF export".to_owned(),
     }
 }
 
-pub fn error_export_browser_failed(lang: Language, code: Option<i32>, stderr: &str) -> String {
-    let detail = if stderr.is_empty() {
-        code.map(|c| format!("exit code {c}"))
-            .unwrap_or_else(|| "unknown error".to_owned())
-    } else {
-        stderr.chars().take(180).collect()
-    };
+pub fn error_export_browser_failed(lang: Language) -> String {
     match lang {
-        Language::Zh => format!("PDF 导出失败（浏览器退出异常）：{detail}"),
-        Language::En => format!("PDF export failed (browser exited with error): {detail}"),
+        Language::Zh => "PDF 导出失败（浏览器退出异常）".to_owned(),
+        Language::En => "PDF export failed (browser exited with error)".to_owned(),
     }
 }
 
@@ -1597,6 +1795,19 @@ pub fn error_export_empty_output(lang: Language, name: &str) -> String {
     }
 }
 
+pub(crate) fn export_in_progress_message(
+    lang: Language,
+    format: crate::export::ExportFormat,
+    name: &str,
+) -> String {
+    match (lang, format) {
+        (Language::Zh, crate::export::ExportFormat::Html) => format!("正在导出 HTML 至 {name}…"),
+        (Language::Zh, crate::export::ExportFormat::Pdf) => format!("正在导出 PDF 至 {name}…"),
+        (Language::En, crate::export::ExportFormat::Html) => format!("Exporting HTML to {name}…"),
+        (Language::En, crate::export::ExportFormat::Pdf) => format!("Exporting PDF to {name}…"),
+    }
+}
+
 pub fn export_succeeded_message(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("已导出至 {name}"),
@@ -1611,6 +1822,17 @@ pub fn export_pdf_fallback_message(lang: Language, name: &str) -> String {
         ),
         Language::En => format!(
             "No Chrome, Edge, or Chromium browser found. Generated print-ready HTML ({name}) — open it in your browser to save as PDF."
+        ),
+    }
+}
+
+pub fn print_ready_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => {
+            format!("已在浏览器中打开打印视图（{name}）。如未自动打开，可点击“在浏览器中打开”。")
+        }
+        Language::En => format!(
+            "Opened print view ({name}) in your browser. Click \"Open in Browser\" if it did not open automatically."
         ),
     }
 }
@@ -1682,42 +1904,39 @@ pub fn update_error_message(lang: Language, error: &UpdateError) -> String {
     }
 }
 
-pub fn error_save_config(lang: Language, err: &str) -> String {
+pub fn error_save_config(lang: Language) -> String {
     match lang {
-        Language::Zh => format!("无法保存设置：{err}"),
-        Language::En => format!("Failed to save settings: {err}"),
+        Language::Zh => "无法保存设置".to_owned(),
+        Language::En => "Failed to save settings".to_owned(),
     }
 }
 
-pub fn warning_corrupt_config(lang: Language, backup_path: Option<&Path>, err: &str) -> String {
+pub fn warning_corrupt_config(lang: Language, backup_path: Option<&Path>) -> String {
     match (lang, backup_path) {
-        (Language::Zh, Some(path)) => format!(
-            "配置文件已损坏，已备份至 {} 并加载默认设置（{err}）",
-            path.display()
-        ),
-        (Language::Zh, None) => format!("配置文件已损坏，已加载默认设置（{err}）"),
-        (Language::En, Some(path)) => format!(
-            "Settings file was corrupted; backed up to {} and loaded defaults ({err})",
-            path.display()
-        ),
-        (Language::En, None) => format!("Settings file was corrupted; loaded defaults ({err})"),
-    }
-}
-
-pub fn warning_unreadable_config(lang: Language, backup_path: Option<&Path>, err: &str) -> String {
-    match (lang, backup_path) {
-        (Language::Zh, Some(path)) => format!(
-            "无法读取配置文件，已备份至 {} 并加载默认设置（{err}）",
-            path.display()
-        ),
-        (Language::Zh, None) => format!("无法读取配置文件，已加载默认设置（{err}）"),
-        (Language::En, Some(path)) => format!(
-            "Settings file could not be read; backed up to {} and loaded defaults ({err})",
-            path.display()
-        ),
-        (Language::En, None) => {
-            format!("Settings file could not be read; loaded defaults ({err})")
+        (Language::Zh, Some(path)) => {
+            format!("配置文件已损坏，已备份至 {} 并加载默认设置", path.display())
         }
+        (Language::Zh, None) => "配置文件已损坏，已加载默认设置".to_owned(),
+        (Language::En, Some(path)) => format!(
+            "Settings file was corrupted; backed up to {} and loaded defaults",
+            path.display()
+        ),
+        (Language::En, None) => "Settings file was corrupted; loaded defaults".to_owned(),
+    }
+}
+
+pub fn warning_unreadable_config(lang: Language, backup_path: Option<&Path>) -> String {
+    match (lang, backup_path) {
+        (Language::Zh, Some(path)) => format!(
+            "无法读取配置文件，已备份至 {} 并加载默认设置",
+            path.display()
+        ),
+        (Language::Zh, None) => "无法读取配置文件，已加载默认设置".to_owned(),
+        (Language::En, Some(path)) => format!(
+            "Settings file could not be read; backed up to {} and loaded defaults",
+            path.display()
+        ),
+        (Language::En, None) => "Settings file could not be read; loaded defaults".to_owned(),
     }
 }
 
@@ -2310,6 +2529,44 @@ pub fn recovery_prompt_description(
             Language::Zh => "、",
             Language::En => ", ",
         });
+        let clean_total = untitled_count + clean_file_count;
+        if clean_total > 0 {
+            return match lang {
+                Language::Zh => {
+                    let clean_summary = match (untitled_count, clean_file_count) {
+                        (u, f) if u > 0 && f > 0 => {
+                            format!("{u} 份未命名草稿和 {f} 份文件草稿")
+                        }
+                        (u, 0) => format!("{u} 份未命名草稿"),
+                        (_, f) => format!("{f} 份文件草稿"),
+                    };
+                    format!(
+                        "检测到上次异常退出留下的未保存草稿。已自动恢复 {clean_summary}，另外以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"
+                    )
+                }
+                Language::En => {
+                    let untitled_part = match untitled_count {
+                        0 => None,
+                        1 => Some("1 untitled draft".to_owned()),
+                        u => Some(format!("{u} untitled drafts")),
+                    };
+                    let file_part = match clean_file_count {
+                        0 => None,
+                        1 => Some("1 file draft".to_owned()),
+                        f => Some(format!("{f} file drafts")),
+                    };
+                    let clean_summary = match (untitled_part, file_part) {
+                        (Some(u), Some(f)) => format!("{u} and {f}"),
+                        (Some(u), None) => u,
+                        (None, Some(f)) => f,
+                        (None, None) => unreachable!(),
+                    };
+                    format!(
+                        "Unsaved drafts were found after an unexpected exit. {clean_summary} recovered automatically, and these files changed on disk externally: {joined}. Apply the recovered edits over the disk versions?"
+                    )
+                }
+            };
+        }
         return match lang {
             Language::Zh => format!(
                 "检测到上次异常退出留下的未保存草稿。以下文件在磁盘上已被外部修改：{joined}。是否将恢复的修改应用到编辑器中？"

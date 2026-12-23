@@ -82,6 +82,20 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             load_scene_doc(s);
             s.appearance.theme = Theme::Dark;
         }),
+        ("split", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Light;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split();
+            }
+        }),
+        ("split-dark", |s| {
+            load_scene_doc(s);
+            s.appearance.theme = Theme::Dark;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split();
+            }
+        }),
         ("en", |s| {
             load_scene_doc(s);
             s.appearance.language = Language::En;
@@ -148,6 +162,25 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                     s.folder_tree.scan_gen,
                     crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
                 );
+            }
+        }),
+        ("search-sidebar", |s| {
+            load_scene_doc(s);
+            s.appearance.language = Language::En;
+            if let Ok(cwd) = std::env::current_dir() {
+                s.open_folder(&cwd);
+                s.sidebar_mode = crate::folder_tree::SidebarMode::Search;
+                s.sidebar_open = true;
+                s.workspace_search.query = rune::TextEdit::new("Markdown");
+                s.dispatch_workspace_search_now();
+                // Wait briefly for the local repo scan to finish in the scene.
+                for _ in 0..200 {
+                    s.apply_completed_workspace_search();
+                    if !s.workspace_search.scanning {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
         }),
         ("files-recent-menu", |s| {

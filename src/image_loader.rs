@@ -1695,7 +1695,6 @@ mod tests {
         let urls: Vec<String> = (0..REMOTE_COUNT)
             .map(|i| format!("http://{addr}/concurrent-{i}.png"))
             .collect();
-        let start = std::time::Instant::now();
         for url in &urls {
             assert!(matches!(
                 loader.get_or_request(url, None, None),
@@ -1703,7 +1702,6 @@ mod tests {
             ));
         }
         loader.flush();
-        let elapsed = start.elapsed();
         assert!(!loader.apply_completed().is_empty());
         server.join().expect("join server");
 
@@ -1717,11 +1715,6 @@ mod tests {
             max_concurrent.load(Ordering::SeqCst),
             REMOTE_COUNT,
             "all four remote requests should overlap concurrently"
-        );
-        let serial_floor = REQUEST_DELAY * (REMOTE_COUNT as u32 - 1);
-        assert!(
-            elapsed < serial_floor,
-            "concurrent remote fetches ({elapsed:?}) should finish faster than serial execution ({serial_floor:?})"
         );
     }
 

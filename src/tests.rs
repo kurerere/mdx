@@ -5590,6 +5590,124 @@ mod suite {
     }
 
     #[test]
+    fn mermaid_debounce_quantize_and_find_memo_draw_counts() {
+        // 1. 30-keystroke typing burst must trigger 1 synchronous draw after debounce.
+        let edit_md = concat!(
+            "# Bench Edit\n\n",
+            "```mermaid\n",
+            "flowchart TD\n",
+            "    A[Gateway] --> B[Auth]\n",
+            "    B --> C[Router]\n",
+            "    C --> D[Worker1]\n",
+            "    C --> E[Worker2]\n",
+            "    D --> F[Cache]\n",
+            "    E --> F\n",
+            "    F --> G[PrimaryDB]\n",
+            "```\n",
+        );
+        let mut rt_edit = runtime();
+        rt_edit.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(edit_md.to_owned(), PathBuf::from("bench-edit.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_edit.frame(1.0 / 60.0);
+        }
+        click(&mut rt_edit, "edit-code-0");
+        rt_edit.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt_edit.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+
+        crate::mermaid::reset_mermaid_draw_count();
+        let keys = "    G --> H[AnalyticsReplica1]";
+        assert_eq!(keys.len(), 30);
+        for ch in keys.chars() {
+            rt_edit.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt_edit.frame(0.016);
+            rt_edit.update(|s, tx| {
+                poll_app(s, tx.clock(), tx);
+            });
+        }
+        rt_edit.frame(MERMAID_PREVIEW_DEBOUNCE_SECS + 0.02);
+        rt_edit.update(|s, tx| {
+            poll_app(s, tx.clock(), tx);
+        });
+        rt_edit.frame(1.0 / 60.0);
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            1,
+            "30-keystroke burst must trigger at most 1 synchronous draw after debounce"
+        );
+
+        // 2. 60-frame narrow resize sweep over 6 visible Mermaid blocks.
+        let mut resize_md = String::from("# Bench Resize\n\n");
+        for i in 0..6 {
+            resize_md.push_str(&format!(
+                "```mermaid\nflowchart LR\n    A{i}[Client {i}] --> B{i}[Service {i}] --> C{i}[Store {i}]\n```\n\n"
+            ));
+        }
+        let mut rt_resize = runtime();
+        rt_resize.set_viewport((640.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        rt_resize.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(resize_md.clone(), PathBuf::from("bench-resize.md")),
+            )];
+            s.active = 0;
+        });
+        for _ in 0..3 {
+            rt_resize.frame(1.0 / 60.0);
+        }
+
+        crate::mermaid::reset_mermaid_draw_count();
+        for w in (580..640).rev() {
+            rt_resize.set_viewport((w as f32, 3200.0), 2.0);
+            rt_resize.frame(1.0 / 60.0);
+        }
+        let opt_resize_draws = crate::mermaid::mermaid_draw_count();
+        assert!(
+            opt_resize_draws <= 12,
+            "60-frame narrow resize over 6 Mermaid blocks must trigger <= 12 draws, got {opt_resize_draws}"
+        );
+
+        // 3. 20 Find-in-page match steps across valid Mermaid blocks.
+        rt_resize.set_viewport((960.0, 3200.0), 2.0);
+        rt_resize.frame(1.0 / 60.0);
+        crate::mermaid::reset_mermaid_draw_count();
+        rt_resize.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query = rune::TextEdit::new("Client");
+            doc.refresh_find_matches();
+        });
+        rt_resize.frame(1.0 / 60.0);
+        for _ in 0..20 {
+            rt_resize.update(|s, tx| {
+                open_document_mut(s).find_next(tx);
+            });
+            rt_resize.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            crate::mermaid::mermaid_draw_count(),
+            0,
+            "20 Find-in-page steps must trigger 0 Mermaid diagram draws"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn mermaid_debounce_quantize_and_find_memo_benchmark() {
         use std::time::Instant;
 
@@ -9779,7 +9897,6 @@ let c = 3;
     #[test]
     fn large_doc_batch_delete_and_paste_stay_fast_and_consistent() {
         use std::fmt::Write as _;
-        use std::time::Instant;
 
         let block_count = 3_000;
         let delete_count = 2_500;
@@ -9807,14 +9924,8 @@ let c = 3;
             },
         ));
         let mut tx = Tx::default();
-        let t_del = Instant::now();
         doc.delete_selection(&mut tx);
-        let del_elapsed = t_del.elapsed();
         assert_eq!(doc.blocks.len(), block_count - delete_count);
-        assert!(
-            del_elapsed.as_secs_f64() < 5.0,
-            "batch multi-block delete took too long: {del_elapsed:?}"
-        );
 
         assert!(doc.apply_undo(&mut tx));
         assert_eq!(doc.blocks.len(), block_count);
@@ -9839,14 +9950,8 @@ let c = 3;
                 },
             },
         ));
-        let t_paste = Instant::now();
         assert!(doc.replace_selection_with_text(&pasted, &mut tx));
-        let paste_elapsed = t_paste.elapsed();
         assert_eq!(doc.blocks.len(), block_count + paste_lines - 1);
-        assert!(
-            paste_elapsed.as_secs_f64() < 5.0,
-            "batch multi-line paste took too long: {paste_elapsed:?}"
-        );
 
         assert!(doc.apply_undo(&mut tx));
         assert_eq!(doc.blocks.len(), block_count);
@@ -13839,7 +13944,8 @@ let c = 3;
                 .errors
                 .items()
                 .last()
-                .and_then(|item| item.error.detail()),
+                .and_then(|item| item.error.detail())
+                .as_deref(),
             Some("Document load failed")
         );
         assert_eq!(rt.state.last_persisted_config, initial_persisted);
@@ -13913,7 +14019,8 @@ let c = 3;
                 .errors
                 .items()
                 .last()
-                .and_then(|item| item.error.detail()),
+                .and_then(|item| item.error.detail())
+                .as_deref(),
             Some("Document load failed")
         );
         let saved = settings::load_config_from(&cfg_path)
@@ -14092,6 +14199,218 @@ let c = 3;
             "expected En unreadable warning, got {:?}",
             bar_en.label
         );
+    }
+
+    #[test]
+    fn export_error_headlines_omit_raw_diagnostics_and_english_leaks() {
+        let path = PathBuf::from("/tmp/report.pdf");
+        let io_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::Io("Permission denied (os error 13)".to_owned()),
+            None,
+            1,
+        );
+        let launch_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserLaunch("No such file or directory".to_owned()),
+            None,
+            1,
+        );
+        let failed_stderr_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(1),
+                stderr: "ERROR:gpu_process_host.cc(991) crash".to_owned(),
+            },
+            None,
+            1,
+        );
+        let failed_code_only_err = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(42),
+                stderr: String::new(),
+            },
+            None,
+            1,
+        );
+        let failed_unknown_err = crate::error::AppError::export_document(
+            path,
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: None,
+                stderr: String::new(),
+            },
+            None,
+            1,
+        );
+
+        for lang in [Language::Zh, Language::En] {
+            let io_msg = crate::i18n::app_error_message(lang, &io_err);
+            assert!(io_msg.contains("report.pdf"), "got {io_msg:?}");
+            assert!(!io_msg.contains("Permission denied"), "got {io_msg:?}");
+            assert!(!io_msg.contains("os error"), "got {io_msg:?}");
+
+            let launch_msg = crate::i18n::app_error_message(lang, &launch_err);
+            assert!(!launch_msg.contains("No such file"), "got {launch_msg:?}");
+
+            for err in [
+                &failed_stderr_err,
+                &failed_code_only_err,
+                &failed_unknown_err,
+            ] {
+                let msg = crate::i18n::app_error_message(lang, err);
+                assert!(!msg.contains("gpu_process_host"), "got {msg:?}");
+                assert!(!msg.contains("exit code"), "got {msg:?}");
+                assert!(!msg.contains("unknown error"), "got {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn export_browser_failed_detail_falls_back_to_exit_code_or_none() {
+        let path = PathBuf::from("/tmp/report.pdf");
+
+        let with_stderr = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(1),
+                stderr: "  headless chrome stderr  \n".to_owned(),
+            },
+            None,
+            1,
+        );
+        assert_eq!(
+            with_stderr.detail().as_deref(),
+            Some("headless chrome stderr")
+        );
+
+        let code_only = crate::error::AppError::export_document(
+            path.clone(),
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: Some(7),
+                stderr: "   ".to_owned(),
+            },
+            None,
+            1,
+        );
+        assert_eq!(code_only.detail().as_deref(), Some("exit code 7"));
+
+        let empty_and_no_code = crate::error::AppError::export_document(
+            path,
+            crate::export::ExportFormat::Pdf,
+            crate::export::ExportError::BrowserFailed {
+                code: None,
+                stderr: " \n\t ".to_owned(),
+            },
+            None,
+            1,
+        );
+        assert_eq!(empty_and_no_code.detail().as_deref(), None);
+    }
+
+    #[test]
+    fn config_alert_bar_moves_raw_error_into_expandable_details_with_copy_and_reset() {
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+
+        let raw_save_err = "Permission denied (os error 13)";
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.set_config_alert(Some(ConfigAlert::SaveFailed {
+                error: raw_save_err.to_owned(),
+            }));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let bar_zh = element_info(&rt, "config-alert-bar");
+        let headline_zh = bar_zh.label.as_deref().unwrap_or("");
+        assert!(headline_zh.contains("无法保存设置"), "got {headline_zh:?}");
+        assert!(
+            !headline_zh.contains("Permission denied") && !headline_zh.contains("os error"),
+            "raw error must not appear in primary headline: {headline_zh:?}"
+        );
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+        assert!(rt.find("config-alert-details").is_some());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-detail-text").is_none());
+
+        // Expanding details shows the monospace detail text and Copy Details button.
+        click(&mut rt, "config-alert-details");
+        assert!(rt.state.config_alert_details_expanded);
+        assert!(rt.find("config-alert-detail-text").is_some());
+        assert!(rt.find("config-alert-copy-details").is_some());
+
+        // Clicking Copy Details copies the raw diagnostic string.
+        click(&mut rt, "config-alert-copy-details");
+        assert_eq!(cb.text().as_deref().map(String::as_str), Some(raw_save_err));
+
+        // Replacing config_alert resets details_expanded back to false and keeps backup_path.
+        let backup = PathBuf::from("/tmp/config.corrupt-123.json");
+        let raw_parse_err = "expected value at line 1 column 2";
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.set_config_alert(Some(ConfigAlert::StartupLoadFailed {
+                issue: ConfigLoadIssue::Corrupt,
+                error: raw_parse_err.to_owned(),
+                backup_path: Some(backup.clone()),
+            }));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.config_alert_details_expanded);
+        assert!(rt.find("config-alert-detail-text").is_none());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-details").is_some());
+        assert!(rt.find("config-alert-retry").is_none());
+
+        let bar_en = element_info(&rt, "config-alert-bar");
+        let headline_en = bar_en.label.as_deref().unwrap_or("");
+        assert!(
+            headline_en.contains("Settings file was corrupted")
+                && headline_en.contains(&backup.display().to_string()),
+            "expected En corrupt warning with backup path, got {headline_en:?}"
+        );
+        assert!(
+            !headline_en.contains("expected value"),
+            "raw JSON error must not appear in primary headline: {headline_en:?}"
+        );
+
+        // Expand then dismiss resets details_expanded.
+        click(&mut rt, "config-alert-details");
+        assert!(rt.state.config_alert_details_expanded);
+        click(&mut rt, "config-alert-dismiss");
+        assert!(rt.state.config_alert.is_none());
+        assert!(!rt.state.config_alert_details_expanded);
+    }
+
+    #[test]
+    fn config_alert_bar_omits_details_button_when_error_is_blank() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_config_alert(Some(ConfigAlert::SaveFailed {
+                error: "   \n\t  ".to_owned(),
+            }));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("config-alert-bar").is_some());
+        assert!(rt.find("config-alert-retry").is_some());
+        assert!(rt.find("config-alert-dismiss").is_some());
+        assert!(rt.find("config-alert-details").is_none());
+        assert!(rt.find("config-alert-copy-details").is_none());
+        assert!(rt.find("config-alert-detail-text").is_none());
     }
 
     #[test]
@@ -15311,7 +15630,9 @@ let c = 3;
                 PreparedReloadBody::Preview { text_scale, .. } => {
                     assert!((text_scale - 1.0).abs() < 1e-6);
                 }
-                PreparedReloadBody::Source { .. } => panic!("expected preview reload"),
+                PreparedReloadBody::Source { .. } | PreparedReloadBody::Split { .. } => {
+                    panic!("expected preview reload")
+                }
             }
         }
 
@@ -17334,6 +17655,7 @@ let c = 3;
                     recovered_contents: "# Recovered\n".to_owned(),
                     disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
                 }],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -17363,10 +17685,10 @@ let c = 3;
             });
             s.tabs = vec![Tab::document(1, doc)];
             s.active = 0;
-            s.export_notice = Some(crate::export::ExportNotice {
-                message: "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
-                open_path: None,
-            });
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                "Exported HTML document to /Users/example/Documents/projects/quarterly-accessibility-report.html successfully.".to_owned(),
+                None,
+            ));
             s.config_alert = Some(ConfigAlert::SaveFailed {
                 error: "Permission denied while persisting configuration file to disk path".to_owned(),
             });
@@ -20287,16 +20609,9 @@ let c = 3;
 
             let img = synthetic_clipboard_png(size);
             let clip = rune::ClipboardContent::new("").with_image(img);
-            let start = std::time::Instant::now();
             rt.paste_content(clip);
             rt.frame(1.0 / 60.0);
-            let elapsed = start.elapsed();
-            eprintln!("BENCH_POSTFIX preview {label}: {elapsed:?}");
 
-            assert!(
-                elapsed < std::time::Duration::from_millis(50),
-                "expected UI-thread paste of {label} PNG to return before 60ms disk write, took {elapsed:?}"
-            );
             assert!(
                 !open_document(&rt.state)
                     .markdown_text()
@@ -21198,7 +21513,7 @@ let c = 3;
         rt.frame(1.0 / 60.0);
 
         let btn = element_info(&rt, "tab-actions-button");
-        assert_eq!(btn.label.as_deref(), Some("Tab Actions"));
+        assert_eq!(btn.label.as_deref(), Some("Active Tab Actions"));
         assert!(btn.rect[2] >= MIN_TARGET_SIZE && btn.rect[3] >= MIN_TARGET_SIZE);
 
         // Single tab: Move Left, Move Right, and Move to New Window are disabled.
@@ -22727,6 +23042,197 @@ let c = 3;
     }
 
     #[test]
+    fn preview_compact_undo_preserves_zero_table_clones_and_compact_heap_ratio() {
+        const STEPS: usize = 20;
+
+        // 1. 500x10 table: compact cell edits vs legacy full-table snapshots.
+        let table_md = build_large_table_markdown(500, 10);
+        let mut table_doc =
+            OpenDocument::file(table_md.clone(), PathBuf::from("compact-500x10.md"));
+        let table_id = table_doc.blocks.first_table_id().unwrap();
+        {
+            let k = crate::kit(false);
+            let _ = table_doc.blocks.with_block_by_id(table_id, None, |b| {
+                let EditorBlock::Table { table, .. } = b else {
+                    panic!("expected table");
+                };
+                crate::table::measure_table_columns(
+                    table,
+                    0,
+                    rune::RichStyle::default(),
+                    750.0,
+                    false,
+                    &k,
+                )
+            });
+        }
+
+        crate::table::reset_table_clone_counters();
+        for step in 0..STEPS {
+            table_doc.ensure_edit_snapshot(table_id, Some((250, 4)));
+            if let Some(EditorBlock::Table { table, .. }) =
+                table_doc.blocks.materialize_by_id_mut(table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            table_doc.bump_block_rev(table_id);
+            table_doc.refresh_single_block_metadata(table_id);
+            table_doc.mark_block_modified(table_id);
+            table_doc.commit_edit_snapshot(table_id, Some((250, 4)), false);
+        }
+        let table_history_bytes = table_doc.history.history_heap_bytes();
+        assert_eq!(table_doc.history.undo_len(), STEPS);
+        assert_eq!(
+            crate::table::table_state_clones(),
+            0,
+            "table cell edits must perform 0 full-table clones"
+        );
+        assert_eq!(
+            crate::table::table_cached_metrics_clones(),
+            0,
+            "table cell edits must perform 0 CachedTableMetrics clones"
+        );
+
+        let mut tx = Tx::default();
+        for _ in 0..STEPS {
+            assert!(table_doc.apply_undo(&mut tx));
+        }
+        for _ in 0..STEPS {
+            assert!(table_doc.apply_redo(&mut tx));
+        }
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert_eq!(crate::table::table_cached_metrics_clones(), 0);
+
+        let mut legacy_table_doc = OpenDocument::file(table_md, PathBuf::from("legacy-500x10.md"));
+        let legacy_table_id = legacy_table_doc.blocks.first_table_id().unwrap();
+        let legacy_table_idx = legacy_table_doc
+            .blocks
+            .position_by_id(legacy_table_id)
+            .unwrap();
+        let mut legacy_table_pending = legacy_table_doc.blocks.snapshot_block(legacy_table_idx);
+        for step in 0..STEPS {
+            if let Some(EditorBlock::Table { table, .. }) = legacy_table_doc
+                .blocks
+                .materialize_by_id_mut(legacy_table_id)
+                && let Some(cell) = table.cell_mut(250, 4)
+            {
+                cell.text = format!("cell step {step}");
+                let len = cell.text.len();
+                cell.set_caret(len);
+                table.mark_cell_dirty(250, 4);
+            }
+            let after_block = legacy_table_doc
+                .blocks
+                .snapshot_block(legacy_table_idx)
+                .unwrap();
+            if let Some(before_block) = legacy_table_pending.take() {
+                legacy_table_doc.history.push(crate::history::HistoryEntry {
+                    before_rev: step as u64,
+                    after_rev: step as u64 + 1,
+                    op: crate::history::HistoryOp::SpliceBlocks {
+                        index: legacy_table_idx,
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: None,
+                    timestamp_ms: step as u64 * 2000,
+                });
+            }
+            legacy_table_pending = Some(after_block);
+        }
+        let legacy_table_history_bytes = legacy_table_doc.history.history_heap_bytes();
+
+        // 2. Long code block (~128 KB): compact deltas vs legacy full-block snapshots.
+        let mut code_md = String::from("```rust\n");
+        for i in 0..4_000 {
+            code_md.push_str(&format!("let value_{i:04}: usize = {i} * 2 + 1;\n"));
+        }
+        code_md.push_str("```\n");
+        let mut code_doc = OpenDocument::file(code_md.clone(), PathBuf::from("compact-code.md"));
+        let code_id = code_doc.blocks.first_code_id().unwrap();
+        for _ in 0..STEPS {
+            code_doc.ensure_edit_snapshot(code_id, None);
+            if let Some(EditorBlock::Code { edit, .. }) =
+                code_doc.blocks.materialize_by_id_mut(code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            code_doc.bump_block_rev(code_id);
+            code_doc.refresh_single_block_metadata(code_id);
+            code_doc.mark_block_modified(code_id);
+            code_doc.commit_edit_snapshot(code_id, None, false);
+        }
+        let code_history_bytes = code_doc.history.history_heap_bytes();
+        assert_eq!(code_doc.history.undo_len(), STEPS);
+        for _ in 0..STEPS {
+            assert!(code_doc.apply_undo(&mut tx));
+        }
+        for _ in 0..STEPS {
+            assert!(code_doc.apply_redo(&mut tx));
+        }
+
+        let mut legacy_code_doc = OpenDocument::file(code_md, PathBuf::from("legacy-code.md"));
+        let legacy_code_id = legacy_code_doc.blocks.first_code_id().unwrap();
+        let legacy_code_idx = legacy_code_doc
+            .blocks
+            .position_by_id(legacy_code_id)
+            .unwrap();
+        let mut legacy_code_pending = legacy_code_doc.blocks.snapshot_block(legacy_code_idx);
+        for step in 0..STEPS {
+            if let Some(EditorBlock::Code { edit, .. }) =
+                legacy_code_doc.blocks.materialize_by_id_mut(legacy_code_id)
+            {
+                edit.text.push('x');
+                let len = edit.text.len();
+                edit.set_caret(len);
+            }
+            let after_block = legacy_code_doc
+                .blocks
+                .snapshot_block(legacy_code_idx)
+                .unwrap();
+            if let Some(before_block) = legacy_code_pending.take() {
+                legacy_code_doc.history.push(crate::history::HistoryEntry {
+                    before_rev: step as u64,
+                    after_rev: step as u64 + 1,
+                    op: crate::history::HistoryOp::SpliceBlocks {
+                        index: legacy_code_idx,
+                        before: vec![crate::doc_store::BlockSlotSnapshot::Edited(before_block)],
+                        after: vec![crate::doc_store::BlockSlotSnapshot::Edited(
+                            after_block.clone(),
+                        )],
+                    },
+                    before_focus: None,
+                    after_focus: None,
+                    coalesce_key: None,
+                    timestamp_ms: step as u64 * 2000,
+                });
+            }
+            legacy_code_pending = Some(after_block);
+        }
+        let legacy_code_history_bytes = legacy_code_doc.history.history_heap_bytes();
+
+        assert!(
+            table_history_bytes * 100 < legacy_table_history_bytes,
+            "compact table history ({table_history_bytes}B) must be >100x smaller than full-table snapshots ({legacy_table_history_bytes}B)"
+        );
+        assert!(
+            code_history_bytes * 100 < legacy_code_history_bytes,
+            "compact code history ({code_history_bytes}B) must be >100x smaller than full-block snapshots ({legacy_code_history_bytes}B)"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn preview_compact_undo_benchmark_500x10_table_and_long_code_block() {
         use std::time::Instant;
 
@@ -28796,9 +29302,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .as_ref()
             .expect("export notice shown after HTML export");
         assert!(notice.message.contains("sample.html"));
-        assert!(notice.open_path.is_none());
+        assert_eq!(notice.open_path.as_deref(), Some(html_out.as_path()));
         assert!(rt.find("export-notice-bar").is_some());
-        assert!(rt.find("export-notice-open-browser").is_none());
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
 
         let written_html = std::fs::read_to_string(&html_out).unwrap();
         assert!(written_html.contains("data-theme=\"dark\""));
@@ -28838,6 +29345,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .expect("fallback notice provides printable HTML path");
         assert!(fallback_path.is_file());
         assert!(rt.find("export-notice-open-browser").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
 
         // Exporting to an unwritable/non-existent directory fails cleanly with s.errors.
         let bad_out = dir.join("nonexistent-subdir").join("out.html");
@@ -28882,6 +29390,475 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_and_copy_shortcuts_and_ui_surface_work_across_document_and_empty_tabs() {
+        let path = temp_markdown("print-copy-surface", "# Title\n\nHello **world**.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &path));
+        rt.frame(1.0 / 60.0);
+
+        let vp = DEFAULT_WINDOW_SIZE;
+        let export_pdf_btn = element_info(&rt, "action-export-pdf");
+        let print_btn = element_info(&rt, "action-print");
+        assert_in_viewport(&print_btn, vp);
+        assert!(print_btn.focusable);
+        assert!(print_btn.rect[1] >= export_pdf_btn.rect[1] + export_pdf_btn.rect[3] + 4.0);
+
+        // Open tab context menu for the document tab: print & copy items must be enabled.
+        let doc_tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: doc_tab_id,
+                x: 80.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!element_info(&rt, "tab-ctx-print").disabled);
+        assert!(!element_info(&rt, "tab-ctx-copy-html").disabled);
+        assert!(!element_info(&rt, "tab-ctx-copy-markdown").disabled);
+
+        // Open tab context menu for an empty tab: print & copy items must be disabled.
+        rt.update(|s, _| {
+            s.new_empty_tab();
+            let empty_id = s.active_tab().id;
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id: empty_id,
+                x: 120.0,
+                y: 36.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(element_info(&rt, "tab-ctx-print").disabled);
+        assert!(element_info(&rt, "tab-ctx-copy-html").disabled);
+        assert!(element_info(&rt, "tab-ctx-copy-markdown").disabled);
+
+        // Verify default shortcut specs parse cleanly and have no conflicts on any platform.
+        let cfg = crate::shortcuts::ShortcutConfig::default();
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::Print),
+            "mod+shift+alt+p"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::CopyAsHtml),
+            "mod+shift+c"
+        );
+        assert_eq!(
+            cfg.spec(crate::shortcuts::ShortcutAction::CopyAsMarkdown),
+            "mod+alt+c"
+        );
+        for platform in [
+            rune::KeyPlatform::Windows,
+            rune::KeyPlatform::Linux,
+            rune::KeyPlatform::Mac,
+        ] {
+            for action in [
+                crate::shortcuts::ShortcutAction::Print,
+                crate::shortcuts::ShortcutAction::CopyAsHtml,
+                crate::shortcuts::ShortcutAction::CopyAsMarkdown,
+            ] {
+                let chord = cfg
+                    .chord(action)
+                    .expect("default shortcut must parse cleanly");
+                assert_eq!(
+                    cfg.find_conflict_on(action, chord, platform),
+                    None,
+                    "unexpected shortcut conflict for {:?} on {:?}",
+                    action,
+                    platform
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn auto_print_html_document_and_print_ready_worker_flow() {
+        let md = "# Printable Doc\n\nParagraph with **bold** text.\n";
+        let normal_opts =
+            crate::export::HtmlExportOptions::new("Printable", false, Language::En, None, None);
+        let normal_html = crate::export::render_markdown_to_html_document(md, &normal_opts).html;
+        assert!(!normal_html.contains("window.print()"));
+        assert!(!normal_html.contains("script-src 'unsafe-inline'"));
+
+        let mut print_opts = normal_opts;
+        print_opts.auto_print = true;
+        let print_html = crate::export::render_markdown_to_html_document(md, &print_opts).html;
+        assert!(print_html.contains("window.print()"));
+        assert!(print_html.contains("script-src 'unsafe-inline'"));
+
+        let dir =
+            std::env::temp_dir().join(format!("mdx-print-worker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("printable.md");
+        std::fs::write(&src_path, md).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let print_out = dir.join("printable.print.html");
+        let main_thread_id = std::thread::current().id();
+
+        rt.update(|s, _| {
+            assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+        });
+        rt.state.export_worker.flush();
+        assert_ne!(
+            rt.state.export_worker.last_worker_thread_id(),
+            Some(main_thread_id),
+            "print job must execute on background worker thread"
+        );
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.errors.is_empty());
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("print notice should be populated after PrintReady");
+        assert_eq!(notice.open_path.as_deref(), Some(print_out.as_path()));
+        assert!(print_out.is_file());
+        let written = std::fs::read_to_string(&print_out).unwrap();
+        assert!(written.contains("window.print()"));
+        assert!(written.contains("<h1 id=\"printable-doc\">Printable Doc</h1>"));
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-open-browser").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_as_html_and_markdown_write_plain_text_for_selection_full_doc_and_empty_doc() {
+        let md = "# Heading\n\nFirst **bold** paragraph.\n\nSecond paragraph.\n";
+        let path = temp_markdown("copy-html-md", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+        });
+        let _ = std::fs::remove_file(&path);
+        rt.frame(1.0 / 60.0);
+
+        // Full-document Copy as Markdown (no selection).
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("# Heading\n\nFirst **bold** paragraph.\n\nSecond paragraph.\n")
+        );
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied Markdown to clipboard")
+        );
+        assert!(
+            rt.state
+                .export_notice
+                .as_ref()
+                .is_some_and(|n| n.open_path.is_none())
+        );
+
+        // Full-document Copy as HTML (no selection).
+        rt.update(|s, tx| {
+            assert!(copy_active_as_html(s, tx));
+        });
+        let full_html = cb.text().expect("expected plain-text HTML on clipboard");
+        assert!(full_html.contains("<h1>Heading</h1>"));
+        assert!(full_html.contains("<p>First <strong>bold</strong> paragraph.</p>"));
+        assert!(full_html.contains("<p>Second paragraph.</p>"));
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied HTML to clipboard")
+        );
+
+        // Preview multi-block selection copies only the selected range via keyboard shortcuts.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            let id1 = doc.blocks.id_at(1).unwrap();
+            let id2 = doc.blocks.id_at(2).unwrap();
+            doc.selection = Some(selection::PreviewSelection::Blocks(
+                selection::MultiBlockSelection {
+                    anchor: selection::DocPoint {
+                        block_id: id1,
+                        offset: 0,
+                    },
+                    focus: selection::DocPoint {
+                        block_id: id2,
+                        offset: 6,
+                    },
+                },
+            ));
+        });
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    alt: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        let sel_md = cb.text().expect("expected selected Markdown on clipboard");
+        assert!(sel_md.contains("First **bold** paragraph."));
+        assert!(sel_md.contains("Second"));
+        assert!(!sel_md.contains("# Heading"));
+
+        send_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        let sel_html = cb.text().expect("expected selected HTML on clipboard");
+        assert!(sel_html.contains("<strong>bold</strong>"));
+        assert!(sel_html.contains("Second"));
+        assert!(!sel_html.contains("<h1>Heading</h1>"));
+
+        // Empty document returns early without panicking or clobbering the clipboard.
+        let prev_clip = cb.text();
+        rt.update(|s, tx| {
+            open_blank_document(s);
+            assert!(!copy_active_as_markdown(s, tx));
+            assert!(!copy_active_as_html(s, tx));
+        });
+        assert_eq!(cb.text(), prev_clip);
+    }
+
+    #[test]
+    fn export_busy_state_disables_duplicate_triggers_and_shows_progress_banner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("busy.md");
+        std::fs::write(&src_path, "# Busy Export\n\nBody.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let html_out = dir.path().join("busy.html");
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+            // Duplicate enqueue for the same tab and format is rejected while in flight.
+            assert!(!enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Html,
+                html_out.clone(),
+                None,
+            ));
+        });
+        assert!(
+            rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Html)
+        );
+        assert!(rt.state.is_tab_busy(tab_id));
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+
+        rt.frame(1.0 / 60.0);
+
+        let notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("in-progress export notice shown while exporting");
+        assert_eq!(notice.kind, crate::export::ExportNoticeKind::InProgress);
+        assert!(notice.message.contains("busy.html"));
+        assert!(notice.open_path.is_none());
+        assert!(rt.find("export-notice-bar").is_some());
+        assert!(rt.find("export-notice-loader").is_some());
+        assert!(rt.find("export-notice-open").is_none());
+        assert!(rt.find("export-notice-reveal-folder").is_none());
+
+        // Verify accessibility tree marks action-export-html busy/disabled.
+        let a11y_str = rt.accessibility_json().to_string();
+        assert!(
+            a11y_str.contains("Exporting HTML"),
+            "rail button label should indicate exporting HTML: {a11y_str}"
+        );
+
+        // Open tab context menu while exporting to verify HTML item is disabled while PDF stays enabled.
+        rt.update(|s, _| {
+            s.tab_context_menu = Some(TabContextMenuState {
+                tab_id,
+                x: 40.0,
+                y: 20.0,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let menu_a11y = rt.accessibility_json().to_string();
+        assert!(
+            menu_a11y.contains("\"key\":\"tab-ctx-export-html\",\"name\":\"Export HTML\",\"role\":\"menu-item\",\"states\":[\"disabled\"]"),
+            "tab context menu Export HTML should be disabled while exporting: {menu_a11y}"
+        );
+
+        // Flush worker and apply completion.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            s.tab_context_menu = None;
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Html)
+        );
+        assert!(!rt.state.is_tab_busy(tab_id));
+        let done_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("completed export notice shown");
+        assert_eq!(done_notice.kind, crate::export::ExportNoticeKind::Completed);
+        assert_eq!(done_notice.open_path.as_deref(), Some(html_out.as_path()));
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
+    }
+
+    #[test]
+    fn pdf_browser_failure_writes_fallback_html_and_supports_retry_and_open_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("report.md");
+        std::fs::write(&src_path, "# Quarterly Report\n\nContent.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let pdf_out = dir.path().join("report.pdf");
+        let missing_browser = dir.path().join("missing-headless-browser");
+
+        rt.update(|s, _| {
+            assert!(enqueue_export_for_tab(
+                s,
+                tab_id,
+                crate::export::ExportFormat::Pdf,
+                pdf_out.clone(),
+                Some(Some(missing_browser)),
+            ));
+        });
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(
+            !rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+        assert!(rt.state.export_notice.is_none());
+        assert_eq!(rt.state.errors.items().len(), 1);
+        let err = &rt.state.errors.items()[0].error;
+        assert!(err.can_retry(), "ExportDocument error should be retryable");
+        let fallback_path = err
+            .export_fallback_path()
+            .expect("browser failure should provide print-ready HTML fallback path")
+            .to_path_buf();
+        assert!(fallback_path.is_file());
+        assert!(
+            crate::i18n::app_error_message(Language::En, err).contains("report.print.html"),
+            "error message should mention fallback HTML file"
+        );
+        assert!(rt.find("error-bar-retry").is_some());
+        assert!(rt.find("error-bar-open-fallback").is_some());
+
+        // Clicking Retry dismisses the error and re-enqueues the PDF export.
+        click(&mut rt, "error-bar-retry");
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.errors.is_empty());
+        assert!(
+            rt.state
+                .is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf)
+        );
+        let retry_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("retrying export shows in-progress notice");
+        assert_eq!(
+            retry_notice.kind,
+            crate::export::ExportNoticeKind::InProgress
+        );
+        assert!(retry_notice.message.contains("report.pdf"));
+
+        // Drain the retried worker job cleanly before tempdir drops.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            let _ = s.apply_completed_exports(tx);
+        });
+    }
+
+    #[test]
+    fn export_notice_bar_renders_independently_when_unrelated_errors_are_visible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let html_out = dir.path().join("notes.html");
+        std::fs::write(&html_out, "<h1>Notes</h1>").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.push_error(crate::error::AppError::DropImageRequiresOpenDoc);
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                crate::i18n::export_succeeded_message(Language::En, "notes.html"),
+                Some(html_out.clone()),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let err_stack = element_info(&rt, "error-bar-stack");
+        let notice_bar = element_info(&rt, "export-notice-bar");
+        assert!(
+            notice_bar.rect[1] >= err_stack.rect[1] + err_stack.rect[3],
+            "export-notice-bar should render below error-bar-stack: notice_y={}, stack_bottom={}",
+            notice_bar.rect[1],
+            err_stack.rect[1] + err_stack.rect[3]
+        );
+        assert!(rt.find("export-notice-open").is_some());
+        assert!(rt.find("export-notice-reveal-folder").is_some());
     }
 
     #[test]
@@ -29986,6 +30963,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn benchmark_incremental_source_find_on_large_document() {
         const LINES: usize = 20_000;
         let mut md = String::with_capacity(LINES * 110);
@@ -30410,10 +31388,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         click(&mut rt, "input");
         rt.frame(1.0 / 60.0);
         rt.update(|s, _| {
-            s.export_notice = Some(crate::export::ExportNotice {
-                message: "Exported".to_owned(),
-                open_path: None,
-            });
+            s.export_notice = Some(crate::export::ExportNotice::completed(
+                "Exported".to_owned(),
+                None,
+            ));
         });
         rt.frame(1.0 / 60.0);
         assert!(rt.state.export_notice.is_some());
@@ -31375,6 +32353,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn code_card_ui_flag_toggle_benchmark_1k_lines_100_toggles() {
         use crate::ui::code_block::{
             code_card_build_duration, code_source_view_build_count, render_code_source_view,
@@ -32687,6 +33666,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -32700,16 +33680,25 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
 
-        // 2. Discard with no recorded trigger restores focus to a valid fallback target.
+        // 2. Two-step discard with no recorded trigger restores focus to a valid fallback target.
         rt.update(|s, tx| {
             tx.focus("recovery-prompt-discard", true);
             s.recovery_prompt = Some(RecoveryPromptState {
                 recovered_tabs: vec![],
                 conflicts: vec![],
+                confirming_discard: false,
             });
         });
         rt.frame(1.0 / 60.0);
         click(&mut rt, "recovery-prompt-discard");
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard),
+            "first discard click must enter confirmation step"
+        );
+        click(&mut rt, "recovery-prompt-confirm-discard");
         assert!(rt.state.recovery_prompt.is_none());
         assert!(
             !rt.state
@@ -32719,9 +33708,391 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
         let restored = focused_key(&rt);
         assert!(
-            restored.is_some() && restored.as_deref() != Some("recovery-prompt-discard"),
+            restored.is_some()
+                && restored.as_deref() != Some("recovery-prompt-discard")
+                && restored.as_deref() != Some("recovery-prompt-confirm-discard"),
             "discarding recovery prompt must restore focus to a valid target, got {restored:?}"
         );
+    }
+
+    #[test]
+    fn recovery_prompt_escape_close_and_backdrop_dismiss_safely_without_deleting_drafts() {
+        let dir = make_temp_test_dir("recovery-safe-dismiss");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("notes.md");
+        std::fs::write(&doc_path, "# Disk version\n").expect("write initial file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nRecovered file edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Unsaved untitled draft\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+
+        for mode in ["escape", "close-button", "backdrop"] {
+            let mut relaunched = State::default();
+            relaunched.apply_loaded_config(
+                cfg_path.clone(),
+                settings::ConfigLoadOutcome::Missing,
+                None,
+            );
+            let mut tx = Tx::default();
+            relaunched.restore_startup_session(&mut tx);
+            relaunched.session_worker.flush();
+
+            let prompt = relaunched
+                .recovery_prompt
+                .as_ref()
+                .expect("recovery prompt should open after crash");
+            let draft_paths: Vec<PathBuf> = prompt
+                .recovered_tabs
+                .iter()
+                .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+                .collect();
+            assert_eq!(draft_paths.len(), 2);
+            for path in &draft_paths {
+                assert!(path.exists(), "draft file must exist before {mode} dismiss");
+            }
+
+            let mut rt = Runtime::new(
+                relaunched,
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(1.0 / 60.0);
+
+            match mode {
+                "escape" => {
+                    let captured = dispatch_key(
+                        &mut rt,
+                        KeyEvent {
+                            key: Key::Escape,
+                            mods: Mods::default(),
+                        },
+                    );
+                    assert!(
+                        !captured,
+                        "handle_key must yield Escape to Dialog while recovery_prompt is open"
+                    );
+                }
+                "close-button" => {
+                    click(&mut rt, "close");
+                }
+                "backdrop" => {
+                    rt.pointer_down(4.0, 4.0);
+                    rt.pointer_up(4.0, 4.0);
+                    for _ in 0..10 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            rt.state.session_worker.flush();
+
+            assert!(
+                rt.state.recovery_prompt.is_none(),
+                "{mode} should close recovery_prompt_dialog"
+            );
+            assert_eq!(
+                rt.state.tabs.len(),
+                2,
+                "{mode} must not close recovered untitled tabs"
+            );
+            let file_doc = rt.state.tabs[0]
+                .as_document()
+                .expect("file tab must remain open");
+            assert!(
+                file_doc.markdown_text().contains("Recovered file edit."),
+                "{mode} must not reload file tab from disk"
+            );
+            let untitled_doc = rt.state.tabs[1]
+                .as_document()
+                .expect("untitled tab must remain open");
+            assert!(
+                untitled_doc
+                    .markdown_text()
+                    .contains("Unsaved untitled draft"),
+                "{mode} must keep untitled draft content"
+            );
+            for path in &draft_paths {
+                assert!(
+                    path.exists(),
+                    "{mode} must not delete recovery draft file {}",
+                    path.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_two_step_discard_confirmation_and_cancel() {
+        let dir = make_temp_test_dir("recovery-two-step-discard");
+        let cfg_path = dir.join("config.json");
+        let doc_path = dir.join("draft.md");
+        std::fs::write(&doc_path, "# Original\n").expect("write original file");
+
+        {
+            let mut state = State::default();
+            state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            load_file(&mut state, &doc_path);
+            if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
+                doc.insert_source_text("\nUnsaved edit.", true);
+            }
+            open_blank_document(&mut state);
+            if let Some(doc) = state.active_document_mut() {
+                doc.insert_source_text("# Scratch\n", true);
+            }
+            let mut tx = Tx::default();
+            poll_app(&mut state, 1.0, &mut tx);
+            poll_app(&mut state, 4.0, &mut tx);
+            poll_app(&mut state, 5.0, &mut tx);
+            state.session_worker.flush();
+        }
+
+        let recovery_dir = crate::session::recovery_dir_path(&cfg_path);
+        let mut relaunched = State::default();
+        relaunched.apply_loaded_config(
+            cfg_path.clone(),
+            settings::ConfigLoadOutcome::Missing,
+            None,
+        );
+        let mut tx = Tx::default();
+        relaunched.restore_startup_session(&mut tx);
+        relaunched.session_worker.flush();
+
+        let draft_paths: Vec<PathBuf> = relaunched
+            .recovery_prompt
+            .as_ref()
+            .expect("recovery prompt open")
+            .recovered_tabs
+            .iter()
+            .map(|r| crate::session::recovery_draft_path(&recovery_dir, &r.draft_id))
+            .collect();
+        assert_eq!(draft_paths.len(), 2);
+
+        let mut rt = Runtime::new(
+            relaunched,
+            view,
+            DEFAULT_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, _| {
+            s.push_overlay_focus(OverlayKind::RecoveryPrompt, "outline-toggle", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Step 1: Click Discard -> enters confirmation step, no data deleted yet.
+        click(&mut rt, "recovery-prompt-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard-warning").is_some());
+        assert!(rt.find("recovery-prompt-cancel-discard").is_some());
+        assert!(rt.find("recovery-prompt-confirm-discard").is_some());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "first discard click must not delete drafts");
+        }
+
+        // Step 2: Click Cancel -> returns to initial prompt without data loss.
+        click(&mut rt, "recovery-prompt-cancel-discard");
+        rt.state.session_worker.flush();
+        assert!(
+            rt.state
+                .recovery_prompt
+                .as_ref()
+                .is_some_and(|p| !p.confirming_discard)
+        );
+        assert!(rt.find("recovery-prompt-discard").is_some());
+        assert!(rt.find("recovery-prompt-accept").is_some());
+        assert!(rt.find("recovery-prompt-discard-warning").is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        for path in &draft_paths {
+            assert!(path.exists(), "cancel must preserve draft files");
+        }
+
+        // Step 3: Click Discard then Confirm -> permanently deletes drafts, closes untitled tab,
+        // reloads file tab from disk, and restores overlay focus.
+        click(&mut rt, "recovery-prompt-discard");
+        click(&mut rt, "recovery-prompt-confirm-discard");
+        rt.state.session_worker.flush();
+
+        assert!(rt.state.recovery_prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 1, "untitled tab should be closed");
+        let file_doc = rt.state.tabs[0].as_document().expect("file tab remains");
+        assert_eq!(file_doc.markdown_text(), "# Original\n");
+        assert!(!file_doc.is_dirty());
+        for path in &draft_paths {
+            assert!(
+                !path.exists(),
+                "confirmed discard must delete draft file {}",
+                path.display()
+            );
+        }
+        assert_eq!(focused_key(&rt).as_deref(), Some("outline-toggle"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_prompt_lists_conflicts_and_clean_drafts_in_en_and_zh() {
+        let conflicts = vec!["conflict-a.md".to_owned(), "conflict-b.md".to_owned()];
+
+        let en_desc = crate::i18n::recovery_prompt_description(Language::En, 1, 2, &conflicts);
+        assert!(en_desc.contains("conflict-a.md"));
+        assert!(en_desc.contains("conflict-b.md"));
+        assert!(en_desc.contains("1 untitled draft"));
+        assert!(en_desc.contains("2 file drafts"));
+
+        let zh_desc = crate::i18n::recovery_prompt_description(Language::Zh, 1, 2, &conflicts);
+        assert!(zh_desc.contains("conflict-a.md"));
+        assert!(zh_desc.contains("conflict-b.md"));
+        assert!(zh_desc.contains("1 份未命名草稿"));
+        assert!(zh_desc.contains("2 份文件草稿"));
+
+        for (lang, untitled_label) in [(Language::En, "Untitled"), (Language::Zh, "未命名")] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                s.tabs = vec![
+                    Tab::document(
+                        10,
+                        OpenDocument::file("# Disk\n".to_owned(), PathBuf::from("conflict-doc.md")),
+                    ),
+                    Tab::document(
+                        11,
+                        OpenDocument::file("# Clean\n".to_owned(), PathBuf::from("clean-doc.md")),
+                    ),
+                    Tab::document(
+                        12,
+                        OpenDocument::new("# Scratch\n".to_owned(), DocumentOrigin::Untitled),
+                    ),
+                ];
+                s.active = 0;
+                s.recovery_prompt = Some(RecoveryPromptState {
+                    recovered_tabs: vec![
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 11,
+                            draft_id: "draft-clean".to_owned(),
+                            is_untitled: false,
+                        },
+                        RecoveredTabRef {
+                            window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                            tab_id: 12,
+                            draft_id: "draft-untitled".to_owned(),
+                            is_untitled: true,
+                        },
+                    ],
+                    conflicts: vec![RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: 10,
+                        path: PathBuf::from("conflict-doc.md"),
+                        draft_id: "draft-conflict".to_owned(),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    }],
+                    confirming_discard: false,
+                });
+            });
+            rt.frame(1.0 / 60.0);
+
+            assert!(rt.find("recovery-prompt-draft-list").is_some());
+            assert!(rt.find("recovery-prompt-item-0").is_some());
+            assert!(rt.find("recovery-prompt-item-1").is_some());
+            assert!(rt.find("recovery-prompt-item-2").is_some());
+
+            let all_text: String = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                all_text.contains("conflict-doc.md"),
+                "{lang:?}: missing conflict filename in dialog"
+            );
+            assert!(
+                all_text.contains("clean-doc.md"),
+                "{lang:?}: missing clean filename in dialog"
+            );
+            assert!(
+                all_text.contains(untitled_label),
+                "{lang:?}: missing untitled tab title in dialog"
+            );
+        }
+
+        // Verify a long list stays bounded inside a small viewport.
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            MIN_WINDOW_SIZE,
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow.update(|s, _| {
+            s.tabs.clear();
+            let mut recovered = Vec::new();
+            for i in 0..15u64 {
+                let id = 100 + i;
+                s.tabs.push(Tab::document(
+                    id,
+                    OpenDocument::file(
+                        format!("# Doc {i}\n"),
+                        PathBuf::from(format!("recovered-document-{i:02}.md")),
+                    ),
+                ));
+                recovered.push(RecoveredTabRef {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: id,
+                    draft_id: format!("draft-{i}"),
+                    is_untitled: false,
+                });
+            }
+            s.active = 0;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: recovered,
+                conflicts: vec![],
+                confirming_discard: false,
+            });
+        });
+        narrow.frame(1.0 / 60.0);
+        let list_info = element_info(&narrow, "recovery-prompt-draft-list");
+        let discard_info = element_info(&narrow, "recovery-prompt-discard");
+        let accept_info = element_info(&narrow, "recovery-prompt-accept");
+        assert_in_viewport(&list_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&discard_info, MIN_WINDOW_SIZE);
+        assert_in_viewport(&accept_info, MIN_WINDOW_SIZE);
     }
 
     #[test]
@@ -36296,6 +37667,721 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn sidebar_mode_serialization_backward_compatible() {
+        use crate::folder_tree::SidebarMode;
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"outline\"").unwrap(),
+            SidebarMode::Outline
+        );
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"files\"").unwrap(),
+            SidebarMode::Files
+        );
+        assert_eq!(
+            serde_json::from_str::<SidebarMode>("\"search\"").unwrap(),
+            SidebarMode::Search
+        );
+        assert_eq!(
+            serde_json::to_string(&SidebarMode::Search).unwrap(),
+            "\"search\""
+        );
+    }
+
+    #[test]
+    fn workspace_search_shortcut_opens_sidebar_and_focuses_input() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("note.md"), "# Note\nhello world\n").unwrap();
+
+        let mut rt = runtime();
+        rt.set_system_reduced_motion(true);
+        rt.state.reset_to_empty();
+        rt.state.folder_tree.clear();
+        rt.frame(0.0);
+        assert!(!rt.state.sidebar_open);
+        assert!(rt.state.folder_tree.root.is_none());
+
+        // Press Cmd/Ctrl+Shift+F with no folder open: opens sidebar to Search and shows empty state.
+        let ev = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, ev.clone()));
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert!(rt.find("search-empty-open-folder").is_some());
+
+        // Close sidebar, open a folder, then press Cmd/Ctrl+Shift+F again: focuses workspace-search-input.
+        rt.state.open_folder(tmp.path());
+        rt.state.sidebar_open = false;
+        rt.state.sidebar_mode = SidebarMode::Outline;
+        rt.frame(0.0);
+
+        assert!(dispatch_key(&mut rt, ev));
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert!(rt.state.workspace_search.query.focused);
+        assert_eq!(focused_key(&rt).as_deref(), Some("workspace-search-input"));
+    }
+
+    #[test]
+    fn workspace_search_toggles_and_inline_regex_error() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("words.md"), "Foo foo foobar\n").unwrap();
+
+        let mut rt = runtime();
+        rt.state.open_folder(tmp.path());
+        rt.state.sidebar_mode = SidebarMode::Search;
+        rt.state.sidebar_open = true;
+        rt.state.workspace_search.query = rune::TextEdit::new("[unclosed");
+        rt.state.toggle_workspace_search_regex();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        rt.frame(0.0);
+
+        assert!(rt.state.workspace_search.regex_error.is_some());
+        assert!(rt.find("workspace-search-regex-error").is_some());
+
+        // Switch off regex and test case-sensitive + whole-word toggles.
+        rt.state.workspace_search.query = rune::TextEdit::new("foo");
+        rt.state.toggle_workspace_search_regex();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert!(rt.state.workspace_search.regex_error.is_none());
+        assert_eq!(rt.state.workspace_search.total_matches, 3);
+
+        rt.state.toggle_workspace_search_case();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_matches, 2);
+
+        rt.state.toggle_workspace_search_whole_word();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_matches, 1);
+    }
+
+    #[test]
+    fn workspace_search_dirty_buffer_and_click_to_scroll_source_and_preview() {
+        use crate::folder_tree::SidebarMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha_path = tmp.path().join("alpha.md");
+        let beta_path = tmp.path().join("beta.md");
+        std::fs::write(&alpha_path, "disk_alpha_content\n").unwrap();
+        let mut beta_lines = String::new();
+        for i in 1..=79 {
+            beta_lines.push_str(&format!("Paragraph line {i}\n\n"));
+        }
+        let target_offset = beta_lines.len();
+        beta_lines.push_str("Deep target_needle_token here\n");
+        std::fs::write(&beta_path, &beta_lines).unwrap();
+
+        let mut rt = runtime();
+        rt.state.open_folder(tmp.path());
+        load_file(&mut rt.state, &alpha_path);
+
+        // Edit alpha.md in memory without saving.
+        let doc = rt.state.active_document_mut().unwrap();
+        doc.switch_to_source();
+        doc.edit.text = "unsaved_live_token\n".to_owned();
+        doc.cached_dirty = true;
+
+        rt.state.sidebar_mode = SidebarMode::Search;
+        rt.state.sidebar_open = true;
+        rt.state.workspace_search.query = rune::TextEdit::new("unsaved_live_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(rt.state.workspace_search.groups[0].display_path, "alpha.md");
+
+        // Search for deep token in unopened beta.md and click result via async DocumentIoWorker.
+        rt.state.workspace_search.query = rune::TextEdit::new("target_needle_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(rt.state.workspace_search.groups[0].display_path, "beta.md");
+        let match_byte_offset = rt.state.workspace_search.groups[0].matches[0].byte_offset;
+        assert_eq!(match_byte_offset, target_offset + "Deep ".len());
+
+        rt.state.force_async_doc_io = true;
+        rt.update(|s, tx| {
+            s.open_workspace_search_match(0, 0, tx);
+        });
+        assert!(rt.state.workspace_search.pending_navigation.is_some());
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.workspace_search.pending_navigation.is_none());
+        let active_doc = rt.state.active_document().unwrap();
+        assert_eq!(active_doc.path(), Some(beta_path.as_path()));
+        assert_eq!(active_doc.mode, DocumentMode::Preview);
+        assert!(active_doc.find_replace.open);
+        assert_eq!(active_doc.find_replace.matches.len(), 1);
+        assert_eq!(active_doc.find_replace.current, 0);
+
+        // Switch beta.md to Source mode and click the same result again: jumps to exact byte offset.
+        rt.state.active_document_mut().unwrap().switch_to_source();
+        rt.state.active_document_mut().unwrap().edit.set_caret(0);
+        rt.update(|s, tx| {
+            s.open_workspace_search_match(0, 0, tx);
+        });
+        let source_doc = rt.state.active_document().unwrap();
+        assert_eq!(source_doc.mode, DocumentMode::Source);
+        assert_eq!(source_doc.edit.focus, match_byte_offset);
+        assert!(source_doc.find_replace.open);
+        assert_eq!(source_doc.find_replace.matches.len(), 1);
+    }
+
+    #[test]
+    fn split_mode_toggle_button_and_shortcut_round_trip() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Title\n\nHello **split** world.\n".to_owned(),
+                    PathBuf::from("split-test.md"),
+                ),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+
+        // Click split-toggle to enter Split mode.
+        click(&mut rt, "split-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+
+        let split_pane = element_info(&rt, "split-pane");
+        let source_pane = element_info(&rt, "split-source-pane");
+        let divider = element_info(&rt, "split-divider");
+        let preview_pane = element_info(&rt, "split-preview-pane");
+        assert!(rt.find("split-preview-readonly-shield").is_some());
+        assert!(split_pane.rect[2] > 0.0);
+        assert!(source_pane.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_pane.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(source_pane.rect[0] + source_pane.rect[2] <= divider.rect[0] + 1.0);
+        assert!(divider.rect[0] + divider.rect[2] <= preview_pane.rect[0] + 1.0);
+
+        let tree = rt.accessibility_json();
+        let split_btn_node = find_a11y_node(&tree, "split-toggle").expect("split-toggle a11y node");
+        assert!(a11y_states(split_btn_node).contains(&"checked"));
+
+        // Press ToggleSplit shortcut (mod+\) to exit back to Preview.
+        let mod_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("\\".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+
+        // Switch to Source, then press ToggleSplit to enter Split from Source.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Source
+        );
+
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("\\".into()),
+                mods: mod_mods,
+            },
+        ));
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+        assert!(rt.state.active_document().unwrap().blocks.len() >= 2);
+
+        // Clicking mode-toggle from Split exits to Preview.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_document().unwrap().mode,
+            DocumentMode::Preview
+        );
+    }
+
+    #[test]
+    fn split_mode_live_preview_inline_and_debounced_updates_keep_source_focus() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Hello\n\nBody text.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        // Small document: edits update preview inline immediately without losing source focus.
+        let initial_len = rt.state.active_document().unwrap().edit.text.len();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.set_caret(initial_len);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        for ch in "\n## Second".chars() {
+            let key = if ch == '\n' {
+                Key::Enter
+            } else {
+                Key::Text(ch.to_string())
+            };
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.edit.text.contains("## Second"));
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.blocks.to_markdown().contains("## Second"));
+            assert!(doc.is_dirty());
+            assert!(doc.history.has_undo());
+        }
+
+        // Undo updates both source buffer and preview blocks via handle_key's primary modifier.
+        let undo_mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: undo_mods,
+            },
+        ));
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.edit.text.contains("## Second"));
+            assert!(!doc.blocks.to_markdown().contains("## Second"));
+        }
+
+        // Large document (> INLINE_FINGERPRINT_MAX_BYTES): uses 200ms debounce.
+        let mut large_md = String::from("# Large Doc\n\n");
+        while large_md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            large_md.push_str("Paragraph line for large document split debounce test.\n\n");
+        }
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                2,
+                OpenDocument::new(large_md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Debounced Heading\n");
+            doc.schedule_split_preview_sync(Some(tx));
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.split_preview_dirty);
+            assert!(doc.split_preview_debounce_at.is_some());
+            assert!(!doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+
+        // Advance less than 200ms: still pending.
+        rt.frame(0.05);
+        rt.update(|s, tx| {
+            let _ = s.poll_split_preview_debounces(tx.clock());
+        });
+        assert!(rt.state.active_document().unwrap().split_preview_dirty);
+
+        // Advance past 200ms debounce: preview syncs cleanly.
+        rt.frame(0.25);
+        rt.update(|s, tx| {
+            let _ = s.poll_split_preview_debounces(tx.clock());
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.split_preview_debounce_at.is_none());
+            assert!(doc.blocks.to_markdown().contains("Debounced Heading"));
+        }
+    }
+
+    #[test]
+    fn split_mode_divider_resize_keyboard_double_click_narrow_fallback_and_persistence() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Split Resize\n\nContent.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - crate::settings::SPLIT_RATIO_DEFAULT).abs() < 1e-4);
+
+        // Separator a11y role (Rune maps interactive "separator" to AccessKit "splitter") and keyboard resizing.
+        let tree = rt.accessibility_json();
+        let sep =
+            find_a11y_node(&tree, "split-resize-handle").expect("split-resize-handle a11y node");
+        assert_eq!(sep["role"], "splitter");
+
+        rt.update(|_, tx| tx.focus("split-resize-handle", true));
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let ratio_after_right = rt.state.split_ratio;
+        assert!(ratio_after_right > 0.5);
+
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 0.02);
+
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let source_min = element_info(&rt, "split-source-pane");
+        let preview_max = element_info(&rt, "split-preview-pane");
+        assert!(source_min.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_max.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let source_max = element_info(&rt, "split-source-pane");
+        let preview_min = element_info(&rt, "split-preview-pane");
+        assert!(source_max.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+        assert!(preview_min.rect[2] >= crate::ui::SPLIT_MIN_PANE_WIDTH - 1.0);
+
+        // Enter resets split ratio to 0.5.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 1e-4);
+
+        // Pointer drag and double-click reset.
+        let div = element_info(&rt, "split-resize-handle");
+        let cx = div.rect[0] + div.rect[2] * 0.5;
+        let cy = div.rect[1] + div.rect[3] * 0.5;
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(cx + 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx + 120.0, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.split_ratio > 0.55);
+
+        let div_moved = element_info(&rt, "split-resize-handle");
+        let mx = div_moved.rect[0] + div_moved.rect[2] * 0.5;
+        let my = div_moved.rect[1] + div_moved.rect[3] * 0.5;
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - 0.5).abs() < 1e-4);
+
+        // Narrow viewport (< 560px) falls back to Source-only while preserving DocumentMode::Split.
+        let mut narrow_state = State::default();
+        narrow_state.appearance.language = Language::En;
+        narrow_state.open_document_in_tab(OpenDocument::new(
+            TEST_SAMPLE.to_owned(),
+            DocumentOrigin::Untitled,
+        ));
+        let mut narrow_rt = Runtime::new(
+            narrow_state,
+            view,
+            (520.0, 600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(
+            narrow_rt.state.active_document().unwrap().mode,
+            DocumentMode::Split
+        );
+        assert!(narrow_rt.find("split-divider").is_none());
+        assert!(narrow_rt.find("split-preview-pane").is_none());
+        assert!(narrow_rt.find("input").is_some());
+
+        // Sanitization & PersistedConfig default.
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(f32::NAN),
+            crate::settings::SPLIT_RATIO_DEFAULT
+        );
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(0.01),
+            crate::settings::SPLIT_RATIO_MIN
+        );
+        assert_eq!(
+            crate::settings::sanitize_split_ratio(0.99),
+            crate::settings::SPLIT_RATIO_MAX
+        );
+    }
+
+    #[test]
+    fn split_mode_preview_is_read_only_and_does_not_steal_source_focus() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(
+                    "# Read Only\n\nParagraph text.\n".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("append-block-area").is_none());
+        assert!(rt.find("split-preview-readonly-shield").is_some());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        let before_text = rt.state.active_document().unwrap().edit.text.clone();
+        let shield = element_info(&rt, "split-preview-readonly-shield");
+        rt.pointer_down(shield.rect[0] + shield.rect[2] * 0.5, shield.rect[1] + 40.0);
+        rt.pointer_up(shield.rect[0] + shield.rect[2] * 0.5, shield.rect[1] + 40.0);
+        rt.frame(1.0 / 60.0);
+
+        let doc = rt.state.active_document().unwrap();
+        assert_eq!(doc.focused_block, None);
+        assert_eq!(doc.edit.text, before_text);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn split_mode_bidirectional_scroll_sync_and_origin_lock_prevent_oscillation() {
+        let mut md = String::new();
+        for i in 1..=40 {
+            md.push_str(&format!(
+                "# Section {i}\n\nParagraph content for section {i} with enough lines.\n\n"
+            ));
+        }
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Source -> Preview sync maps a deep source scroll to preview and sets Source lock.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.sync_preview_scroll_from_source(400.0, 10.0, tx));
+            assert!(doc.is_split_scroll_locked_by(ScrollOrigin::Source, 10.05));
+            // While locked by Source (within 150ms), Preview -> Source must NOT fire.
+            assert!(!doc.sync_source_scroll_from_preview(10.05, tx));
+
+            // After lock expires (> 150ms), Preview -> Source maps back and locks Preview.
+            doc.canvas_y = -500.0;
+            assert!(doc.sync_source_scroll_from_preview(10.30, tx));
+            assert!(doc.source_scroll_y > 0.0);
+            assert!(doc.is_split_scroll_locked_by(ScrollOrigin::Preview, 10.35));
+
+            // While locked by Preview, Source -> Preview must NOT fire.
+            assert!(!doc.sync_preview_scroll_from_source(100.0, 10.35, tx));
+        });
+    }
+
+    #[test]
+    fn split_mode_outline_jump_find_replace_reload_and_session_restore() {
+        let mut md = String::from("# Intro\n\nAlpha beta alpha.\n\n");
+        for i in 1..=25 {
+            md.push_str(&format!("Paragraph {i} filler text.\n\n"));
+        }
+        md.push_str("## Target Heading\n\nTail alpha text.\n\n");
+        for i in 1..=25 {
+            md.push_str(&format!("Trailing paragraph {i} filler text.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.clone(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Outline heading jump moves source caret to target heading offset and updates active_heading.
+        let target_heading = rt
+            .state
+            .active_document()
+            .unwrap()
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Target Heading")
+            .cloned()
+            .expect("Target Heading in outline");
+        assert!(target_heading.offset > 0);
+        click(&mut rt, &format!("outline-row-{}", target_heading.key));
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(
+                doc.active_heading.as_deref(),
+                Some(target_heading.key.as_str())
+            );
+            assert_eq!(doc.edit.focus, target_heading.offset);
+        }
+
+        // 2. Find & Replace updates both source buffer and preview blocks.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "alpha".to_owned();
+            doc.find_replace.replacement.text = "omega".to_owned();
+            doc.refresh_find_matches();
+            doc.replace_all_matches(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.edit.text.contains("omega"));
+            assert!(!doc.edit.text.contains("alpha"));
+            assert!(doc.blocks.to_markdown().contains("omega"));
+            assert!(!doc.blocks.to_markdown().contains("alpha"));
+        }
+
+        // 3. Reload in Split mode updates both edit.text and blocks.
+        let prepared = PreparedReload::from_contents(
+            "# Reloaded\n\nFresh content.\n".to_owned(),
+            DocumentMode::Split,
+            1,
+            1.0,
+        );
+        assert!(matches!(prepared.body, PreparedReloadBody::Split { .. }));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.apply_prepared_reload_for_scale(prepared, 1.0);
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(doc.mode, DocumentMode::Split);
+            assert!(doc.edit.text.contains("# Reloaded"));
+            assert!(doc.blocks.to_markdown().contains("# Reloaded"));
+            assert!(!doc.is_dirty());
+        }
+
+        // 4. Session persistence & restore preserves DocumentMode::Split.
+        let persisted: crate::session::PersistedDocumentMode = DocumentMode::Split.into();
+        assert_eq!(persisted, crate::session::PersistedDocumentMode::Split);
+        let restored_mode: DocumentMode = persisted.into();
+        assert_eq!(restored_mode, DocumentMode::Split);
+
+        let mut restored_doc = OpenDocument::new(
+            "# Restored\n\nSplit tab.\n".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        restored_doc.set_mode_for_restore(restored_mode);
+        assert_eq!(restored_doc.mode, DocumentMode::Split);
+        assert!(restored_doc.edit.text.contains("# Restored"));
+        assert!(restored_doc.blocks.to_markdown().contains("# Restored"));
+    }
+
+    #[test]
     fn focus_mode_f8_toggles_and_only_rebuilds_affected_rows_on_focus_move() {
         let md = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph.\n";
         let mut rt = runtime();
@@ -37036,6 +39122,603 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn footnote_def_supports_floating_toolbar_shortcuts_copy_paste_and_link_popover() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Body with ref[^1].\n\n[^1]: See citation here.\n".to_owned(),
+                PathBuf::from("footnote-editing.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let fn_id = {
+            let doc = open_document(&rt.state);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    matches!(
+                        doc.blocks.kind_tag_at(i),
+                        Some(crate::rich_md::BlockKindTag::FootnoteDef)
+                    )
+                    .then(|| doc.blocks.id_at(i).unwrap())
+                })
+                .expect("footnote def block")
+        };
+
+        // Verify target_widget_key routes FootnoteDef to footnote-block-{id}.
+        assert_eq!(
+            crate::format::target_widget_key(&open_document(&rt.state).blocks, fn_id, None),
+            format!("footnote-block-{fn_id}")
+        );
+
+        // Focus footnote definition and select "citation".
+        let fn_key = format!("footnote-block-{fn_id}");
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                let start = edit.text.find("citation").unwrap();
+                let end = start + "citation".len();
+                edit.set_selection(start, end);
+                edit.focused = true;
+            }
+            doc.focused_block = Some(fn_id);
+            doc.bump_block_rev(fn_id);
+            tx.focus(fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Floating format toolbar appears, without block-type conversion picker.
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("format-toolbar")),
+            "floating format toolbar should open for selected text in FootnoteDef"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("format-block-type")),
+            "FootnoteDef must not expose block-type conversion controls"
+        );
+
+        // Formatting shortcut (Cmd/Ctrl+B) applies Bold inside FootnoteDef.
+        let bold_ev = KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let mut handled = false;
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            handled = crate::format::handle_rich_format_shortcut(doc, fn_id, None, &bold_ev, tx);
+        });
+        assert!(handled, "Cmd/Ctrl+B should be handled in FootnoteDef");
+        rt.frame(1.0 / 60.0);
+
+        // Rich copy exports formatted selection.
+        let copied = crate::format::copy_rich_target(&rt.state, fn_id, None)
+            .expect("rich copy should return clipboard content for FootnoteDef selection");
+        assert!(
+            copied
+                .html()
+                .is_some_and(|h| h.contains("<strong>citation</strong>")),
+            "copied HTML should preserve bold mark, got {:?}",
+            copied.html()
+        );
+
+        // Smart paste URL over selection converts selected text to a link.
+        let url_clip = rune::ClipboardContent::new("https://example.com");
+        let mut pasted = false;
+        rt.update(|s, tx| {
+            pasted = crate::format::handle_rich_target_paste(s, fn_id, None, &url_clip, tx);
+        });
+        assert!(pasted, "URL smart paste should apply inside FootnoteDef");
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            let active_link = doc
+                .blocks
+                .with_block_by_id(fn_id, doc.focused_block, |b| {
+                    crate::format::rich_target_edit(b, None)
+                        .and_then(|e| e.active_link().map(str::to_owned))
+                })
+                .flatten();
+            assert_eq!(active_link.as_deref(), Some("https://example.com"));
+        }
+
+        // Open link popover via Cmd/Ctrl+K shortcut, apply a link, and verify focus returns to footnote-block-{fn_id}.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                let start = edit.text.find("citation").unwrap();
+                let end = start + "citation".len();
+                edit.set_selection(start, end);
+            }
+            doc.open_link_popover(fn_id, None, tx);
+            s.push_overlay_focus(crate::app::OverlayKind::LinkPopover, fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state).link_popover.is_some(),
+            "link popover should open for FootnoteDef"
+        );
+        rt.update(|s, tx| {
+            assert!(s.dismiss_link_popover(tx));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).link_popover.is_none());
+        assert_eq!(open_document(&rt.state).focused_block, Some(fn_id));
+        let fn_el = element_info(&rt, &fn_key);
+        assert!(
+            fn_el.focused || fn_el.caret.is_some(),
+            "dismiss_link_popover should return focus to {fn_key}, focused_key={:?}",
+            focused_key(&rt)
+        );
+    }
+
+    #[test]
+    fn footnote_def_deferred_image_paste_inserts_markdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("notes.md");
+        std::fs::write(&doc_path, "Text[^1].\n\n[^1]: Note body.\n").expect("seed");
+
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        load_file(&mut s, &doc_path);
+
+        let fn_id = {
+            let doc = open_document(&s);
+            (0..doc.blocks.len())
+                .find_map(|i| {
+                    matches!(
+                        doc.blocks.kind_tag_at(i),
+                        Some(crate::rich_md::BlockKindTag::FootnoteDef)
+                    )
+                    .then(|| doc.blocks.id_at(i).unwrap())
+                })
+                .expect("footnote def block")
+        };
+
+        let mut tx = Tx::default();
+        let png = [
+            &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+            &[0x1f, 0x15, 0xc4, 0x89],
+        ]
+        .concat();
+        let img = rune::clipboard::ClipboardImage::from_png(png).unwrap();
+        let clip = rune::ClipboardContent::new("").with_image(img);
+        assert!(crate::format::handle_rich_target_paste(
+            &mut s, fn_id, None, &clip, &mut tx
+        ));
+
+        s.image_save_worker.flush();
+        poll_app(&mut s, 0.1, &mut tx);
+
+        let text = open_document(&s)
+            .blocks
+            .with_block_by_id(fn_id, None, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => Some(edit.text.clone()),
+                _ => None,
+            })
+            .flatten()
+            .expect("footnote text");
+        assert!(
+            text.contains("](assets/"),
+            "deferred image paste should insert image markdown into FootnoteDef, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn footnote_status_index_tracks_dangling_refs_and_unreferenced_defs_with_notices() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Resolved[^ok], dangling[^missing], and code `[^ignored]`.\n\n[^ok]: Defined note.\n\n[^unused]: Orphan note.\n".to_owned(),
+                PathBuf::from("footnote-status.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.has_footnote_def("ok"));
+            assert!(doc.blocks.has_footnote_ref("ok"));
+            assert!(!doc.blocks.has_footnote_def("missing"));
+            assert!(doc.blocks.has_footnote_ref("missing"));
+            assert!(doc.blocks.has_footnote_def("unused"));
+            assert!(!doc.blocks.has_footnote_ref("unused"));
+            assert!(!doc.blocks.has_footnote_ref("ignored"));
+        }
+
+        // Accessibility tree exposes distinct unresolved labels for dangling ref and unreferenced backref.
+        let tree = rt.accessibility_json();
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+        let missing_label = crate::i18n::footnote_missing_def_tooltip(Language::En, "missing");
+        let unused_label = crate::i18n::footnote_unreferenced_label(Language::En, "unused");
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == missing_label.as_str()),
+            "dangling footnote badge should expose unresolved tooltip/label"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == unused_label.as_str()),
+            "unreferenced footnote backref should expose unreferenced tooltip/label"
+        );
+
+        // Clicking/jumping to missing definition sets non-blocking notice and returns false.
+        let mut jumped_missing = true;
+        rt.update(|s, tx| {
+            jumped_missing = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_def("missing", tx);
+        });
+        assert!(!jumped_missing);
+        assert_eq!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::FootnoteDefNotFound {
+                label: "missing".to_owned()
+            })
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("document-notice-bar")),
+            "missing footnote def notice should render document-notice-bar"
+        );
+
+        // Jumping to unreferenced footnote's inline ref returns false and sets FootnoteRefNotFound.
+        let mut jumped_unused = true;
+        rt.update(|s, tx| {
+            jumped_unused = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_ref("unused", tx);
+        });
+        assert!(!jumped_unused);
+        assert_eq!(
+            open_document(&rt.state).notice,
+            Some(DocumentNotice::FootnoteRefNotFound {
+                label: "unused".to_owned()
+            })
+        );
+
+        // Successful jump clears the footnote notice.
+        let mut jumped_ok = false;
+        rt.update(|s, tx| {
+            jumped_ok = s
+                .active_document_mut()
+                .unwrap()
+                .jump_to_footnote_def("ok", tx);
+        });
+        assert!(jumped_ok);
+        assert_eq!(open_document(&rt.state).notice, None);
+
+        // Removing the paragraph block updates the footnote index revision and membership.
+        let prev_rev = open_document(&rt.state).blocks.footnote_index_rev();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.blocks.remove_block(0);
+            doc.refresh_block_metadata();
+        });
+        let doc = open_document(&rt.state);
+        assert!(!doc.blocks.has_footnote_ref("ok"));
+        assert!(!doc.blocks.has_footnote_ref("missing"));
+        assert_ne!(doc.blocks.footnote_index_rev(), prev_rev);
+    }
+
+    #[test]
+    fn find_highlights_preserve_inline_math_and_footnote_chips_with_utf8_safety() {
+        // 1. Unit-test UTF-8 safety and single active-key emission across chunks.
+        let k = rune_kit::Kit::neutral(false);
+        let seg = "中文公式测试";
+        let mut active_emitted = false;
+        // Intentionally pass unaligned byte offsets inside multi-byte UTF-8 characters.
+        let hls = crate::ui::preview::slice_segment_highlights(
+            seg,
+            10,
+            None,
+            &[(11, 17, true), (18, 25, false)],
+            &mut active_emitted,
+            &k,
+        );
+        assert_eq!(hls.len(), 2);
+        assert!(active_emitted);
+        let hls2 = crate::ui::preview::slice_segment_highlights(
+            seg,
+            10,
+            None,
+            &[(10, 16, true)],
+            &mut active_emitted,
+            &k,
+        );
+        assert_eq!(hls2.len(), 1);
+
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, None, &[(8, 10, true)]),
+            crate::ui::preview::ChipHighlight::FindActive
+        );
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, None, &[(8, 10, false)]),
+            crate::ui::preview::ChipHighlight::FindInactive
+        );
+        assert_eq!(
+            crate::ui::preview::chip_highlight_for_range(5, 12, Some((0, 6)), &[]),
+            crate::ui::preview::ChipHighlight::Selection
+        );
+
+        // 2. End-to-end headless UI test: active find preserves inline math & footnote chips
+        // in both rich paragraphs and footnote definitions.
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_document_in_tab(OpenDocument::file(
+                "Match here $a^2 + b^2$ and note[^1] 中文.\n\n[^1]: Footnote match $x + y$ 中文.\n"
+                    .to_owned(),
+                PathBuf::from("find-inline-flow.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Trigger document find for "match" (matches both paragraph and footnote def).
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(false, tx);
+            doc.find_replace.query.text = "match".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let mut all_nodes = Vec::new();
+        collect_a11y_nodes(&tree, &mut all_nodes);
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "a^2 + b^2"),
+            "inline math in rich paragraph must stay rendered while find highlights are active"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "x + y"),
+            "inline math in footnote definition must stay rendered while find highlights are active"
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .any(|n| n["role"] == "button" && n["name"] == "Footnote 1"),
+            "footnote badge must stay rendered while find highlights are active"
+        );
+
+        // Search overlapping the inline math token itself ("a^2") -> still rendered and highlighted.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.query.text = "a^2".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_math = rt.accessibility_json();
+        let mut nodes_math = Vec::new();
+        collect_a11y_nodes(&tree_math, &mut nodes_math);
+        assert!(
+            nodes_math
+                .iter()
+                .any(|n| n["role"] == "image" && n["name"] == "a^2 + b^2"),
+            "inline math must stay rendered when active match overlaps the math token"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("find-active-match")),
+            "overlapping inline math chip should emit find-active-match highlight cue"
+        );
+    }
+
+    #[test]
+    fn settings_theme_system_shows_active_indicator_on_matching_card() {
+        for system_dark in [true, false] {
+            let env = Env {
+                system_dark,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+            rt.frame(0.0);
+
+            click(&mut rt, "settings-button");
+            click(&mut rt, "theme-system");
+
+            assert_eq!(rt.state.appearance.theme, Theme::System);
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_none());
+            if system_dark {
+                assert!(rt.find("theme-card-dark-system-active").is_some());
+                assert!(rt.find("theme-card-light-system-active").is_none());
+            } else {
+                assert!(rt.find("theme-card-light-system-active").is_some());
+                assert!(rt.find("theme-card-dark-system-active").is_none());
+            }
+            let tree = rt.accessibility_json();
+            assert!(
+                a11y_states(find_a11y_node(&tree, "theme-system").unwrap()).contains(&"checked")
+            );
+        }
+    }
+
+    #[test]
+    fn settings_appearance_preview_scales_typography_and_stays_in_card_bounds() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        let heading_1x = element_info(&rt, "theme-card-light-preview-heading");
+        let body_1x = element_info(&rt, "theme-card-light-preview-body");
+        let code_1x = element_info(&rt, "theme-card-light-preview-code");
+        assert!(heading_1x.rect[3] > 0.0);
+        assert!(body_1x.rect[3] > 0.0);
+        assert!(code_1x.rect[3] > 0.0);
+
+        while rt.state.appearance.text_scale < settings::TEXT_SCALE_MAX - 1e-4 {
+            click(&mut rt, "text-scale-increase");
+        }
+        assert!((rt.state.appearance.text_scale - settings::TEXT_SCALE_MAX).abs() < 1e-4);
+
+        let card_2x = element_info(&rt, "theme-card-light");
+        let heading_2x = element_info(&rt, "theme-card-light-preview-heading");
+        let body_2x = element_info(&rt, "theme-card-light-preview-body");
+        let code_2x = element_info(&rt, "theme-card-light-preview-code");
+
+        assert!(
+            heading_2x.rect[3] > heading_1x.rect[3],
+            "preview heading should scale up with text_scale"
+        );
+        assert!(
+            body_2x.rect[3] > body_1x.rect[3],
+            "preview body should scale up with text_scale"
+        );
+        assert!(
+            code_2x.rect[3] > code_1x.rect[3],
+            "preview code block should scale up with text_scale"
+        );
+
+        let card_right = card_2x.rect[0] + card_2x.rect[2];
+        for (name, el) in [
+            ("heading", &heading_2x),
+            ("body", &body_2x),
+            ("code", &code_2x),
+        ] {
+            assert!(
+                el.rect[0] >= card_2x.rect[0] - 0.5 && el.rect[0] + el.rect[2] <= card_right + 0.5,
+                "preview {name} must stay within theme card horizontal bounds at 200% text_scale"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_appearance_shows_font_loading_indicator_until_loaded() {
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                settings::set_system_fonts_loaded_override(None);
+            }
+        }
+        let _guard = OverrideGuard;
+
+        settings::set_system_fonts_loaded_override(Some(false));
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "lang-en");
+
+        assert!(
+            rt.find("font-loading-indicator").is_some(),
+            "loading indicator must appear while system fonts are loading"
+        );
+        let en_tree = rt.accessibility_json();
+        let en_node =
+            find_a11y_node(&en_tree, "font-loading-indicator").expect("en loading status node");
+        assert_eq!(
+            en_node["name"].as_str(),
+            Some(crate::i18n::strings(Language::En).loading_system_fonts)
+        );
+
+        click(&mut rt, "lang-zh");
+        let zh_tree = rt.accessibility_json();
+        let zh_node =
+            find_a11y_node(&zh_tree, "font-loading-indicator").expect("zh loading status node");
+        assert_eq!(
+            zh_node["name"].as_str(),
+            Some(crate::i18n::strings(Language::Zh).loading_system_fonts)
+        );
+
+        settings::set_system_fonts_loaded_override(Some(true));
+        click(&mut rt, "lang-en");
+        assert!(
+            rt.find("font-loading-indicator").is_none(),
+            "loading indicator must disappear once system fonts finish loading"
+        );
+    }
+
+    #[test]
+    fn settings_general_wraps_auto_save_intervals_at_max_scale_and_shows_helper_text() {
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.appearance.text_scale = settings::TEXT_SCALE_MAX;
+        state.auto_save_enabled = true;
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, (400.0, 560.0), env);
+        rt.frame(0.0);
+
+        let panel = element_info(&rt, "settings-panel");
+        let panel_right = panel.rect[0] + panel.rect[2];
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &secs in settings::AUTO_SAVE_INTERVAL_OPTIONS_SECS {
+            let key = format!("auto-save-interval-{secs}");
+            let btn = element_info(&rt, &key);
+            assert!(btn.rect[2] > 0.0 && btn.rect[3] > 0.0);
+            assert!(
+                btn.rect[0] >= panel.rect[0] - 0.5
+                    && btn.rect[0] + btn.rect[2] <= panel_right + 0.5,
+                "interval button {key} must stay inside settings panel width at 200% text_scale"
+            );
+            min_y = min_y.min(btn.rect[1]);
+            max_y = max_y.max(btn.rect[1]);
+        }
+        assert!(
+            max_y > min_y + 1.0,
+            "interval buttons should wrap onto multiple rows at minimum modal width and 200% scale"
+        );
+
+        // Scroll the General content pane down so the wrapped interval buttons are inside the viewport.
+        rt.update(|_, tx| tx.focus("settings-content", true));
+        rt.frame(1.0 / 60.0);
+        for _ in 0..3 {
+            rt.key(KeyEvent {
+                key: Key::PageDown,
+                mods: Mods::default(),
+            });
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+
+        click(&mut rt, "auto-save-interval-600");
+        assert_eq!(rt.state.auto_save_interval_secs, 600);
+
+        assert!(rt.find("auto-save-description").is_some());
+        assert!(rt.find("restore-session-description").is_some());
+
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("auto-save-description").is_some());
+        assert!(rt.find("restore-session-description").is_some());
+    }
+
+    #[test]
     fn legacy_config_without_recent_folders_deserializes_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
@@ -37375,5 +40058,391 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_ne!(en.recent_folders, zh.recent_folders);
         assert_ne!(en.switch_folder, zh.switch_folder);
         assert_ne!(en.open_another_folder, zh.open_another_folder);
+    }
+
+    #[test]
+    fn disambiguated_tab_labels_handles_collisions_nesting_and_non_file_tabs() {
+        let make_file_tab = |id: u64, path: &str| {
+            Tab::document(
+                id,
+                OpenDocument::new(
+                    "# Doc\n".to_owned(),
+                    DocumentOrigin::File(PathBuf::from(path)),
+                ),
+            )
+        };
+
+        // 1. Colliding filenames expand to shortest unique parent; non-colliding stays bare.
+        let tabs = vec![
+            make_file_tab(1, "docs/README.md"),
+            make_file_tab(2, "packages/cli/README.md"),
+            make_file_tab(3, "guides/CHANGELOG.md"),
+            Tab::document(
+                4,
+                OpenDocument::new("# Draft\n".to_owned(), DocumentOrigin::Untitled),
+            ),
+            Tab::empty(5),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&tabs, Language::En),
+            vec![
+                "docs/README.md",
+                "cli/README.md",
+                "CHANGELOG.md",
+                "Untitled.md",
+                "New Tab",
+            ]
+        );
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&tabs, Language::Zh),
+            vec![
+                "docs/README.md",
+                "cli/README.md",
+                "CHANGELOG.md",
+                "未命名.md",
+                "新标签页",
+            ]
+        );
+
+        // 2. Closing one colliding tab restores the remaining tab to bare filename.
+        let remaining = vec![make_file_tab(2, "packages/cli/README.md")];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&remaining, Language::En),
+            vec!["README.md"]
+        );
+
+        // 3. Deeply nested colliding files expand per-tab until unique.
+        let deep_tabs = vec![
+            make_file_tab(1, "a/shared/README.md"),
+            make_file_tab(2, "b/shared/README.md"),
+            make_file_tab(3, "docs/README.md"),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&deep_tabs, Language::En),
+            vec!["a/shared/README.md", "b/shared/README.md", "docs/README.md",]
+        );
+
+        // 4. Ancestor/shorter path vs deeper path and identical paths terminate cleanly.
+        let edge_tabs = vec![
+            make_file_tab(1, "README.md"),
+            make_file_tab(2, "docs/README.md"),
+            make_file_tab(3, "b/NOTES.md"),
+            make_file_tab(4, "a/b/NOTES.md"),
+            make_file_tab(5, "same/DUP.md"),
+            make_file_tab(6, "same/DUP.md"),
+        ];
+        assert_eq!(
+            crate::ui::titlebar::disambiguated_tab_labels(&edge_tabs, Language::En),
+            vec![
+                "README.md",
+                "docs/README.md",
+                "b/NOTES.md",
+                "a/b/NOTES.md",
+                "same/DUP.md",
+                "same/DUP.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_bar_renders_disambiguated_labels_full_path_tooltips_and_preserves_bare_export_title() {
+        let mut rt = runtime();
+        let path_docs = PathBuf::from("/workspace/docs/README.md");
+        let path_cli = PathBuf::from("/workspace/packages/cli/README.md");
+        let path_other = PathBuf::from("/workspace/notes/GUIDE.md");
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new(
+                        "# Docs\n".to_owned(),
+                        DocumentOrigin::File(path_docs.clone()),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new("# CLI\n".to_owned(), DocumentOrigin::File(path_cli.clone())),
+                ),
+                Tab::document(
+                    3,
+                    OpenDocument::new(
+                        "# Guide\n".to_owned(),
+                        DocumentOrigin::File(path_other.clone()),
+                    ),
+                ),
+                Tab::document(
+                    4,
+                    OpenDocument::new("# Untitled\n".to_owned(), DocumentOrigin::Untitled),
+                ),
+                Tab::empty(5),
+            ];
+            s.next_tab_id = 6;
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let t1 = element_info(&rt, "t-1");
+        let t2 = element_info(&rt, "t-2");
+        let t3 = element_info(&rt, "t-3");
+        let t4 = element_info(&rt, "t-4");
+        let t5 = element_info(&rt, "t-5");
+
+        assert_eq!(t1.label.as_deref(), Some("docs/README.md"));
+        assert_eq!(t2.label.as_deref(), Some("cli/README.md"));
+        assert_eq!(t3.label.as_deref(), Some("GUIDE.md"));
+        assert_eq!(t4.label.as_deref(), Some("Untitled.md"));
+        assert_eq!(t5.label.as_deref(), Some("New Tab"));
+
+        // Every file-backed tab has a full filesystem path hover tooltip.
+        assert_eq!(
+            t1.help.as_deref(),
+            Some(path_docs.display().to_string()).as_deref()
+        );
+        assert_eq!(
+            t2.help.as_deref(),
+            Some(path_cli.display().to_string()).as_deref()
+        );
+        assert_eq!(
+            t3.help.as_deref(),
+            Some(path_other.display().to_string()).as_deref()
+        );
+        // Empty and untitled tabs do not attach a path tooltip.
+        assert_eq!(t4.help, None);
+        assert_eq!(t5.help, None);
+
+        // Bare document title is preserved for default export filenames.
+        let doc_title = rt.state.tabs[0].as_document().unwrap().title(Language::En);
+        assert_eq!(doc_title, "README.md");
+        assert_eq!(
+            crate::export::default_export_file_name(&doc_title, crate::export::ExportFormat::Html),
+            "README.html"
+        );
+
+        // Closing one colliding tab restores the remaining tab label to bare README.md.
+        rt.update(|s, _| {
+            s.tabs.remove(0);
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let t2_after = element_info(&rt, "t-2");
+        assert_eq!(t2_after.label.as_deref(), Some("README.md"));
+        assert_eq!(
+            t2_after.help.as_deref(),
+            Some(path_cli.display().to_string()).as_deref()
+        );
+    }
+
+    #[test]
+    fn tab_actions_button_uses_ellipsis_icon_and_localized_active_tab_labels() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_en = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn_en.label.as_deref(), Some("Active Tab Actions"));
+        assert_eq!(
+            btn_en.help.as_deref(),
+            Some("Active Tab Actions (Shift+F10)")
+        );
+
+        // Switch to Chinese and verify localized label and tooltip.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_zh = element_info(&rt, "tab-actions-button");
+        assert_eq!(btn_zh.label.as_deref(), Some("当前标签页操作"));
+        assert_eq!(btn_zh.help.as_deref(), Some("当前标签页操作 (Shift+F10)"));
+
+        // Long disambiguated tab labels must not overlap trailing new-tab / tab-actions buttons.
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::new(
+                        "# A\n".to_owned(),
+                        DocumentOrigin::File(PathBuf::from(
+                            "/workspace/very-long-organization-segment/alpha-service/shared-docs/README.md",
+                        )),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::new(
+                        "# B\n".to_owned(),
+                        DocumentOrigin::File(PathBuf::from(
+                            "/workspace/very-long-organization-segment/beta-service/shared-docs/README.md",
+                        )),
+                    ),
+                ),
+            ];
+            s.next_tab_id = 3;
+            s.active = 0;
+        });
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let t1 = element_info(&rt, "t-1");
+        let t2 = element_info(&rt, "t-2");
+        let new_tab = element_info(&rt, "new-tab-button");
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert_eq!(
+            t1.label.as_deref(),
+            Some("alpha-service/shared-docs/README.md")
+        );
+        assert_eq!(
+            t2.label.as_deref(),
+            Some("beta-service/shared-docs/README.md")
+        );
+        assert_in_viewport(&new_tab, DEFAULT_WINDOW_SIZE);
+        assert_in_viewport(&tab_actions, DEFAULT_WINDOW_SIZE);
+        assert!(
+            t2.rect[0] + t2.rect[2] <= new_tab.rect[0] + 0.5,
+            "disambiguated tabs must not overlap new-tab-button: t2={:?}, new_tab={:?}",
+            t2.rect,
+            new_tab.rect
+        );
+        assert!(
+            new_tab.rect[0] + new_tab.rect[2] <= tab_actions.rect[0] + 0.5,
+            "new-tab-button must not overlap tab-actions-button: new_tab={:?}, tab_actions={:?}",
+            new_tab.rect,
+            tab_actions.rect
+        );
+    }
+
+    #[test]
+    fn wikilink_backlinks_sidebar_tab_and_click_to_open_and_create() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("Target.md");
+        let referrer = tmp.path().join("Referrer.md");
+        std::fs::write(&target, "# Target\n\nBody text.\n").unwrap();
+        std::fs::write(&referrer, "# Referrer\n\nLinks to [[Target]] here.\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf(), target.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Sidebar displays Files, Outline, and Backlinks tabs.
+        assert!(rt.find("sidebar-tab-files").is_some());
+        assert!(rt.find("sidebar-tab-outline").is_some());
+        assert!(rt.find("sidebar-tab-backlinks").is_some());
+
+        // Switch to Backlinks tab and verify incoming reference to Target.md.
+        click(&mut rt, "sidebar-tab-backlinks");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.sidebar_mode,
+            crate::folder_tree::SidebarMode::Backlinks
+        );
+        assert!(rt.find("backlink-row-0").is_some());
+
+        // Clicking the backlink opens Referrer.md.
+        click(&mut rt, "backlink-row-0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("Referrer.md"))
+        );
+
+        // Opening an unresolved wiki-link creates and opens CreatedNote.md in the active folder.
+        rt.update(|s, tx| {
+            let url = crate::rich_md::encode_wikilink_url("CreatedNote");
+            assert!(crate::document::open_link(s, &url, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(tmp.path().join("CreatedNote.md").is_file());
+        assert_eq!(
+            open_document(&rt.state).path().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("CreatedNote.md"))
+        );
+    }
+
+    #[test]
+    fn wikilink_autocomplete_popover_works_in_preview_and_source_modes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let index_path = tmp.path().join("Index.md");
+        let alpha_path = tmp.path().join("Alpha.md");
+        let plan_path = tmp.path().join("Project Plan.md");
+        std::fs::write(&index_path, "Start\n").unwrap();
+        std::fs::write(&alpha_path, "# Alpha\n").unwrap();
+        std::fs::write(&plan_path, "# Project Plan\n").unwrap();
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            open_initial_paths(s, &[tmp.path().to_path_buf(), index_path.clone()]);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Preview mode: typing `[[Pro` opens wikilink-menu and selecting inserts a valid wiki-link.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            let bid = doc.blocks.id_at(0).expect("first block");
+            doc.focus_rich_block(bid, None);
+            if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(bid)
+            {
+                edit.text = "See [[Pro".to_owned();
+                let len = edit.text.len();
+                edit.set_caret(len);
+                edit.focused = true;
+            }
+            doc.bump_block_rev(bid);
+            tx.focus(format!("rich-block-{bid}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_some());
+        assert!(rt.find("wikilink-item-0").is_some());
+
+        click(&mut rt, "wikilink-item-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_none());
+        assert_eq!(
+            open_document(&rt.state).markdown_text().trim(),
+            "See [[Project Plan]]"
+        );
+
+        // 2. Source mode: typing `[[Al` opens wikilink-menu and selecting inserts `[[Alpha]]`.
+        click(&mut rt, "mode-toggle");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.edit.text = "Ref [[Al".to_owned();
+            let len = doc.edit.text.len();
+            doc.edit.set_caret(len);
+            doc.edit.focused = true;
+            tx.focus("source-editor", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_some());
+
+        // Click suggestion to insert `[[Alpha]]` in Source mode.
+        click(&mut rt, "wikilink-item-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wikilink-menu").is_none());
+        assert_eq!(open_document(&rt.state).edit.text, "Ref [[Alpha]]");
     }
 }

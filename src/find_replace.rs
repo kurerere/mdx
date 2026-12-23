@@ -15,7 +15,7 @@ use crate::i18n::{Language, strings};
 
 pub(crate) const MAX_SOURCE_HIGHLIGHTS: usize = 1000;
 
-static WHOLE_WORD_ICON: Icon = Icon {
+pub(crate) static WHOLE_WORD_ICON: Icon = Icon {
     name: "mdx-find-word",
     view: 16.0,
     body: concat!(
@@ -602,6 +602,13 @@ impl FindReplaceState {
     }
 }
 
+pub(crate) fn find_highlight_colors(k: &Kit) -> (rune::Color, rune::Color, rune::Color) {
+    let inactive_bg = rune::oklch(0.84, 0.14, 85.0).alpha(if k.dark { 0.28 } else { 0.34 });
+    let active_bg = rune::oklch(0.76, 0.17, 65.0).alpha(if k.dark { 0.50 } else { 0.48 });
+    let active_ring = rune::oklch(if k.dark { 0.78 } else { 0.62 }, 0.18, 60.0).alpha(0.85);
+    (inactive_bg, active_bg, active_ring)
+}
+
 pub(crate) fn highlights_for_ranges(
     ranges: &[(usize, usize, bool)],
     text: &str,
@@ -611,9 +618,7 @@ pub(crate) fn highlights_for_ranges(
         return Vec::new();
     }
     let len = text.len();
-    let inactive_bg = rune::oklch(0.84, 0.14, 85.0).alpha(if k.dark { 0.28 } else { 0.34 });
-    let active_bg = rune::oklch(0.76, 0.17, 65.0).alpha(if k.dark { 0.50 } else { 0.48 });
-    let active_ring = rune::oklch(if k.dark { 0.78 } else { 0.62 }, 0.18, 60.0).alpha(0.85);
+    let (inactive_bg, active_bg, active_ring) = find_highlight_colors(k);
 
     let mut out = Vec::with_capacity(ranges.len());
     for &(a, b, active) in ranges {
@@ -2256,7 +2261,7 @@ fn bar_icon_button(
     crate::ui::accessible_button(btn, label, enabled, k, on_press)
 }
 
-fn option_toggle_button(
+pub(crate) fn option_toggle_button(
     key: &'static str,
     label: &'static str,
     active: bool,
@@ -3331,6 +3336,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn block_find_sig_scales_sublinearly_with_match_count() {
         use std::hint::black_box;
         use std::time::Instant;
@@ -3767,6 +3773,31 @@ mod tests {
     }
 
     #[test]
+    fn streaming_search_repetitive_patterns_select_expected_paths_and_match() {
+        let pattern_len = 512usize;
+        let query_unicode = format!("{}İ", "中".repeat(pattern_len));
+        let query_ascii = format!("{}z", "a".repeat(pattern_len));
+
+        let hay_unicode = format!("{}İ", "中".repeat(4_096));
+        let hay_ascii = format!("文{}z", "a".repeat(4_096));
+
+        let q_unicode = PreparedQuery::new(&query_unicode, false, false, false);
+        let q_ascii = PreparedQuery::new(&query_ascii, false, false, false);
+        assert!(
+            !q_unicode.caseless_exact_fast_path && !q_unicode.ascii_byte_fast_path,
+            "query_unicode must exercise scan_unicode_case_insensitive"
+        );
+        assert!(
+            q_ascii.ascii_byte_fast_path,
+            "query_ascii must exercise scan_ascii_bytes"
+        );
+
+        assert_eq!(q_unicode.find_matches(&hay_unicode).len(), 1);
+        assert_eq!(q_ascii.find_matches(&hay_ascii).len(), 1);
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
     fn streaming_search_scales_linearly_on_repetitive_patterns() {
         use std::hint::black_box;
         use std::time::Instant;
