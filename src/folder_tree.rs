@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,9 +32,33 @@ pub(crate) struct DirEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadedDirEntries {
+    pub(crate) entries: Vec<DirEntry>,
+    by_name: HashMap<OsString, usize>,
+}
+
+impl LoadedDirEntries {
+    pub(crate) fn new(entries: Vec<DirEntry>) -> Self {
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(name) = entry.path.file_name() {
+                by_name.entry(name.to_os_string()).or_insert(idx);
+            }
+        }
+        Self { entries, by_name }
+    }
+
+    pub(crate) fn find_by_file_name(&self, name: &OsStr) -> Option<&DirEntry> {
+        self.by_name
+            .get(name)
+            .and_then(|&idx| self.entries.get(idx))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DirScanState {
     Loading,
-    Loaded(Vec<DirEntry>),
+    Loaded(LoadedDirEntries),
     Error(String),
 }
 
@@ -598,7 +623,8 @@ impl FolderTreeState {
         for (dir_key, state) in old_entries {
             let mapped_key = remap_renamed_path(&dir_key, old_path, new_path).unwrap_or(dir_key);
             let mapped_state = match state {
-                DirScanState::Loaded(mut list) => {
+                DirScanState::Loaded(loaded) => {
+                    let mut list = loaded.entries;
                     for entry in &mut list {
                         if let Some(mapped) = remap_renamed_path(&entry.path, old_path, new_path) {
                             if let Some(name) = mapped.file_name() {
@@ -611,7 +637,7 @@ impl FolderTreeState {
                         }
                     }
                     sort_dir_entries(&mut list);
-                    DirScanState::Loaded(list)
+                    DirScanState::Loaded(LoadedDirEntries::new(list))
                 }
                 other => other,
             };
@@ -628,8 +654,14 @@ impl FolderTreeState {
         self.entries
             .retain(|p, _| p != deleted_path && !p.starts_with(deleted_path));
         for state in self.entries.values_mut() {
-            if let DirScanState::Loaded(list) = state {
-                list.retain(|e| e.path != deleted_path && !e.path.starts_with(deleted_path));
+            if let DirScanState::Loaded(loaded) = state {
+                let prev_len = loaded.entries.len();
+                loaded
+                    .entries
+                    .retain(|e| e.path != deleted_path && !e.path.starts_with(deleted_path));
+                if loaded.entries.len() != prev_len {
+                    *loaded = LoadedDirEntries::new(std::mem::take(&mut loaded.entries));
+                }
             }
         }
         self.rebuild_flat_rows();
@@ -648,6 +680,28 @@ impl FolderTreeState {
             }
         }
         dirs
+    }
+
+    pub(crate) fn loaded_dir(&self, dir: &Path) -> Option<&LoadedDirEntries> {
+        match self.entries.get(dir) {
+            Some(DirScanState::Loaded(loaded)) => Some(loaded),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dir_canonical(&self, dir: &Path) -> Option<&Path> {
+        if let Some(canon) = self.canonical_paths.get(dir) {
+            return Some(canon.as_path());
+        }
+        if self.root.as_deref() == Some(dir) {
+            return self.root_canonical.as_deref();
+        }
+        let parent = dir.parent()?;
+        let file_name = dir.file_name()?;
+        self.loaded_dir(parent)?
+            .find_by_file_name(file_name)?
+            .canonical_path
+            .as_deref()
     }
 
     pub(crate) fn ancestor_canonicals_for(&self, dir: &Path) -> Vec<PathBuf> {
@@ -696,7 +750,7 @@ impl FolderTreeState {
             self.canonical_paths.insert(dir.clone(), canon);
         }
         if let Some(DirScanState::Loaded(prev_entries)) = self.entries.get(&dir) {
-            for prev in prev_entries {
+            for prev in &prev_entries.entries {
                 if prev.is_dir {
                     self.canonical_paths.remove(&prev.path);
                 }
@@ -715,7 +769,8 @@ impl FolderTreeState {
                             .insert(entry.path.clone(), canon.clone());
                     }
                 }
-                self.entries.insert(dir, DirScanState::Loaded(entries));
+                self.entries
+                    .insert(dir, DirScanState::Loaded(LoadedDirEntries::new(entries)));
             }
             Err(err) => {
                 if is_root {
@@ -757,8 +812,9 @@ impl FolderTreeState {
         };
         matches!(
             self.entries.get(root),
-            Some(DirScanState::Loaded(entries))
-                if entries
+            Some(DirScanState::Loaded(loaded))
+                if loaded
+                    .entries
                     .iter()
                     .any(|e| e.is_hidden || (!e.is_dir && !e.is_markdown))
         )
@@ -822,8 +878,8 @@ impl FolderTreeState {
                     });
                 }
             }
-            DirScanState::Loaded(entries) => {
-                for entry in entries {
+            DirScanState::Loaded(loaded) => {
+                for entry in &loaded.entries {
                     if !self.show_all_files && entry.is_hidden {
                         continue;
                     }
@@ -2648,6 +2704,44 @@ mod tests {
     }
 
     #[test]
+    fn loaded_dir_entries_indexes_filenames_and_dir_canonical_in_o1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(root.join("alpha.md"), "# A\n").unwrap();
+        std::fs::write(root.join("beta.md"), "# B\n").unwrap();
+
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.to_path_buf(), true);
+        let root_canon = std::fs::canonicalize(root).ok();
+        let root_entries = scan_directory(root, &tree.ancestor_canonicals_for(root)).unwrap();
+        assert!(tree.apply_scan_result(
+            root.to_path_buf(),
+            root_canon.clone(),
+            tree.scan_gen,
+            Ok(root_entries),
+        ));
+
+        let loaded = tree.loaded_dir(root).expect("root should be loaded");
+        let alpha = loaded
+            .find_by_file_name(OsStr::new("alpha.md"))
+            .expect("alpha.md should be indexed");
+        assert!(!alpha.is_dir);
+        let sub_entry = loaded
+            .find_by_file_name(OsStr::new("sub"))
+            .expect("sub dir should be indexed");
+        assert!(sub_entry.is_dir);
+        assert!(loaded.find_by_file_name(OsStr::new("missing.md")).is_none());
+
+        assert_eq!(tree.dir_canonical(root), root_canon.as_deref());
+        assert_eq!(
+            tree.dir_canonical(&sub),
+            std::fs::canonicalize(&sub).ok().as_deref()
+        );
+    }
+
+    #[test]
     fn ancestor_canonicals_for_tracks_nested_and_symlinked_dirs_across_updates_and_resets() {
         let root = PathBuf::from("/workspace");
         let root_canon = PathBuf::from("/real/workspace");
@@ -2909,7 +3003,7 @@ mod tests {
                     cur.push(comp);
                     if let Some(DirScanState::Loaded(list)) =
                         cur.parent().and_then(|parent| t.entries.get(parent))
-                        && let Some(entry) = list.iter().find(|e| e.path == cur)
+                        && let Some(entry) = list.entries.iter().find(|e| e.path == cur)
                         && let Some(canon) = &entry.canonical_path
                         && !out.contains(canon)
                     {
