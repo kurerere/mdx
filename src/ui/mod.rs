@@ -626,12 +626,14 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     }
 
     let tab_id = s.active_tab().id;
+    let wikilink_popup = crate::wikilink::active_wikilink_popup(s);
     let layout_spec = PreviewLayoutSpec {
         prose_width: s.appearance.prose_width,
         line_height: crate::settings::sanitize_line_height(s.appearance.line_height),
         focus_mode: s.focus_mode,
         typewriter_mode: s.typewriter_mode,
         viewport_h: body_h,
+        wikilink_popup,
     };
     let main_pane = if let Some(document) = s.active_document() {
         match document.mode {
@@ -652,6 +654,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
+                wikilink_popup,
             ),
             DocumentMode::Split if split_active => row()
                 .key("split-pane")
@@ -673,6 +676,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             drawer_spring,
                             cx.is_reduced_motion(),
                             "split-source-pane",
+                            wikilink_popup,
                         )),
                 )
                 .child(split_resize_handle(
@@ -710,6 +714,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
+                wikilink_popup,
             ),
         }
     } else {

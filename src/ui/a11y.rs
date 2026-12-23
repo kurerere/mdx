@@ -1,4 +1,4 @@
-use rune::{Current, Cursor, El, IntoPressHandler, Tx, row, text};
+use rune::{AutoComplete, Current, Cursor, El, HasPopup, IntoPressHandler, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 pub(crate) fn status_region(el: El) -> El {
@@ -198,6 +198,56 @@ pub(crate) fn accessible_interactive_card(el: El, label: impl Into<String>, k: &
         2.0,
         2.0,
     )
+}
+
+pub(crate) fn accessible_combobox_input(
+    el: El,
+    label: impl Into<String>,
+    expanded: bool,
+    controls: Option<&str>,
+    active_descendant: Option<&str>,
+) -> El {
+    let mut input = el
+        .role("combobox")
+        .label(label)
+        .has_popup(HasPopup::Listbox)
+        .auto_complete(AutoComplete::List)
+        .expanded(expanded);
+    if let Some(listbox_key) = controls {
+        input = input.controls(listbox_key);
+    }
+    if expanded && let Some(active_key) = active_descendant {
+        input = input.active_descendant(active_key);
+    }
+    input
+}
+
+pub(crate) fn accessible_listbox(el: El, label: impl Into<String>) -> El {
+    el.role("listbox").label(label)
+}
+
+pub(crate) fn accessible_listbox_option<M>(
+    el: El,
+    label: impl Into<String>,
+    selected: bool,
+    enabled: bool,
+    k: &Kit,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let option = el
+        .role("option")
+        .label(label)
+        .checked(selected)
+        .a11y_selected(selected);
+    if !enabled {
+        return option.disabled(true);
+    }
+    let option = option
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .on_press(on_press);
+    k.focus_ring(option, 2.0, 2.0)
 }
 
 pub(crate) fn accessible_scroll_region(el: El, label: impl Into<String>, k: &Kit) -> El {
@@ -470,6 +520,128 @@ mod tests {
         let card = find_node(&tree, "card-btn").expect("interactive card");
         assert_eq!(card["role"], "button");
         assert_eq!(card["name"], "Edit Rust code block");
+    }
+
+    #[test]
+    fn shared_combobox_listbox_and_option_helpers_emit_expected_semantics() {
+        use rune::{TextEdit, TextStyle, text_input};
+
+        struct ComboState {
+            open_query: TextEdit,
+            closed_query: TextEdit,
+        }
+
+        fn combo_view(s: &ComboState, _cx: &mut Cx<ComboState>) -> El {
+            let k = crate::kit(false);
+            let style = TextStyle::new(14.0, 400.0);
+            col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(accessible_combobox_input(
+                    text_input(&s.open_query, style)
+                        .single_line()
+                        .key("combo-open")
+                        .size(220.0, 28.0)
+                        .on_edit(|s: &mut ComboState| &mut s.open_query),
+                    "Command Palette",
+                    true,
+                    Some("combo-listbox"),
+                    Some("opt-selected"),
+                ))
+                .child(accessible_combobox_input(
+                    text_input(&s.closed_query, style)
+                        .single_line()
+                        .key("combo-closed")
+                        .size(220.0, 28.0)
+                        .on_edit(|s: &mut ComboState| &mut s.closed_query),
+                    "Quick Switcher",
+                    false,
+                    Some("combo-listbox"),
+                    Some("opt-selected"),
+                ))
+                .child(
+                    accessible_listbox(col().key("combo-listbox"), "Suggestions")
+                        .child(accessible_listbox_option(
+                            row().key("opt-selected").child(text("Alpha").a11y_hidden()),
+                            "Alpha",
+                            true,
+                            true,
+                            &k,
+                            |_: &mut ComboState| {},
+                        ))
+                        .child(accessible_listbox_option(
+                            row()
+                                .key("opt-unselected")
+                                .child(text("Beta").a11y_hidden()),
+                            "Beta",
+                            false,
+                            true,
+                            &k,
+                            |_: &mut ComboState| {},
+                        ))
+                        .child(accessible_listbox_option(
+                            row().key("opt-disabled").child(text("Gamma").a11y_hidden()),
+                            "Gamma",
+                            false,
+                            false,
+                            &k,
+                            |_: &mut ComboState| {},
+                        )),
+                )
+        }
+
+        let mut rt = Runtime::new(
+            ComboState {
+                open_query: TextEdit::new("al"),
+                closed_query: TextEdit::new(""),
+            },
+            combo_view,
+            (640.0, 480.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+
+        let combo_open = find_node(&tree, "combo-open").expect("open combobox");
+        assert_eq!(combo_open["role"], "editable-combo-box");
+        assert_eq!(combo_open["name"], "Command Palette");
+        assert_eq!(combo_open["hasPopup"], "listbox");
+        assert_eq!(combo_open["autoComplete"], "list");
+        assert_eq!(combo_open["controls"], serde_json::json!(["combo-listbox"]));
+        assert_eq!(combo_open["activeDescendant"], "opt-selected");
+        assert!(node_states(combo_open).contains(&"expanded"));
+
+        let combo_closed = find_node(&tree, "combo-closed").expect("closed combobox");
+        assert_eq!(combo_closed["role"], "editable-combo-box");
+        assert_eq!(combo_closed["name"], "Quick Switcher");
+        assert!(node_states(combo_closed).contains(&"collapsed"));
+        assert!(
+            combo_closed.get("activeDescendant").is_none(),
+            "collapsed combobox must not expose activeDescendant"
+        );
+
+        let listbox = find_node(&tree, "combo-listbox").expect("listbox");
+        assert_eq!(listbox["role"], "list-box");
+        assert_eq!(listbox["name"], "Suggestions");
+
+        let opt_sel = find_node(&tree, "opt-selected").expect("selected option");
+        assert_eq!(opt_sel["role"], "list-box-option");
+        assert_eq!(opt_sel["name"], "Alpha");
+        assert!(node_states(opt_sel).contains(&"selected"));
+
+        let opt_unsel = find_node(&tree, "opt-unselected").expect("unselected option");
+        assert_eq!(opt_unsel["role"], "list-box-option");
+        assert_eq!(opt_unsel["name"], "Beta");
+        assert!(node_states(opt_unsel).contains(&"unselected"));
+
+        let opt_dis = find_node(&tree, "opt-disabled").expect("disabled option");
+        assert_eq!(opt_dis["role"], "list-box-option");
+        assert!(node_states(opt_dis).contains(&"disabled"));
     }
 
     #[test]

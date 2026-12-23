@@ -4,7 +4,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use rune::{El, Key, ScrollSpec, TextEdit, Tx, col, icon, row, text, text_input};
+use rune::{El, Key, Orientation, ScrollSpec, TextEdit, Tx, col, icon, row, text, text_input};
 use rune_kit::{Dialog, Keybind, KeybindVariant, Kit, ScrollBar, glyphs};
 
 use crate::app::{OverlayKind, State, file_name, load_file};
@@ -857,12 +857,18 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 s.active = tab_idx;
                 s.sync_active_document_text_scale();
                 s.sync_auto_folder_root();
+                if let Some((target, keyboard)) = s.fallback_focus_target() {
+                    s.focus_validated_target(target, keyboard, tx);
+                }
             }
         }
         PaletteItem::File { path, .. } => {
             s.command_palette = None;
             s.clear_overlay_focus(OverlayKind::CommandPalette);
             load_file(s, &path);
+            if let Some((target, keyboard)) = s.fallback_focus_target() {
+                s.focus_validated_target(target, keyboard, tx);
+            }
         }
         PaletteItem::Command { action, .. } => match action {
             ShortcutAction::QuickSwitcher => {
@@ -954,24 +960,32 @@ pub(crate) fn command_palette_overlay(
     let badge_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.05 });
     let open_badge = crate::ui::accent_badge_palette(k);
 
+    let dialog_title = match mode {
+        CommandPaletteMode::Files => t.shortcut_quick_switcher,
+        CommandPaletteMode::Commands => t.shortcut_command_palette,
+    };
+    let active_option_key = items.get(selected).map(PaletteItem::row_key);
+
     let placeholder = match mode {
         CommandPaletteMode::Files => t.palette_files_placeholder,
         CommandPaletteMode::Commands => t.palette_commands_placeholder,
     };
 
-    let search = scaled_row_height(
-        text_input(&palette.query, k.ty.ui)
-            .single_line()
-            .key("command-palette-input")
-            .label(match mode {
-                CommandPaletteMode::Files => t.shortcut_quick_switcher,
-                CommandPaletteMode::Commands => t.shortcut_command_palette,
-            })
-            .grow(1.0)
-            .min_w(0.0),
-        k,
-        36.0,
-        4.0,
+    let search = crate::ui::accessible_combobox_input(
+        scaled_row_height(
+            text_input(&palette.query, k.ty.ui)
+                .single_line()
+                .key("command-palette-input")
+                .grow(1.0)
+                .min_w(0.0),
+            k,
+            36.0,
+            4.0,
+        ),
+        dialog_title,
+        true,
+        Some("command-palette-list"),
+        active_option_key.as_deref(),
     )
     .px(4.0)
     .color(c.text_base)
@@ -1002,19 +1016,6 @@ pub(crate) fn command_palette_overlay(
         s.refresh_command_palette_cache();
     })
     .on_input_key(|s: &mut State, ev, tx| {
-        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-            let is_files_mode = if let Some(palette) = &mut s.command_palette {
-                palette.toggle_mode();
-                palette.mode() == CommandPaletteMode::Files
-            } else {
-                false
-            };
-            if is_files_mode {
-                s.ensure_recursive_file_index();
-            }
-            s.refresh_command_palette_cache();
-            return true;
-        }
         if ev.key == Key::Escape {
             s.dismiss_command_palette(tx);
             return true;
@@ -1065,14 +1066,23 @@ pub(crate) fn command_palette_overlay(
         }
     });
 
-    let mode_pill = |target_mode: CommandPaletteMode, label: &'static str, key: &'static str| {
+    let mode_pill_min_h = k
+        .text_size(crate::ui::MIN_TARGET_SIZE)
+        .round()
+        .max(crate::ui::MIN_TARGET_SIZE);
+    let mode_pill = |target_mode: CommandPaletteMode,
+                     label: &'static str,
+                     key: &'static str,
+                     other_key: &'static str| {
         let active = mode == target_mode;
         let pill = row()
             .key(key)
+            .min_w(crate::ui::MIN_TARGET_SIZE)
+            .min_h(mode_pill_min_h)
             .px(8.0)
             .py(3.0)
             .radius(5.0)
-            .center_y()
+            .center()
             .fill(if active {
                 active_bg
             } else {
@@ -1085,10 +1095,11 @@ pub(crate) fn command_palette_overlay(
                     .color(if active { c.text_base } else { c.text_muted })
                     .a11y_hidden(),
             );
-        crate::ui::accessible_option_button(
+        crate::ui::accessible_tab(
             pill,
             label,
             active,
+            Some("command-palette-list"),
             true,
             k,
             move |s: &mut State, tx: &mut Tx| {
@@ -1103,9 +1114,34 @@ pub(crate) fn command_palette_overlay(
                 tx.focus("command-palette-input", false);
             },
         )
+        .on_key(move |s: &mut State, ev, tx| {
+            if matches!(ev.key, Key::Left | Key::Right)
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.shift
+            {
+                let is_files_mode = if let Some(palette) = &mut s.command_palette {
+                    palette.toggle_mode();
+                    palette.mode() == CommandPaletteMode::Files
+                } else {
+                    false
+                };
+                if is_files_mode {
+                    s.ensure_recursive_file_index();
+                }
+                s.refresh_command_palette_cache();
+                tx.focus(other_key, true);
+                return true;
+            }
+            false
+        })
     };
 
     let mode_switcher = row()
+        .key("palette-mode-switcher")
+        .role("tablist")
+        .orientation(Orientation::Horizontal)
         .gap(2.0)
         .padding(2.0)
         .radius(7.0)
@@ -1115,11 +1151,13 @@ pub(crate) fn command_palette_overlay(
             CommandPaletteMode::Files,
             t.palette_files_mode,
             "palette-mode-files",
+            "palette-mode-commands",
         ))
         .child(mode_pill(
             CommandPaletteMode::Commands,
             t.palette_commands_mode,
             "palette-mode-commands",
+            "palette-mode-files",
         ));
 
     let header = row()
@@ -1138,14 +1176,16 @@ pub(crate) fn command_palette_overlay(
             CommandPaletteMode::Files => t.palette_no_files,
             CommandPaletteMode::Commands => t.palette_no_commands,
         };
-        list = list.child(
+        list = list.child(crate::ui::status_region(
             row()
+                .key("command-palette-empty-status")
+                .label(empty_msg)
                 .w_full()
                 .px(12.0)
                 .py(24.0)
                 .center()
                 .child(text(empty_msg).font(k.ty.ui_compact).color(c.text_faint)),
-        );
+        ));
     } else {
         for (idx, item) in items.iter().enumerate() {
             let is_selected = idx == selected;
@@ -1321,7 +1361,7 @@ pub(crate) fn command_palette_overlay(
             } else {
                 row_el
             };
-            let btn = crate::ui::accessible_option_button(
+            let btn = crate::ui::accessible_listbox_option(
                 row_el,
                 a11y_label,
                 is_selected,
@@ -1335,16 +1375,19 @@ pub(crate) fn command_palette_overlay(
         }
     }
 
-    let scroll_list = col()
-        .key("command-palette-list")
-        .w_full()
-        .max_h(360.0)
-        .padding(6.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list)
-        .scroll_bar(k);
+    let scroll_list = crate::ui::accessible_listbox(
+        col()
+            .key("command-palette-list")
+            .w_full()
+            .max_h(360.0)
+            .padding(6.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list),
+        dialog_title,
+    )
+    .scroll_bar(k);
 
     let mut panel = col()
         .key("command-palette-panel")
@@ -1358,9 +1401,10 @@ pub(crate) fn command_palette_overlay(
 
     if mode == CommandPaletteMode::Files && s.folder_tree.is_file_index_loading() {
         panel = panel
-            .child(
+            .child(crate::ui::status_region(
                 row()
                     .key("command-palette-indexing")
+                    .label(t.palette_indexing)
                     .w_full()
                     .px(12.0)
                     .py(5.0)
@@ -1370,26 +1414,25 @@ pub(crate) fn command_palette_overlay(
                             .font(k.ty.small)
                             .color(c.text_muted),
                     ),
-            )
+            ))
             .child(horizontal_rule(k));
     } else if mode == CommandPaletteMode::Files && s.folder_tree.is_file_index_truncated() {
+        let truncated_msg = i18n::palette_truncated_notice(lang, MAX_INDEXED_FILES);
         panel = panel
-            .child(
+            .child(crate::ui::status_region(
                 row()
                     .key("command-palette-truncated")
+                    .label(truncated_msg.clone())
                     .w_full()
                     .px(12.0)
                     .py(5.0)
                     .fill(badge_bg)
-                    .child(
-                        text(i18n::palette_truncated_notice(lang, MAX_INDEXED_FILES))
-                            .font(k.ty.small)
-                            .color(c.text_muted),
-                    ),
-            )
+                    .child(text(truncated_msg).font(k.ty.small).color(c.text_muted)),
+            ))
             .child(horizontal_rule(k));
     }
 
+    let result_count = i18n::palette_result_count(lang, mode, items.len());
     let footer = row()
         .w_full()
         .px(12.0)
@@ -1398,9 +1441,20 @@ pub(crate) fn command_palette_overlay(
         .justify_between()
         .gap(8.0)
         .child(
-            text(t.palette_hint_tab)
-                .font(k.ty.small)
-                .color(c.text_faint),
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(crate::ui::status_region(
+                    row()
+                        .key("command-palette-status")
+                        .label(result_count.clone())
+                        .child(text(result_count).font(k.ty.small).color(c.text_faint)),
+                ))
+                .child(
+                    text(t.palette_hint_tab)
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                ),
         )
         .child(
             text(t.palette_hint_nav)
@@ -1413,7 +1467,7 @@ pub(crate) fn command_palette_overlay(
         .child(horizontal_rule(k))
         .child(footer);
 
-    Dialog::new("command-palette", t.shortcut_command_palette)
+    Dialog::new("command-palette", dialog_title)
         .open(true)
         .header(false)
         .width(dialog_w)
@@ -1753,6 +1807,336 @@ mod tests {
         assert!(
             rt.state.command_palette.is_none(),
             "mod+p must not open palette while settings dialog is open"
+        );
+    }
+
+    fn find_a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|v| v.as_array())
+            .and_then(|children| children.iter().find_map(|child| find_a11y_node(child, key)))
+    }
+
+    fn find_a11y_role<'a>(
+        node: &'a serde_json::Value,
+        role: &str,
+    ) -> Option<&'a serde_json::Value> {
+        if node.get("role").and_then(|v| v.as_str()) == Some(role) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|v| v.as_array())
+            .and_then(|children| {
+                children
+                    .iter()
+                    .find_map(|child| find_a11y_role(child, role))
+            })
+    }
+
+    fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+        node.get("states")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn palette_exposes_combobox_listbox_status_dynamic_dialog_title_and_min_target_pills() {
+        let mut rt = headless_app_runtime();
+        let root = PathBuf::from("/workspace");
+        let file_a = root.join("alpha.md");
+        let file_b = root.join("beta.md");
+
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file("# Alpha\n".to_owned(), file_a.clone()),
+            )];
+            s.active = 0;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.file_index = Some(RecursiveFileIndex {
+                root: root.clone(),
+                show_all_files: false,
+                scan_gen: s.folder_tree.scan_gen,
+                loading: false,
+                files: vec![
+                    IndexedFile {
+                        path: file_a.clone(),
+                        canonical_path: None,
+                        relative_path: "alpha.md".to_owned(),
+                        file_name: "alpha.md".to_owned(),
+                        is_markdown: true,
+                    },
+                    IndexedFile {
+                        path: file_b.clone(),
+                        canonical_path: None,
+                        relative_path: "beta.md".to_owned(),
+                        file_name: "beta.md".to_owned(),
+                        is_markdown: true,
+                    },
+                ],
+                truncated: true,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Open Quick Switcher (Files mode)
+        rt.key(cmd_chord_event('p', false));
+        rt.frame(1.0 / 60.0);
+
+        let files_tree = rt.accessibility_json();
+        let dialog = find_a11y_role(&files_tree, "dialog").expect("palette dialog");
+        assert_eq!(dialog["name"], "Quick Switcher");
+
+        let input = find_a11y_node(&files_tree, "command-palette-input").expect("palette input");
+        assert_eq!(input["role"], "editable-combo-box");
+        assert_eq!(input["hasPopup"], "listbox");
+        assert_eq!(input["autoComplete"], "list");
+        assert_eq!(
+            input["controls"],
+            serde_json::json!(["command-palette-list"])
+        );
+        assert!(a11y_states(input).contains(&"expanded"));
+        assert!(
+            input
+                .get("activeDescendant")
+                .and_then(|v| v.as_str())
+                .is_some(),
+            "open palette input should expose activeDescendant"
+        );
+
+        let listbox = find_a11y_node(&files_tree, "command-palette-list").expect("palette listbox");
+        assert_eq!(listbox["role"], "list-box");
+        assert_eq!(listbox["name"], "Quick Switcher");
+
+        let tablist = find_a11y_node(&files_tree, "palette-mode-switcher").expect("mode tablist");
+        assert_eq!(tablist["role"], "tab-list");
+        let files_tab = find_a11y_node(&files_tree, "palette-mode-files").expect("files tab");
+        assert_eq!(files_tab["role"], "tab");
+        assert!(a11y_states(files_tab).contains(&"selected"));
+        let cmds_tab = find_a11y_node(&files_tree, "palette-mode-commands").expect("commands tab");
+        assert_eq!(cmds_tab["role"], "tab");
+        assert!(a11y_states(cmds_tab).contains(&"unselected"));
+
+        // Mode pills meet WCAG 2.2 SC 2.5.8 minimum 24x24px target size
+        for key in ["palette-mode-files", "palette-mode-commands"] {
+            let rect = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(
+                rect[2] >= 24.0 && rect[3] >= 24.0,
+                "{key} target size must be at least 24x24px, got {:?}",
+                rect
+            );
+        }
+
+        // Truncated notice and result count expose role("status")
+        let truncated =
+            find_a11y_node(&files_tree, "command-palette-truncated").expect("truncated notice");
+        assert_eq!(truncated["role"], "status");
+        let status = find_a11y_node(&files_tree, "command-palette-status").expect("result status");
+        assert_eq!(status["role"], "status");
+        assert_eq!(status["name"], "2 files");
+
+        // Indexing state exposes role("status")
+        rt.update(|s, _| {
+            if let Some(idx) = &mut s.folder_tree.file_index {
+                idx.loading = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let indexing_tree = rt.accessibility_json();
+        let indexing =
+            find_a11y_node(&indexing_tree, "command-palette-indexing").expect("indexing notice");
+        assert_eq!(indexing["role"], "status");
+
+        // Empty state exposes role("status")
+        rt.update(|s, _| {
+            if let Some(idx) = &mut s.folder_tree.file_index {
+                idx.loading = false;
+            }
+            if let Some(p) = &mut s.command_palette {
+                p.query.text = "zzz_no_such_file".to_owned();
+                let len = p.query.text.len();
+                p.query.set_caret(len);
+            }
+            s.refresh_command_palette_cache();
+        });
+        rt.frame(1.0 / 60.0);
+        let empty_tree = rt.accessibility_json();
+        let empty_status =
+            find_a11y_node(&empty_tree, "command-palette-empty-status").expect("empty status");
+        assert_eq!(empty_status["role"], "status");
+        assert_eq!(empty_status["name"], "No matching files");
+
+        // Switch to Commands mode -> dialog title updates dynamically
+        rt.key(cmd_chord_event('p', true));
+        rt.frame(1.0 / 60.0);
+        let cmd_tree = rt.accessibility_json();
+        let cmd_dialog = find_a11y_role(&cmd_tree, "dialog").expect("commands dialog");
+        assert_eq!(cmd_dialog["name"], "Command Palette");
+        let cmd_tab = find_a11y_node(&cmd_tree, "palette-mode-commands").expect("commands tab");
+        assert!(a11y_states(cmd_tab).contains(&"selected"));
+    }
+
+    #[test]
+    fn palette_tab_traverses_mode_tabs_and_open_focuses_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_a = tmp.path().join("alpha.md");
+        let file_b = tmp.path().join("beta.md");
+        std::fs::write(&file_a, "# Alpha\n").unwrap();
+        std::fs::write(&file_b, "# Beta\n").unwrap();
+
+        let mut rt = headless_app_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc_a = OpenDocument::file("# Alpha\n".to_owned(), file_a.clone());
+            doc_a.switch_to_source();
+            let mut doc_b = OpenDocument::file("# Beta\n".to_owned(), file_b.clone());
+            doc_b.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc_a), Tab::document(2, doc_b)];
+            s.active = 0;
+            s.next_tab_id = 3;
+            s.folder_tree.root = Some(tmp.path().to_path_buf());
+            s.folder_tree.file_index = Some(RecursiveFileIndex {
+                root: tmp.path().to_path_buf(),
+                show_all_files: false,
+                scan_gen: s.folder_tree.scan_gen,
+                loading: false,
+                files: vec![
+                    IndexedFile {
+                        path: file_a.clone(),
+                        canonical_path: std::fs::canonicalize(&file_a).ok(),
+                        relative_path: "alpha.md".to_owned(),
+                        file_name: "alpha.md".to_owned(),
+                        is_markdown: true,
+                    },
+                    IndexedFile {
+                        path: file_b.clone(),
+                        canonical_path: std::fs::canonicalize(&file_b).ok(),
+                        relative_path: "beta.md".to_owned(),
+                        file_name: "beta.md".to_owned(),
+                        is_markdown: true,
+                    },
+                ],
+                truncated: false,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Open Quick Switcher
+        rt.key(cmd_chord_event('p', false));
+        rt.frame(1.0 / 60.0);
+        let focused_key = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key.clone())
+        };
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-input"));
+
+        // Pressing Tab reaches palette-mode-files, then palette-mode-commands
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("palette-mode-files"));
+        assert_eq!(
+            rt.state
+                .command_palette
+                .as_ref()
+                .map(CommandPaletteState::mode),
+            Some(CommandPaletteMode::Files),
+            "Tab must traverse focus instead of hijacking mode toggle"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("palette-mode-commands"));
+
+        // Left arrow on tablist switches mode and moves focus to the other tab
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("palette-mode-files"));
+        assert_eq!(
+            rt.state
+                .command_palette
+                .as_ref()
+                .map(CommandPaletteState::mode),
+            Some(CommandPaletteMode::Commands)
+        );
+
+        // Shift+Tab returns focus to command-palette-input
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-input"));
+
+        // Switch back to Files mode and activate OpenTab (beta.md) -> focuses source editor
+        rt.key(cmd_chord_event('p', false));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(rt.state.active, 1);
+        assert!(
+            rt.elements()
+                .iter()
+                .find(|e| e.focused)
+                .is_some_and(|e| e.path.contains("source-editor")),
+            "activating OpenTab in source mode should focus source-editor"
+        );
+
+        // Activate File from disk (new file gamma.md) -> focuses active document fallback (tab or editor)
+        let file_c = tmp.path().join("gamma.md");
+        std::fs::write(&file_c, "# Gamma\n").unwrap();
+        rt.update(|s, tx| {
+            execute_palette_item(
+                s,
+                PaletteItem::File {
+                    path: file_c.clone(),
+                    title: "gamma.md".to_owned(),
+                    subtitle: String::new(),
+                    source: FileItemSource::Folder,
+                },
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        let focused = rt
+            .elements()
+            .iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key.clone());
+        assert!(
+            focused.is_some(),
+            "activating File from palette must focus the active document or tab fallback"
         );
     }
 

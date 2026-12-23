@@ -1025,7 +1025,7 @@ pub static ZH: Strings = Strings {
     palette_no_files: "没有匹配的文件",
     palette_no_commands: "没有匹配的命令",
     palette_indexing: "正在索引文件夹…",
-    palette_hint_tab: "Tab 切换模式",
+    palette_hint_tab: "Tab 切换焦点 · > 命令",
     palette_hint_nav: "↑↓ 选择 · Enter 打开 · Esc 关闭",
 };
 
@@ -1462,7 +1462,7 @@ pub static EN: Strings = Strings {
     palette_no_files: "No matching files",
     palette_no_commands: "No matching commands",
     palette_indexing: "Indexing folder…",
-    palette_hint_tab: "Tab switch mode",
+    palette_hint_tab: "Tab focus · > commands",
     palette_hint_nav: "↑↓ select · Enter open · Esc close",
 };
 
@@ -1470,6 +1470,44 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub fn palette_result_count(
+    lang: Language,
+    mode: crate::palette::CommandPaletteMode,
+    count: usize,
+) -> String {
+    match (lang, mode) {
+        (Language::Zh, crate::palette::CommandPaletteMode::Files) => format!("{count} 个文件"),
+        (Language::Zh, crate::palette::CommandPaletteMode::Commands) => format!("{count} 个命令"),
+        (Language::En, crate::palette::CommandPaletteMode::Files) => {
+            if count == 1 {
+                "1 file".to_owned()
+            } else {
+                format!("{count} files")
+            }
+        }
+        (Language::En, crate::palette::CommandPaletteMode::Commands) => {
+            if count == 1 {
+                "1 command".to_owned()
+            } else {
+                format!("{count} commands")
+            }
+        }
+    }
+}
+
+pub fn wikilink_result_count(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("{count} 篇匹配笔记"),
+        Language::En => {
+            if count == 1 {
+                "1 matching note".to_owned()
+            } else {
+                format!("{count} matching notes")
+            }
+        }
     }
 }
 
