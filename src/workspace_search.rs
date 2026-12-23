@@ -928,11 +928,8 @@ fn build_snippet(line: &str, match_range: Range<usize>) -> (String, Range<usize>
 
     let hl_start = prefix_len + rel_start.saturating_sub(win_start_byte);
     let hl_end = prefix_len + rel_end.min(win_end_byte).saturating_sub(win_start_byte);
-    let hl_start = snippet.floor_char_boundary(hl_start.min(snippet.len()));
-    let hl_end = snippet
-        .ceil_char_boundary(hl_end.min(snippet.len()))
-        .max(hl_start)
-        .min(snippet.len());
+    let hl_start = snippet.floor_char_boundary(hl_start);
+    let hl_end = snippet.ceil_char_boundary(hl_end).max(hl_start);
 
     (snippet, hl_start..hl_end)
 }

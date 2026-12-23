@@ -450,7 +450,7 @@ pub(crate) fn extract_links_from_markdown(source: &str) -> Vec<OutgoingLink> {
 }
 
 fn line_and_snippet_at(source: &str, byte_offset: usize) -> (usize, String) {
-    let safe_offset = source.floor_char_boundary(byte_offset.min(source.len()));
+    let safe_offset = source.floor_char_boundary(byte_offset);
     let line_start = source[..safe_offset].rfind('\n').map_or(0, |i| i + 1);
     let line_end = source[safe_offset..]
         .find('\n')
@@ -872,7 +872,7 @@ pub(crate) fn active_wikilink_query(
     if anchor != focus {
         return None;
     }
-    let caret = text.floor_char_boundary(focus.min(text.len()));
+    let caret = text.floor_char_boundary(focus);
     let before = &text[..caret];
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     let line_prefix = &before[line_start..];
