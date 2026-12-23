@@ -1022,25 +1022,10 @@ pub(crate) fn alert_icon(alert: AlertKind) -> &'static rune::Icon {
 }
 
 pub(crate) fn alert_palette(alert: AlertKind, k: &Kit) -> (Color, Color, Color) {
-    let hex = |s: &str| rune::color::hex(s).expect("valid alert hex color");
-    let (accent, title_fg) = if k.dark {
-        match alert {
-            AlertKind::Note => (hex("#4493F8"), hex("#6CB6FF")),
-            AlertKind::Tip => (hex("#3FB950"), hex("#56D364")),
-            AlertKind::Important => (hex("#A371F7"), hex("#D2B3FF")),
-            AlertKind::Warning => (hex("#D29922"), hex("#E3B341")),
-            AlertKind::Caution => (hex("#F85149"), hex("#FF7B72")),
-        }
-    } else {
-        match alert {
-            AlertKind::Note => (hex("#0969DA"), hex("#0969DA")),
-            AlertKind::Tip => (hex("#1A7F37"), hex("#1A7F37")),
-            AlertKind::Important => (hex("#8250DF"), hex("#8250DF")),
-            AlertKind::Warning => (hex("#9A6700"), hex("#9A6700")),
-            AlertKind::Caution => (hex("#CF222E"), hex("#CF222E")),
-        }
-    };
-    let bg = k.alpha(accent, if k.dark { 0.12 } else { 0.07 });
+    let tokens = crate::settings::ThemePreset::from_kit(k).alert_tokens(alert);
+    let accent = rune::color::hex(tokens.accent_hex).expect("valid alert accent hex color");
+    let title_fg = rune::color::hex(tokens.fg_hex).expect("valid alert fg hex color");
+    let bg = k.alpha(accent, tokens.bg_alpha);
     (accent, bg, title_fg)
 }
 

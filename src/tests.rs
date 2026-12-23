@@ -15264,26 +15264,462 @@ let c = 3;
             "light text hierarchy must stay text_base ({base_ratio:.2}) > text_muted ({muted_ratio:.2}) > text_faint ({faint_ratio:.2})"
         );
 
-        // Preserve dark theme text tokens from Kit::neutral(true) and confirm >= 4.5:1.
+        // Verify dark theme text tokens meet >= 4.5:1 across surfaces and preserve hierarchy.
         let dark = kit(true);
-        let neutral_dark = rune_kit::Kit::neutral(true);
-        assert!(colors_close(dark.c.text_faint, neutral_dark.c.text_faint));
-        assert!(colors_close(dark.c.text_accent, neutral_dark.c.text_accent));
-        assert!(colors_close(
-            dark.c.border_focus,
-            neutral_dark.c.border_focus
-        ));
         for (token_name, color) in [
             ("text_faint", dark.c.text_faint),
+            ("text_muted", dark.c.text_muted),
             ("text_accent", dark.c.text_accent),
             ("border_focus", dark.c.border_focus),
         ] {
-            let fg = composite_srgb_over(color, dark.c.page);
-            let ratio = wcag_contrast_ratio(fg, dark.c.page);
+            for (surface_name, surface) in [
+                ("page", dark.c.page),
+                ("bg_base", dark.c.bg_base),
+                ("layer_01", dark.c.layer_01),
+                ("layer_02", dark.c.layer_02),
+            ] {
+                let fg = composite_srgb_over(color, surface);
+                let ratio = wcag_contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "dark {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+        }
+        let dark_base_ratio = wcag_contrast_ratio(
+            composite_srgb_over(dark.c.text_base, dark.c.page),
+            dark.c.page,
+        );
+        let dark_muted_ratio = wcag_contrast_ratio(
+            composite_srgb_over(dark.c.text_muted, dark.c.page),
+            dark.c.page,
+        );
+        let dark_faint_ratio = wcag_contrast_ratio(
+            composite_srgb_over(dark.c.text_faint, dark.c.page),
+            dark.c.page,
+        );
+        assert!(
+            dark_base_ratio > dark_muted_ratio && dark_muted_ratio > dark_faint_ratio,
+            "dark text hierarchy must stay text_base ({dark_base_ratio:.2}) > text_muted ({dark_muted_ratio:.2}) > text_faint ({dark_faint_ratio:.2})"
+        );
+    }
+
+    fn parse_css_color(raw: &str) -> Color {
+        let s = raw.trim();
+        if s.starts_with('#') {
+            return rune::color::hex(s)
+                .unwrap_or_else(|| panic!("invalid CSS hex color in export: {s}"));
+        }
+        if let Some(inner) = s
+            .strip_prefix("rgba(")
+            .or_else(|| s.strip_prefix("rgb("))
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let parts: Vec<f32> = inner
+                .split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<f32>()
+                        .unwrap_or_else(|e| panic!("invalid CSS channel '{p}' in '{s}': {e}"))
+                })
+                .collect();
             assert!(
-                ratio >= 4.5,
-                "dark {token_name} over page must be >= 4.5:1, got {ratio:.2}:1"
+                parts.len() == 3 || parts.len() == 4,
+                "unexpected rgb/rgba channel count in '{s}'"
             );
+            let a = if parts.len() == 4 { parts[3] } else { 1.0 };
+            return Color {
+                r: rune::color::srgb_decode(parts[0] / 255.0),
+                g: rune::color::srgb_decode(parts[1] / 255.0),
+                b: rune::color::srgb_decode(parts[2] / 255.0),
+                a,
+            };
+        }
+        panic!("unsupported CSS color format: {s}");
+    }
+
+    fn extract_css_var<'a>(html: &'a str, var_name: &str) -> &'a str {
+        let needle = format!("{var_name}: ");
+        let start = html
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing CSS variable {var_name}"))
+            + needle.len();
+        let rest = &html[start..];
+        let end = rest
+            .find(';')
+            .unwrap_or_else(|| panic!("unterminated CSS variable {var_name}"));
+        rest[..end].trim()
+    }
+
+    #[test]
+    fn all_presets_native_text_and_hierarchy_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            assert_eq!(
+                crate::settings::ThemePreset::from_kit(&k),
+                preset,
+                "ThemePreset::from_kit must resolve {preset:?}"
+            );
+
+            let card = crate::ui::block_card_palette(&k);
+            let block_card_fill = composite_srgb_over(card.fill, k.c.page);
+            let block_card_header = composite_srgb_over(card.header_fill, k.c.page);
+            let active_bg = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.11 } else { 0.06 }),
+                k.c.bg_base,
+            );
+            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+
+            let surfaces = [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+                ("layer_02", k.c.layer_02),
+                ("block_card_fill", block_card_fill),
+                ("block_card_header", block_card_header),
+                ("active_bg", active_bg),
+                ("outline_surface_bg", outline_bg),
+            ];
+            let text_tokens = [
+                ("text_base", k.c.text_base),
+                ("text_muted", k.c.text_muted),
+                ("text_faint", k.c.text_faint),
+                ("text_accent", k.c.text_accent),
+                ("border_focus", k.c.border_focus),
+            ];
+
+            for (token_name, fg) in text_tokens {
+                for (surface_name, bg) in surfaces {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(fg, bg), bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            let base_ratio = wcag_contrast_ratio(k.c.text_base, k.c.page);
+            let muted_ratio = wcag_contrast_ratio(k.c.text_muted, k.c.page);
+            let faint_ratio = wcag_contrast_ratio(k.c.text_faint, k.c.page);
+            assert!(
+                base_ratio > muted_ratio && muted_ratio > faint_ratio,
+                "{preset:?} text hierarchy must preserve base ({base_ratio:.2}) > muted ({muted_ratio:.2}) > faint ({faint_ratio:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn all_presets_gfm_alerts_meet_wcag_aa_in_native_and_export() {
+        let alerts = [
+            (crate::rich_md::AlertKind::Note, "note"),
+            (crate::rich_md::AlertKind::Tip, "tip"),
+            (crate::rich_md::AlertKind::Important, "important"),
+            (crate::rich_md::AlertKind::Warning, "warning"),
+            (crate::rich_md::AlertKind::Caution, "caution"),
+        ];
+
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let opts = crate::export::HtmlExportOptions::new(
+                "Alerts",
+                preset.is_dark(),
+                Language::En,
+                None,
+                None,
+            )
+            .with_preset(preset);
+            let rendered = crate::export::render_markdown_to_html_document(
+                "> [!NOTE]\n> Sample alert body.\n",
+                &opts,
+            );
+            let export_bg = parse_css_color(extract_css_var(&rendered.html, "--mdx-bg"));
+            let export_fg = parse_css_color(extract_css_var(&rendered.html, "--mdx-fg"));
+
+            for (alert, slug) in alerts {
+                // Native preview alert contrast
+                let (accent, bg, title_fg) = crate::ui::preview::alert_palette(alert, &k);
+                let native_eff_bg = composite_srgb_over(bg, k.c.page);
+                let native_title_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(title_fg, native_eff_bg),
+                    native_eff_bg,
+                );
+                let native_body_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(k.c.text_base, native_eff_bg),
+                    native_eff_bg,
+                );
+                let native_border_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(accent, native_eff_bg), native_eff_bg);
+                let native_border_page_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(accent, k.c.page), k.c.page);
+                assert!(
+                    native_title_ratio >= 4.5,
+                    "{preset:?} native alert {alert:?} title must be >= 4.5:1, got {native_title_ratio:.2}:1"
+                );
+                assert!(
+                    native_body_ratio >= 4.5,
+                    "{preset:?} native alert {alert:?} body must be >= 4.5:1, got {native_body_ratio:.2}:1"
+                );
+                assert!(
+                    native_border_ratio >= 3.0 && native_border_page_ratio >= 3.0,
+                    "{preset:?} native alert {alert:?} accent border must be >= 3.0:1, got {native_border_ratio:.2}:1 (bg) / {native_border_page_ratio:.2}:1 (page)"
+                );
+
+                // Export HTML/PDF CSS alert contrast & parity with native
+                let css_accent = parse_css_color(extract_css_var(
+                    &rendered.html,
+                    &format!("--mdx-alert-{slug}-accent"),
+                ));
+                let css_fg = parse_css_color(extract_css_var(
+                    &rendered.html,
+                    &format!("--mdx-alert-{slug}-fg"),
+                ));
+                let css_bg = parse_css_color(extract_css_var(
+                    &rendered.html,
+                    &format!("--mdx-alert-{slug}-bg"),
+                ));
+                assert!(
+                    colors_close(accent, css_accent)
+                        && colors_close(title_fg, css_fg)
+                        && colors_close(bg, css_bg),
+                    "{preset:?} alert {alert:?} must stay synchronized between native preview and export CSS"
+                );
+
+                let export_eff_bg = composite_srgb_over(css_bg, export_bg);
+                let export_title_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(css_fg, export_eff_bg), export_eff_bg);
+                let export_body_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(export_fg, export_eff_bg),
+                    export_eff_bg,
+                );
+                let export_border_ratio = wcag_contrast_ratio(
+                    composite_srgb_over(css_accent, export_eff_bg),
+                    export_eff_bg,
+                );
+                assert!(
+                    export_title_ratio >= 4.5,
+                    "{preset:?} export alert {alert:?} title must be >= 4.5:1, got {export_title_ratio:.2}:1"
+                );
+                assert!(
+                    export_body_ratio >= 4.5,
+                    "{preset:?} export alert {alert:?} body must be >= 4.5:1, got {export_body_ratio:.2}:1"
+                );
+                assert!(
+                    export_border_ratio >= 3.0,
+                    "{preset:?} export alert {alert:?} accent border must be >= 3.0:1, got {export_border_ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_badges_diffs_and_empty_shortcut_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+
+            // System Active badge (on layer_01) and Command Palette Open badge (on bg_base & active_bg).
+            let badge = crate::ui::accent_badge_palette(&k);
+            let active_bg = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.11 } else { 0.06 }),
+                k.c.bg_base,
+            );
+            for (surface_name, surface) in [
+                ("layer_01", k.c.layer_01),
+                ("bg_base", k.c.bg_base),
+                ("active_bg", active_bg),
+            ] {
+                let eff_bg = composite_srgb_over(badge.bg, surface);
+                let ratio = wcag_contrast_ratio(composite_srgb_over(badge.fg, eff_bg), eff_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?} accent_badge over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Save Conflict diff labels and diff rows.
+            let diff = crate::ui::diff_palette(&k);
+            let surface_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
+            let header_bg = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
+            let added_row_bg = composite_srgb_over(diff.added_bg, surface_bg);
+            let removed_row_bg = composite_srgb_over(diff.removed_bg, surface_bg);
+            for (label, fg, bg) in [
+                ("added_fg on surface_bg", diff.added_fg, surface_bg),
+                ("added_fg on header_bg", diff.added_fg, header_bg),
+                ("added_fg on added_row_bg", diff.added_fg, added_row_bg),
+                ("removed_fg on surface_bg", diff.removed_fg, surface_bg),
+                ("removed_fg on header_bg", diff.removed_fg, header_bg),
+                (
+                    "removed_fg on removed_row_bg",
+                    diff.removed_fg,
+                    removed_row_bg,
+                ),
+                ("text_base on added_row_bg", k.c.text_base, added_row_bg),
+                ("text_base on removed_row_bg", k.c.text_base, removed_row_bg),
+            ] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(fg, bg), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?} save conflict {label} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Empty-state primary button and shortcut badge.
+            let primary = crate::ui::empty::empty_primary_tokens(&k);
+            let btn_ink_ratio =
+                wcag_contrast_ratio(composite_srgb_over(primary.ink, primary.fill), primary.fill);
+            assert!(
+                btn_ink_ratio >= 4.5,
+                "{preset:?} empty primary button ink must be >= 4.5:1, got {btn_ink_ratio:.2}:1"
+            );
+            let kbd_bg = composite_srgb_over(primary.kbd_fill, primary.fill);
+            let kbd_ink_ratio =
+                wcag_contrast_ratio(composite_srgb_over(primary.kbd_ink, kbd_bg), kbd_bg);
+            assert!(
+                kbd_ink_ratio >= 4.5,
+                "{preset:?} empty primary shortcut badge must be >= 4.5:1, got {kbd_ink_ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn all_presets_non_text_controls_and_borders_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let surfaces = [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+                ("layer_02", k.c.layer_02),
+            ];
+
+            // Unselected theme_card border (border_base), icon_faint, control_border, control_border_strong.
+            let cb = crate::ui::control_border(&k);
+            let cbs = crate::ui::control_border_strong(&k);
+            let (thumb, thumb_hover) = crate::ui::scrollbar_thumb_colors(&k);
+            for (token_name, token) in [
+                ("border_base", k.c.border_base),
+                ("icon_faint", k.c.icon_faint),
+                ("control_border", cb),
+                ("control_border_strong", cbs),
+                ("scrollbar_thumb", thumb),
+                ("scrollbar_thumb_hover", thumb_hover),
+            ] {
+                for (surface_name, surface) in surfaces {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(token, surface), surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{preset:?} {token_name} over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            // Block card hairline over page, fill, and header_fill.
+            let card = crate::ui::block_card_palette(&k);
+            let card_fill = composite_srgb_over(card.fill, k.c.page);
+            let card_hdr = composite_srgb_over(card.header_fill, k.c.page);
+            for (surface_name, surface) in [
+                ("page", k.c.page),
+                ("block_card_fill", card_fill),
+                ("block_card_header", card_hdr),
+            ] {
+                let ratio =
+                    wcag_contrast_ratio(composite_srgb_over(card.hairline, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} block_card hairline over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Minimap dashes over page and outline_surface_bg.
+            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+            let (h1_dash, sub_dash) = crate::ui::outline::minimap_dash_colors(&k);
+            for (surface_name, surface) in [("page", k.c.page), ("outline_surface_bg", outline_bg)]
+            {
+                let h1_ratio = wcag_contrast_ratio(composite_srgb_over(h1_dash, surface), surface);
+                let sub_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(sub_dash, surface), surface);
+                assert!(
+                    h1_ratio >= 3.0 && sub_ratio >= 3.0 && h1_ratio > sub_ratio,
+                    "{preset:?} minimap dashes over {surface_name} must be >= 3.0:1 with h1 ({h1_ratio:.2}) > sub ({sub_ratio:.2})"
+                );
+            }
+
+            // Mermaid node_border.
+            let node_border = crate::mermaid::mermaid_node_border(&k);
+            let node_fill = if k.dark {
+                composite_srgb_over(k.c.layer_02, k.c.bg_base)
+            } else {
+                k.c.bg_base
+            };
+            for (surface_name, surface) in [("node_fill", node_fill), ("bg_base", k.c.bg_base)] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(node_border, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} mermaid node_border over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_export_css_tokens_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let opts = crate::export::HtmlExportOptions::new(
+                "Export Contrast",
+                preset.is_dark(),
+                Language::En,
+                None,
+                None,
+            )
+            .with_preset(preset);
+            let rendered =
+                crate::export::render_markdown_to_html_document("# Heading\n\nBody.\n", &opts);
+
+            let bg = parse_css_color(extract_css_var(&rendered.html, "--mdx-bg"));
+            let surface = parse_css_color(extract_css_var(&rendered.html, "--mdx-surface"));
+            let fg = parse_css_color(extract_css_var(&rendered.html, "--mdx-fg"));
+            let fg_muted = parse_css_color(extract_css_var(&rendered.html, "--mdx-fg-muted"));
+            let link = parse_css_color(extract_css_var(&rendered.html, "--mdx-link"));
+            let border = parse_css_color(extract_css_var(&rendered.html, "--mdx-border"));
+            let quote_border =
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-quote-border"));
+            let soft_fill = composite_srgb_over(
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-soft-fill")),
+                bg,
+            );
+            let code_bg = composite_srgb_over(
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-code-bg")),
+                bg,
+            );
+            let inline_code_bg = composite_srgb_over(
+                parse_css_color(extract_css_var(&rendered.html, "--mdx-inline-code-bg")),
+                bg,
+            );
+
+            for (token_name, color) in [("fg", fg), ("fg_muted", fg_muted), ("link", link)] {
+                for (surface_name, surf) in [
+                    ("bg", bg),
+                    ("surface", surface),
+                    ("soft_fill", soft_fill),
+                    ("code_bg", code_bg),
+                    ("inline_code_bg", inline_code_bg),
+                ] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(color, surf), surf);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} export {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            for (token_name, color) in [("border", border), ("quote_border", quote_border)] {
+                for (surface_name, surf) in [("bg", bg), ("surface", surface)] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(color, surf), surf);
+                    assert!(
+                        ratio >= 3.0,
+                        "{preset:?} export {token_name} over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                    );
+                }
+            }
         }
     }
 
