@@ -624,6 +624,60 @@ pub(crate) struct PendingEditSnapshot {
     pub(crate) target: PendingEditTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedImageBlock {
+    pub(crate) block_index: usize,
+    pub(crate) block_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageResolvePolicyKey {
+    allow_http: bool,
+    #[cfg(test)]
+    allow_loopback: bool,
+}
+
+impl From<&crate::image_loader::RemoteImagePolicy> for ImageResolvePolicyKey {
+    fn from(policy: &crate::image_loader::RemoteImagePolicy) -> Self {
+        Self {
+            allow_http: policy.allow_http,
+            #[cfg(test)]
+            allow_loopback: policy.allow_loopback,
+        }
+    }
+}
+
+struct CachedImageKeyIndex {
+    doc_path: Option<PathBuf>,
+    policy: ImageResolvePolicyKey,
+    by_key: HashMap<crate::image_loader::ImageSourceKey, Vec<u64>>,
+}
+
+/// Recomputes `row_offsets` from `start` while preserving the `row_heights.len() + 1`
+/// sentinel invariant (`row_offsets[0] == 0.0` and `row_offsets[len] == sum(row_heights)`).
+pub(crate) fn recompute_row_offsets_from(
+    row_offsets: &mut Vec<f32>,
+    row_heights: &[f32],
+    start: usize,
+) {
+    let len = row_heights.len();
+    let expected_len = len + 1;
+    let start = if row_offsets.len() <= start || row_offsets.first().copied() != Some(0.0) {
+        0
+    } else {
+        start.min(len)
+    };
+    row_offsets.resize(expected_len, 0.0);
+    if start == 0 {
+        row_offsets[0] = 0.0;
+    }
+    let mut acc = row_offsets[start];
+    for (idx, &h) in row_heights.iter().enumerate().skip(start) {
+        acc += h;
+        row_offsets[idx + 1] = acc;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EditCommitContext {
     index: usize,
@@ -812,6 +866,7 @@ pub(crate) struct BlockMetadata {
     pub(crate) row_keys: Vec<String>,
     pub(crate) ordered_nums: Vec<Option<usize>>,
     pub(crate) code_indices: Vec<Option<usize>>,
+    pub(crate) image_blocks: Vec<CachedImageBlock>,
     pub(crate) row_heights: Vec<f32>,
     pub(crate) row_offsets: Vec<f32>,
     pub(crate) block_text_stats: Vec<DocumentTextStats>,
@@ -839,6 +894,7 @@ pub(crate) fn compute_block_metadata_with_layout(
     let mut heading_keys = HashSet::new();
     let mut row_keys = Vec::with_capacity(len);
     let mut code_indices = Vec::with_capacity(len);
+    let mut image_blocks = Vec::new();
     let mut code_counter = 0usize;
 
     for idx in 0..len {
@@ -864,6 +920,12 @@ pub(crate) fn compute_block_metadata_with_layout(
             code_indices.push(Some(code_counter));
             code_counter += 1;
         } else {
+            if let Some((block_id, _, _)) = blocks.image_info_at(idx) {
+                image_blocks.push(CachedImageBlock {
+                    block_index: idx,
+                    block_id,
+                });
+            }
             let id = blocks.id_at(idx).unwrap_or(0);
             row_keys.push(format!("doc-block-{id}"));
             code_indices.push(None);
@@ -873,12 +935,7 @@ pub(crate) fn compute_block_metadata_with_layout(
     let ordered_nums = blocks.compute_ordered_numbers();
     let row_heights = blocks.all_row_heights_with_layout(scale, prose_width, line_height);
     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
-    row_offsets.push(0.0);
-    let mut acc = 0.0f32;
-    for &h in &row_heights {
-        acc += h;
-        row_offsets.push(acc);
-    }
+    recompute_row_offsets_from(&mut row_offsets, &row_heights, 0);
     let (block_text_stats, total_text_stats) = blocks.all_block_text_stats();
 
     BlockMetadata {
@@ -887,6 +944,7 @@ pub(crate) fn compute_block_metadata_with_layout(
         row_keys,
         ordered_nums,
         code_indices,
+        image_blocks,
         row_heights,
         row_offsets,
         block_text_stats,
@@ -901,6 +959,7 @@ pub(crate) struct RetiredReloadData {
     _row_keys: Vec<String>,
     _ordered_nums: Vec<Option<usize>>,
     _code_indices: Vec<Option<usize>>,
+    _image_blocks: Vec<CachedImageBlock>,
     _row_heights: Vec<f32>,
     _row_offsets: Vec<f32>,
     _block_text_stats: Vec<DocumentTextStats>,
@@ -1326,10 +1385,21 @@ pub(crate) struct TableLayoutRects {
 }
 
 impl TableLayoutRects {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_cell(&mut self, r: usize, c: usize, rect: [f32; 4]) {
         self.rows.set(r, [rect[1], rect[3]]);
         self.cols.set(c, [rect[0], rect[2]]);
+    }
+
+    #[inline]
+    pub(crate) fn record_row(&mut self, r: usize, bounds: [f32; 2]) {
+        self.rows.set(r, bounds);
+    }
+
+    #[inline]
+    pub(crate) fn record_col(&mut self, c: usize, bounds: [f32; 2]) {
+        self.cols.set(c, bounds);
     }
 
     #[inline]
@@ -1392,6 +1462,7 @@ pub(crate) struct OpenDocument {
     pub(crate) block_rects: HashMap<u64, [f32; 4]>,
     pub(crate) rich_field_doc_rects: HashMap<u64, [f32; 4]>,
     pub(crate) table_cell_doc_rects: HashMap<u64, TableLayoutRects>,
+    pub(crate) table_body_windows: HashMap<u64, (usize, usize)>,
     pub(crate) canvas_y: f32,
     pub(crate) last_prune_canvas_y: Option<f32>,
     pub(crate) block_doc_y: HashMap<u64, f32>,
@@ -1409,6 +1480,8 @@ pub(crate) struct OpenDocument {
     pub(crate) cached_row_keys: Vec<String>,
     pub(crate) cached_ordered_nums: Vec<Option<usize>>,
     pub(crate) cached_code_indices: Vec<Option<usize>>,
+    pub(crate) cached_image_blocks: Vec<CachedImageBlock>,
+    cached_image_key_index: Option<CachedImageKeyIndex>,
     pub(crate) cached_row_heights: Vec<f32>,
     pub(crate) cached_row_offsets: Vec<f32>,
     pub(crate) cached_block_text_stats: Vec<DocumentTextStats>,
@@ -1455,6 +1528,12 @@ pub(crate) struct OpenDocument {
     pub(crate) source_heading_parse_count: usize,
     #[cfg(test)]
     pub(crate) source_stats_scan_count: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) full_block_metadata_compute_count: usize,
+    #[cfg(test)]
+    pub(crate) image_source_resolve_count: usize,
+    #[cfg(test)]
+    pub(crate) image_height_block_inspect_count: usize,
 }
 
 impl OpenDocument {
@@ -1526,6 +1605,7 @@ impl OpenDocument {
             block_rects: HashMap::new(),
             rich_field_doc_rects: HashMap::new(),
             table_cell_doc_rects: HashMap::new(),
+            table_body_windows: HashMap::new(),
             canvas_y: TITLEBAR_HEIGHT + 1.0,
             last_prune_canvas_y: None,
             block_doc_y: HashMap::new(),
@@ -1543,6 +1623,8 @@ impl OpenDocument {
             cached_row_keys: Vec::new(),
             cached_ordered_nums: Vec::new(),
             cached_code_indices: Vec::new(),
+            cached_image_blocks: Vec::new(),
+            cached_image_key_index: None,
             cached_row_heights: Vec::new(),
             cached_row_offsets: Vec::new(),
             cached_block_text_stats: Vec::new(),
@@ -1589,6 +1671,12 @@ impl OpenDocument {
             source_heading_parse_count: 0,
             #[cfg(test)]
             source_stats_scan_count: Cell::new(0),
+            #[cfg(test)]
+            full_block_metadata_compute_count: 0,
+            #[cfg(test)]
+            image_source_resolve_count: 0,
+            #[cfg(test)]
+            image_height_block_inspect_count: 0,
         };
         match doc.mode {
             DocumentMode::Preview => doc.refresh_block_metadata(),
@@ -2123,6 +2211,36 @@ impl OpenDocument {
             }
         }
 
+        let is_image_now = self.blocks.image_info_at(idx).is_some();
+        let existing_img_pos = self
+            .cached_image_blocks
+            .binary_search_by_key(&idx, |b| b.block_index)
+            .ok();
+        match (existing_img_pos, is_image_now) {
+            (Some(pos), true) => {
+                self.cached_image_blocks[pos].block_id = block_id;
+                self.cached_image_key_index = None;
+            }
+            (Some(pos), false) => {
+                self.cached_image_blocks.remove(pos);
+                self.cached_image_key_index = None;
+            }
+            (None, true) => {
+                let insert_pos = self
+                    .cached_image_blocks
+                    .partition_point(|b| b.block_index < idx);
+                self.cached_image_blocks.insert(
+                    insert_pos,
+                    CachedImageBlock {
+                        block_index: idx,
+                        block_id,
+                    },
+                );
+                self.cached_image_key_index = None;
+            }
+            (None, false) => {}
+        }
+
         let heading_now = self
             .blocks
             .heading_info_at(idx)
@@ -2208,6 +2326,10 @@ impl OpenDocument {
                 self.apply_metadata_splice(splice);
             }
             _ => {
+                #[cfg(test)]
+                {
+                    self.full_block_metadata_compute_count += 1;
+                }
                 let metadata = compute_block_metadata_with_layout(
                     &self.blocks,
                     self.cached_text_scale,
@@ -2234,6 +2356,7 @@ impl OpenDocument {
                     self.block_rects.remove(&id);
                     self.rich_field_doc_rects.remove(&id);
                     self.table_cell_doc_rects.remove(&id);
+                    self.table_body_windows.remove(&id);
                     self.block_doc_y.remove(&id);
                 }
             }
@@ -2387,6 +2510,58 @@ impl OpenDocument {
             }
         }
 
+        // 2b. Update cached_image_blocks and invalidate cached_image_key_index for touched indices.
+        let touches_image = indices.iter().any(|&idx| {
+            self.blocks.image_info_at(idx).is_some()
+                || self
+                    .cached_image_blocks
+                    .binary_search_by_key(&idx, |b| b.block_index)
+                    .is_ok()
+        });
+        if touches_image {
+            let old_images = std::mem::take(&mut self.cached_image_blocks);
+            let mut updated_images = Vec::with_capacity(old_images.len() + indices.len());
+            let mut img_iter = old_images.into_iter().peekable();
+            let mut i_pos = 0usize;
+
+            while i_pos < indices.len() || img_iter.peek().is_some() {
+                match (
+                    img_iter.peek().map(|b| b.block_index),
+                    indices.get(i_pos).copied(),
+                ) {
+                    (Some(img_idx), Some(t_idx)) if img_idx < t_idx => {
+                        updated_images.push(img_iter.next().unwrap());
+                    }
+                    (Some(img_idx), Some(t_idx)) if img_idx == t_idx => {
+                        let _ = img_iter.next();
+                        if let Some((block_id, _, _)) = self.blocks.image_info_at(t_idx) {
+                            updated_images.push(CachedImageBlock {
+                                block_index: t_idx,
+                                block_id,
+                            });
+                        }
+                        i_pos += 1;
+                    }
+                    (_, Some(t_idx)) => {
+                        if let Some((block_id, _, _)) = self.blocks.image_info_at(t_idx) {
+                            updated_images.push(CachedImageBlock {
+                                block_index: t_idx,
+                                block_id,
+                            });
+                        }
+                        i_pos += 1;
+                    }
+                    (Some(_), None) => {
+                        updated_images.push(img_iter.next().unwrap());
+                    }
+                    (None, None) => break,
+                }
+            }
+
+            self.cached_image_blocks = updated_images;
+            self.cached_image_key_index = None;
+        }
+
         // 3. Update cached_ordered_nums only for list runs touched by indices.
         let mut covered_end = 0usize;
         for &idx in &indices {
@@ -2436,12 +2611,11 @@ impl OpenDocument {
             }
         }
         if let Some(first_changed) = earliest_height_change {
-            self.cached_row_offsets.resize(new_len + 1, 0.0);
-            let mut acc = self.cached_row_offsets[first_changed];
-            for idx in first_changed..new_len {
-                acc += self.cached_row_heights[idx];
-                self.cached_row_offsets[idx + 1] = acc;
-            }
+            recompute_row_offsets_from(
+                &mut self.cached_row_offsets,
+                &self.cached_row_heights,
+                first_changed,
+            );
         }
 
         // 4b. Update cached_block_text_stats and cached_text_stats for touched indices only.
@@ -2470,6 +2644,7 @@ impl OpenDocument {
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
+                self.table_body_windows.remove(&id);
                 self.block_doc_y.remove(&id);
             }
         }
@@ -2643,6 +2818,33 @@ impl OpenDocument {
             }
         }
 
+        // 2b. Update cached_image_blocks incrementally.
+        let img_start = self
+            .cached_image_blocks
+            .partition_point(|b| b.block_index < start);
+        let img_old_end = self
+            .cached_image_blocks
+            .partition_point(|b| b.block_index < old_end);
+        let mut new_images = Vec::new();
+        for idx in start..new_end {
+            if let Some((block_id, _, _)) = self.blocks.image_info_at(idx) {
+                new_images.push(CachedImageBlock {
+                    block_index: idx,
+                    block_id,
+                });
+            }
+        }
+        if index_delta != 0 {
+            for entry in &mut self.cached_image_blocks[img_old_end..] {
+                entry.block_index = (entry.block_index as isize + index_delta) as usize;
+            }
+        }
+        if img_start != img_old_end || !new_images.is_empty() {
+            self.cached_image_blocks
+                .splice(img_start..img_old_end, new_images);
+            self.cached_image_key_index = None;
+        }
+
         // 3. Update cached_ordered_nums across the contiguous list run touching start..new_end.
         if !same_len {
             self.cached_ordered_nums
@@ -2696,12 +2898,11 @@ impl OpenDocument {
         }
 
         if heights_changed {
-            self.cached_row_offsets.resize(new_len + 1, 0.0);
-            let mut acc = self.cached_row_offsets[start];
-            for idx in start..new_len {
-                acc += self.cached_row_heights[idx];
-                self.cached_row_offsets[idx + 1] = acc;
-            }
+            recompute_row_offsets_from(
+                &mut self.cached_row_offsets,
+                &self.cached_row_heights,
+                start,
+            );
         }
 
         // 4b. Update cached_block_text_stats and cached_text_stats for start..old_end -> start..new_end.
@@ -2740,6 +2941,7 @@ impl OpenDocument {
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
+                self.table_body_windows.remove(&id);
                 self.block_doc_y.remove(&id);
             }
         }
@@ -2753,6 +2955,8 @@ impl OpenDocument {
         self.cached_row_keys = metadata.row_keys;
         self.cached_ordered_nums = metadata.ordered_nums;
         self.cached_code_indices = metadata.code_indices;
+        self.cached_image_blocks = metadata.image_blocks;
+        self.cached_image_key_index = None;
         self.cached_row_heights = metadata.row_heights;
         self.cached_row_offsets = metadata.row_offsets;
         self.cached_block_text_stats = metadata.block_text_stats;
@@ -2772,6 +2976,8 @@ impl OpenDocument {
             self.rich_field_doc_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.table_cell_doc_rects
+                .retain(|id, _| self.blocks.contains_id(*id));
+            self.table_body_windows
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.block_doc_y
                 .retain(|id, _| self.blocks.contains_id(*id));
@@ -2803,21 +3009,15 @@ impl OpenDocument {
         self.block_rects.clear();
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
+        self.table_body_windows.clear();
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
         if self.mode.shows_preview() {
             let row_heights =
                 self.blocks
                     .all_row_heights_with_layout(scale, prose_width, line_height);
-            let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
-            row_offsets.push(0.0);
-            let mut acc = 0.0f32;
-            for &h in &row_heights {
-                acc += h;
-                row_offsets.push(acc);
-            }
             self.cached_row_heights = row_heights;
-            self.cached_row_offsets = row_offsets;
+            recompute_row_offsets_from(&mut self.cached_row_offsets, &self.cached_row_heights, 0);
             self.structure_rev = self.structure_rev.wrapping_add(1);
         }
         true
@@ -4367,6 +4567,8 @@ impl OpenDocument {
             self.source_metadata_debounce_at = None;
             self.cached_preview_snapshot = None;
             self.cached_block_text_stats.clear();
+            self.cached_image_blocks.clear();
+            self.cached_image_key_index = None;
             self.blocks.clear();
             self.mode = DocumentMode::Source;
             self.update_source_metadata_or_mark_dirty();
@@ -4404,6 +4606,8 @@ impl OpenDocument {
             self.split_preview_debounce_at = None;
             self.split_scroll_lock = None;
             self.cached_block_text_stats.clear();
+            self.cached_image_blocks.clear();
+            self.cached_image_key_index = None;
             self.edit = TextEdit::new(text);
             if let Some(offset) = mapped_offset {
                 let clamped = self.edit.text.floor_char_boundary(offset);
@@ -5093,6 +5297,9 @@ impl OpenDocument {
             self.blocks.materialize_by_id_mut(block_id)
             && (*alt != next_alt || *url != next_url)
         {
+            if *url != next_url {
+                self.cached_image_key_index = None;
+            }
             *alt = next_alt;
             *url = next_url;
             self.mark_block_modified(block_id);
@@ -5164,10 +5371,50 @@ impl OpenDocument {
                 }
                 if !changed_ids.is_empty() {
                     self.cached_preview_snapshot = None;
+                    self.cached_image_key_index = None;
                 }
                 !changed_ids.is_empty()
             }
         }
+    }
+
+    fn ensure_image_key_index(&mut self, policy: &crate::image_loader::RemoteImagePolicy) {
+        let policy_key = ImageResolvePolicyKey::from(policy);
+        let doc_path = self.path();
+        let cache_valid = self.cached_image_key_index.as_ref().is_some_and(|index| {
+            index.policy == policy_key && index.doc_path.as_deref() == doc_path
+        });
+        if cache_valid {
+            return;
+        }
+        let mut by_key: HashMap<crate::image_loader::ImageSourceKey, Vec<u64>> = HashMap::new();
+        #[cfg(test)]
+        let mut resolved_count = 0usize;
+        for entry in &self.cached_image_blocks {
+            let Some(idx) = self.blocks.position_by_id(entry.block_id) else {
+                continue;
+            };
+            let Some((block_id, _, url)) = self.blocks.image_info_at(idx) else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                resolved_count += 1;
+            }
+            if let Ok(key) = crate::image_loader::resolve_image_source(url, doc_path, policy) {
+                by_key.entry(key).or_default().push(block_id);
+            }
+        }
+        let doc_path_owned = doc_path.map(Path::to_path_buf);
+        #[cfg(test)]
+        {
+            self.image_source_resolve_count += resolved_count;
+        }
+        self.cached_image_key_index = Some(CachedImageKeyIndex {
+            doc_path: doc_path_owned,
+            policy: policy_key,
+            by_key,
+        });
     }
 
     pub(crate) fn update_image_block_heights(
@@ -5176,58 +5423,83 @@ impl OpenDocument {
         completed: &std::collections::HashSet<crate::image_loader::ImageSourceKey>,
         prose_w: f32,
     ) -> bool {
-        if !self.mode.shows_preview() || completed.is_empty() {
+        if !self.mode.shows_preview() || completed.is_empty() || self.cached_image_blocks.is_empty()
+        {
             return false;
         }
-        let doc_path = self.path().map(Path::to_path_buf);
         let len = self.blocks.len();
         if self.cached_row_heights.len() != len {
             return false;
         }
         let policy = loader.policy();
+        self.ensure_image_key_index(&policy);
+
+        let mut matched: Vec<(crate::image_loader::ImageSourceKey, u64)> = Vec::new();
+        if let Some(index) = self.cached_image_key_index.as_ref() {
+            if completed.len() <= index.by_key.len() {
+                for key in completed {
+                    if let Some(block_ids) = index.by_key.get(key) {
+                        for &block_id in block_ids {
+                            matched.push((key.clone(), block_id));
+                        }
+                    }
+                }
+            } else {
+                for (key, block_ids) in &index.by_key {
+                    if completed.contains(key) {
+                        for &block_id in block_ids {
+                            matched.push((key.clone(), block_id));
+                        }
+                    }
+                }
+            }
+        }
+        if matched.is_empty() {
+            return false;
+        }
+
         let editing_id = self.image_editor.as_ref().map(|e| e.block_id);
-        let mut any_changed = false;
-        for idx in 0..len {
-            let Some((block_id, alt, url)) = self.blocks.image_info_at(idx) else {
+        let mut earliest_changed: Option<usize> = None;
+        for (key, block_id) in &matched {
+            let Some(idx) = self.blocks.position_by_id(*block_id) else {
                 continue;
             };
-            let Ok(key) =
-                crate::image_loader::resolve_image_source(url, doc_path.as_deref(), &policy)
-            else {
+            let Some((_, alt, _)) = self.blocks.image_info_at(idx) else {
                 continue;
             };
-            if !completed.contains(&key) {
-                continue;
+            #[cfg(test)]
+            {
+                self.image_height_block_inspect_count += 1;
             }
             let prev_tag = idx.checked_sub(1).and_then(|i| self.blocks.kind_tag_at(i));
             let cur_tag = self.blocks.kind_tag_at(idx);
             let top_gap = cur_tag
                 .map(|cur| crate::rich_md::collapsed_gap_for_tags(prev_tag, cur))
                 .unwrap_or(0.0);
-            let state = loader.peek_key(&key);
+            let state = loader.peek_key(key);
             let content_h = crate::image_loader::estimate_image_block_height(
                 state.as_ref(),
                 !alt.is_empty(),
-                editing_id == Some(block_id),
+                editing_id == Some(*block_id),
                 prose_w,
             );
             let new_row_h = top_gap + content_h;
             if (self.cached_row_heights[idx] - new_row_h).abs() > 0.5 {
                 self.cached_row_heights[idx] = new_row_h;
-                any_changed = true;
+                earliest_changed = Some(earliest_changed.map_or(idx, |e| e.min(idx)));
             }
-            self.bump_block_rev(block_id);
+            self.bump_block_rev(*block_id);
         }
-        if any_changed {
-            self.cached_row_offsets.clear();
-            self.cached_row_offsets.reserve(len);
-            let mut y = 0.0f32;
-            for &h in &self.cached_row_heights {
-                self.cached_row_offsets.push(y);
-                y += h;
-            }
+        if let Some(start) = earliest_changed {
+            recompute_row_offsets_from(
+                &mut self.cached_row_offsets,
+                &self.cached_row_heights,
+                start,
+            );
+            true
+        } else {
+            false
         }
-        any_changed
     }
 
     pub(crate) fn set_code_block_language(&mut self, block_id: u64, lang: &str) -> bool {
@@ -5462,6 +5734,7 @@ impl OpenDocument {
             .map(|r| [r[0], r[1] + self.canvas_y, r[2], r[3]])
     }
 
+    #[cfg(test)]
     pub(crate) fn record_table_cell_doc_rect(
         &mut self,
         block_id: u64,
@@ -5473,6 +5746,93 @@ impl OpenDocument {
             .entry(block_id)
             .or_default()
             .record_cell(r, c, rect);
+    }
+
+    pub(crate) fn record_table_row_doc_bounds(
+        &mut self,
+        block_id: u64,
+        r: usize,
+        bounds: [f32; 2],
+    ) {
+        self.table_cell_doc_rects
+            .entry(block_id)
+            .or_default()
+            .record_row(r, bounds);
+    }
+
+    pub(crate) fn record_table_col_bounds(&mut self, block_id: u64, c: usize, bounds: [f32; 2]) {
+        self.table_cell_doc_rects
+            .entry(block_id)
+            .or_default()
+            .record_col(c, bounds);
+    }
+
+    pub(crate) fn sync_table_window_for_block(
+        &mut self,
+        block_id: u64,
+        viewport_h: f32,
+        text_scale: f32,
+    ) -> bool {
+        let Some(&current_window) = self.table_body_windows.get(&block_id) else {
+            return false;
+        };
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            self.table_body_windows.remove(&block_id);
+            return false;
+        };
+        let table_top_doc_y = self.block_doc_y.get(&block_id).copied().unwrap_or_else(|| {
+            48.0 + self.cached_row_offsets.get(idx).copied().unwrap_or(0.0)
+                + self.blocks.collapsed_gap_at(idx)
+        });
+        let table_top_window_y = self.canvas_y + table_top_doc_y;
+        let next_window = self
+            .blocks
+            .with_block(idx, self.focused_block, |b| match b {
+                EditorBlock::Table { table, .. }
+                    if table.rows.len() > table::TABLE_VIRTUALIZE_MIN_BODY_ROWS =>
+                {
+                    let win = table::compute_table_body_window(
+                        table,
+                        table_top_window_y,
+                        viewport_h,
+                        text_scale,
+                        760.0,
+                        Some(current_window),
+                    );
+                    Some((win.start_r, win.end_r))
+                }
+                _ => None,
+            })
+            .flatten();
+        match next_window {
+            Some(next) if next != current_window => {
+                self.table_body_windows.insert(block_id, next);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.table_body_windows.remove(&block_id);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn sync_table_windows_from_scroll(
+        &mut self,
+        viewport_h: f32,
+        text_scale: f32,
+    ) -> bool {
+        if self.table_body_windows.is_empty() {
+            return false;
+        }
+        let ids: Vec<u64> = self.table_body_windows.keys().copied().collect();
+        let mut changed = false;
+        for block_id in ids {
+            if self.sync_table_window_for_block(block_id, viewport_h, text_scale) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(crate) fn sync_table_layout_dims(
@@ -5868,6 +6228,7 @@ impl OpenDocument {
         self.block_rects.clear();
         self.rich_field_doc_rects.clear();
         self.table_cell_doc_rects.clear();
+        self.table_body_windows.clear();
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
     }
@@ -5962,12 +6323,19 @@ impl OpenDocument {
                     bottom >= min_y && top <= max_y
                 })
         });
+        let table_cell_doc_rects = &self.table_cell_doc_rects;
+        self.table_body_windows.retain(|&block_id, _| {
+            is_pinned(block_id)
+                || block_rects.contains_key(&block_id)
+                || table_cell_doc_rects.contains_key(&block_id)
+        });
     }
 
     pub(crate) fn evict_block_layout_cache(&mut self, block_id: u64) {
         self.block_rects.remove(&block_id);
         self.rich_field_doc_rects.remove(&block_id);
         self.table_cell_doc_rects.remove(&block_id);
+        self.table_body_windows.remove(&block_id);
         self.block_doc_y.remove(&block_id);
     }
 
@@ -8388,10 +8756,12 @@ impl OpenDocument {
                         _row_keys: std::mem::take(&mut self.cached_row_keys),
                         _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
                         _code_indices: std::mem::take(&mut self.cached_code_indices),
+                        _image_blocks: std::mem::take(&mut self.cached_image_blocks),
                         _row_heights: std::mem::take(&mut self.cached_row_heights),
                         _row_offsets: std::mem::take(&mut self.cached_row_offsets),
                         _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
                     };
+                    self.cached_image_key_index = None;
                     self.refresh_block_metadata();
                     self.refresh_split_heading_offsets();
                     Some(retired)
@@ -8406,6 +8776,7 @@ impl OpenDocument {
                     self.edit = *edit;
                     let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                     self.cached_text_scale = target_scale;
+                    self.cached_image_key_index = None;
                     Some(RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
@@ -8413,6 +8784,7 @@ impl OpenDocument {
                         _row_keys: std::mem::take(&mut self.cached_row_keys),
                         _ordered_nums: std::mem::take(&mut self.cached_ordered_nums),
                         _code_indices: std::mem::take(&mut self.cached_code_indices),
+                        _image_blocks: std::mem::take(&mut self.cached_image_blocks),
                         _row_heights: std::mem::take(&mut self.cached_row_heights),
                         _row_offsets: std::mem::take(&mut self.cached_row_offsets),
                         _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
@@ -8437,6 +8809,7 @@ impl OpenDocument {
                 self.cached_text_stats.set(metadata.total_text_stats);
                 self.cached_source_stats_dirty.set(false);
                 self.cached_source_headings_dirty = false;
+                self.cached_image_key_index = None;
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
@@ -8453,6 +8826,10 @@ impl OpenDocument {
                         &mut self.cached_code_indices,
                         metadata.code_indices,
                     ),
+                    _image_blocks: std::mem::replace(
+                        &mut self.cached_image_blocks,
+                        metadata.image_blocks,
+                    ),
                     _row_heights: std::mem::replace(
                         &mut self.cached_row_heights,
                         metadata.row_heights,
@@ -8468,15 +8845,12 @@ impl OpenDocument {
                 };
                 if (target_scale - text_scale).abs() >= 1e-4 {
                     let row_heights = self.blocks.all_row_heights(target_scale);
-                    let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
-                    row_offsets.push(0.0);
-                    let mut acc = 0.0f32;
-                    for &h in &row_heights {
-                        acc += h;
-                        row_offsets.push(acc);
-                    }
                     self.cached_row_heights = row_heights;
-                    self.cached_row_offsets = row_offsets;
+                    recompute_row_offsets_from(
+                        &mut self.cached_row_offsets,
+                        &self.cached_row_heights,
+                        0,
+                    );
                     self.cached_text_scale = target_scale;
                 } else {
                     self.cached_text_scale = text_scale;
@@ -8502,6 +8876,7 @@ impl OpenDocument {
                 self.cached_text_stats.set(metadata.total_text_stats);
                 self.cached_source_stats_dirty.set(false);
                 self.cached_source_headings_dirty = false;
+                self.cached_image_key_index = None;
                 let retired = RetiredReloadData {
                     _blocks: old_blocks,
                     _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
@@ -8518,6 +8893,10 @@ impl OpenDocument {
                         &mut self.cached_code_indices,
                         metadata.code_indices,
                     ),
+                    _image_blocks: std::mem::replace(
+                        &mut self.cached_image_blocks,
+                        metadata.image_blocks,
+                    ),
                     _row_heights: std::mem::replace(
                         &mut self.cached_row_heights,
                         metadata.row_heights,
@@ -8533,15 +8912,12 @@ impl OpenDocument {
                 };
                 if (target_scale - text_scale).abs() >= 1e-4 {
                     let row_heights = self.blocks.all_row_heights(target_scale);
-                    let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
-                    row_offsets.push(0.0);
-                    let mut acc = 0.0f32;
-                    for &h in &row_heights {
-                        acc += h;
-                        row_offsets.push(acc);
-                    }
                     self.cached_row_heights = row_heights;
-                    self.cached_row_offsets = row_offsets;
+                    recompute_row_offsets_from(
+                        &mut self.cached_row_offsets,
+                        &self.cached_row_heights,
+                        0,
+                    );
                     self.cached_text_scale = target_scale;
                 } else {
                     self.cached_text_scale = text_scale;
@@ -8643,11 +9019,13 @@ impl OpenDocument {
     pub(crate) fn set_file_path(&mut self, path: PathBuf, canonical_path: Option<PathBuf>) {
         self.origin = DocumentOrigin::File(path);
         self.canonical_path = canonical_path;
+        self.cached_image_key_index = None;
     }
 
     pub(crate) fn detach_as_untitled_duplicate(&mut self, original_path: PathBuf) {
         self.origin = DocumentOrigin::Untitled;
         self.canonical_path = None;
+        self.cached_image_key_index = None;
         self.disk_metadata = None;
         self.saved_rev = None;
         self.cached_dirty = true;
