@@ -37563,6 +37563,193 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn settings_theme_system_shows_active_indicator_on_matching_card() {
+        for system_dark in [true, false] {
+            let env = Env {
+                system_dark,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(State::default(), view, DEFAULT_WINDOW_SIZE, env);
+            rt.frame(0.0);
+
+            click(&mut rt, "settings-button");
+            click(&mut rt, "theme-system");
+
+            assert_eq!(rt.state.appearance.theme, Theme::System);
+            assert!(rt.find("theme-card-light-check").is_none());
+            assert!(rt.find("theme-card-dark-check").is_none());
+            if system_dark {
+                assert!(rt.find("theme-card-dark-system-active").is_some());
+                assert!(rt.find("theme-card-light-system-active").is_none());
+            } else {
+                assert!(rt.find("theme-card-light-system-active").is_some());
+                assert!(rt.find("theme-card-dark-system-active").is_none());
+            }
+            let tree = rt.accessibility_json();
+            assert!(
+                a11y_states(find_a11y_node(&tree, "theme-system").unwrap()).contains(&"checked")
+            );
+        }
+    }
+
+    #[test]
+    fn settings_appearance_preview_scales_typography_and_stays_in_card_bounds() {
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+
+        let heading_1x = element_info(&rt, "theme-card-light-preview-heading");
+        let body_1x = element_info(&rt, "theme-card-light-preview-body");
+        let code_1x = element_info(&rt, "theme-card-light-preview-code");
+        assert!(heading_1x.rect[3] > 0.0);
+        assert!(body_1x.rect[3] > 0.0);
+        assert!(code_1x.rect[3] > 0.0);
+
+        while rt.state.appearance.text_scale < settings::TEXT_SCALE_MAX - 1e-4 {
+            click(&mut rt, "text-scale-increase");
+        }
+        assert!((rt.state.appearance.text_scale - settings::TEXT_SCALE_MAX).abs() < 1e-4);
+
+        let card_2x = element_info(&rt, "theme-card-light");
+        let heading_2x = element_info(&rt, "theme-card-light-preview-heading");
+        let body_2x = element_info(&rt, "theme-card-light-preview-body");
+        let code_2x = element_info(&rt, "theme-card-light-preview-code");
+
+        assert!(
+            heading_2x.rect[3] > heading_1x.rect[3],
+            "preview heading should scale up with text_scale"
+        );
+        assert!(
+            body_2x.rect[3] > body_1x.rect[3],
+            "preview body should scale up with text_scale"
+        );
+        assert!(
+            code_2x.rect[3] > code_1x.rect[3],
+            "preview code block should scale up with text_scale"
+        );
+
+        let card_right = card_2x.rect[0] + card_2x.rect[2];
+        for (name, el) in [
+            ("heading", &heading_2x),
+            ("body", &body_2x),
+            ("code", &code_2x),
+        ] {
+            assert!(
+                el.rect[0] >= card_2x.rect[0] - 0.5 && el.rect[0] + el.rect[2] <= card_right + 0.5,
+                "preview {name} must stay within theme card horizontal bounds at 200% text_scale"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_appearance_shows_font_loading_indicator_until_loaded() {
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                settings::set_system_fonts_loaded_override(None);
+            }
+        }
+        let _guard = OverrideGuard;
+
+        settings::set_system_fonts_loaded_override(Some(false));
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "lang-en");
+
+        assert!(
+            rt.find("font-loading-indicator").is_some(),
+            "loading indicator must appear while system fonts are loading"
+        );
+        let en_tree = rt.accessibility_json();
+        let en_node =
+            find_a11y_node(&en_tree, "font-loading-indicator").expect("en loading status node");
+        assert_eq!(
+            en_node["name"].as_str(),
+            Some(crate::i18n::strings(Language::En).loading_system_fonts)
+        );
+
+        click(&mut rt, "lang-zh");
+        let zh_tree = rt.accessibility_json();
+        let zh_node =
+            find_a11y_node(&zh_tree, "font-loading-indicator").expect("zh loading status node");
+        assert_eq!(
+            zh_node["name"].as_str(),
+            Some(crate::i18n::strings(Language::Zh).loading_system_fonts)
+        );
+
+        settings::set_system_fonts_loaded_override(Some(true));
+        click(&mut rt, "lang-en");
+        assert!(
+            rt.find("font-loading-indicator").is_none(),
+            "loading indicator must disappear once system fonts finish loading"
+        );
+    }
+
+    #[test]
+    fn settings_general_wraps_auto_save_intervals_at_max_scale_and_shows_helper_text() {
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.appearance.text_scale = settings::TEXT_SCALE_MAX;
+        state.auto_save_enabled = true;
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, (400.0, 560.0), env);
+        rt.frame(0.0);
+
+        let panel = element_info(&rt, "settings-panel");
+        let panel_right = panel.rect[0] + panel.rect[2];
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &secs in settings::AUTO_SAVE_INTERVAL_OPTIONS_SECS {
+            let key = format!("auto-save-interval-{secs}");
+            let btn = element_info(&rt, &key);
+            assert!(btn.rect[2] > 0.0 && btn.rect[3] > 0.0);
+            assert!(
+                btn.rect[0] >= panel.rect[0] - 0.5
+                    && btn.rect[0] + btn.rect[2] <= panel_right + 0.5,
+                "interval button {key} must stay inside settings panel width at 200% text_scale"
+            );
+            min_y = min_y.min(btn.rect[1]);
+            max_y = max_y.max(btn.rect[1]);
+        }
+        assert!(
+            max_y > min_y + 1.0,
+            "interval buttons should wrap onto multiple rows at minimum modal width and 200% scale"
+        );
+
+        // Scroll the General content pane down so the wrapped interval buttons are inside the viewport.
+        rt.update(|_, tx| tx.focus("settings-content", true));
+        rt.frame(1.0 / 60.0);
+        for _ in 0..3 {
+            rt.key(KeyEvent {
+                key: Key::PageDown,
+                mods: Mods::default(),
+            });
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+
+        click(&mut rt, "auto-save-interval-600");
+        assert_eq!(rt.state.auto_save_interval_secs, 600);
+
+        assert!(rt.find("auto-save-description").is_some());
+        assert!(rt.find("restore-session-description").is_some());
+
+        rt.update(|s, _| s.appearance.language = Language::Zh);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("auto-save-description").is_some());
+        assert!(rt.find("restore-session-description").is_some());
+    }
+
+    #[test]
     fn legacy_config_without_recent_folders_deserializes_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");

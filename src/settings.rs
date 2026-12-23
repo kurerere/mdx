@@ -9,11 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
-use rune::{Chord, Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, icon, rich, row, text};
+use rune::{
+    Chord, Color, El, Family, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, rich, row, text,
+};
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
-    IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Placement, ScrollBar, glyphs,
+    IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Loader, Placement, ScrollBar,
+    glyphs,
 };
 
 use crate::default_editor::{DefaultEditorError, DefaultEditorStatus};
@@ -25,7 +28,7 @@ use crate::i18n::{
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy};
-use crate::{State, horizontal_rule, kit, vertical_rule};
+use crate::{State, horizontal_rule, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
 pub const BUNDLED_CODE_FONT: &str = "Geist Mono";
@@ -725,7 +728,7 @@ fn build_font_options_from<'a>(
         if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
             return;
         }
-        let opt = if mono_first && is_mono {
+        let opt = if is_mono {
             ComboboxOption::new(name, name).detail(t.font_monospace)
         } else {
             ComboboxOption::new(name, name)
@@ -972,6 +975,24 @@ pub(crate) fn wait_for_system_fonts() {
     catalog.wait_until_loaded();
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_SYSTEM_FONTS_LOADED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_system_fonts_loaded_override(loaded: Option<bool>) {
+    FORCE_SYSTEM_FONTS_LOADED.with(|c| c.set(loaded));
+}
+
+fn system_fonts_loaded() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_SYSTEM_FONTS_LOADED.with(|c| c.get()) {
+        return forced;
+    }
+    global_font_catalog().is_loaded()
+}
+
 fn code_font_options(lang: Language) -> &'static [ComboboxOption] {
     let catalog = global_font_catalog();
     catalog.ensure_loading(None, load_system_font_options);
@@ -984,23 +1005,36 @@ fn base_font_options(lang: Language) -> &'static [ComboboxOption] {
     catalog.base_options(lang)
 }
 
+const THEME_PREVIEW_SCALE_MAX: f32 = 1.45;
+
+fn theme_preview_scale(text_scale: f32) -> f32 {
+    sanitize_text_scale(text_scale).clamp(TEXT_SCALE_MIN, THEME_PREVIEW_SCALE_MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn theme_card(
     k: &Kit,
     key: &'static str,
     title: &'static str,
     preview_title: &'static str,
-    current: Theme,
+    preview_body: &'static str,
+    system_badge: &'static str,
+    appearance: &AppearanceSettings,
+    system_dark: bool,
     target: Theme,
 ) -> El {
     let card_dark = target == Theme::Dark;
+    let current = appearance.theme;
     let selected = current == target;
+    let system_active = current == Theme::System && card_dark == system_dark;
     let (border_width, border_color) = if selected {
         (2.0, k.c.border_focus)
     } else {
         (1.0, k.c.border_base)
     };
 
-    let preview_kit = kit(card_dark);
+    let preview_kit =
+        crate::ui::kit_with_scale(card_dark, theme_preview_scale(appearance.text_scale));
     let preview_hairline =
         preview_kit.alpha(preview_kit.c.text_base, if card_dark { 0.16 } else { 0.09 });
     let code_bg = preview_kit.alpha(
@@ -1010,10 +1044,21 @@ fn theme_card(
 
     let snippet = ["fn greet(name: &str) {", "  println!(\"Hi, {name}\");", "}"];
     let syntax = SyntaxTheme::from_kit(&preview_kit);
-    let code_style = TextStyle::new(11.5, 400.0).family(Family::Mono).lh(17.0);
-    let line_num_style = TextStyle::new(11.0, 400.0).family(Family::Mono).lh(17.0);
+    let heading_style = TextStyle::new(preview_kit.text_size(12.5), 600.0)
+        .family(Family::Sans)
+        .lh(preview_kit.text_size(16.0));
+    let body_style = TextStyle::new(preview_kit.text_size(11.5), 400.0)
+        .family(Family::Sans)
+        .lh(preview_kit.text_size(15.0));
+    let code_style = TextStyle::new(preview_kit.text_size(11.5), 400.0)
+        .family(Family::Mono)
+        .lh(preview_kit.text_size(15.0));
+    let line_num_style = TextStyle::new(preview_kit.text_size(11.0), 400.0)
+        .family(Family::Mono)
+        .lh(preview_kit.text_size(15.0));
+    let line_num_w = preview_kit.text_size(12.0).round();
 
-    let mut code_lines = col().w_full().gap(1.0);
+    let mut code_lines = col().key(format!("{key}-preview-code")).w_full().gap(1.0);
     for (idx, line) in snippet.iter().enumerate() {
         let highlights = Highlighter::builtin().highlight(Some("rust"), line);
         let spans = syntax.spans(&highlights, 0);
@@ -1026,7 +1071,7 @@ fn theme_card(
                     text(format!("{}", idx + 1))
                         .font(line_num_style)
                         .color(preview_kit.c.text_faint)
-                        .w(10.0),
+                        .w(line_num_w),
                 )
                 .child(
                     rich(*line, spans)
@@ -1042,22 +1087,34 @@ fn theme_card(
     let preview_surface = col()
         .w_full()
         .mx(10.0)
-        .mb(10.0)
-        .padding(10.0)
-        .gap(8.0)
+        .mb(8.0)
+        .padding(8.0)
+        .gap(5.0)
         .radius(7.0)
         .fill(preview_kit.c.page)
         .border(0.5, preview_hairline)
+        .clip_rounded(7.0)
         .a11y_hidden()
         .child(
             text(preview_title)
-                .font(TextStyle::new(12.5, 600.0).lh(17.0))
-                .color(preview_kit.c.text_base),
+                .key(format!("{key}-preview-heading"))
+                .font(heading_style)
+                .color(preview_kit.c.text_base)
+                .w_full()
+                .truncate(),
+        )
+        .child(
+            text(preview_body)
+                .key(format!("{key}-preview-body"))
+                .font(body_style)
+                .color(preview_kit.c.text_muted)
+                .w_full()
+                .truncate(),
         )
         .child(
             col()
                 .w_full()
-                .padding(8.0)
+                .padding(6.0)
                 .radius(6.0)
                 .fill(code_bg)
                 .border(0.5, preview_hairline)
@@ -1067,16 +1124,38 @@ fn theme_card(
     let mut card_header = row()
         .w_full()
         .px(12.0)
-        .py(8.0)
+        .py(6.0)
+        .gap(6.0)
         .center_y()
         .justify_between()
         .a11y_hidden()
-        .child(text(title).font(k.ty.ui_compact).color(k.c.text_base));
+        .child(
+            text(title)
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base)
+                .truncate()
+                .min_w(0.0),
+        );
     if selected {
         card_header = card_header.child(
             icon(k.glyph.check, 13.0)
                 .key(format!("{key}-check"))
                 .color(k.c.text_accent),
+        );
+    } else if system_active {
+        let badge_style =
+            TextStyle::new(k.text_size(10.5).min(14.0), 500.0).lh(k.text_size(14.0).min(18.0));
+        card_header = card_header.child(
+            row()
+                .key(format!("{key}-system-active"))
+                .center_y()
+                .gap(4.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(k.alpha(k.c.text_accent, if k.dark { 0.22 } else { 0.12 }))
+                .child(el().w(6.0).h(6.0).radius(999.0).fill(k.c.text_accent))
+                .child(text(system_badge).font(badge_style).color(k.c.text_accent)),
         );
     }
 
@@ -1123,6 +1202,7 @@ pub fn settings_dialog(
     s: &State,
     k: &Kit,
     system_dark: bool,
+    reduced_motion: bool,
     viewport: [f32; 2],
     overlays: &mut Vec<El>,
 ) {
@@ -1337,7 +1417,10 @@ pub fn settings_dialog(
                     "theme-card-light",
                     t.theme_light,
                     t.markdown_preview_sample,
-                    s.appearance.theme,
+                    t.markdown_preview_body,
+                    t.follow_system,
+                    &s.appearance,
+                    system_dark,
                     Theme::Light,
                 ))
                 .child(theme_card(
@@ -1345,7 +1428,10 @@ pub fn settings_dialog(
                     "theme-card-dark",
                     t.theme_dark,
                     t.markdown_preview_sample,
-                    s.appearance.theme,
+                    t.markdown_preview_body,
+                    t.follow_system,
+                    &s.appearance,
+                    system_dark,
                     Theme::Dark,
                 ));
 
@@ -1489,6 +1575,54 @@ pub fn settings_dialog(
                     .child(text(scale_pct).font(k.ty.ui_medium).color(k.c.text_base)),
             );
 
+            let mut font_section = col().w_full().gap(12.0);
+            if !system_fonts_loaded() {
+                font_section = font_section.child(
+                    row()
+                        .key("font-loading-indicator")
+                        .role("status")
+                        .label(t.loading_system_fonts)
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            Loader::new()
+                                .size(13.0)
+                                .color(k.c.icon_muted)
+                                .paused(reduced_motion)
+                                .build(k)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(t.loading_system_fonts)
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_muted)
+                                .a11y_hidden(),
+                        ),
+                );
+            }
+            font_section = font_section
+                .child(
+                    row()
+                        .key("setting-code-font")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(code_font_picker),
+                )
+                .child(
+                    row()
+                        .key("setting-base-font")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(base_font_picker),
+                );
+
             let current_prose_width = s.appearance.prose_width;
             let mut prose_width_buttons = row().center_y().gap(6.0);
             for &preset in ProseWidth::ALL {
@@ -1606,8 +1740,8 @@ pub fn settings_dialog(
             col()
                 .w_full()
                 .px(28.0)
-                .py(22.0)
-                .gap(20.0)
+                .py(18.0)
+                .gap(16.0)
                 .child(text(t.appearance).font(heading_style).color(k.c.text_base))
                 .child(
                     col()
@@ -1654,26 +1788,7 @@ pub fn settings_dialog(
                         .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
                 )
                 .child(horizontal_rule(k))
-                .child(
-                    row()
-                        .key("setting-code-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(code_font_picker),
-                )
-                .child(
-                    row()
-                        .key("setting-base-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(base_font_picker),
-                )
+                .child(font_section)
                 .child(horizontal_rule(k))
                 .child(
                     row()
@@ -1890,7 +2005,7 @@ pub fn settings_dialog(
             );
 
             let current_interval = sanitize_auto_save_interval_secs(s.auto_save_interval_secs);
-            let mut interval_buttons = row().center_y().gap(6.0);
+            let mut interval_buttons = row().w_full().flex_wrap().center_y().gap(6.0);
             for &secs in AUTO_SAVE_INTERVAL_OPTIONS_SECS {
                 let selected = current_interval == secs;
                 let label = crate::i18n::auto_save_interval_label(lang, secs);
@@ -1948,46 +2063,78 @@ pub fn settings_dialog(
                         .w_full()
                         .gap(12.0)
                         .child(
-                            row()
-                                .key("setting-auto-save")
+                            col()
                                 .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(16.0)
-                                .child(text(t.auto_save).font(k.ty.ui_medium).color(k.c.text_base))
-                                .child(auto_save_toggle),
+                                .gap(4.0)
+                                .child(
+                                    row()
+                                        .key("setting-auto-save")
+                                        .w_full()
+                                        .center_y()
+                                        .justify_between()
+                                        .gap(16.0)
+                                        .child(
+                                            text(t.auto_save)
+                                                .font(k.ty.ui_medium)
+                                                .color(k.c.text_base),
+                                        )
+                                        .child(auto_save_toggle),
+                                )
+                                .child(
+                                    text(t.auto_save_description)
+                                        .key("auto-save-description")
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .w_full(),
+                                ),
                         )
                         .child(
-                            row()
+                            col()
                                 .key("setting-auto-save-interval")
                                 .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(16.0)
-                                .child(text(t.auto_save_interval).font(k.ty.ui_medium).color(
-                                    if auto_save_enabled {
-                                        k.c.text_base
-                                    } else {
-                                        k.c.text_faint
-                                    },
-                                ))
+                                .gap(8.0)
+                                .child(
+                                    text(t.auto_save_interval)
+                                        .font(k.ty.ui_medium)
+                                        .color(if auto_save_enabled {
+                                            k.c.text_base
+                                        } else {
+                                            k.c.text_faint
+                                        })
+                                        .wrap()
+                                        .w_full(),
+                                )
                                 .child(interval_buttons),
                         ),
                 )
                 .child(horizontal_rule(k))
                 .child(
-                    row()
-                        .key("setting-restore-session")
+                    col()
                         .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
+                        .gap(4.0)
                         .child(
-                            text(t.restore_session)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
+                            row()
+                                .key("setting-restore-session")
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(16.0)
+                                .child(
+                                    text(t.restore_session)
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(restore_session_toggle),
                         )
-                        .child(restore_session_toggle),
+                        .child(
+                            text(t.restore_session_description)
+                                .key("restore-session-description")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        ),
                 )
         }
         SettingsSection::Shortcuts => {
@@ -2383,7 +2530,9 @@ mod tests {
         let base_zh = build_base_font_options(&[], Language::Zh);
         assert_eq!(base_zh[0].id, "");
         assert_eq!(base_zh[1].id, BUNDLED_BASE_LATIN_FONT);
+        assert_eq!(base_zh[1].detail, "");
         assert_eq!(base_zh[2].id, BUNDLED_CODE_FONT);
+        assert_eq!(base_zh[2].detail, strings(Language::Zh).font_monospace);
 
         let code_en = build_code_font_options(&[], Language::En);
         assert_eq!(code_en[0].id, "");
@@ -2460,7 +2609,12 @@ mod tests {
                 "JetBrains Mono",
             ]
         );
-        assert!(base_opts.iter().all(|opt| opt.detail.is_empty()));
+        assert_eq!(base_opts[0].detail, "");
+        assert_eq!(base_opts[1].detail, "");
+        assert_eq!(base_opts[2].detail, "");
+        assert_eq!(base_opts[3].detail, strings(Language::Zh).font_monospace);
+        assert_eq!(base_opts[4].detail, strings(Language::Zh).font_monospace);
+        assert_eq!(base_opts[5].detail, strings(Language::Zh).font_monospace);
 
         let many: Vec<(String, bool)> = (0..1_000)
             .flat_map(|i| {

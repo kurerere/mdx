@@ -892,6 +892,7 @@ pub(crate) fn kit_with_scale(dark: bool, text_scale: f32) -> Kit {
     k.with_text_scale(text_scale)
 }
 
+#[cfg(test)]
 pub(crate) fn kit(dark: bool) -> Kit {
     kit_with_scale(dark, 1.0)
 }
@@ -1186,7 +1187,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.recovery_prompt.is_some() {
         recovery_prompt_dialog(s, &k, viewport, &mut overlays);
     } else if s.settings.is_some() {
-        settings_dialog(s, &k, cx.system_dark(), viewport, &mut overlays);
+        settings_dialog(
+            s,
+            &k,
+            cx.system_dark(),
+            cx.is_reduced_motion(),
+            viewport,
+            &mut overlays,
+        );
     } else if s.updater.has_open_dialog() {
         updater::update_dialog(s, &k, viewport, &mut overlays);
     } else if s.command_palette.is_some() {
