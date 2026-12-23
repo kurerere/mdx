@@ -5744,6 +5744,26 @@ impl State {
         changed
     }
 
+    pub(crate) fn poll_math_preview_debounces(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                changed |= doc.poll_math_preview_debounce(now);
+            }
+        }
+        for (key, slot) in &mut self.other_windows {
+            if !self.window_meta.get(key).is_some_and(|m| m.open) {
+                continue;
+            }
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    changed |= doc.poll_math_preview_debounce(now);
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn poll_split_preview_debounces(&mut self, now: f64) -> bool {
         let mut changed = false;
         for tab in &mut self.tabs {
@@ -9623,6 +9643,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let saved_badges_changed = s.poll_saved_tab_badges(now, tx);
     let auto_save_changed = s.poll_auto_save_and_recovery(now, tx);
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
+    let math_changed = s.poll_math_preview_debounces(now);
     let source_metadata_changed = s.poll_source_metadata_debounces(now);
     let split_preview_changed = s.poll_split_preview_debounces(now);
     s.poll_stale_tab_tear();
@@ -9645,6 +9666,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || saved_badges_changed
         || auto_save_changed
         || mermaid_changed
+        || math_changed
         || source_metadata_changed
         || split_preview_changed
         || default_editor_changed

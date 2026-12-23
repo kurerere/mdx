@@ -36,6 +36,7 @@ pub(crate) const DIRTY_RECONCILE_DEBOUNCE_SECS: f64 = 0.35;
 pub(crate) const DEFAULT_FRONTMATTER_TEMPLATE: &str = "title: Untitled\ndate: 2026-01-01";
 pub(crate) const MAX_INCREMENTAL_SOURCE_WINDOW_BYTES: usize = 64 * 1024;
 pub(crate) const MERMAID_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
+pub(crate) const MATH_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SOURCE_METADATA_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SPLIT_PREVIEW_DEBOUNCE_SECS: f64 = 0.200;
 pub(crate) const SPLIT_SCROLL_LOCK_SECS: f64 = 0.150;
@@ -54,6 +55,12 @@ pub(crate) struct SplitScrollLock {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MermaidPreviewDebounce {
+    pub(crate) committed_rev: u64,
+    pub(crate) due: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MathPreviewDebounce {
     pub(crate) committed_rev: u64,
     pub(crate) due: f64,
 }
@@ -1396,6 +1403,7 @@ pub(crate) struct OpenDocument {
     pub(crate) structure_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) mermaid_preview_debounce: HashMap<u64, MermaidPreviewDebounce>,
+    pub(crate) math_preview_debounce: HashMap<u64, MathPreviewDebounce>,
     pub(crate) cached_headings: Vec<Heading>,
     pub(crate) cached_heading_keys: HashSet<String>,
     pub(crate) cached_row_keys: Vec<String>,
@@ -1529,6 +1537,7 @@ impl OpenDocument {
             structure_rev: 1,
             block_revs: HashMap::new(),
             mermaid_preview_debounce: HashMap::new(),
+            math_preview_debounce: HashMap::new(),
             cached_headings: Vec::new(),
             cached_heading_keys: HashSet::new(),
             cached_row_keys: Vec::new(),
@@ -2012,6 +2021,69 @@ impl OpenDocument {
         true
     }
 
+    pub(crate) fn math_preview_rev(&self, block_id: u64) -> u64 {
+        if let Some(pending) = self.math_preview_debounce.get(&block_id) {
+            pending.committed_rev
+        } else {
+            self.block_revs.get(&block_id).copied().unwrap_or(0)
+        }
+    }
+
+    pub(crate) fn schedule_math_preview_debounce(
+        &mut self,
+        block_id: u64,
+        committed_rev: u64,
+        tx: &mut Tx,
+    ) {
+        let due = tx.clock() + MATH_PREVIEW_DEBOUNCE_SECS;
+        self.math_preview_debounce
+            .entry(block_id)
+            .and_modify(|pending| pending.due = due)
+            .or_insert(MathPreviewDebounce { committed_rev, due });
+        tx.wake_at(due);
+    }
+
+    pub(crate) fn flush_math_preview_debounce(&mut self, block_id: Option<u64>) -> bool {
+        if let Some(id) = block_id {
+            if self.math_preview_debounce.remove(&id).is_some() {
+                self.bump_block_rev(id);
+                return true;
+            }
+            return false;
+        }
+        if self.math_preview_debounce.is_empty() {
+            return false;
+        }
+        let ids: Vec<u64> = self
+            .math_preview_debounce
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.bump_block_rev(id);
+        }
+        true
+    }
+
+    pub(crate) fn poll_math_preview_debounce(&mut self, now: f64) -> bool {
+        if self.math_preview_debounce.is_empty() {
+            return false;
+        }
+        let due_ids: Vec<u64> = self
+            .math_preview_debounce
+            .iter()
+            .filter_map(|(&id, pending)| (now >= pending.due).then_some(id))
+            .collect();
+        if due_ids.is_empty() {
+            return false;
+        }
+        for id in due_ids {
+            self.math_preview_debounce.remove(&id);
+            self.bump_block_rev(id);
+        }
+        true
+    }
+
     pub(crate) fn refresh_single_block_metadata(&mut self, block_id: u64) {
         self.blocks.refresh_footnote_index_for_block(block_id);
         let Some(idx) = self.blocks.position_by_id(block_id) else {
@@ -2158,6 +2230,7 @@ impl OpenDocument {
                 if !self.blocks.contains_id(id) {
                     self.block_revs.remove(&id);
                     self.mermaid_preview_debounce.remove(&id);
+                    self.math_preview_debounce.remove(&id);
                     self.block_rects.remove(&id);
                     self.rich_field_doc_rects.remove(&id);
                     self.table_cell_doc_rects.remove(&id);
@@ -2393,6 +2466,7 @@ impl OpenDocument {
             if !self.blocks.contains_id(id) {
                 self.block_revs.remove(&id);
                 self.mermaid_preview_debounce.remove(&id);
+                self.math_preview_debounce.remove(&id);
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
@@ -2662,6 +2736,7 @@ impl OpenDocument {
             if !self.blocks.contains_id(id) {
                 self.block_revs.remove(&id);
                 self.mermaid_preview_debounce.remove(&id);
+                self.math_preview_debounce.remove(&id);
                 self.block_rects.remove(&id);
                 self.rich_field_doc_rects.remove(&id);
                 self.table_cell_doc_rects.remove(&id);
@@ -2689,6 +2764,8 @@ impl OpenDocument {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
             self.mermaid_preview_debounce
+                .retain(|id, _| self.blocks.contains_id(*id));
+            self.math_preview_debounce
                 .retain(|id, _| self.blocks.contains_id(*id));
             self.block_rects
                 .retain(|id, _| self.blocks.contains_id(*id));
@@ -4835,6 +4912,7 @@ impl OpenDocument {
     pub(crate) fn clear_editor_focus(&mut self) {
         self.commit_image_editor();
         self.flush_mermaid_preview_debounce(None);
+        self.flush_math_preview_debounce(None);
         self.blocks.clear_focus();
         self.focused_block = None;
         self.focused_gutter_block = None;
@@ -4945,6 +5023,7 @@ impl OpenDocument {
         let before_snapshot = self.snapshot_block_for_history(block_id);
         self.selection = None;
         self.selection_drag = None;
+        self.flush_math_preview_debounce(None);
         self.blocks.clear_focus();
         self.active_code_block = None;
         self.active_frontmatter_block = None;
@@ -5199,6 +5278,7 @@ impl OpenDocument {
     pub(crate) fn focus_rich_block(&mut self, block_id: u64, caret: Option<usize>) {
         self.commit_image_editor();
         self.flush_mermaid_preview_debounce(None);
+        self.flush_math_preview_debounce(None);
         self.selection = None;
         self.selection_drag = None;
         self.blocks.clear_focus_except(Some(block_id));
@@ -5300,6 +5380,7 @@ impl OpenDocument {
         if self.active_math_block == Some(removed_id) {
             self.active_math_block = None;
         }
+        self.math_preview_debounce.remove(&removed_id);
         self.expanded_code.retain(|id| *id != removed_id);
         self.collapsed_frontmatter.retain(|id| *id != removed_id);
         if self.copied_block == Some(removed_id) {
@@ -5337,6 +5418,9 @@ impl OpenDocument {
             {
                 self.active_math_block = None;
             }
+            for id in removed_ids {
+                self.math_preview_debounce.remove(id);
+            }
             self.collapsed_frontmatter
                 .retain(|id| !removed_ids.contains(id));
             if let Some(id) = self.copied_block
@@ -5372,6 +5456,8 @@ impl OpenDocument {
         {
             self.active_math_block = None;
         }
+        self.math_preview_debounce
+            .retain(|id, _| !removed_set.contains(id));
         self.expanded_code.retain(|id| !removed_set.contains(id));
         self.collapsed_frontmatter
             .retain(|id| !removed_set.contains(id));
@@ -8292,6 +8378,7 @@ impl OpenDocument {
         self.clear_layout_caches();
         self.block_revs.clear();
         self.mermaid_preview_debounce.clear();
+        self.math_preview_debounce.clear();
         self.source_metadata_debounce_at = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
