@@ -27,6 +27,7 @@ pub enum ShortcutAction {
     QuickSwitcher,
     CommandPalette,
     Find,
+    FindInFolder,
     Replace,
     Reload,
     FindNext,
@@ -40,6 +41,9 @@ pub enum ShortcutAction {
     SaveAs,
     ExportHtml,
     ExportPdf,
+    Print,
+    CopyAsHtml,
+    CopyAsMarkdown,
     ToggleMode,
     ToggleSplit,
     ToggleOutline,
@@ -57,6 +61,7 @@ impl ShortcutAction {
         Self::QuickSwitcher,
         Self::CommandPalette,
         Self::Find,
+        Self::FindInFolder,
         Self::Replace,
         Self::Reload,
         Self::FindNext,
@@ -70,6 +75,9 @@ impl ShortcutAction {
         Self::SaveAs,
         Self::ExportHtml,
         Self::ExportPdf,
+        Self::Print,
+        Self::CopyAsHtml,
+        Self::CopyAsMarkdown,
         Self::ToggleMode,
         Self::ToggleSplit,
         Self::ToggleOutline,
@@ -89,6 +97,7 @@ impl ShortcutAction {
                 Self::QuickSwitcher,
                 Self::CommandPalette,
                 Self::Find,
+                Self::FindInFolder,
                 Self::Replace,
                 Self::Reload,
                 Self::FindNext,
@@ -107,6 +116,9 @@ impl ShortcutAction {
                 Self::SaveAs,
                 Self::ExportHtml,
                 Self::ExportPdf,
+                Self::Print,
+                Self::CopyAsHtml,
+                Self::CopyAsMarkdown,
             ],
         ),
         (
@@ -131,6 +143,7 @@ impl ShortcutAction {
             Self::QuickSwitcher
             | Self::CommandPalette
             | Self::Find
+            | Self::FindInFolder
             | Self::Replace
             | Self::Reload
             | Self::FindNext
@@ -143,7 +156,10 @@ impl ShortcutAction {
             | Self::Save
             | Self::SaveAs
             | Self::ExportHtml
-            | Self::ExportPdf => ShortcutGroup::File,
+            | Self::ExportPdf
+            | Self::Print
+            | Self::CopyAsHtml
+            | Self::CopyAsMarkdown => ShortcutGroup::File,
             Self::ToggleMode
             | Self::ToggleSplit
             | Self::ToggleOutline
@@ -162,6 +178,7 @@ impl ShortcutAction {
             Self::QuickSwitcher => "quick-switcher",
             Self::CommandPalette => "command-palette",
             Self::Find => "find",
+            Self::FindInFolder => "find-in-folder",
             Self::Replace => "replace",
             Self::Reload => "reload",
             Self::FindNext => "find-next",
@@ -175,6 +192,9 @@ impl ShortcutAction {
             Self::SaveAs => "save-as",
             Self::ExportHtml => "export-html",
             Self::ExportPdf => "export-pdf",
+            Self::Print => "print",
+            Self::CopyAsHtml => "copy-as-html",
+            Self::CopyAsMarkdown => "copy-as-markdown",
             Self::ToggleMode => "toggle-mode",
             Self::ToggleSplit => "toggle-split",
             Self::ToggleOutline => "toggle-outline",
@@ -193,6 +213,7 @@ impl ShortcutAction {
             Self::QuickSwitcher => "mod+p",
             Self::CommandPalette => "mod+shift+p",
             Self::Find => "mod+f",
+            Self::FindInFolder => "mod+shift+f",
             Self::Replace => "mod+h",
             Self::Reload => "mod+r",
             Self::FindNext => "mod+g",
@@ -206,6 +227,9 @@ impl ShortcutAction {
             Self::SaveAs => "mod+shift+s",
             Self::ExportHtml => "mod+shift+e",
             Self::ExportPdf => "mod+alt+p",
+            Self::Print => "mod+shift+alt+p",
+            Self::CopyAsHtml => "mod+shift+c",
+            Self::CopyAsMarkdown => "mod+alt+c",
             Self::ToggleMode => "mod+/",
             Self::ToggleSplit => "mod+\\",
             Self::ToggleOutline => "mod+shift+o",
@@ -229,6 +253,7 @@ impl ShortcutAction {
             Self::QuickSwitcher => t.shortcut_quick_switcher,
             Self::CommandPalette => t.shortcut_command_palette,
             Self::Find => t.shortcut_find,
+            Self::FindInFolder => t.shortcut_find_in_folder,
             Self::Replace => t.shortcut_replace,
             Self::Reload => t.shortcut_reload,
             Self::FindNext => t.shortcut_find_next,
@@ -242,6 +267,9 @@ impl ShortcutAction {
             Self::SaveAs => t.shortcut_save_as,
             Self::ExportHtml => t.export_html,
             Self::ExportPdf => t.export_pdf,
+            Self::Print => t.print_document,
+            Self::CopyAsHtml => t.copy_as_html,
+            Self::CopyAsMarkdown => t.copy_as_markdown,
             Self::ToggleMode => t.shortcut_toggle_mode,
             Self::ToggleSplit => t.shortcut_toggle_split,
             Self::ToggleOutline => t.shortcut_toggle_outline,
@@ -262,6 +290,7 @@ pub struct ShortcutConfig {
     pub quick_switcher: String,
     pub command_palette: String,
     pub find: String,
+    pub find_in_folder: String,
     pub replace: String,
     pub reload: String,
     pub find_next: String,
@@ -275,6 +304,9 @@ pub struct ShortcutConfig {
     pub save_as: String,
     pub export_html: String,
     pub export_pdf: String,
+    pub print: String,
+    pub copy_as_html: String,
+    pub copy_as_markdown: String,
     pub toggle_mode: String,
     pub toggle_split: String,
     pub toggle_outline: String,
@@ -293,6 +325,7 @@ impl Default for ShortcutConfig {
             quick_switcher: ShortcutAction::QuickSwitcher.default_spec().to_owned(),
             command_palette: ShortcutAction::CommandPalette.default_spec().to_owned(),
             find: ShortcutAction::Find.default_spec().to_owned(),
+            find_in_folder: ShortcutAction::FindInFolder.default_spec().to_owned(),
             replace: ShortcutAction::Replace.default_spec().to_owned(),
             reload: ShortcutAction::Reload.default_spec().to_owned(),
             find_next: ShortcutAction::FindNext.default_spec().to_owned(),
@@ -306,6 +339,9 @@ impl Default for ShortcutConfig {
             save_as: ShortcutAction::SaveAs.default_spec().to_owned(),
             export_html: ShortcutAction::ExportHtml.default_spec().to_owned(),
             export_pdf: ShortcutAction::ExportPdf.default_spec().to_owned(),
+            print: ShortcutAction::Print.default_spec().to_owned(),
+            copy_as_html: ShortcutAction::CopyAsHtml.default_spec().to_owned(),
+            copy_as_markdown: ShortcutAction::CopyAsMarkdown.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
             toggle_split: ShortcutAction::ToggleSplit.default_spec().to_owned(),
             toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
@@ -328,6 +364,7 @@ impl ShortcutConfig {
             ShortcutAction::QuickSwitcher => &self.quick_switcher,
             ShortcutAction::CommandPalette => &self.command_palette,
             ShortcutAction::Find => &self.find,
+            ShortcutAction::FindInFolder => &self.find_in_folder,
             ShortcutAction::Replace => &self.replace,
             ShortcutAction::Reload => &self.reload,
             ShortcutAction::FindNext => &self.find_next,
@@ -341,6 +378,9 @@ impl ShortcutConfig {
             ShortcutAction::SaveAs => &self.save_as,
             ShortcutAction::ExportHtml => &self.export_html,
             ShortcutAction::ExportPdf => &self.export_pdf,
+            ShortcutAction::Print => &self.print,
+            ShortcutAction::CopyAsHtml => &self.copy_as_html,
+            ShortcutAction::CopyAsMarkdown => &self.copy_as_markdown,
             ShortcutAction::ToggleMode => &self.toggle_mode,
             ShortcutAction::ToggleSplit => &self.toggle_split,
             ShortcutAction::ToggleOutline => &self.toggle_outline,
@@ -359,6 +399,7 @@ impl ShortcutConfig {
             ShortcutAction::QuickSwitcher => &mut self.quick_switcher,
             ShortcutAction::CommandPalette => &mut self.command_palette,
             ShortcutAction::Find => &mut self.find,
+            ShortcutAction::FindInFolder => &mut self.find_in_folder,
             ShortcutAction::Replace => &mut self.replace,
             ShortcutAction::Reload => &mut self.reload,
             ShortcutAction::FindNext => &mut self.find_next,
@@ -372,6 +413,9 @@ impl ShortcutConfig {
             ShortcutAction::SaveAs => &mut self.save_as,
             ShortcutAction::ExportHtml => &mut self.export_html,
             ShortcutAction::ExportPdf => &mut self.export_pdf,
+            ShortcutAction::Print => &mut self.print,
+            ShortcutAction::CopyAsHtml => &mut self.copy_as_html,
+            ShortcutAction::CopyAsMarkdown => &mut self.copy_as_markdown,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
             ShortcutAction::ToggleSplit => &mut self.toggle_split,
             ShortcutAction::ToggleOutline => &mut self.toggle_outline,
@@ -663,6 +707,17 @@ mod tests {
         cfg.reset(ShortcutAction::Reload);
         assert!(cfg.is_default(ShortcutAction::Reload));
         assert!(cfg.is_all_default());
+    }
+
+    #[test]
+    fn shortcut_config_deserializes_without_find_in_folder_using_default() {
+        let legacy_json = r#"{"find":"mod+f","replace":"mod+h"}"#;
+        let cfg: ShortcutConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.find_in_folder, "mod+shift+f");
+        assert_eq!(
+            cfg.chord(ShortcutAction::FindInFolder),
+            Some(ShortcutAction::FindInFolder.default_chord())
+        );
     }
 
     #[test]

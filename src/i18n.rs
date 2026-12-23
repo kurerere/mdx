@@ -9,6 +9,7 @@ use rune_kit::shell::TabWords;
 use crate::default_editor::DefaultEditorError;
 use crate::error::AppError;
 use crate::export::ExportCssFallback;
+use crate::image_loader::ImageLoadError;
 use crate::settings::ThemePreset;
 use crate::updater::UpdateError;
 
@@ -201,6 +202,12 @@ pub struct Strings {
     pub split: &'static str,
     pub outline: &'static str,
     pub files: &'static str,
+    pub search: &'static str,
+    pub search_in_folder_placeholder: &'static str,
+    pub search_prompt: &'static str,
+    pub search_scanning: &'static str,
+    pub search_no_results: &'static str,
+    pub search_clear: &'static str,
     pub backlinks: &'static str,
     pub no_backlinks: &'static str,
     pub backlinks_loading: &'static str,
@@ -260,6 +267,11 @@ pub struct Strings {
     pub export_pdf_title: &'static str,
     pub export_html: &'static str,
     pub export_pdf: &'static str,
+    pub print_document: &'static str,
+    pub copy_as_html: &'static str,
+    pub copy_as_markdown: &'static str,
+    pub copied_as_html: &'static str,
+    pub copied_as_markdown: &'static str,
     pub exporting_html: &'static str,
     pub exporting_pdf: &'static str,
     pub export_open_file: &'static str,
@@ -348,6 +360,11 @@ pub struct Strings {
     pub frontmatter_placeholder: &'static str,
     pub math_block_title: &'static str,
     pub math_placeholder: &'static str,
+    pub math_error_title: &'static str,
+    pub math_error_hint: &'static str,
+    pub mermaid_placeholder: &'static str,
+    pub mermaid_error_title: &'static str,
+    pub mermaid_error_hint: &'static str,
     pub footnote_backref: &'static str,
     pub footnote_jump_def: &'static str,
     pub expand: &'static str,
@@ -372,6 +389,8 @@ pub struct Strings {
     pub image_generic: &'static str,
     pub image_loading: &'static str,
     pub image_load_failed: &'static str,
+    pub image_retry: &'static str,
+    pub image_error_hint: &'static str,
     pub image_alt_label: &'static str,
     pub image_alt_placeholder: &'static str,
     pub image_url_label: &'static str,
@@ -504,6 +523,7 @@ pub struct Strings {
     pub shortcut_quick_switcher: &'static str,
     pub shortcut_command_palette: &'static str,
     pub shortcut_find: &'static str,
+    pub shortcut_find_in_folder: &'static str,
     pub shortcut_replace: &'static str,
     pub shortcut_reload: &'static str,
     pub shortcut_find_next: &'static str,
@@ -552,7 +572,7 @@ pub static ZH: Strings = Strings {
     move_tab_left: "向左移动标签页",
     move_tab_right: "向右移动标签页",
     move_tab_new_window: "移动标签页到新窗口",
-    tab_context_menu: "标签页操作",
+    tab_context_menu: "当前标签页操作",
     tab_busy: "处理中",
     tab_attention: "有未保存修改",
     tab_unread: "未读",
@@ -566,6 +586,12 @@ pub static ZH: Strings = Strings {
     split: "分屏",
     outline: "大纲",
     files: "文件",
+    search: "搜索",
+    search_in_folder_placeholder: "在文件夹中搜索…",
+    search_prompt: "输入关键词以搜索文件夹中的 Markdown 文件",
+    search_scanning: "正在搜索…",
+    search_no_results: "未找到匹配结果",
+    search_clear: "清除搜索",
     backlinks: "反向链接",
     no_backlinks: "暂无反向链接",
     backlinks_loading: "正在索引链接…",
@@ -625,6 +651,11 @@ pub static ZH: Strings = Strings {
     export_pdf_title: "导出 PDF",
     export_html: "导出 HTML",
     export_pdf: "导出 PDF",
+    print_document: "打印",
+    copy_as_html: "复制为 HTML",
+    copy_as_markdown: "复制为 Markdown",
+    copied_as_html: "已复制 HTML 到剪贴板",
+    copied_as_markdown: "已复制 Markdown 到剪贴板",
     exporting_html: "正在导出 HTML…",
     exporting_pdf: "正在导出 PDF…",
     export_open_file: "打开",
@@ -713,6 +744,11 @@ pub static ZH: Strings = Strings {
     frontmatter_placeholder: "title: 标题\ndate: 2026-01-01",
     math_block_title: "LaTeX 公式",
     math_placeholder: "点击输入 LaTeX 公式…",
+    math_error_title: "LaTeX 公式渲染失败",
+    math_error_hint: "点击公式块编辑并修正语法。",
+    mermaid_placeholder: "点击输入 Mermaid 图表…",
+    mermaid_error_title: "无法渲染 Mermaid 图表",
+    mermaid_error_hint: "点击图表编辑源码并修正语法。",
     footnote_backref: "返回正文引用",
     footnote_jump_def: "跳转到脚注定义",
     expand: "展开",
@@ -737,6 +773,8 @@ pub static ZH: Strings = Strings {
     image_generic: "图片",
     image_loading: "正在加载图片…",
     image_load_failed: "无法加载图片",
+    image_retry: "重试",
+    image_error_hint: "点击卡片修改图片地址，或点击重试重新加载。",
     image_alt_label: "替代文本",
     image_alt_placeholder: "输入图片描述 (alt)…",
     image_url_label: "图片地址",
@@ -869,6 +907,7 @@ pub static ZH: Strings = Strings {
     shortcut_quick_switcher: "快速切换文件",
     shortcut_command_palette: "命令面板",
     shortcut_find: "查找",
+    shortcut_find_in_folder: "在文件夹中查找",
     shortcut_replace: "替换",
     shortcut_reload: "刷新文档",
     shortcut_find_next: "下一个匹配",
@@ -917,7 +956,7 @@ pub static EN: Strings = Strings {
     move_tab_left: "Move Tab Left",
     move_tab_right: "Move Tab Right",
     move_tab_new_window: "Move Tab to New Window",
-    tab_context_menu: "Tab Actions",
+    tab_context_menu: "Active Tab Actions",
     tab_busy: "Working",
     tab_attention: "Unsaved changes",
     tab_unread: "Unread",
@@ -931,6 +970,12 @@ pub static EN: Strings = Strings {
     split: "Split",
     outline: "Outline",
     files: "Files",
+    search: "Search",
+    search_in_folder_placeholder: "Search in folder…",
+    search_prompt: "Type to search Markdown files in this folder",
+    search_scanning: "Searching…",
+    search_no_results: "No results found",
+    search_clear: "Clear search",
     backlinks: "Backlinks",
     no_backlinks: "No backlinks",
     backlinks_loading: "Indexing links…",
@@ -990,6 +1035,11 @@ pub static EN: Strings = Strings {
     export_pdf_title: "Export PDF",
     export_html: "Export HTML",
     export_pdf: "Export PDF",
+    print_document: "Print",
+    copy_as_html: "Copy as HTML",
+    copy_as_markdown: "Copy as Markdown",
+    copied_as_html: "Copied HTML to clipboard",
+    copied_as_markdown: "Copied Markdown to clipboard",
     exporting_html: "Exporting HTML…",
     exporting_pdf: "Exporting PDF…",
     export_open_file: "Open",
@@ -1078,6 +1128,11 @@ pub static EN: Strings = Strings {
     frontmatter_placeholder: "title: Untitled\ndate: 2026-01-01",
     math_block_title: "LaTeX Math",
     math_placeholder: "Click to edit LaTeX equation…",
+    math_error_title: "Unable to render LaTeX equation",
+    math_error_hint: "Click to edit the equation and fix the syntax.",
+    mermaid_placeholder: "Click to edit Mermaid diagram…",
+    mermaid_error_title: "Unable to render Mermaid diagram",
+    mermaid_error_hint: "Click to edit the diagram source and fix the syntax.",
     footnote_backref: "Jump back to reference",
     footnote_jump_def: "Jump to footnote definition",
     expand: "Expand",
@@ -1102,6 +1157,8 @@ pub static EN: Strings = Strings {
     image_generic: "Image",
     image_loading: "Loading image…",
     image_load_failed: "Unable to load image",
+    image_retry: "Retry",
+    image_error_hint: "Click the card to edit the image URL, or click Retry to reload.",
     image_alt_label: "Alt text",
     image_alt_placeholder: "Image description (alt)…",
     image_url_label: "Image URL",
@@ -1234,6 +1291,7 @@ pub static EN: Strings = Strings {
     shortcut_quick_switcher: "Quick Switcher",
     shortcut_command_palette: "Command Palette",
     shortcut_find: "Find",
+    shortcut_find_in_folder: "Find in Folder",
     shortcut_replace: "Replace",
     shortcut_reload: "Reload from Disk",
     shortcut_find_next: "Find Next",
@@ -1285,6 +1343,39 @@ pub const fn strings(lang: Language) -> &'static Strings {
     }
 }
 
+pub fn workspace_search_summary(
+    lang: Language,
+    matches: usize,
+    files: usize,
+    scanning: bool,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if scanning {
+                format!("{matches} 个结果，{files} 个文件（搜索中…）")
+            } else {
+                format!("{matches} 个结果，{files} 个文件")
+            }
+        }
+        Language::En => {
+            let match_word = if matches == 1 { "result" } else { "results" };
+            let file_word = if files == 1 { "file" } else { "files" };
+            if scanning {
+                format!("{matches} {match_word} in {files} {file_word} (searching…)")
+            } else {
+                format!("{matches} {match_word} in {files} {file_word}")
+            }
+        }
+    }
+}
+
+pub fn workspace_search_truncated_notice(lang: Language, limit: usize) -> String {
+    match lang {
+        Language::Zh => format!("结果已达上限，仅显示前 {limit} 条匹配"),
+        Language::En => format!("Showing first {limit} matches (limit reached)"),
+    }
+}
+
 pub fn expand_lines(lang: Language, lines: usize) -> String {
     match lang {
         Language::Zh => format!("展开 {lines} 行"),
@@ -1302,6 +1393,41 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
 pub fn footnote_backref_label(lang: Language, label: &str) -> String {
     let base = strings(lang).footnote_backref;
     format!("{base} {label}")
+}
+
+pub fn footnote_ref_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("脚注 {label}"),
+        Language::En => format!("Footnote {label}"),
+    }
+}
+
+pub fn footnote_missing_def_tooltip(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("缺少脚注定义 [^{label}]"),
+        Language::En => format!("Missing footnote definition [^{label}]"),
+    }
+}
+
+pub fn footnote_unreferenced_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正文中未引用脚注 [^{label}]"),
+        Language::En => format!("Footnote [^{label}] has no inline reference"),
+    }
+}
+
+pub fn footnote_def_not_found_notice(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("未找到脚注 [^{label}] 的定义。"),
+        Language::En => format!("Footnote definition [^{label}] was not found."),
+    }
+}
+
+pub fn footnote_ref_not_found_notice(lang: Language, label: &str) -> String {
+    match lang {
+        Language::Zh => format!("正文中未找到脚注 [^{label}] 的引用。"),
+        Language::En => format!("No inline reference to footnote [^{label}] was found."),
+    }
 }
 
 pub fn table_label(lang: Language, rows: usize, cols: usize) -> String {
@@ -1779,6 +1905,17 @@ pub fn export_pdf_fallback_message(lang: Language, name: &str) -> String {
     }
 }
 
+pub fn print_ready_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => {
+            format!("已在浏览器中打开打印视图（{name}）。如未自动打开，可点击“在浏览器中打开”。")
+        }
+        Language::En => format!(
+            "Opened print view ({name}) in your browser. Click \"Open in Browser\" if it did not open automatically."
+        ),
+    }
+}
+
 pub fn update_error_message(lang: Language, error: &UpdateError) -> String {
     match (lang, error) {
         (Language::Zh, UpdateError::Cancelled) => "已取消更新。".to_owned(),
@@ -2115,6 +2252,121 @@ pub fn image_card_label(lang: Language, alt: &str, url: &str) -> String {
             Language::Zh => format!("{}{}", t.edit, t.image_generic),
             Language::En => format!("{} {}", t.edit, t.image_generic),
         },
+    }
+}
+
+pub(crate) fn image_load_error_message(lang: Language, err: &ImageLoadError) -> String {
+    match (lang, err) {
+        (Language::Zh, ImageLoadError::EmptySource) => "图片地址为空。".to_owned(),
+        (Language::En, ImageLoadError::EmptySource) => "Image source URL is empty.".to_owned(),
+        (Language::Zh, ImageLoadError::HttpsRequired) => "远程图片仅支持 HTTPS 链接。".to_owned(),
+        (Language::En, ImageLoadError::HttpsRequired) => {
+            "Only HTTPS remote images are allowed.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::UnsupportedScheme(scheme)) => {
+            format!("不支持的图片链接协议：{scheme}")
+        }
+        (Language::En, ImageLoadError::UnsupportedScheme(scheme)) => {
+            format!("Unsupported image URL scheme: {scheme}")
+        }
+        (Language::Zh, ImageLoadError::CredentialsInUrl) => {
+            "远程图片链接不能包含用户名或密码。".to_owned()
+        }
+        (Language::En, ImageLoadError::CredentialsInUrl) => {
+            "Remote image URL must not contain credentials.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::InvalidUrl(_)) => "图片链接格式无效。".to_owned(),
+        (Language::En, ImageLoadError::InvalidUrl(_)) => "Invalid image URL.".to_owned(),
+        (Language::Zh, ImageLoadError::BlockedHost(_)) => {
+            "出于安全限制，已阻止访问非公网图片地址。".to_owned()
+        }
+        (Language::En, ImageLoadError::BlockedHost(_)) => {
+            "Blocked non-public remote image host for security.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalNotFound) => {
+            "找不到本地图片文件，请检查路径是否正确。".to_owned()
+        }
+        (Language::En, ImageLoadError::LocalNotFound) => {
+            "Local image file not found. Check the file path.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalPermissionDenied) => {
+            "没有权限读取该本地图片文件。".to_owned()
+        }
+        (Language::En, ImageLoadError::LocalPermissionDenied) => {
+            "Permission denied while reading the local image file.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalNotAFile) => "指定的图片路径不是文件。".to_owned(),
+        (Language::En, ImageLoadError::LocalNotAFile) => {
+            "The specified image path is not a file.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::LocalIo(_)) => "无法读取本地图片文件。".to_owned(),
+        (Language::En, ImageLoadError::LocalIo(_)) => {
+            "Could not read the local image file.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::FileTooLarge { max_mb }) => {
+            format!("图片大小超出上限（最大 {max_mb} MB）。")
+        }
+        (Language::En, ImageLoadError::FileTooLarge { max_mb }) => {
+            format!("Image exceeds the maximum size limit ({max_mb} MB).")
+        }
+        (Language::Zh, ImageLoadError::TooManyRedirects { max_redirects }) => {
+            format!("加载远程图片时重定向次数过多（最多 {max_redirects} 次）。")
+        }
+        (Language::En, ImageLoadError::TooManyRedirects { max_redirects }) => {
+            format!("Too many redirects while loading remote image (max {max_redirects}).")
+        }
+        (Language::Zh, ImageLoadError::HttpStatus(code)) => {
+            format!("远程图片请求失败（HTTP {code}）。")
+        }
+        (Language::En, ImageLoadError::HttpStatus(code)) => {
+            format!("Remote image request failed (HTTP {code}).")
+        }
+        (Language::Zh, ImageLoadError::TimedOut) => {
+            "加载远程图片超时，请检查网络后重试。".to_owned()
+        }
+        (Language::En, ImageLoadError::TimedOut) => {
+            "Timed out loading remote image. Check your connection and retry.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::Network(_)) => "网络请求失败，无法下载远程图片。".to_owned(),
+        (Language::En, ImageLoadError::Network(_)) => {
+            "Network error while fetching remote image.".to_owned()
+        }
+        (Language::Zh, ImageLoadError::DecodeFailed(_)) => {
+            "图片格式不受支持或文件已损坏。".to_owned()
+        }
+        (Language::En, ImageLoadError::DecodeFailed(_)) => {
+            "Unsupported or corrupted image format.".to_owned()
+        }
+    }
+}
+
+pub(crate) fn math_error_summary(lang: Language, offset_1based: usize) -> String {
+    match lang {
+        Language::Zh => format!(
+            "{}（第 {offset_1based} 个字符）",
+            strings(lang).math_error_title
+        ),
+        Language::En => format!(
+            "{} at position {offset_1based}",
+            strings(lang).math_error_title
+        ),
+    }
+}
+
+pub(crate) fn inline_math_error_description(
+    lang: Language,
+    offset_1based: usize,
+    detail: &str,
+) -> String {
+    let summary = math_error_summary(lang, offset_1based);
+    let hint = strings(lang).math_error_hint;
+    if detail.trim().is_empty() {
+        format!("{summary}. {hint}")
+    } else {
+        match lang {
+            Language::Zh => format!("{summary}：{detail}。{hint}"),
+            Language::En => format!("{summary}: {detail}. {hint}"),
+        }
     }
 }
 

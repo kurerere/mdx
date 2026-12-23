@@ -278,7 +278,17 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
     };
     let inner = if is_mermaid {
         let card_content = if body.trim().is_empty() {
-            render_code_source_view(body, language, prose_width, find_ranges, k)
+            row()
+                .key(format!("mermaid-empty-{block_id}"))
+                .w_full()
+                .px(16.0)
+                .py(18.0)
+                .center()
+                .child(
+                    rune::text(strings(lang).mermaid_placeholder)
+                        .font(k.ty.ui_compact)
+                        .color(k.c.text_faint),
+                )
         } else {
             let diagram_cap = prose_width.max_width().unwrap_or(prose_w);
             let max_diagram_w = (prose_w.min(diagram_cap) - 2.0).max(240.0);
