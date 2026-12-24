@@ -43251,11 +43251,11 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         let mut tx = Tx::default();
         let ui_before = save_conflict_diff_compute_count_on_current_thread();
-        let worker_before = save_conflict_diff_worker_compute_count();
+        let worker_before = s.doc_save_worker.conflict_diffs_computed();
         save_active_document(&mut s, &mut tx);
         s.doc_save_worker.flush();
         assert!(
-            save_conflict_diff_worker_compute_count() > worker_before,
+            s.doc_save_worker.conflict_diffs_computed() > worker_before,
             "SaveConflictDiff::compute must run on the mdx-doc-save worker thread"
         );
         assert_eq!(
@@ -43302,10 +43302,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         let mut tx2 = Tx::default();
         let ui_before_blocks = save_conflict_diff_compute_count_on_current_thread();
-        let worker_before_blocks = save_conflict_diff_worker_compute_count();
+        let worker_before_blocks = s2.doc_save_worker.conflict_diffs_computed();
         save_active_document(&mut s2, &mut tx2);
         s2.doc_save_worker.flush();
-        assert!(save_conflict_diff_worker_compute_count() > worker_before_blocks);
+        assert!(s2.doc_save_worker.conflict_diffs_computed() > worker_before_blocks);
         assert!(s2.apply_completed_document_saves(&mut tx2));
         assert_eq!(
             save_conflict_diff_compute_count_on_current_thread(),
@@ -43385,8 +43385,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // Trigger an auto-save conflict: must stay non-modal, skip diff computation,
         // and display the external change banner with Review changes.
         let ui_before_autosave = save_conflict_diff_compute_count_on_current_thread();
-        let save_worker_before = save_conflict_diff_worker_compute_count();
-        let doc_io_worker_before = save_conflict_diff_doc_io_worker_compute_count();
+        let save_worker_before = rt.state.doc_save_worker.conflict_diffs_computed();
+        let doc_io_worker_before = rt.state.doc_io_worker.conflict_diffs_computed();
         rt.update(|s, tx| {
             let tab_id = s.active_tab().id;
             let (edit_rev, snapshot, expected_fp, expected_meta) = {
@@ -43426,12 +43426,12 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             "auto-save conflict must not compute diff on UI thread"
         );
         assert_eq!(
-            save_conflict_diff_worker_compute_count(),
+            rt.state.doc_save_worker.conflict_diffs_computed(),
             save_worker_before,
             "auto-save conflict must not compute diff on save worker"
         );
         assert_eq!(
-            save_conflict_diff_doc_io_worker_compute_count(),
+            rt.state.doc_io_worker.conflict_diffs_computed(),
             doc_io_worker_before,
             "auto-save conflict must not compute diff on doc io worker"
         );
@@ -43444,12 +43444,12 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // Clicking Review changes dispatches ComputeConflictDiff to mdx-doc-io.
         let ui_before_click = save_conflict_diff_compute_count_on_current_thread();
-        let doc_io_before_click = save_conflict_diff_doc_io_worker_compute_count();
+        let doc_io_before_click = rt.state.doc_io_worker.conflict_diffs_computed();
         rt.click("notice-review-changes");
         rt.frame(0.0);
         rt.state.doc_io_worker.flush();
         assert!(
-            save_conflict_diff_doc_io_worker_compute_count() > doc_io_before_click,
+            rt.state.doc_io_worker.conflict_diffs_computed() > doc_io_before_click,
             "Review changes must compute SaveConflictDiff on mdx-doc-io worker"
         );
         assert_eq!(
@@ -47565,6 +47565,14 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.folder_tree.link_index.rev = 1;
             s.folder_tree
                 .link_index
+                .path_to_canonical
+                .insert(target_a.clone(), canon_a.clone());
+            s.folder_tree
+                .link_index
+                .path_to_canonical
+                .insert(target_b.clone(), canon_b.clone());
+            s.folder_tree
+                .link_index
                 .backlinks
                 .insert(canon_a.clone(), entries_a);
             s.folder_tree
@@ -47574,11 +47582,21 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.tabs = vec![
                 Tab::document(
                     1,
-                    OpenDocument::file("# Target A\n\nBody A.\n".to_owned(), target_a.clone()),
+                    OpenDocument::file_with_canonical_path(
+                        "# Target A\n\nBody A.\n".to_owned(),
+                        target_a.clone(),
+                        Some(canon_a.clone()),
+                        1.0,
+                    ),
                 ),
                 Tab::document(
                     2,
-                    OpenDocument::file("# Target B\n\nBody B.\n".to_owned(), target_b.clone()),
+                    OpenDocument::file_with_canonical_path(
+                        "# Target B\n\nBody B.\n".to_owned(),
+                        target_b.clone(),
+                        Some(canon_b.clone()),
+                        1.0,
+                    ),
                 ),
             ];
             s.active = 0;
