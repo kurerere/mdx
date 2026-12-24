@@ -440,6 +440,8 @@ pub struct Strings {
     pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
     pub export_table_region_label: &'static str,
+    pub export_code_region_label: &'static str,
+    pub export_skip_to_content: &'static str,
     pub source_editor_exit_hint: &'static str,
     pub source_editor_a11y_description: &'static str,
 
@@ -547,6 +549,7 @@ pub struct Strings {
     pub save_conflict_diff_identical: &'static str,
     pub save_conflict_diff_label: &'static str,
     pub external_change_notice: &'static str,
+    pub external_change_review_action: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
 
@@ -876,6 +879,8 @@ pub static ZH: Strings = Strings {
     table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
     export_table_region_label: "可滚动表格",
+    export_code_region_label: "代码块",
+    export_skip_to_content: "跳至正文",
     source_editor_exit_hint: "Esc 退出",
     source_editor_a11y_description: "按 Esc 退出源码编辑器",
 
@@ -983,6 +988,7 @@ pub static ZH: Strings = Strings {
     save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
     save_conflict_diff_label: "文件差异预览",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
+    external_change_review_action: "查看差异",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
 
@@ -1314,6 +1320,8 @@ pub static EN: Strings = Strings {
     table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
     export_table_region_label: "Scrollable table",
+    export_code_region_label: "Code block",
+    export_skip_to_content: "Skip to content",
     source_editor_exit_hint: "Esc to exit",
     source_editor_a11y_description: "Press Escape to exit source editor",
 
@@ -1421,6 +1429,7 @@ pub static EN: Strings = Strings {
     save_conflict_diff_identical: "No line differences between disk and editor content.",
     save_conflict_diff_label: "File differences",
     external_change_notice: "This file changed on disk outside mdx.",
+    external_change_review_action: "Review changes",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",
 

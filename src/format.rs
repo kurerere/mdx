@@ -343,6 +343,10 @@ pub(crate) fn apply_auto_pair_text(edit: &mut TextEdit, ch: char) -> AutoPairOut
         return AutoPairOutcome::NotHandled;
     };
 
+    if close == ch && edit.text[..pos].ends_with(ch) {
+        return AutoPairOutcome::NotHandled;
+    }
+
     if matches!(ch, '\'' | '_')
         && edit.text[..pos]
             .chars()
@@ -2442,5 +2446,108 @@ mod tests {
         );
         assert!(!apply_auto_pair_backspace(&mut edit));
         assert_eq!(edit.text, "()");
+    }
+
+    fn type_char_with_auto_pair(edit: &mut TextEdit, ch: char) -> AutoPairOutcome {
+        let outcome = apply_auto_pair_text(edit, ch);
+        if outcome == AutoPairOutcome::NotHandled {
+            let pos = edit
+                .text
+                .floor_char_boundary(edit.anchor.min(edit.focus).min(edit.text.len()));
+            edit.text.insert(pos, ch);
+            edit.set_caret(pos + ch.len_utf8());
+        }
+        outcome
+    }
+
+    #[test]
+    fn auto_pair_skips_pairing_after_matching_symmetric_delimiter() {
+        for ch in ['`', '*', '~', '_', '"', '\'', '$'] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, ch),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(edit.text, format!("{ch}{ch}"));
+            assert_eq!((edit.anchor, edit.focus), (1, 1));
+
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, ch),
+                AutoPairOutcome::SkippedClosing(ch)
+            );
+            assert_eq!(edit.text, format!("{ch}{ch}"));
+            assert_eq!((edit.anchor, edit.focus), (2, 2));
+
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, ch),
+                AutoPairOutcome::NotHandled
+            );
+            assert_eq!(edit.text, format!("{ch}{ch}{ch}"));
+            assert_eq!((edit.anchor, edit.focus), (3, 3));
+        }
+
+        // Four-backtick fences also avoid inserting an extra trailing backtick.
+        let mut fence4 = source_edit_with_selection("", 0, 0);
+        for _ in 0..4 {
+            type_char_with_auto_pair(&mut fence4, '`');
+        }
+        assert_eq!(fence4.text, "````");
+        assert_eq!((fence4.anchor, fence4.focus), (4, 4));
+
+        // Typing a symmetric delimiter right after a closed span inserts a single literal char.
+        let mut after_span = source_edit_with_selection("`code`", 6, 6);
+        assert_eq!(
+            type_char_with_auto_pair(&mut after_span, '`'),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(after_span.text, "`code``");
+        assert_eq!((after_span.anchor, after_span.focus), (7, 7));
+    }
+
+    #[test]
+    fn auto_pair_keeps_nested_asymmetric_delimiters_and_inline_double_delimiters() {
+        // Nested asymmetric delimiters still auto-pair.
+        for (open, expected) in [('(', "(())"), ('[', "[[]]"), ('{', "{{}}")] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(edit.text, expected);
+            assert_eq!((edit.anchor, edit.focus), (2, 2));
+        }
+
+        // Inline **bold** and ~~strike~~ still pair and skip over on closing delimiters.
+        for (delim, word, expected) in [('*', "bold", "**bold**"), ('~', "strike", "~~strike~~")] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::SkippedClosing(delim)
+            );
+            for c in word.chars() {
+                assert_eq!(
+                    type_char_with_auto_pair(&mut edit, c),
+                    AutoPairOutcome::NotHandled
+                );
+            }
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::SkippedClosing(delim)
+            );
+            assert_eq!(edit.text, expected);
+            assert_eq!((edit.anchor, edit.focus), (expected.len(), expected.len()));
+        }
     }
 }

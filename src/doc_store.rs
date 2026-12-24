@@ -783,8 +783,7 @@ impl BlockSlot {
         matches!(self.kind_tag(), BlockKindTag::Table)
     }
 
-    fn heading_info<'a>(&'a self, raw_source: &'a str) -> Option<(u64, usize, &'a str)> {
-        let _ = raw_source;
+    fn heading_info(&self) -> Option<(u64, usize, &str)> {
         match self {
             Self::Raw(RawBlockMeta {
                 id,
@@ -2570,9 +2569,7 @@ impl BlockStore {
     }
 
     pub(crate) fn heading_info_at(&self, idx: usize) -> Option<(u64, usize, &str)> {
-        self.slots
-            .get(idx)
-            .and_then(|s| s.heading_info(&self.raw_source))
+        self.slots.get(idx).and_then(BlockSlot::heading_info)
     }
 
     pub(crate) fn image_info_at(&self, idx: usize) -> Option<(u64, &str, &str)> {
