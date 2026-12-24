@@ -679,38 +679,41 @@ pub(crate) fn code_lang_trigger(
     if open {
         trigger = trigger.fill(active_bg);
     }
-    crate::ui::accessible_expandable_button(
-        trigger,
-        accessible_label,
-        open,
-        true,
-        k,
-        move |s: &mut State, tx: &mut Tx| {
-            let mut closed = false;
-            let mut opened_focus = None;
-            if let Some(doc) = s.active_document_mut() {
-                if doc
-                    .code_lang_picker
-                    .as_ref()
-                    .is_some_and(|p| p.block_id == block_id)
-                {
-                    doc.code_lang_picker = None;
-                    closed = true;
-                } else {
-                    opened_focus = Some(doc.open_code_lang_picker(block_id));
+    crate::ui::accessible_disclosure_button(
+        crate::ui::accessible_button(
+            trigger,
+            accessible_label,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
+                let mut closed = false;
+                let mut opened_focus = None;
+                if let Some(doc) = s.active_document_mut() {
+                    if doc
+                        .code_lang_picker
+                        .as_ref()
+                        .is_some_and(|p| p.block_id == block_id)
+                    {
+                        doc.code_lang_picker = None;
+                        closed = true;
+                    } else {
+                        opened_focus = Some(doc.open_code_lang_picker(block_id));
+                    }
                 }
-            }
-            if let Some(focus_key) = opened_focus {
-                s.push_overlay_focus(
-                    OverlayKind::CodeLangPicker,
-                    format!("code-lang-{block_id}"),
-                    true,
-                );
-                tx.focus(focus_key, false);
-            } else if closed {
-                restore_code_lang_picker_focus(s, block_id, tx);
-            }
-        },
+                if let Some(focus_key) = opened_focus {
+                    s.push_overlay_focus(
+                        OverlayKind::CodeLangPicker,
+                        format!("code-lang-{block_id}"),
+                        true,
+                    );
+                    tx.focus(focus_key, false);
+                } else if closed {
+                    restore_code_lang_picker_focus(s, block_id, tx);
+                }
+            },
+        ),
+        open,
+        Some("code-lang-picker"),
     )
 }
 
@@ -749,12 +752,18 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
     let search_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
 
+    let active_option_key = choices.get(selected).map(option_key);
     let search = crate::ui::scaled_row_height(
-        text_input(&picker.query, k.ty.ui_compact)
-            .single_line()
-            .key("code-lang-search")
-            .label(t.search_language)
-            .w_full(),
+        crate::ui::accessible_combobox_input(
+            text_input(&picker.query, k.ty.ui_compact)
+                .single_line()
+                .key("code-lang-search")
+                .w_full(),
+            t.search_language,
+            true,
+            Some("code-lang-list"),
+            active_option_key.as_deref(),
+        ),
         k,
         28.0,
         3.0,
@@ -880,7 +889,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         if is_current {
             item = item.child(icon(k.glyph.check, 12.0).color(c.text_accent).a11y_hidden());
         }
-        let item = crate::ui::accessible_option_button(
+        let item = crate::ui::accessible_listbox_option(
             item,
             choice.label.clone(),
             is_selected,
@@ -893,15 +902,18 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         list = list.child(item);
     }
 
-    let scroll_list = col()
-        .key("code-lang-list")
-        .w_full()
-        .max_h(240.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list)
-        .scroll_bar(k);
+    let scroll_list = crate::ui::accessible_listbox(
+        col()
+            .key("code-lang-list")
+            .w_full()
+            .max_h(240.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list),
+        t.code_lang_list_label,
+    )
+    .scroll_bar(k);
 
     let menu = col()
         .key("code-lang-picker")
