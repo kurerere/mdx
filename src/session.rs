@@ -126,7 +126,7 @@ fn default_preview_mode() -> PersistedDocumentMode {
     PersistedDocumentMode::Preview
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PersistedWindow {
     pub(crate) key: String,
     pub(crate) active: usize,
@@ -135,9 +135,13 @@ pub(crate) struct PersistedWindow {
     pub(crate) sidebar_open: bool,
     #[serde(default)]
     pub(crate) pinned_folder_root: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) secondary_tab_index: Option<usize>,
+    #[serde(default)]
+    pub(crate) doc_split_ratio: Option<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SessionManifest {
     pub(crate) version: u32,

@@ -23,7 +23,8 @@ use rune_kit::{
 };
 
 pub(crate) fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
-    crate::ui::scaled_width(k, base_w).min((viewport[0] - 40.0).max(320.0))
+    let max_w = (viewport[0] - 32.0).max(280.0).min(viewport[0]);
+    crate::ui::scaled_width(k, base_w).min(max_w)
 }
 
 pub(crate) fn unsaved_confirm_dialog(
@@ -1094,18 +1095,42 @@ pub(crate) fn tab_bar(
             )
     });
     let update_indicator = updater::update_indicator(s, k, cx.is_reduced_motion());
-    match (opening_indicator, update_indicator) {
-        (Some(open_el), Some(upd_el)) => {
-            titlebar = titlebar.trailing(row().gap(6.0).center_y().child(open_el).child(upd_el));
-        }
-        (Some(open_el), None) => {
-            titlebar = titlebar.trailing(open_el);
-        }
-        (None, Some(upd_el)) => {
-            titlebar = titlebar.trailing(upd_el);
-        }
-        (None, None) => {}
+    let cmd_palette_sc = s.shortcuts.label(ShortcutAction::CommandPalette);
+    let cmd_palette_help = if cmd_palette_sc.is_empty() {
+        t.shortcut_command_palette.to_owned()
+    } else {
+        format!("{} ({cmd_palette_sc})", t.shortcut_command_palette)
+    };
+    let command_palette_button = IconButton::new(&COMMAND_PALETTE_ICON)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.shortcut_command_palette)
+        .help(cmd_palette_help)
+        .expanded(s.command_palette.is_some())
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if s.command_palette.is_some() {
+                s.dismiss_command_palette(tx);
+            } else {
+                s.open_command_palette(crate::palette::CommandPaletteMode::Commands, tx);
+                if s.command_palette.is_some() {
+                    s.push_overlay_focus(
+                        OverlayKind::CommandPalette,
+                        "command-palette-button",
+                        true,
+                    );
+                }
+            }
+        })
+        .build(k)
+        .key("command-palette-button")
+        .no_window_drag();
+    if let Some(open_el) = opening_indicator {
+        titlebar = titlebar.trailing(open_el);
     }
+    if let Some(upd_el) = update_indicator {
+        titlebar = titlebar.trailing(upd_el);
+    }
+    titlebar = titlebar.trailing(command_palette_button);
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
         s.record_tab_bar_rect(rect);
         tx.live_only();
@@ -1125,6 +1150,8 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let can_move_left = s.tabs.len() > 1 && idx > 0;
     let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
     let can_move_new_window = s.tabs.len() > 1;
+    let has_secondary_pane = s.has_secondary_pane();
+    let can_open_to_side = s.tabs.len() > 1 && s.secondary_tab_id != Some(s.tabs[idx].id);
     let can_close = !(only_empty && s.tabs[idx].is_empty());
     let can_close_others = s.tabs.len() > 1;
     let can_close_left = idx > 0;
@@ -1191,11 +1218,41 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     }
                 }),
         )
+        .item(
+            MenuItem::new(t.open_to_side)
+                .key("tab-ctx-open-to-side")
+                .disabled(!can_open_to_side)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.open_tab_to_side(tab_id);
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.swap_split_panes)
+                .key("tab-ctx-swap-split-panes")
+                .disabled(!has_secondary_pane)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.swap_split_panes();
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.close_secondary_pane)
+                .key("tab-ctx-close-secondary-pane")
+                .disabled(!has_secondary_pane)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.close_secondary_pane();
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
         .separator()
         .item(
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
-                .disabled(!is_document_tab)
+                .disabled(!is_document_tab || s.is_tab_printing(tab_id))
                 .on_select(move |s: &mut State| {
                     let _ = request_print_for_tab(s, tab_id);
                 }),
@@ -1317,16 +1374,21 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     )
 }
 
-pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn mode_toggle(
+    s: &State,
+    view_state: EffectiveViewState,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let source_mode = document.mode == DocumentMode::Source;
-    let (help_label, glyph) = if source_mode {
+    let uses_source = view_state.uses_source_buffer();
+    let (help_label, glyph) = if uses_source {
         (t.preview, &PREVIEW_EYE_ICON)
     } else {
         (t.source, &SOURCE_CODE_ICON)
     };
-    let fill = if source_mode {
+    let fill = if uses_source {
         c.layer_02
     } else {
         k.alpha(c.bg_base, 0.92)
@@ -1347,7 +1409,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
         .press(c.pressed)
         .child(
             icon(glyph, 16.0)
-                .color(if source_mode {
+                .color(if uses_source {
                     c.text_base
                 } else {
                     c.icon_muted
@@ -1358,15 +1420,26 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    accessible_toggle_button(button, t.source, source_mode, true, k, toggle_document_mode)
+    accessible_toggle_button(button, t.source, uses_source, true, k, toggle_document_mode)
 }
 
-pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn split_toggle(
+    s: &State,
+    view_state: EffectiveViewState,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let split_mode = document.mode == DocumentMode::Split;
+    let split_active = view_state.is_split_active();
+    let split_paused = view_state.is_split_paused();
     let label = t.split;
-    let fill = if split_mode {
+    let help_label = if split_paused {
+        t.split_paused_tooltip
+    } else {
+        label
+    };
+    let fill = if split_active {
         c.layer_02
     } else {
         k.alpha(c.bg_base, 0.92)
@@ -1374,7 +1447,7 @@ pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k
     let border = control_border(k);
     let mut button = row()
         .key("split-toggle")
-        .help(label)
+        .help(help_label)
         .help_side(Side::Left)
         .w(32.0)
         .h(32.0)
@@ -1386,18 +1459,28 @@ pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k
         .press(c.pressed)
         .child(
             icon(&SPLIT_VIEW_ICON, 16.0)
-                .color(if split_mode {
+                .color(if split_active {
                     c.text_base
                 } else {
                     c.icon_muted
                 })
                 .a11y_hidden(),
         );
+    if split_paused {
+        button = button.description_static(t.split_paused_tooltip).child(
+            el().key("split-toggle-paused-dot")
+                .pin(None, Some(5.0), Some(5.0), None)
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(c.warning.fg)
+                .a11y_hidden(),
+        );
+    }
     let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSplit);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    accessible_toggle_button(button, label, split_mode, true, k, toggle_split_mode)
+    accessible_toggle_button(button, label, split_active, true, k, toggle_split_mode)
 }
 
 pub(crate) const SPLIT_RATIO_PRESETS: [(f32, &str, u32); 3] = [
@@ -1674,7 +1757,7 @@ fn rail_icon_button(
 pub(crate) fn document_action_rail(
     s: &State,
     document: &OpenDocument,
-    split_active: bool,
+    view_state: EffectiveViewState,
     lang: Language,
     k: &Kit,
     reduced_motion: bool,
@@ -1687,6 +1770,7 @@ pub(crate) fn document_action_rail(
     let reloading = s.is_tab_reloading(tab_id);
     let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
     let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
+    let printing = s.is_tab_printing(tab_id);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1825,14 +1909,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-print",
-            label: Cow::Borrowed(t.print_document),
+            label: Cow::Borrowed(if printing {
+                t.printing_document
+            } else {
+                t.print_document
+            }),
             action: ShortcutAction::Print,
             glyph: &PRINT_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !printing,
+            busy: printing,
             attention_dot: false,
             reduced_motion,
         },
@@ -1846,10 +1934,12 @@ pub(crate) fn document_action_rail(
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
         .align(Align::End)
-        .gap(6.0)
-        .child(split_toggle(s, document, lang, k));
-    if split_active {
-        rail = rail.child(split_ratio_presets(s, lang, k));
+        .gap(6.0);
+    if !s.has_secondary_pane() {
+        rail = rail.child(split_toggle(s, view_state, lang, k));
+        if view_state.is_split_active() {
+            rail = rail.child(split_ratio_presets(s, lang, k));
+        }
     }
     rail.child(find_btn)
         .child(save_btn)

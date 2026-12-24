@@ -6,8 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, ScrollSpec, Side,
-    TextEdit, Tx, col, el, icon, row, text, text_input,
+    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, Orientation, ScrollSpec,
+    Side, TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -16,6 +16,7 @@ use crate::doc_store::BlockStore;
 use crate::document::OpenDocument;
 use crate::i18n::{Language, strings};
 use crate::rich_md::{EditorBlock, RichBlockKind, apply_block_input_rule};
+use crate::settings::{AttachmentFolderMode, AttachmentSettings, sanitize_attachment_subfolder};
 use crate::table::cell_key;
 use crate::{DocumentMode, State};
 
@@ -705,14 +706,15 @@ fn relative_path_from_dir(target: &Path, base_dir: &Path) -> Option<PathBuf> {
     Some(rel)
 }
 
-pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> String {
-    let alt = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("image");
+pub(crate) fn format_markdown_destination(url: &str) -> String {
+    if url.chars().any(char::is_whitespace) || url.contains('(') || url.contains(')') {
+        format!("<{url}>")
+    } else {
+        url.to_owned()
+    }
+}
 
+fn relative_image_url_for_doc(path: &Path, doc_path: Option<&Path>) -> String {
     let resolved = doc_path
         .and_then(|p| p.parent())
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -730,11 +732,19 @@ pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> S
             relative_path_from_dir(&abs_target, &abs_dir)
         })
         .unwrap_or_else(|| path.to_path_buf());
+    resolved.to_string_lossy().replace('\\', "/")
+}
 
-    let mut dest = resolved.to_string_lossy().replace('\\', "/");
-    if dest.chars().any(char::is_whitespace) || dest.contains('(') || dest.contains(')') {
-        dest = format!("<{dest}>");
-    }
+pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> String {
+    let alt = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+
+    let url = relative_image_url_for_doc(path, doc_path);
+    let dest = format_markdown_destination(&url);
     format!("![{alt}]({dest})")
 }
 
@@ -772,12 +782,96 @@ pub(crate) fn parse_local_image_text(raw: &str) -> Option<PathBuf> {
     is_image_path(&path).then_some(path)
 }
 
-pub(crate) fn save_pasted_png(png: &[u8], doc_path: &Path) -> std::io::Result<PathBuf> {
-    let dir = doc_path
+pub(crate) fn resolve_attachment_dir(
+    doc_path: &Path,
+    workspace_root: Option<&Path>,
+    settings: &AttachmentSettings,
+) -> PathBuf {
+    let doc_parent = doc_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("assets");
+        .unwrap_or_else(|| Path::new("."));
+    match settings.folder_mode {
+        AttachmentFolderMode::SameFolder => doc_parent.to_path_buf(),
+        AttachmentFolderMode::Subfolder => {
+            let pattern = sanitize_attachment_subfolder(&settings.subfolder);
+            let stem = doc_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("untitled");
+            let expanded = pattern.replace("${filename}", stem);
+            let safe_rel = sanitize_attachment_subfolder(&expanded);
+            doc_parent.join(safe_rel)
+        }
+        AttachmentFolderMode::CustomFolder => {
+            let Some(custom) = settings
+                .custom_folder
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+            else {
+                return doc_parent.to_path_buf();
+            };
+            if custom.is_absolute() {
+                custom.to_path_buf()
+            } else if let Some(root) = workspace_root.filter(|p| !p.as_os_str().is_empty()) {
+                root.join(custom)
+            } else {
+                doc_parent.to_path_buf()
+            }
+        }
+    }
+}
+
+fn is_in_directory(file_path: &Path, dir: &Path) -> bool {
+    let Some(parent) = file_path.parent() else {
+        return false;
+    };
+    if let (Ok(canon_parent), Ok(canon_dir)) =
+        (std::fs::canonicalize(parent), std::fs::canonicalize(dir))
+    {
+        return canon_parent == canon_dir;
+    }
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(parent)
+    } else {
+        parent.to_path_buf()
+    };
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    normalize_components(&abs_parent) == normalize_components(&abs_dir)
+}
+
+pub(crate) fn copy_image_into_dir(src_path: &Path, target_dir: &Path) -> std::io::Result<PathBuf> {
+    if is_in_directory(src_path, target_dir) {
+        return Ok(src_path.to_path_buf());
+    }
+    std::fs::create_dir_all(target_dir)?;
+    let fname = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("image.png");
+    let dst_path = allocate_unique_asset_target(target_dir, fname)?;
+    std::fs::copy(src_path, &dst_path)?;
+    Ok(dst_path)
+}
+
+pub(crate) fn save_pasted_png(
+    png: &[u8],
+    doc_path: &Path,
+    workspace_root: Option<&Path>,
+    attachments: &AttachmentSettings,
+) -> std::io::Result<PathBuf> {
+    let dir = resolve_attachment_dir(doc_path, workspace_root, attachments);
     save_pasted_png_in_dir(png, &dir)
 }
 
@@ -794,11 +888,7 @@ fn save_pasted_png_with_millis(
     doc_path: &Path,
     millis: u128,
 ) -> std::io::Result<PathBuf> {
-    let dir = doc_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("assets");
+    let dir = resolve_attachment_dir(doc_path, None, &AttachmentSettings::default());
     save_pasted_png_in_dir_with_millis(png, &dir, millis)
 }
 
@@ -894,15 +984,13 @@ pub(crate) fn migrate_staged_images_in_markdown(
     md: &str,
     staged_dirs: &[std::sync::Arc<tempfile::TempDir>],
     target_doc_path: &Path,
+    workspace_root: Option<&Path>,
+    attachments: &AttachmentSettings,
 ) -> std::io::Result<(String, Vec<MigratedImage>)> {
     if staged_dirs.is_empty() {
         return Ok((md.to_owned(), Vec::new()));
     }
-    let assets_dir = target_doc_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("assets");
+    let assets_dir = resolve_attachment_dir(target_doc_path, workspace_root, attachments);
 
     let mut rewritten = md.to_owned();
     let mut migrated = Vec::new();
@@ -945,19 +1033,8 @@ pub(crate) fn migrate_staged_images_in_markdown(
             let dst_path = allocate_unique_asset_target(&assets_dir, fname)?;
             move_file_cross_device(&src_path, &dst_path)?;
 
-            let rel_name = dst_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(fname);
-            let new_url = format!("assets/{rel_name}");
-            let new_dest = if new_url.chars().any(char::is_whitespace)
-                || new_url.contains('(')
-                || new_url.contains(')')
-            {
-                format!("<{new_url}>")
-            } else {
-                new_url.clone()
-            };
+            let new_url = relative_image_url_for_doc(&dst_path, Some(target_doc_path));
+            let new_dest = format_markdown_destination(&new_url);
             for candidate in &candidate_urls {
                 let wrapped = format!("<{candidate}>");
                 if rewritten.contains(&wrapped) {
@@ -1297,11 +1374,16 @@ fn block_type_choice_label(id_suffix: &str, lang: Language) -> &'static str {
         "numbered" => t.slash_ordered_list,
         "task" => t.task_item,
         "quote" => t.convert_quote,
+        "alert-note" => t.slash_alert_note,
+        "alert-tip" => t.slash_alert_tip,
+        "alert-important" => t.slash_alert_important,
+        "alert-warning" => t.slash_alert_warning,
+        "alert-caution" => t.slash_alert_caution,
         _ => t.convert_paragraph,
     }
 }
 
-const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
+pub(crate) const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
     ("para", "T", RichBlockKind::Paragraph),
     ("h1", "H1", RichBlockKind::Heading(1)),
     ("h2", "H2", RichBlockKind::Heading(2)),
@@ -1336,6 +1418,52 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
         RichBlockKind::Quote {
             heading: None,
             alert: None,
+            continuation: false,
+        },
+    ),
+    (
+        "alert-note",
+        crate::rich_md::AlertKind::Note.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Note),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-tip",
+        crate::rich_md::AlertKind::Tip.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Tip),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-important",
+        crate::rich_md::AlertKind::Important.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Important),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-warning",
+        crate::rich_md::AlertKind::Warning.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Warning),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-caution",
+        crate::rich_md::AlertKind::Caution.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Caution),
+            continuation: false,
         },
     ),
 ];
@@ -1450,66 +1578,77 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
     let divider_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.10 });
 
-    let mut bar = row().key("format-toolbar").padding(4.0).gap(2.0).center_y();
+    let mut bar = crate::ui::accessible_toolbar(
+        row().key("format-toolbar").padding(4.0).gap(2.0).center_y(),
+        t.format_toolbar_label,
+        Orientation::Horizontal,
+    );
 
     if let Some(kind) = rich_kind {
         let badge = kind.badge();
-        let type_btn = crate::ui::accessible_expandable_button(
-            crate::ui::scaled_row_height(
-                row().key("format-block-type").help(t.turn_into),
+        let type_btn = crate::ui::accessible_disclosure_button(
+            crate::ui::accessible_button(
+                crate::ui::scaled_row_height(
+                    row().key("format-block-type").help(t.turn_into),
+                    k,
+                    26.0,
+                    3.0,
+                )
+                .px(7.0)
+                .gap(3.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if doc.format_block_picker {
+                    c.layer_02
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(
+                    text(badge)
+                        .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 14.0))
+                        .color(c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("▾")
+                        .font(crate::ui::scaled_text_style(k, 10.0, 500.0, 12.0))
+                        .color(c.text_faint)
+                        .a11y_hidden(),
+                ),
+                t.change_block_type,
+                true,
                 k,
-                26.0,
-                3.0,
-            )
-            .px(7.0)
-            .gap(3.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if doc.format_block_picker {
-                c.layer_02
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(c.hover)
-            .press(c.pressed)
-            .child(
-                text(badge)
-                    .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 14.0))
-                    .color(c.text_base)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("▾")
-                    .font(crate::ui::scaled_text_style(k, 10.0, 500.0, 12.0))
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            ),
-            t.change_block_type,
-            doc.format_block_picker,
-            true,
-            k,
-            move |s: &mut State, tx: &mut Tx| {
-                let mut opened_target = None;
-                let mut closed = false;
-                if let Some(doc) = s.active_document_mut() {
-                    if doc.format_block_picker {
-                        doc.format_block_picker = false;
-                        closed = true;
-                    } else {
-                        opened_target = doc.open_format_block_picker(block_id);
+                move |s: &mut State, tx: &mut Tx| {
+                    let mut opened_target = None;
+                    let mut closed = false;
+                    if let Some(doc) = s.active_document_mut() {
+                        if doc.format_block_picker {
+                            doc.format_block_picker = false;
+                            closed = true;
+                        } else {
+                            opened_target = doc.open_format_block_picker(block_id);
+                        }
                     }
-                }
-                if let Some(target) = opened_target {
-                    s.push_overlay_focus(OverlayKind::FormatBlockPicker, "format-block-type", true);
-                    tx.focus(target, true);
-                } else if closed {
-                    s.restore_overlay_focus(
-                        OverlayKind::FormatBlockPicker,
-                        Some("format-block-type"),
-                        tx,
-                    );
-                }
-            },
+                    if let Some(target) = opened_target {
+                        s.push_overlay_focus(
+                            OverlayKind::FormatBlockPicker,
+                            "format-block-type",
+                            true,
+                        );
+                        tx.focus(target, true);
+                    } else if closed {
+                        s.restore_overlay_focus(
+                            OverlayKind::FormatBlockPicker,
+                            Some("format-block-type"),
+                            tx,
+                        );
+                    }
+                },
+            ),
+            doc.format_block_picker,
+            Some("format-block-menu"),
         );
         bar = bar
             .child(type_btn)
@@ -1565,52 +1704,55 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         } else {
             c.icon_muted
         };
-        let btn = crate::ui::accessible_toggle_button(
-            row()
-                .key(key)
-                .help(format_shortcut_hint(fmt, lang))
-                .w(crate::ui::scaled_width(k, 28.0))
-                .h(crate::ui::scaled_height(k, 26.0))
-                .center()
-                .radius(6.0)
-                .fill(bg)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(icon(glyph, 14.0).color(fg).a11y_hidden()),
-            label,
-            active_mark,
-            true,
-            k,
-            move |s: &mut State, tx: &mut Tx| {
-                let Some(doc) = s.active_document_mut() else {
-                    return;
-                };
-                if matches!(fmt, InlineFormat::Link) {
-                    if doc.link_popover.is_some() {
-                        s.dismiss_link_popover(tx);
-                    } else {
-                        let return_key = target_widget_key(&doc.blocks, block_id, table_cell);
-                        doc.open_link_popover(block_id, table_cell, tx);
-                        s.push_overlay_focus(OverlayKind::LinkPopover, return_key, false);
-                    }
-                    return;
+        let btn_shell = row()
+            .key(key)
+            .help(format_shortcut_hint(fmt, lang))
+            .w(crate::ui::scaled_width(k, 28.0))
+            .h(crate::ui::scaled_height(k, 26.0))
+            .center()
+            .radius(6.0)
+            .fill(bg)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(icon(glyph, 14.0).color(fg).a11y_hidden());
+        let on_press = move |s: &mut State, tx: &mut Tx| {
+            let Some(doc) = s.active_document_mut() else {
+                return;
+            };
+            if matches!(fmt, InlineFormat::Link) {
+                if doc.link_popover.is_some() {
+                    s.dismiss_link_popover(tx);
+                } else {
+                    let return_key = target_widget_key(&doc.blocks, block_id, table_cell);
+                    doc.open_link_popover(block_id, table_cell, tx);
+                    s.push_overlay_focus(OverlayKind::LinkPopover, return_key, false);
                 }
-                doc.format_block_picker = false;
-                let snap = doc.snapshot_block_for_history(block_id);
-                if let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
-                    && apply_rich_format(edit, fmt)
-                {
-                    edit.focused = true;
-                    let focus_key = target_widget_key(&doc.blocks, block_id, table_cell);
-                    doc.bump_block_rev(block_id);
-                    doc.refresh_single_block_metadata(block_id);
-                    doc.mark_blocks_modified();
-                    doc.record_block_history(snap, false);
-                    s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
-                    tx.focus(focus_key, false);
-                }
-            },
-        );
+                return;
+            }
+            doc.format_block_picker = false;
+            let snap = doc.snapshot_block_for_history(block_id);
+            if let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
+                && apply_rich_format(edit, fmt)
+            {
+                edit.focused = true;
+                let focus_key = target_widget_key(&doc.blocks, block_id, table_cell);
+                doc.bump_block_rev(block_id);
+                doc.refresh_single_block_metadata(block_id);
+                doc.mark_blocks_modified();
+                doc.record_block_history(snap, false);
+                s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
+                tx.focus(focus_key, false);
+            }
+        };
+        let btn = if matches!(fmt, InlineFormat::Link) {
+            crate::ui::accessible_disclosure_button(
+                crate::ui::accessible_button(btn_shell, label, true, k, on_press),
+                doc.link_popover.is_some(),
+                Some("link-popover"),
+            )
+        } else {
+            crate::ui::accessible_toggle_button(btn_shell, label, active_mark, true, k, on_press)
+        };
         bar = bar.child(btn);
     }
 
@@ -1665,19 +1807,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 k,
                 move |s: &mut State, tx: &mut Tx| {
                     if let Some(doc) = s.active_document_mut() {
-                        let snap = doc.snapshot_block_for_history(block_id);
-                        if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                            doc.blocks.materialize_by_id_mut(block_id)
-                        {
-                            *kind = kind.convert_preserving(target_kind);
-                            edit.focused = true;
-                        }
+                        doc.convert_rich_block_or_alert_group(block_id, target_kind);
                         doc.format_block_picker = false;
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
                         let focus_key = target_widget_key(&doc.blocks, block_id, None);
-                        doc.record_block_history(snap, false);
                         s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
                         tx.focus(focus_key, false);
                     }
@@ -1695,6 +1827,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .scroll_bar(k);
         let picker = col()
             .key("format-block-menu")
+            .role("menu")
+            .label(t.change_block_type)
             .w(picker_w)
             .radius(9.0)
             .clip_rounded(9.0)
@@ -1922,17 +2056,36 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             bar_h
         };
         let left = (caret[0] - bar_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
-        let above_y = caret[1] - 42.0;
-        let below_y = caret[1] + caret[3] + 6.0;
-        let prefer_above = caret[1] >= 88.0 && !(doc.format_block_picker && caret[1] < 320.0);
-        let raw_top = if prefer_above { above_y } else { below_y };
-        let max_top = (win_h - est_h - 12.0).max(46.0);
-        let top = raw_top.clamp(46.0, max_top);
+        let top = format_toolbar_top(
+            caret,
+            bar_h,
+            est_h,
+            win_h,
+            k.text_scale(),
+            doc.format_block_picker,
+        );
         overlays.push(stack.pin(Some(left), Some(top), None, None));
     } else {
         let anchored = stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
         overlays.push(anchored);
     }
+}
+
+pub(crate) fn format_toolbar_top(
+    caret: [f32; 4],
+    bar_h: f32,
+    est_h: f32,
+    win_h: f32,
+    text_scale: f32,
+    format_block_picker: bool,
+) -> f32 {
+    let top_clamp = crate::app::scaled_titlebar_height(text_scale) + 8.0;
+    let above_y = caret[1] - (bar_h + 6.0);
+    let below_y = caret[1] + caret[3] + 6.0;
+    let prefer_above = above_y >= top_clamp && !(format_block_picker && caret[1] < 320.0);
+    let raw_top = if prefer_above { above_y } else { below_y };
+    let max_top = (win_h - est_h - 12.0).max(top_clamp);
+    raw_top.clamp(top_clamp, max_top)
 }
 
 #[cfg(test)]
@@ -2439,6 +2592,207 @@ mod tests {
         );
         assert!(!apply_auto_pair_backspace(&mut edit));
         assert_eq!(edit.text, "()");
+    }
+
+    #[test]
+    fn resolve_attachment_dir_supports_all_modes_and_fallbacks() {
+        let doc_path = Path::new("/workspace/notes/my note.md");
+        let workspace = Path::new("/workspace");
+
+        let same = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::SameFolder,
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &same),
+            PathBuf::from("/workspace/notes")
+        );
+
+        let default_sub = AttachmentSettings::default();
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &default_sub),
+            PathBuf::from("/workspace/notes/assets")
+        );
+
+        let filename_sub = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: "${filename}.assets".to_owned(),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &filename_sub),
+            PathBuf::from("/workspace/notes/my note.assets")
+        );
+
+        let escaping_sub = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: "../escape".to_owned(),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &escaping_sub),
+            PathBuf::from("/workspace/notes/assets")
+        );
+
+        let custom_abs = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: Some(PathBuf::from("/shared/media")),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &custom_abs),
+            PathBuf::from("/shared/media")
+        );
+
+        let custom_rel = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: Some(PathBuf::from("attachments")),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &custom_rel),
+            PathBuf::from("/workspace/attachments")
+        );
+        // Without a workspace root, relative custom folder falls back to doc parent.
+        assert_eq!(
+            resolve_attachment_dir(doc_path, None, &custom_rel),
+            PathBuf::from("/workspace/notes")
+        );
+
+        // Unset custom folder falls back to doc parent.
+        let custom_unset = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: None,
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &custom_unset),
+            PathBuf::from("/workspace/notes")
+        );
+    }
+
+    #[test]
+    fn migrate_staged_images_uses_resolved_attachment_dir_and_relative_links() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let notes_dir = root.path().join("notes");
+        std::fs::create_dir_all(&notes_dir).expect("create notes dir");
+
+        // 1. Subfolder with ${filename}.assets on a note whose name contains spaces.
+        let staged1 = std::sync::Arc::new(tempfile::tempdir().expect("staged1"));
+        let staged_img1 = staged1.path().join("paste-1.png");
+        std::fs::write(&staged_img1, b"png-1").expect("write staged1");
+        let md1 = format!(
+            "![paste-1]({})",
+            staged_img1.to_string_lossy().replace('\\', "/")
+        );
+        let doc1 = notes_dir.join("my note.md");
+        let settings1 = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: "${filename}.assets".to_owned(),
+            ..AttachmentSettings::default()
+        };
+        let (rewritten1, migrated1) = migrate_staged_images_in_markdown(
+            &md1,
+            &[staged1],
+            &doc1,
+            Some(root.path()),
+            &settings1,
+        )
+        .expect("migrate1");
+        assert_eq!(migrated1.len(), 1);
+        assert_eq!(migrated1[0].new_url, "my note.assets/paste-1.png");
+        assert_eq!(rewritten1, "![paste-1](<my note.assets/paste-1.png>)");
+        assert!(notes_dir.join("my note.assets/paste-1.png").is_file());
+
+        // 2. CustomFolder relative to workspace root computes relative ../ link.
+        let staged2 = std::sync::Arc::new(tempfile::tempdir().expect("staged2"));
+        let staged_img2 = staged2.path().join("paste-2.png");
+        std::fs::write(&staged_img2, b"png-2").expect("write staged2");
+        let md2 = format!(
+            "![paste-2]({})",
+            staged_img2.to_string_lossy().replace('\\', "/")
+        );
+        let doc2 = notes_dir.join("other.md");
+        let settings2 = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: Some(PathBuf::from("shared")),
+            ..AttachmentSettings::default()
+        };
+        let (rewritten2, migrated2) = migrate_staged_images_in_markdown(
+            &md2,
+            &[staged2],
+            &doc2,
+            Some(root.path()),
+            &settings2,
+        )
+        .expect("migrate2");
+        assert_eq!(migrated2.len(), 1);
+        assert_eq!(migrated2[0].new_url, "../shared/paste-2.png");
+        assert_eq!(rewritten2, "![paste-2](../shared/paste-2.png)");
+        assert!(root.path().join("shared/paste-2.png").is_file());
+    }
+
+    #[test]
+    fn copy_image_into_dir_copies_deduplicates_and_skips_same_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_dir = dir.path().join("incoming");
+        let target_dir = dir.path().join("assets");
+        std::fs::create_dir_all(&src_dir).expect("create src");
+        let src_img = src_dir.join("photo.png");
+        std::fs::write(&src_img, b"img-a").expect("write src");
+
+        let copied1 = copy_image_into_dir(&src_img, &target_dir).expect("copy 1");
+        assert_eq!(copied1, target_dir.join("photo.png"));
+        assert_eq!(std::fs::read(&copied1).expect("read"), b"img-a");
+
+        // Second copy from outside avoids overwriting existing file.
+        let copied2 = copy_image_into_dir(&src_img, &target_dir).expect("copy 2");
+        assert_eq!(copied2, target_dir.join("photo-1.png"));
+
+        // Dropping an image already in target_dir skips copying and returns original path.
+        let same = copy_image_into_dir(&copied1, &target_dir).expect("same dir");
+        assert_eq!(same, copied1);
+        let count = std::fs::read_dir(&target_dir).expect("read dir").count();
+        assert_eq!(
+            count, 2,
+            "must not create duplicate when already in target dir"
+        );
+    }
+
+    #[test]
+    fn format_toolbar_top_clears_caret_and_scaled_titlebar_at_100_and_200_percent() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let k = crate::ui::kit_with_scale(false, scale);
+            let bar_h = crate::ui::scaled_height(&k, 26.0) + 12.0;
+            let top_clamp = crate::app::scaled_titlebar_height(scale) + 8.0;
+
+            // Caret with ample room above: toolbar sits above caret with 6px clearance.
+            let caret_mid = [120.0, 300.0, 2.0, 24.0 * scale];
+            let top_above = format_toolbar_top(caret_mid, bar_h, bar_h, 800.0, scale, false);
+            assert!(
+                top_above >= top_clamp - 0.01,
+                "scale={scale}: top {top_above} must stay >= top_clamp {top_clamp}"
+            );
+            assert!(
+                top_above + bar_h <= caret_mid[1] - 5.5,
+                "scale={scale}: toolbar bottom {} must stay above caret top {}",
+                top_above + bar_h,
+                caret_mid[1]
+            );
+
+            // Caret close to top: space above is too small, so toolbar flips below caret.
+            let caret_near_top = [120.0, top_clamp + bar_h * 0.5, 2.0, 24.0 * scale];
+            let top_below = format_toolbar_top(caret_near_top, bar_h, bar_h, 800.0, scale, false);
+            assert!(
+                top_below >= top_clamp - 0.01,
+                "scale={scale}: top {top_below} must stay >= top_clamp {top_clamp}"
+            );
+            assert!(
+                top_below >= caret_near_top[1] + caret_near_top[3] + 5.5,
+                "scale={scale}: toolbar top {top_below} must clear caret bottom {}",
+                caret_near_top[1] + caret_near_top[3]
+            );
+        }
     }
 
     fn type_char_with_auto_pair(edit: &mut TextEdit, ch: char) -> AutoPairOutcome {

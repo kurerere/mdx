@@ -10,6 +10,7 @@ use rune_kit::{Dialog, Keybind, KeybindVariant, Kit, ScrollBar, glyphs};
 use crate::app::{OverlayKind, State, file_name, load_file};
 use crate::folder_tree::MAX_INDEXED_FILES;
 use crate::i18n::{self, Language, strings};
+use crate::settings::{ProseWidth, Theme, ThemePreset};
 use crate::shortcuts::ShortcutAction;
 use crate::ui::{horizontal_rule, scaled_row_height};
 
@@ -51,6 +52,11 @@ impl Hasher for FnvHasher {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PaletteStateFingerprint {
     language: Language,
+    theme: Theme,
+    light_preset: ThemePreset,
+    dark_preset: ThemePreset,
+    prose_width: ProseWidth,
+    line_height_bits: u32,
     folder_scan_gen: u64,
     folder_index_rev: u64,
     folder_index_loading: bool,
@@ -83,6 +89,8 @@ impl PaletteStateFingerprint {
 
         let mut tabs_hasher = FnvHasher::new();
         s.active.hash(&mut tabs_hasher);
+        s.secondary_tab_id.hash(&mut tabs_hasher);
+        s.focused_pane.hash(&mut tabs_hasher);
         s.tabs.len().hash(&mut tabs_hasher);
         for tab in &s.tabs {
             tab.id.hash(&mut tabs_hasher);
@@ -113,6 +121,11 @@ impl PaletteStateFingerprint {
 
         Self {
             language: s.appearance.language,
+            theme: s.appearance.theme,
+            light_preset: s.appearance.light_preset,
+            dark_preset: s.appearance.dark_preset,
+            prose_width: s.appearance.prose_width,
+            line_height_bits: s.appearance.line_height.to_bits(),
             folder_scan_gen: s.folder_tree.scan_gen,
             folder_index_rev: s.folder_tree.file_index_rev,
             folder_index_loading: s.folder_tree.is_file_index_loading(),
@@ -282,6 +295,107 @@ pub(crate) enum FileItemSource {
     Folder,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaletteCommand {
+    Shortcut(ShortcutAction),
+    SelectThemePreset(ThemePreset),
+    FollowSystemTheme,
+    SetProseWidth(ProseWidth),
+    IncreaseLineHeight,
+    DecreaseLineHeight,
+    ResetLineHeight,
+    SetLanguage(Language),
+}
+
+impl PaletteCommand {
+    pub(crate) const APPEARANCE_ALL: &'static [PaletteCommand] = &[
+        Self::SelectThemePreset(ThemePreset::Light),
+        Self::SelectThemePreset(ThemePreset::Dark),
+        Self::SelectThemePreset(ThemePreset::Sepia),
+        Self::SelectThemePreset(ThemePreset::Nord),
+        Self::SelectThemePreset(ThemePreset::SolarizedLight),
+        Self::SelectThemePreset(ThemePreset::SolarizedDark),
+        Self::FollowSystemTheme,
+        Self::SetProseWidth(ProseWidth::Narrow),
+        Self::SetProseWidth(ProseWidth::Standard),
+        Self::SetProseWidth(ProseWidth::Wide),
+        Self::SetProseWidth(ProseWidth::Full),
+        Self::IncreaseLineHeight,
+        Self::DecreaseLineHeight,
+        Self::ResetLineHeight,
+        Self::SetLanguage(Language::En),
+        Self::SetLanguage(Language::Zh),
+    ];
+
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Shortcut(action) => action.id(),
+            Self::SelectThemePreset(ThemePreset::Light) => "theme-light",
+            Self::SelectThemePreset(ThemePreset::Dark) => "theme-dark",
+            Self::SelectThemePreset(ThemePreset::Sepia) => "theme-sepia",
+            Self::SelectThemePreset(ThemePreset::Nord) => "theme-nord",
+            Self::SelectThemePreset(ThemePreset::SolarizedLight) => "theme-solarized-light",
+            Self::SelectThemePreset(ThemePreset::SolarizedDark) => "theme-solarized-dark",
+            Self::FollowSystemTheme => "theme-system",
+            Self::SetProseWidth(ProseWidth::Narrow) => "prose-width-narrow",
+            Self::SetProseWidth(ProseWidth::Standard) => "prose-width-standard",
+            Self::SetProseWidth(ProseWidth::Wide) => "prose-width-wide",
+            Self::SetProseWidth(ProseWidth::Full) => "prose-width-full",
+            Self::IncreaseLineHeight => "line-height-increase",
+            Self::DecreaseLineHeight => "line-height-decrease",
+            Self::ResetLineHeight => "line-height-reset",
+            Self::SetLanguage(Language::En) => "language-en",
+            Self::SetLanguage(Language::Zh) => "language-zh",
+        }
+    }
+
+    pub(crate) const fn shortcut_action(self) -> Option<ShortcutAction> {
+        match self {
+            Self::Shortcut(action) => Some(action),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self, lang: Language) -> String {
+        let t = strings(lang);
+        match self {
+            Self::Shortcut(action) => action.label(lang).to_owned(),
+            Self::SelectThemePreset(preset) => i18n::palette_theme_command_label(lang, preset),
+            Self::FollowSystemTheme => t.palette_cmd_follow_system_theme.to_owned(),
+            Self::SetProseWidth(width) => i18n::palette_prose_width_command_label(lang, width),
+            Self::IncreaseLineHeight => t.line_height_increase.to_owned(),
+            Self::DecreaseLineHeight => t.line_height_decrease.to_owned(),
+            Self::ResetLineHeight => t.line_height_reset.to_owned(),
+            Self::SetLanguage(Language::En) => t.palette_cmd_language_en.to_owned(),
+            Self::SetLanguage(Language::Zh) => t.palette_cmd_language_zh.to_owned(),
+        }
+    }
+
+    pub(crate) fn group_label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Shortcut(action) => action.group().label(lang),
+            _ => strings(lang).palette_group_appearance,
+        }
+    }
+
+    pub(crate) fn is_active(self, s: &State) -> bool {
+        match self {
+            Self::Shortcut(_)
+            | Self::IncreaseLineHeight
+            | Self::DecreaseLineHeight
+            | Self::ResetLineHeight => false,
+            Self::SelectThemePreset(preset) => match s.appearance.theme {
+                Theme::Light => s.appearance.light_preset.sanitize_light() == preset,
+                Theme::Dark => s.appearance.dark_preset.sanitize_dark() == preset,
+                Theme::System => false,
+            },
+            Self::FollowSystemTheme => s.appearance.theme == Theme::System,
+            Self::SetProseWidth(width) => s.appearance.prose_width == width,
+            Self::SetLanguage(language) => s.appearance.language == language,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteItem {
     OpenTab {
@@ -299,9 +413,10 @@ pub(crate) enum PaletteItem {
         source: FileItemSource,
     },
     Command {
-        action: ShortcutAction,
+        command: PaletteCommand,
         label: String,
         group_label: String,
+        is_active: bool,
     },
 }
 
@@ -310,7 +425,7 @@ impl PaletteItem {
         match self {
             Self::OpenTab { tab_id, .. } => format!("palette-tab-{tab_id}"),
             Self::File { path, .. } => format!("palette-file-{}", path.to_string_lossy()),
-            Self::Command { action, .. } => format!("palette-cmd-{}", action.id()),
+            Self::Command { command, .. } => format!("palette-cmd-{}", command.id()),
         }
     }
 }
@@ -632,12 +747,14 @@ pub(crate) fn palette_items(
     match mode {
         CommandPaletteMode::Commands => {
             let mut scored: Vec<(i32, usize, PaletteItem)> = Vec::new();
-            for (idx, &action) in ShortcutAction::ALL.iter().enumerate() {
+            let mut order = 0usize;
+            for &action in ShortcutAction::ALL {
                 if !crate::input::is_shortcut_action_available(s, action) {
                     continue;
                 }
-                let label = action.label(lang).to_owned();
-                let group_label = action.group().label(lang).to_owned();
+                let command = PaletteCommand::Shortcut(action);
+                let label = command.label(lang);
+                let group_label = command.group_label(lang).to_owned();
                 let score = if query.is_empty() {
                     0
                 } else {
@@ -648,13 +765,38 @@ pub(crate) fn palette_items(
                 };
                 scored.push((
                     score,
-                    idx,
+                    order,
                     PaletteItem::Command {
-                        action,
+                        command,
                         label,
                         group_label,
+                        is_active: false,
                     },
                 ));
+                order += 1;
+            }
+            for &command in PaletteCommand::APPEARANCE_ALL {
+                let label = command.label(lang);
+                let group_label = command.group_label(lang).to_owned();
+                let score = if query.is_empty() {
+                    0
+                } else {
+                    let Some(sc) = matcher.score_command_candidate(&label, &group_label) else {
+                        continue;
+                    };
+                    sc
+                };
+                scored.push((
+                    score,
+                    order,
+                    PaletteItem::Command {
+                        command,
+                        label,
+                        group_label,
+                        is_active: command.is_active(s),
+                    },
+                ));
+                order += 1;
             }
             if !query.is_empty() {
                 scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -814,7 +956,7 @@ pub(crate) fn palette_items(
                             title,
                             subtitle,
                             is_dirty: doc.is_dirty(),
-                            is_active: tab_idx == s.active,
+                            is_active: tab_idx == s.focused_tab_index(),
                         })
                     }
                     FileCandidateRef::Recent(recent_idx) => {
@@ -850,13 +992,8 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
             s.command_palette = None;
             s.clear_overlay_focus(OverlayKind::CommandPalette);
             if tab_idx < s.tabs.len() {
-                s.tab_context_menu = None;
-                s.outline_drag = None;
-                s.outline_minimap_open = false;
-                s.commit_active_document_block();
-                s.active = tab_idx;
-                s.sync_active_document_text_scale();
-                s.sync_auto_folder_root();
+                let id = s.tabs[tab_idx].key_id();
+                s.select_tab_by_id(&id);
                 if let Some((target, keyboard)) = s.fallback_focus_target() {
                     s.focus_validated_target(target, keyboard, tx);
                 }
@@ -870,8 +1007,8 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 s.focus_validated_target(target, keyboard, tx);
             }
         }
-        PaletteItem::Command { action, .. } => match action {
-            ShortcutAction::QuickSwitcher => {
+        PaletteItem::Command { command, .. } => match command {
+            PaletteCommand::Shortcut(ShortcutAction::QuickSwitcher) => {
                 if let Some(palette) = &mut s.command_palette {
                     palette.set_mode(CommandPaletteMode::Files);
                     palette.query.focused = true;
@@ -882,7 +1019,7 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 }
                 tx.focus("command-palette-input", false);
             }
-            ShortcutAction::CommandPalette => {
+            PaletteCommand::Shortcut(ShortcutAction::CommandPalette) => {
                 if let Some(palette) = &mut s.command_palette {
                     palette.set_mode(CommandPaletteMode::Commands);
                     palette.query.focused = true;
@@ -892,7 +1029,7 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 }
                 tx.focus("command-palette-input", false);
             }
-            _ => {
+            PaletteCommand::Shortcut(action) => {
                 s.command_palette = None;
                 let prev_focus = s.remove_overlay_focus(OverlayKind::CommandPalette);
                 crate::input::dispatch_shortcut_action(s, action, tx);
@@ -905,6 +1042,9 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                         | ShortcutAction::ToggleOutline
                         | ShortcutAction::ToggleFocusMode
                         | ShortcutAction::ToggleTypewriterMode
+                        | ShortcutAction::ToggleFold
+                        | ShortcutAction::FoldAll
+                        | ShortcutAction::UnfoldAll
                         | ShortcutAction::Save
                         | ShortcutAction::ExportHtml
                         | ShortcutAction::ExportPdf
@@ -915,6 +1055,45 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 );
                 if preserves_previous_focus
                     && s.settings.is_none()
+                    && s.unsaved_confirm.is_none()
+                    && s.save_conflict.is_none()
+                    && s.command_palette.is_none()
+                    && let Some(entry) = prev_focus
+                {
+                    s.focus_validated_target(entry.trigger_key, entry.keyboard, tx);
+                }
+            }
+            appearance_cmd => {
+                s.command_palette = None;
+                let prev_focus = s.remove_overlay_focus(OverlayKind::CommandPalette);
+                match appearance_cmd {
+                    PaletteCommand::SelectThemePreset(preset) => {
+                        s.appearance.select_preset(preset);
+                        s.persist_config();
+                    }
+                    PaletteCommand::FollowSystemTheme => {
+                        s.appearance.theme = Theme::System;
+                        s.persist_config();
+                    }
+                    PaletteCommand::SetProseWidth(width) => {
+                        s.set_prose_width(width);
+                    }
+                    PaletteCommand::IncreaseLineHeight => {
+                        s.step_line_height_up();
+                    }
+                    PaletteCommand::DecreaseLineHeight => {
+                        s.step_line_height_down();
+                    }
+                    PaletteCommand::ResetLineHeight => {
+                        s.reset_line_height();
+                    }
+                    PaletteCommand::SetLanguage(language) => {
+                        s.appearance.language = language;
+                        s.persist_config();
+                    }
+                    PaletteCommand::Shortcut(_) => unreachable!(),
+                }
+                if s.settings.is_none()
                     && s.unsaved_confirm.is_none()
                     && s.save_conflict.is_none()
                     && s.command_palette.is_none()
@@ -1311,11 +1490,15 @@ pub(crate) fn command_palette_overlay(
                     (format!("{title} ({badge_text})"), r)
                 }
                 PaletteItem::Command {
-                    action,
+                    command,
                     label,
                     group_label,
+                    is_active,
                 } => {
-                    let caps = s.shortcuts.keycaps(*action);
+                    let caps = command
+                        .shortcut_action()
+                        .map(|action| s.shortcuts.keycaps(action))
+                        .unwrap_or_default();
                     let left = row()
                         .grow(1.0)
                         .min_w(0.0)
@@ -1344,6 +1527,15 @@ pub(crate) fn command_palette_overlay(
                         .hover(c.hover)
                         .press(c.pressed)
                         .child(left);
+                    if *is_active {
+                        let badge = row().px(6.0).py(2.0).radius(4.0).fill(open_badge.bg).child(
+                            text(t.palette_active_badge)
+                                .font(k.ty.small_medium)
+                                .color(open_badge.fg)
+                                .a11y_hidden(),
+                        );
+                        r = r.child(badge);
+                    }
                     if !caps.is_empty() {
                         r = r.child(
                             Keybind::new(&caps)
@@ -1352,7 +1544,12 @@ pub(crate) fn command_palette_overlay(
                                 .a11y_hidden(),
                         );
                     }
-                    (format!("{group_label}: {label}"), r)
+                    let a11y_label = if *is_active {
+                        format!("{group_label}: {label} ({})", t.palette_active_badge)
+                    } else {
+                        format!("{group_label}: {label}")
+                    };
+                    (a11y_label, r)
                 }
             };
 
@@ -1670,7 +1867,10 @@ mod tests {
         let actions: Vec<ShortcutAction> = empty_cmds
             .iter()
             .filter_map(|item| match item {
-                PaletteItem::Command { action, .. } => Some(*action),
+                PaletteItem::Command {
+                    command: PaletteCommand::Shortcut(action),
+                    ..
+                } => Some(*action),
                 _ => None,
             })
             .collect();
@@ -1696,7 +1896,7 @@ mod tests {
                 matches!(
                     item,
                     PaletteItem::Command {
-                        action: ShortcutAction::ToggleMode,
+                        command: PaletteCommand::Shortcut(ShortcutAction::ToggleMode),
                         ..
                     }
                 )
@@ -2619,5 +2819,291 @@ mod tests {
         );
         assert!(opt_ascii_ms < baseline_ascii_ms);
         assert!(opt_uni_ms < baseline_uni_ms);
+    }
+
+    #[test]
+    fn palette_appearance_commands_filter_all_variants_and_track_active_badges() {
+        // Guardrail: ShortcutAction::ALL stays at 37 entries without appearance commands.
+        assert_eq!(ShortcutAction::ALL.len(), 37);
+
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        s.appearance.theme = Theme::Light;
+        s.appearance.light_preset = ThemePreset::Light;
+        s.appearance.prose_width = ProseWidth::Standard;
+
+        let all_cmds = palette_items(&s, CommandPaletteMode::Commands, "");
+        let appearance_items: Vec<(PaletteCommand, bool, String)> = all_cmds
+            .iter()
+            .filter_map(|item| match item {
+                PaletteItem::Command {
+                    command,
+                    group_label,
+                    is_active,
+                    ..
+                } if command.shortcut_action().is_none() => {
+                    Some((*command, *is_active, group_label.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        // All 16 appearance commands are present under the "Appearance" group.
+        assert_eq!(appearance_items.len(), PaletteCommand::APPEARANCE_ALL.len());
+        for &expected in PaletteCommand::APPEARANCE_ALL {
+            assert!(
+                appearance_items
+                    .iter()
+                    .any(|(cmd, _, grp)| { *cmd == expected && grp == "Appearance" }),
+                "missing appearance command {expected:?}"
+            );
+        }
+
+        // Active badges reflect Light preset, Standard prose width, and English language.
+        let active_cmds: Vec<PaletteCommand> = appearance_items
+            .iter()
+            .filter_map(|(cmd, active, _)| active.then_some(*cmd))
+            .collect();
+        assert_eq!(
+            active_cmds,
+            vec![
+                PaletteCommand::SelectThemePreset(ThemePreset::Light),
+                PaletteCommand::SetProseWidth(ProseWidth::Standard),
+                PaletteCommand::SetLanguage(Language::En),
+            ]
+        );
+
+        // Searching finds specific appearance commands in English.
+        let sepia_results = palette_items(&s, CommandPaletteMode::Commands, "sepia");
+        assert!(sepia_results.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command {
+                command: PaletteCommand::SelectThemePreset(ThemePreset::Sepia),
+                ..
+            }
+        )));
+        let wide_results = palette_items(&s, CommandPaletteMode::Commands, "wide");
+        assert!(wide_results.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command {
+                command: PaletteCommand::SetProseWidth(ProseWidth::Wide),
+                ..
+            }
+        )));
+        let lang_results = palette_items(&s, CommandPaletteMode::Commands, "english");
+        assert!(lang_results.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command {
+                command: PaletteCommand::SetLanguage(Language::En),
+                ..
+            }
+        )));
+        let lh_results = palette_items(&s, CommandPaletteMode::Commands, "line height");
+        for expected in [
+            PaletteCommand::IncreaseLineHeight,
+            PaletteCommand::DecreaseLineHeight,
+            PaletteCommand::ResetLineHeight,
+        ] {
+            assert!(lh_results.iter().any(|item| matches!(
+                item,
+                PaletteItem::Command { command, .. } if *command == expected
+            )));
+        }
+
+        // Fingerprint invalidates cache when appearance changes.
+        let mut tx = Tx::default();
+        s.open_command_palette(CommandPaletteMode::Commands, &mut tx);
+        assert!(s.command_palette.as_ref().unwrap().cache_matches(
+            &s,
+            CommandPaletteMode::Commands,
+            ""
+        ));
+
+        s.appearance.select_preset(ThemePreset::Sepia);
+        assert!(!s.command_palette.as_ref().unwrap().cache_matches(
+            &s,
+            CommandPaletteMode::Commands,
+            ""
+        ));
+        s.refresh_command_palette_cache();
+
+        s.appearance.theme = Theme::System;
+        assert!(!s.command_palette.as_ref().unwrap().cache_matches(
+            &s,
+            CommandPaletteMode::Commands,
+            ""
+        ));
+        s.refresh_command_palette_cache();
+        let cached = &s.command_palette.as_ref().unwrap().cached_items;
+        assert!(cached.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command {
+                command: PaletteCommand::FollowSystemTheme,
+                is_active: true,
+                ..
+            }
+        )));
+        assert!(!cached.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command {
+                command: PaletteCommand::SelectThemePreset(_),
+                is_active: true,
+                ..
+            }
+        )));
+
+        s.appearance.prose_width = ProseWidth::Full;
+        assert!(!s.command_palette.as_ref().unwrap().cache_matches(
+            &s,
+            CommandPaletteMode::Commands,
+            ""
+        ));
+        s.refresh_command_palette_cache();
+
+        s.appearance.line_height = 1.9;
+        assert!(!s.command_palette.as_ref().unwrap().cache_matches(
+            &s,
+            CommandPaletteMode::Commands,
+            ""
+        ));
+
+        // Chinese localization works for group labels and appearance command search.
+        s.appearance.language = Language::Zh;
+        let zh_cmds = palette_items(&s, CommandPaletteMode::Commands, "护眼");
+        assert!(zh_cmds.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command {
+                command: PaletteCommand::SelectThemePreset(ThemePreset::Sepia),
+                group_label,
+                ..
+            } if group_label == "外观"
+        )));
+    }
+
+    #[test]
+    fn palette_appearance_commands_execute_persist_config_and_restore_focus() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.json");
+
+        let mut rt = headless_app_runtime();
+        rt.update(|s, _| {
+            s.config_path = Some(config_path.clone());
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+            s.appearance.light_preset = ThemePreset::Light;
+            s.appearance.prose_width = ProseWidth::Standard;
+            s.appearance.line_height = crate::settings::LINE_HEIGHT_DEFAULT;
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new("# Reading\n".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Focus a control, open Command Palette, and verify active badge in a11y tree.
+        rt.update(|_, tx| {
+            tx.focus("settings-button", true);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(cmd_chord_event('p', true));
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let light_row =
+            find_a11y_node(&tree, "palette-cmd-theme-light").expect("light theme command row");
+        assert!(
+            light_row["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("(Active)")),
+            "active appearance row should announce active badge: {:?}",
+            light_row["name"]
+        );
+
+        // Execute ThemePreset::Sepia and verify state, config persistence, and focus restoration.
+        let sepia_item = PaletteItem::Command {
+            command: PaletteCommand::SelectThemePreset(ThemePreset::Sepia),
+            label: PaletteCommand::SelectThemePreset(ThemePreset::Sepia).label(Language::En),
+            group_label: PaletteCommand::SelectThemePreset(ThemePreset::Sepia)
+                .group_label(Language::En)
+                .to_owned(),
+            is_active: false,
+        };
+        rt.update(|s, tx| {
+            execute_palette_item(s, sepia_item, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(rt.state.appearance.theme, Theme::Light);
+        assert_eq!(rt.state.appearance.light_preset, ThemePreset::Sepia);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key.as_deref()),
+            Some("settings-button")
+        );
+
+        // Execute ProseWidth::Wide, FollowSystemTheme, line height step/reset, and Language::Zh.
+        let exec = |rt: &mut rune::Runtime<State>, cmd: PaletteCommand| {
+            rt.key(cmd_chord_event('p', true));
+            rt.frame(1.0 / 60.0);
+            let item = PaletteItem::Command {
+                command: cmd,
+                label: cmd.label(rt.state.appearance.language),
+                group_label: cmd.group_label(rt.state.appearance.language).to_owned(),
+                is_active: cmd.is_active(&rt.state),
+            };
+            rt.update(|s, tx| {
+                execute_palette_item(s, item, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        };
+
+        exec(&mut rt, PaletteCommand::SetProseWidth(ProseWidth::Wide));
+        assert_eq!(rt.state.appearance.prose_width, ProseWidth::Wide);
+
+        let before_lh = rt.state.appearance.line_height;
+        exec(&mut rt, PaletteCommand::IncreaseLineHeight);
+        assert!(rt.state.appearance.line_height > before_lh);
+        exec(&mut rt, PaletteCommand::DecreaseLineHeight);
+        assert!((rt.state.appearance.line_height - before_lh).abs() < 1e-4);
+        exec(&mut rt, PaletteCommand::IncreaseLineHeight);
+        exec(&mut rt, PaletteCommand::ResetLineHeight);
+        assert!(
+            (rt.state.appearance.line_height - crate::settings::LINE_HEIGHT_DEFAULT).abs() < 1e-4
+        );
+
+        exec(&mut rt, PaletteCommand::FollowSystemTheme);
+        assert_eq!(rt.state.appearance.theme, Theme::System);
+
+        exec(&mut rt, PaletteCommand::SetLanguage(Language::Zh));
+        assert_eq!(rt.state.appearance.language, Language::Zh);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key.as_deref()),
+            Some("settings-button")
+        );
+
+        // Wait briefly for the background config writer to flush and verify persisted config.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            rt.update(|s, _| {
+                s.apply_completed_config_writes();
+            });
+            if rt.state.pending_persisted_config.is_none() && config_path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let persisted = crate::settings::load_config_from(&config_path)
+            .into_loaded()
+            .expect("persisted config");
+        assert_eq!(persisted.theme, Theme::System);
+        assert_eq!(persisted.light_preset, ThemePreset::Sepia);
+        assert_eq!(persisted.prose_width, ProseWidth::Wide);
+        assert_eq!(persisted.language, Language::Zh);
     }
 }
