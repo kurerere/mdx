@@ -212,6 +212,14 @@ pub struct Strings {
     pub no_backlinks: &'static str,
     pub backlinks_loading: &'static str,
     pub backlinks_open_folder_hint: &'static str,
+    pub tags: &'static str,
+    pub no_tags: &'static str,
+    pub tags_loading: &'static str,
+    pub tags_open_folder_hint: &'static str,
+    pub refresh_tags: &'static str,
+    pub tags_sort_by_name: &'static str,
+    pub tags_sort_by_count: &'static str,
+    pub filter_tag_in_search: &'static str,
     pub no_matching_notes: &'static str,
     pub wikilink_autocomplete_label: &'static str,
     pub slash_menu_label: &'static str,
@@ -323,6 +331,11 @@ pub struct Strings {
     pub restore_session: &'static str,
     pub restore_session_description: &'static str,
     pub auto_pair: &'static str,
+    pub auto_update_links: &'static str,
+    pub auto_update_links_description: &'static str,
+    pub link_rewrite_in_progress: &'static str,
+    pub link_rewrite_undo: &'static str,
+    pub link_rewrite_undoing: &'static str,
     pub attachment_folder: &'static str,
     pub attachment_folder_description: &'static str,
     pub attachment_mode_same_folder: &'static str,
@@ -593,6 +606,12 @@ pub struct Strings {
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
     pub shortcut_toggle_split: &'static str,
+    pub open_to_side: &'static str,
+    pub swap_split_panes: &'static str,
+    pub focus_other_pane: &'static str,
+    pub close_secondary_pane: &'static str,
+    pub close_pane: &'static str,
+    pub focused_pane_badge: &'static str,
     pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
@@ -662,6 +681,14 @@ pub static ZH: Strings = Strings {
     no_backlinks: "暂无反向链接",
     backlinks_loading: "正在索引链接…",
     backlinks_open_folder_hint: "打开文件夹中的文档以查看反向链接",
+    tags: "标签",
+    no_tags: "暂无标签",
+    tags_loading: "正在索引标签…",
+    tags_open_folder_hint: "打开文件夹以浏览标签",
+    refresh_tags: "刷新标签",
+    tags_sort_by_name: "按名称排序 (A–Z)",
+    tags_sort_by_count: "按数量排序 (高–低)",
+    filter_tag_in_search: "在搜索中筛选此标签",
     no_matching_notes: "无匹配笔记",
     wikilink_autocomplete_label: "笔记链接补全",
     slash_menu_label: "斜杠命令",
@@ -791,6 +818,11 @@ pub static ZH: Strings = Strings {
     restore_session: "启动时恢复上次标签页",
     restore_session_description: "正常启动时重新打开上次的标签页；关闭后，异常退出时的崩溃恢复仍会生效。",
     auto_pair: "自动配对括号与符号",
+    auto_update_links: "重命名时自动更新内部链接",
+    auto_update_links_description: "重命名笔记或文件夹时，自动更新工作区中的双链和相对 Markdown 链接。",
+    link_rewrite_in_progress: "正在更新链接…",
+    link_rewrite_undo: "撤销",
+    link_rewrite_undoing: "正在撤销链接更新…",
     attachment_folder: "附件存放位置",
     attachment_folder_description: "设置粘贴图片和复制拖入图片时的默认保存位置。",
     attachment_mode_same_folder: "当前目录",
@@ -1061,6 +1093,12 @@ pub static ZH: Strings = Strings {
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
     shortcut_toggle_split: "切换分屏视图",
+    open_to_side: "在侧边分屏打开",
+    swap_split_panes: "交换分屏窗格",
+    focus_other_pane: "切换焦点窗格",
+    close_secondary_pane: "关闭侧边窗格",
+    close_pane: "关闭窗格",
+    focused_pane_badge: "当前焦点",
     shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
@@ -1130,6 +1168,14 @@ pub static EN: Strings = Strings {
     no_backlinks: "No backlinks",
     backlinks_loading: "Indexing links…",
     backlinks_open_folder_hint: "Open a note in a folder to see backlinks",
+    tags: "Tags",
+    no_tags: "No tags",
+    tags_loading: "Indexing tags…",
+    tags_open_folder_hint: "Open a folder to browse tags",
+    refresh_tags: "Refresh Tags",
+    tags_sort_by_name: "Sort by name (A–Z)",
+    tags_sort_by_count: "Sort by count (high–low)",
+    filter_tag_in_search: "Filter tag in search",
     no_matching_notes: "No matching notes",
     wikilink_autocomplete_label: "Wiki-link note suggestions",
     slash_menu_label: "Slash commands",
@@ -1261,6 +1307,11 @@ pub static EN: Strings = Strings {
     restore_session: "Restore Session on Startup",
     restore_session_description: "Reopens your previous tabs on normal startup. Crash recovery stays active even when turned off.",
     auto_pair: "Auto-Pair Brackets & Symbols",
+    auto_update_links: "Auto-Update Internal Links on Rename",
+    auto_update_links_description: "Automatically update incoming wikilinks and relative Markdown links when renaming notes or folders.",
+    link_rewrite_in_progress: "Updating links…",
+    link_rewrite_undo: "Undo",
+    link_rewrite_undoing: "Undoing link updates…",
     attachment_folder: "Attachment Folder",
     attachment_folder_description: "Choose where pasted and copied images are saved.",
     attachment_mode_same_folder: "Same Folder",
@@ -1531,6 +1582,12 @@ pub static EN: Strings = Strings {
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
     shortcut_toggle_split: "Toggle Split View",
+    open_to_side: "Open to the Side",
+    swap_split_panes: "Swap Split Panes",
+    focus_other_pane: "Focus Other Pane",
+    close_secondary_pane: "Close Side Pane",
+    close_pane: "Close Pane",
+    focused_pane_badge: "Focused",
     shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
@@ -3246,6 +3303,64 @@ pub fn word_count_details(
             let word_unit = if words == 1 { "word" } else { "words" };
             let char_unit = if chars == 1 { "char" } else { "chars" };
             format!("{words} {word_unit} · {chars} {char_unit} · {reading_minutes} min read")
+        }
+    }
+}
+
+pub fn link_rewrite_completed_message(
+    lang: Language,
+    links_updated: usize,
+    files_updated: usize,
+    files_skipped: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if files_skipped > 0 {
+                format!(
+                    "已更新 {files_updated} 个文件中的 {links_updated} 处链接（跳过 {files_skipped} 个文件）"
+                )
+            } else {
+                format!("已更新 {files_updated} 个文件中的 {links_updated} 处链接")
+            }
+        }
+        Language::En => {
+            let link_unit = if links_updated == 1 { "link" } else { "links" };
+            let file_unit = if files_updated == 1 { "file" } else { "files" };
+            if files_skipped > 0 {
+                format!(
+                    "Updated {links_updated} {link_unit} in {files_updated} {file_unit} ({files_skipped} skipped)"
+                )
+            } else {
+                format!("Updated {links_updated} {link_unit} in {files_updated} {file_unit}")
+            }
+        }
+    }
+}
+
+pub fn link_rewrite_undone_message(
+    lang: Language,
+    restored_files: usize,
+    skipped_files: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if skipped_files > 0 {
+                format!(
+                    "已撤销 {restored_files} 个文件的链接更新（跳过 {skipped_files} 个已修改文件）"
+                )
+            } else {
+                format!("已撤销 {restored_files} 个文件的链接更新")
+            }
+        }
+        Language::En => {
+            let file_unit = if restored_files == 1 { "file" } else { "files" };
+            if skipped_files > 0 {
+                format!(
+                    "Restored links in {restored_files} {file_unit} ({skipped_files} modified skipped)"
+                )
+            } else {
+                format!("Restored links in {restored_files} {file_unit}")
+            }
         }
     }
 }
