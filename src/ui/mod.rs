@@ -1101,11 +1101,21 @@ pub(crate) fn document_notice_bar(
                 .gap(6.0)
                 .center_y()
                 .child(
+                    Button::new(t.external_change_review_action)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            request_conflict_diff_for_tab(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-review-changes"),
+                )
+                .child(
                     Button::new(t.reload_confirm_action)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            reload_tab_from_disk_force(s, tab_id, tx);
+                            request_reload_tab(s, tab_id, tx);
                         })
                         .build(k)
                         .key("notice-reload"),

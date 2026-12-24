@@ -547,6 +547,7 @@ pub struct Strings {
     pub save_conflict_diff_identical: &'static str,
     pub save_conflict_diff_label: &'static str,
     pub external_change_notice: &'static str,
+    pub external_change_review_action: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
 
@@ -983,6 +984,7 @@ pub static ZH: Strings = Strings {
     save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
     save_conflict_diff_label: "文件差异预览",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
+    external_change_review_action: "查看差异",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
 
@@ -1421,6 +1423,7 @@ pub static EN: Strings = Strings {
     save_conflict_diff_identical: "No line differences between disk and editor content.",
     save_conflict_diff_label: "File differences",
     external_change_notice: "This file changed on disk outside mdx.",
+    external_change_review_action: "Review changes",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",
 

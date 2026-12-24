@@ -291,6 +291,10 @@ static SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 pub(crate) fn save_conflict_diff_compute_count_on_current_thread() -> usize {
     SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(std::cell::Cell::get)
 }
@@ -300,13 +304,24 @@ pub(crate) fn save_conflict_diff_worker_compute_count() -> usize {
     SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn save_conflict_diff_doc_io_worker_compute_count() -> usize {
+    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
+}
+
 impl SaveConflictDiff {
     pub(crate) fn compute(disk: Option<&ConflictDiskContent>, memory_text: &str) -> Self {
         #[cfg(test)]
         {
             SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
-            if std::thread::current().name() == Some(DocumentSavePolicy::THREAD_NAME) {
-                SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+            match std::thread::current().name() {
+                Some(DocumentSavePolicy::THREAD_NAME) => {
+                    SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(DocumentIoPolicy::THREAD_NAME) => {
+                    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
         let Some(disk) = disk else {
@@ -1055,6 +1070,12 @@ pub(crate) enum DocumentIoJob {
         reload_gen: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
+    ComputeConflictDiff {
+        tab_id: u64,
+        path: PathBuf,
+        snapshot: Arc<FingerprintSnapshot>,
+        wake_handle: Option<rune::AppHandle<State>>,
+    },
     DropRetired(Box<RetiredReloadData>),
 }
 
@@ -1092,6 +1113,11 @@ pub(crate) enum DocumentIoResult {
         path: PathBuf,
         reload_gen: u64,
         status: FreshnessStatus,
+    },
+    ConflictDiff {
+        tab_id: u64,
+        path: PathBuf,
+        diff: SaveConflictDiff,
     },
 }
 
@@ -1133,6 +1159,17 @@ impl WorkerPolicy for DocumentIoPolicy {
     fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
         match &job {
             DocumentIoJob::Open { .. } | DocumentIoJob::Reload { .. } => {
+                queue.high_priority.push_back(job);
+            }
+            DocumentIoJob::ComputeConflictDiff { tab_id, .. } => {
+                let target_tab_id = *tab_id;
+                queue.high_priority.retain(|existing| {
+                    !matches!(
+                        existing,
+                        DocumentIoJob::ComputeConflictDiff { tab_id, .. }
+                            if *tab_id == target_tab_id
+                    )
+                });
                 queue.high_priority.push_back(job);
             }
             DocumentIoJob::CheckFreshness { tab_id, .. } => {
@@ -1284,6 +1321,26 @@ pub(crate) fn execute_document_io_job(
                 }
                 Ok(DiskFingerprintCheck::Missing) | Err(_) => None,
             }
+        }
+        DocumentIoJob::ComputeConflictDiff {
+            tab_id,
+            path,
+            snapshot,
+            wake_handle,
+        } => {
+            let target_path =
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate::windows::canonicalize_path(&path).unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+            let disk_content = read_bounded_conflict_disk_content(&target_path);
+            let memory_text = snapshot.markdown_text();
+            let diff = SaveConflictDiff::compute(Some(&disk_content), &memory_text);
+            Some((
+                DocumentIoResult::ConflictDiff { tab_id, path, diff },
+                wake_handle,
+            ))
         }
         DocumentIoJob::DropRetired(retired) => {
             drop(retired);
@@ -4980,6 +5037,35 @@ impl State {
                         }
                     });
                     if freshness_changed {
+                        changed = true;
+                    }
+                }
+                DocumentIoResult::ConflictDiff { tab_id, path, diff } => {
+                    let Some(win_key) = self.find_window_for_tab(tab_id) else {
+                        continue;
+                    };
+                    if !self.is_window_open(&win_key) {
+                        continue;
+                    }
+                    let opened = self.with_window_slot(&win_key, |s| {
+                        if s.save_conflict.is_some() {
+                            return false;
+                        }
+                        let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        let Some(doc) = s.tabs[tab_idx].as_document() else {
+                            return false;
+                        };
+                        if doc.path() != Some(path.as_path()) {
+                            return false;
+                        }
+                        s.open_save_conflict(SaveConflictDialogState::with_diff(
+                            tab_id, path, diff,
+                        ));
+                        true
+                    });
+                    if opened {
                         changed = true;
                     }
                 }
@@ -9562,19 +9648,54 @@ pub(crate) fn reload_tab_from_disk_force_with_manual(
     }
 }
 
-pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
-    let Some(doc) = s.active_document() else {
+pub(crate) fn request_conflict_diff_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    if s.save_conflict.is_some() {
+        return false;
+    }
+    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    let Some((path, snapshot)) = s.tabs[tab_idx].as_document_mut().and_then(|doc| {
+        let path = doc.path()?.to_path_buf();
+        let snapshot = doc.fingerprint_snapshot();
+        Some((path, snapshot))
+    }) else {
+        return false;
+    };
+    s.doc_io_worker.enqueue(DocumentIoJob::ComputeConflictDiff {
+        tab_id,
+        path,
+        snapshot,
+        wake_handle: s.primary_handle.clone(),
+    });
+    if s.primary_handle.is_none() {
+        tx.wake_after(Duration::from_millis(16));
+    }
+    true
+}
+
+pub(crate) fn request_reload_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    let Some(doc) = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document)
+    else {
         return false;
     };
     if doc.path().is_none() {
         return true;
     }
-    let tab_id = s.active_tab().id;
     if s.is_tab_reloading(tab_id) {
         return true;
     }
     s.reconcile_dirty_flags_for(UnsavedConfirmAction::ReloadTab(tab_id));
-    let Some(doc) = s.active_document() else {
+    let Some(doc) = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document)
+    else {
         return false;
     };
     if doc.is_dirty() {
@@ -9583,6 +9704,17 @@ pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool
     }
     reload_tab_from_disk_force(s, tab_id, tx);
     true
+}
+
+pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
+    if doc.path().is_none() {
+        return true;
+    }
+    let tab_id = s.active_tab().id;
+    request_reload_tab(s, tab_id, tx)
 }
 
 pub(crate) fn continue_pending_save_and_close(

@@ -31939,6 +31939,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.frame(0.016);
 
         assert!(rt.find("document-notice-bar").is_some());
+        assert!(rt.find("notice-review-changes").is_some());
         assert!(rt.find("notice-reload").is_some());
         assert!(rt.find("notice-save-as").is_some());
         assert!(rt.find("notice-dismiss").is_some());
@@ -38543,6 +38544,9 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 DocumentIoJob::CheckFreshness {
                     tab_id, reload_gen, ..
                 } => format!("freshness:{tab_id}:gen{reload_gen}"),
+                DocumentIoJob::ComputeConflictDiff { tab_id, path, .. } => {
+                    format!("conflict-diff:{tab_id}:{}", path.display())
+                }
                 DocumentIoJob::DropRetired(_) => "drop-retired".to_owned(),
             };
             order.push(label);
@@ -41971,6 +41975,319 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             res.outcome,
             DocumentSaveOutcome::Conflict { diff: None, .. }
         ));
+    }
+
+    #[test]
+    fn external_change_banner_review_changes_opens_diff_via_doc_io_worker_without_ui_thread_diff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("banner_review_conflict.md");
+        std::fs::write(&path, "# Title\n\ninitial line\n").expect("seed");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+            let doc = s.active_document_mut().expect("doc");
+            doc.switch_to_source();
+            doc.edit.text = "# Title\n\nlocal unsaved edit\n".to_owned();
+            doc.edit_rev += 1;
+            doc.cached_dirty = true;
+        });
+
+        // External tool modifies the file on disk.
+        std::fs::write(&path, "# Title\n\nexternal disk edit\n").expect("external write");
+
+        // Trigger an auto-save conflict: must stay non-modal, skip diff computation,
+        // and display the external change banner with Review changes.
+        let ui_before_autosave = save_conflict_diff_compute_count_on_current_thread();
+        let save_worker_before = save_conflict_diff_worker_compute_count();
+        let doc_io_worker_before = save_conflict_diff_doc_io_worker_compute_count();
+        rt.update(|s, tx| {
+            let tab_id = s.active_tab().id;
+            let (edit_rev, snapshot, expected_fp, expected_meta) = {
+                let doc = s.active_document_mut().expect("doc");
+                (
+                    doc.edit_rev,
+                    doc.fingerprint_snapshot(),
+                    Some(doc.saved_fingerprint),
+                    doc.disk_metadata,
+                )
+            };
+            s.doc_save_worker.enqueue(DocumentSaveJob {
+                job_id: 42,
+                tab_id,
+                edit_rev,
+                path: path.clone(),
+                snapshot,
+                staged_dirs: Vec::new(),
+                expected_disk_fingerprint: expected_fp,
+                expected_disk_metadata: expected_meta,
+                force_overwrite: false,
+                is_auto_save: true,
+                wake_handle: None,
+            });
+            s.doc_save_worker.flush();
+            assert!(s.apply_completed_document_saves(tx));
+        });
+        assert!(
+            rt.state.save_conflict.is_none(),
+            "auto-save conflict must stay non-modal"
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before_autosave,
+            "auto-save conflict must not compute diff on UI thread"
+        );
+        assert_eq!(
+            save_conflict_diff_worker_compute_count(),
+            save_worker_before,
+            "auto-save conflict must not compute diff on save worker"
+        );
+        assert_eq!(
+            save_conflict_diff_doc_io_worker_compute_count(),
+            doc_io_worker_before,
+            "auto-save conflict must not compute diff on doc io worker"
+        );
+
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("document-notice-bar").is_some());
+        assert!(rt.find("notice-review-changes").is_some());
+
+        // Clicking Review changes dispatches ComputeConflictDiff to mdx-doc-io.
+        let ui_before_click = save_conflict_diff_compute_count_on_current_thread();
+        let doc_io_before_click = save_conflict_diff_doc_io_worker_compute_count();
+        rt.click("notice-review-changes");
+        rt.frame(0.0);
+        rt.state.doc_io_worker.flush();
+        assert!(
+            save_conflict_diff_doc_io_worker_compute_count() > doc_io_before_click,
+            "Review changes must compute SaveConflictDiff on mdx-doc-io worker"
+        );
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before_click,
+            "Review changes must not compute SaveConflictDiff on the UI thread"
+        );
+
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert_eq!(
+            save_conflict_diff_compute_count_on_current_thread(),
+            ui_before_click,
+            "apply_completed_document_io must not compute SaveConflictDiff on the UI thread"
+        );
+        rt.frame(0.016);
+
+        let dialog = rt
+            .state
+            .save_conflict
+            .as_ref()
+            .expect("save conflict dialog opened");
+        assert_eq!(dialog.view_mode, SaveConflictDiffView::Unified);
+        assert!(dialog.diff.fallback.is_none());
+        assert!(dialog.diff.added_lines > 0);
+        assert!(dialog.diff.removed_lines > 0);
+        assert!(rt.find("save-conflict-diff").is_some());
+        assert!(rt.find("save-conflict-view-unified").is_some());
+        assert!(rt.find("save-conflict-view-side-by-side").is_some());
+
+        // Switch to side-by-side view.
+        rt.click("save-conflict-view-side-by-side");
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state
+                .save_conflict
+                .as_ref()
+                .expect("conflict dialog")
+                .view_mode,
+            SaveConflictDiffView::SideBySide
+        );
+        assert!(rt.find("save-conflict-diff").is_some());
+
+        // Verify expected diff parity (computed after assertions on UI-thread count).
+        let expected_disk = read_bounded_conflict_disk_content(&path);
+        let expected_diff =
+            SaveConflictDiff::compute(Some(&expected_disk), "# Title\n\nlocal unsaved edit\n");
+        assert_eq!(
+            rt.state.save_conflict.as_ref().expect("conflict").diff,
+            expected_diff
+        );
+    }
+
+    #[test]
+    fn external_change_banner_reload_guards_dirty_tab_and_reloads_clean_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dirty_path = dir.path().join("dirty_banner_reload.md");
+        let clean_path = dir.path().join("clean_banner_reload.md");
+        std::fs::write(&dirty_path, "initial dirty\n").expect("seed dirty");
+        std::fs::write(&clean_path, "initial clean\n").expect("seed clean");
+
+        let mut rt = runtime();
+        let dirty_tab_id = {
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                load_file(s, &dirty_path);
+                let doc = s.active_document_mut().expect("dirty doc");
+                doc.switch_to_source();
+                doc.edit.text = "unsaved local work\n".to_owned();
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+                doc.notice = Some(DocumentNotice::ExternalChange {
+                    disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("disk dirty\n"),
+                    disk_metadata: None,
+                });
+            });
+            rt.state.active_tab().id
+        };
+        std::fs::write(&dirty_path, "disk dirty\n").expect("external dirty write");
+
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("notice-reload").is_some());
+
+        // Clicking Reload on a dirty tab must open UnsavedConfirmAction::ReloadTab
+        // and preserve unsaved edits.
+        rt.click("notice-reload");
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.unsaved_confirm,
+            Some(UnsavedConfirmAction::ReloadTab(dirty_tab_id))
+        );
+        assert_eq!(
+            rt.state
+                .active_document()
+                .expect("dirty doc")
+                .markdown_text(),
+            "unsaved local work\n"
+        );
+
+        // Clean tab with ExternalChange banner reloads directly without confirmation.
+        rt.update(|s, tx| {
+            s.close_unsaved_confirm(tx);
+            load_file(s, &clean_path);
+            let doc = s.active_document_mut().expect("clean doc");
+            doc.switch_to_source();
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("disk clean\n"),
+                disk_metadata: None,
+            });
+        });
+        std::fs::write(&clean_path, "disk clean\n").expect("external clean write");
+
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click("notice-reload");
+        rt.frame(0.016);
+        assert!(
+            rt.state.unsaved_confirm.is_none(),
+            "clean tab must reload directly without unsaved confirmation"
+        );
+        assert_eq!(
+            rt.state
+                .active_document()
+                .expect("clean doc")
+                .markdown_text(),
+            "disk clean\n"
+        );
+    }
+
+    #[test]
+    fn external_change_banner_review_changes_handles_fallbacks_and_stale_states() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fallback_conflict.md");
+        std::fs::write(&path, "initial\n").expect("seed");
+
+        let mut rt = runtime();
+        let tab_id = {
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                load_file(s, &path);
+                let doc = s.active_document_mut().expect("doc");
+                doc.switch_to_source();
+                doc.edit.text = "local edit\n".to_owned();
+                doc.edit_rev += 1;
+                doc.cached_dirty = true;
+                doc.notice = Some(DocumentNotice::ExternalChange {
+                    disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("changed\n"),
+                    disk_metadata: None,
+                });
+            });
+            rt.state.active_tab().id
+        };
+
+        // 1. Non-UTF-8 disk file -> SaveConflictDiffFallback::NonUtf8 rendered in dialog.
+        std::fs::write(&path, [0xffu8, 0xfe, 0x00, 0x80]).expect("write non-utf8");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click("notice-review-changes");
+        rt.frame(0.0);
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state
+                .save_conflict
+                .as_ref()
+                .expect("non-utf8 conflict dialog")
+                .diff
+                .fallback,
+            Some(SaveConflictDiffFallback::NonUtf8)
+        );
+        assert!(rt.find("save-conflict-diff-fallback").is_some());
+
+        // 2. Duplicate dialog guard: requesting again while dialog is open returns false.
+        rt.update(|s, tx| {
+            assert!(!request_conflict_diff_for_tab(s, tab_id, tx));
+        });
+
+        // 3. Unreadable / missing disk file -> SaveConflictDiffFallback::Unreadable rendered.
+        std::fs::remove_file(&path).expect("remove file");
+        rt.update(|s, tx| {
+            s.close_save_conflict(tx);
+        });
+        rt.frame(0.016);
+        rt.click("notice-review-changes");
+        rt.frame(0.0);
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state
+                .save_conflict
+                .as_ref()
+                .expect("unreadable conflict dialog")
+                .diff
+                .fallback,
+            Some(SaveConflictDiffFallback::Unreadable)
+        );
+        assert!(rt.find("save-conflict-diff-fallback").is_some());
+
+        // 4. Stale path mismatch: if tab's path changed before ConflictDiff returns, ignore it.
+        rt.update(|s, tx| {
+            s.close_save_conflict(tx);
+            assert!(request_conflict_diff_for_tab(s, tab_id, tx));
+            if let Some(doc) = s.active_document_mut() {
+                doc.origin = DocumentOrigin::File(dir.path().join("other.md"));
+            }
+        });
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(!s.apply_completed_document_io(tx));
+        });
+        assert!(
+            rt.state.save_conflict.is_none(),
+            "stale ConflictDiff for mismatched path must not open dialog"
+        );
     }
 
     #[test]
