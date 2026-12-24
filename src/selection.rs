@@ -531,6 +531,7 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
             table_slice_html(table, 0, table.total_rows() - 1, 0, table.col_count() - 1)
         }
         EditorBlock::Rule { .. } => "<hr>".to_owned(),
+        EditorBlock::Toc { .. } => "<p>[TOC]</p>".to_owned(),
         EditorBlock::Html { raw, .. } => {
             let mut out = String::with_capacity(raw.len() + 24);
             out.push_str("<pre><code>");

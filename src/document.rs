@@ -3333,9 +3333,10 @@ impl OpenDocument {
                         caret,
                     })
                 }
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
-                    None
-                }
+                EditorBlock::Rule { .. }
+                | EditorBlock::Toc { .. }
+                | EditorBlock::Html { .. }
+                | EditorBlock::Image { .. } => None,
             })
             .flatten()
     }
@@ -7551,6 +7552,13 @@ impl OpenDocument {
                 self.insert_paragraph_at_inner(idx + 1, tx);
                 self.finish_splice_history(tok, idx + 2);
             }
+            SlashCommand::Toc => {
+                let toc_id = self.alloc_block_id();
+                self.blocks
+                    .replace_block(idx, EditorBlock::Toc { id: toc_id });
+                self.insert_paragraph_at_inner(idx + 1, tx);
+                self.finish_splice_history(tok, idx + 2);
+            }
             SlashCommand::Table => {
                 let table_id = self.alloc_block_id();
                 self.blocks.replace_block(
@@ -7614,7 +7622,8 @@ impl OpenDocument {
                     | SlashCommand::MathBlock
                     | SlashCommand::Frontmatter
                     | SlashCommand::Table
-                    | SlashCommand::Rule => unreachable!(),
+                    | SlashCommand::Rule
+                    | SlashCommand::Toc => unreachable!(),
                 };
                 if let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx)
                 {
@@ -7915,6 +7924,7 @@ impl OpenDocument {
                                 })
                             }
                             EditorBlock::Rule { .. }
+                            | EditorBlock::Toc { .. }
                             | EditorBlock::Html { .. }
                             | EditorBlock::Image { .. } => None,
                         })

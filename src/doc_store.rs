@@ -413,6 +413,7 @@ pub(crate) fn estimate_block_content_height_with_layout(
             total_row_height as f32 + table.rows.len() as f32 + 2.0
         }
         EditorBlock::Rule { .. } => 21.0,
+        EditorBlock::Toc { .. } => 84.0 * scale,
         EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
         EditorBlock::Frontmatter { edit, .. } => {
             estimate_frontmatter_content_height(edit.text.lines().count().max(1), scale)
@@ -675,6 +676,7 @@ enum RawBlockSummary {
     },
     Table,
     Rule,
+    Toc,
     Html,
     Frontmatter {
         line_count: usize,
@@ -708,6 +710,7 @@ impl RawBlockMeta {
             RawBlockSummary::Code { .. } => BlockKindTag::Code,
             RawBlockSummary::Table => BlockKindTag::Table,
             RawBlockSummary::Rule => BlockKindTag::Rule,
+            RawBlockSummary::Toc => BlockKindTag::Toc,
             RawBlockSummary::Html => BlockKindTag::Html,
             RawBlockSummary::Frontmatter { .. } => BlockKindTag::Frontmatter,
             RawBlockSummary::MathBlock { .. } => BlockKindTag::MathBlock,
@@ -729,6 +732,7 @@ impl RawBlockMeta {
             RawBlockSummary::Code { .. }
             | RawBlockSummary::Table
             | RawBlockSummary::Rule
+            | RawBlockSummary::Toc
             | RawBlockSummary::Html
             | RawBlockSummary::Frontmatter { .. }
             | RawBlockSummary::MathBlock { .. } => 0,
@@ -902,6 +906,7 @@ impl BlockSlot {
                                 .unwrap_or(meta.content_height * scale)
                         }
                         RawBlockSummary::Rule => 21.0,
+                        RawBlockSummary::Toc => 84.0 * scale,
                         RawBlockSummary::Html => {
                             let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
                             raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0
@@ -959,7 +964,7 @@ impl BlockSlot {
                     let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
                     count_raw_table_stats(raw)
                 }
-                RawBlockSummary::Rule => DocumentTextStats::default(),
+                RawBlockSummary::Rule | RawBlockSummary::Toc => DocumentTextStats::default(),
                 RawBlockSummary::Html => {
                     count_text_stats(raw_source.get(meta.source_range.clone()).unwrap_or(""))
                 }
@@ -995,7 +1000,7 @@ impl BlockSlot {
                     }
                     total
                 }
-                EditorBlock::Rule { .. } => DocumentTextStats::default(),
+                EditorBlock::Rule { .. } | EditorBlock::Toc { .. } => DocumentTextStats::default(),
                 EditorBlock::Html { raw, .. } => count_text_stats(raw),
                 EditorBlock::Image { alt, .. } => count_text_stats(alt),
             },
@@ -1066,7 +1071,7 @@ impl CachedSearchText {
             EditorBlock::FootnoteDef { mut edit, .. } => {
                 Some(Self::FootnoteDef(std::mem::take(&mut edit.text)))
             }
-            EditorBlock::Rule { .. } | EditorBlock::Image { .. } => None,
+            EditorBlock::Rule { .. } | EditorBlock::Toc { .. } | EditorBlock::Image { .. } => None,
         }
     }
 
@@ -1315,7 +1320,7 @@ impl<'a> SearchableBlock<'a> {
                 id: *id,
                 text: &edit.text,
             }),
-            EditorBlock::Rule { .. } | EditorBlock::Image { .. } => None,
+            EditorBlock::Rule { .. } | EditorBlock::Toc { .. } | EditorBlock::Image { .. } => None,
         }
     }
 }
@@ -1775,6 +1780,21 @@ impl MarkdownBlockSink for LazySlotSink<'_> {
             source_range: block_start..block_end,
             block_range: block_start..block_end,
             content_height: crate::image_loader::DEFAULT_IMAGE_BLOCK_HEIGHT,
+        }));
+    }
+
+    fn emit_toc(&mut self, block_start: usize, block_end: usize) {
+        self.para_display_math_range = None;
+        self.heading_range = None;
+        self.heading_buf.clear();
+        self.inline_span = None;
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Toc,
+            source_range: block_start..block_end,
+            block_range: block_start..block_end,
+            content_height: 84.0,
         }));
     }
 
@@ -2327,6 +2347,7 @@ impl BlockStore {
                     | EditorBlock::Code { id: bid, .. }
                     | EditorBlock::Table { id: bid, .. }
                     | EditorBlock::Rule { id: bid }
+                    | EditorBlock::Toc { id: bid }
                     | EditorBlock::Html { id: bid, .. }
                     | EditorBlock::Frontmatter { id: bid, .. }
                     | EditorBlock::MathBlock { id: bid, .. }
@@ -2416,9 +2437,10 @@ impl BlockStore {
                     let caret = offset.saturating_sub(meta.source_range.start);
                     Some(crate::history::FocusAnchor::FootnoteDef { block_id, caret })
                 }
-                RawBlockSummary::Rule | RawBlockSummary::Html | RawBlockSummary::Image { .. } => {
-                    None
-                }
+                RawBlockSummary::Rule
+                | RawBlockSummary::Toc
+                | RawBlockSummary::Html
+                | RawBlockSummary::Image { .. } => None,
             },
             BlockSlot::Edited(block) => match block.as_ref() {
                 EditorBlock::Rich { .. } => {
@@ -2441,9 +2463,10 @@ impl BlockStore {
                     cell: (0, 0),
                     caret: 0,
                 }),
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
-                    None
-                }
+                EditorBlock::Rule { .. }
+                | EditorBlock::Toc { .. }
+                | EditorBlock::Html { .. }
+                | EditorBlock::Image { .. } => None,
             },
         };
         Some((idx, block_id, anchor))
@@ -3019,7 +3042,7 @@ impl BlockStore {
                 }
             }
             BlockSlot::Raw(meta) => {
-                if matches!(meta.summary, RawBlockSummary::Rule) {
+                if matches!(meta.summary, RawBlockSummary::Rule | RawBlockSummary::Toc) {
                     return;
                 }
                 if let Some(cached) = self.live_cache.borrow().entries.get(&meta.id) {
@@ -4235,7 +4258,10 @@ fn block_has_focus(block: &EditorBlock) -> bool {
             table.headers.iter().any(|c| c.focused)
                 || table.rows.iter().any(|row| row.iter().any(|c| c.focused))
         }
-        EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => false,
+        EditorBlock::Rule { .. }
+        | EditorBlock::Toc { .. }
+        | EditorBlock::Html { .. }
+        | EditorBlock::Image { .. } => false,
     }
 }
 
@@ -4249,7 +4275,10 @@ fn clear_editor_block_focus(block: &mut EditorBlock) {
             edit.focused = false;
         }
         EditorBlock::Table { table, .. } => table.clear_focus(),
-        EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {}
+        EditorBlock::Rule { .. }
+        | EditorBlock::Toc { .. }
+        | EditorBlock::Html { .. }
+        | EditorBlock::Image { .. } => {}
     }
 }
 
@@ -4420,6 +4449,7 @@ fn materialize_raw_block(
             }
         }
         RawBlockSummary::Rule => EditorBlock::Rule { id: meta.id },
+        RawBlockSummary::Toc => EditorBlock::Toc { id: meta.id },
         RawBlockSummary::Html => EditorBlock::Html {
             id: meta.id,
             raw: raw_source
