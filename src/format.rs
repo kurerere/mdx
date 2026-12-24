@@ -1300,11 +1300,16 @@ fn block_type_choice_label(id_suffix: &str, lang: Language) -> &'static str {
         "numbered" => t.slash_ordered_list,
         "task" => t.task_item,
         "quote" => t.convert_quote,
+        "alert-note" => t.slash_alert_note,
+        "alert-tip" => t.slash_alert_tip,
+        "alert-important" => t.slash_alert_important,
+        "alert-warning" => t.slash_alert_warning,
+        "alert-caution" => t.slash_alert_caution,
         _ => t.convert_paragraph,
     }
 }
 
-const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
+pub(crate) const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
     ("para", "T", RichBlockKind::Paragraph),
     ("h1", "H1", RichBlockKind::Heading(1)),
     ("h2", "H2", RichBlockKind::Heading(2)),
@@ -1339,6 +1344,52 @@ const BLOCK_TYPE_CHOICES: &[(&str, &str, RichBlockKind)] = &[
         RichBlockKind::Quote {
             heading: None,
             alert: None,
+            continuation: false,
+        },
+    ),
+    (
+        "alert-note",
+        crate::rich_md::AlertKind::Note.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Note),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-tip",
+        crate::rich_md::AlertKind::Tip.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Tip),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-important",
+        crate::rich_md::AlertKind::Important.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Important),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-warning",
+        crate::rich_md::AlertKind::Warning.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Warning),
+            continuation: false,
+        },
+    ),
+    (
+        "alert-caution",
+        crate::rich_md::AlertKind::Caution.badge(),
+        RichBlockKind::Quote {
+            heading: None,
+            alert: Some(crate::rich_md::AlertKind::Caution),
+            continuation: false,
         },
     ),
 ];
@@ -1668,19 +1719,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 k,
                 move |s: &mut State, tx: &mut Tx| {
                     if let Some(doc) = s.active_document_mut() {
-                        let snap = doc.snapshot_block_for_history(block_id);
-                        if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                            doc.blocks.materialize_by_id_mut(block_id)
-                        {
-                            *kind = kind.convert_preserving(target_kind);
-                            edit.focused = true;
-                        }
+                        doc.convert_rich_block_or_alert_group(block_id, target_kind);
                         doc.format_block_picker = false;
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
                         let focus_key = target_widget_key(&doc.blocks, block_id, None);
-                        doc.record_block_history(snap, false);
                         s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
                         tx.focus(focus_key, false);
                     }

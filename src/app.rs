@@ -13,7 +13,7 @@ use crate::error::{AppError, ErrorQueue};
 use crate::export::{
     ExportFormat, ExportJob, ExportJobKind, ExportNotice, ExportNoticeKind, ExportOutcome,
     ExportWorker, HtmlExportOptions, default_export_file_name, file_path_to_uri,
-    render_markdown_to_html_fragment, temp_print_html_path,
+    render_markdown_to_html_fragment_with_lang, temp_print_html_path,
 };
 use crate::file_watcher::{FileWatcher, WatcherEvent};
 use crate::find_replace::MatchLocation;
@@ -205,6 +205,7 @@ pub(crate) enum OverlayKind {
     FileDeleteConfirm,
     FilesMenu,
     CodeLangPicker,
+    AlertPicker,
     BlockMenu,
     FormatBlockPicker,
     LinkPopover,
@@ -3492,6 +3493,18 @@ impl State {
         true
     }
 
+    pub(crate) fn dismiss_alert_picker(&mut self, tx: &mut Tx) -> bool {
+        let block_id = self
+            .active_document_mut()
+            .and_then(|doc| doc.alert_picker.take());
+        let Some(block_id) = block_id else {
+            return false;
+        };
+        let fallback = format!("alert-header-{block_id}");
+        self.restore_overlay_focus(OverlayKind::AlertPicker, Some(&fallback), tx);
+        true
+    }
+
     pub(crate) fn dismiss_block_menu(&mut self, tx: &mut Tx) -> bool {
         let block_id = self.active_document_mut().and_then(|doc| {
             let idx = doc.block_menu.take()?;
@@ -3638,6 +3651,9 @@ impl State {
             return true;
         }
         if self.dismiss_code_lang_picker(tx) {
+            return true;
+        }
+        if self.dismiss_alert_picker(tx) {
             return true;
         }
         if self.dismiss_block_menu(tx) {
@@ -9404,7 +9420,7 @@ pub(crate) fn copy_tab_as_html(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool 
             if let Some(selected_html) = clip.html().filter(|h| !h.is_empty()) {
                 selected_html.to_owned()
             } else if !clip.text().is_empty() {
-                render_markdown_to_html_fragment(clip.text())
+                render_markdown_to_html_fragment_with_lang(clip.text(), lang)
             } else {
                 String::new()
             }
@@ -9416,7 +9432,7 @@ pub(crate) fn copy_tab_as_html(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool 
             if md.is_empty() {
                 return false;
             }
-            render_markdown_to_html_fragment(&md)
+            render_markdown_to_html_fragment_with_lang(&md, lang)
         }
     };
     if html.is_empty() {

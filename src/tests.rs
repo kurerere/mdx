@@ -19171,6 +19171,7 @@ let c = 3;
             let quote_h2 = RichBlockKind::Quote {
                 heading: Some(2),
                 alert: None,
+                continuation: false,
             }
             .a11y_label(lang);
             assert!(quote_h2.contains(t.slash_quote));
@@ -39989,6 +39990,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 Some(RichBlockKind::Quote {
                     heading: None,
                     alert: Some(expected_alert),
+                    continuation: false,
                 })
             );
             assert!(
@@ -39996,6 +39998,180 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "expected markdown to start with {expected_marker}, got {:?}",
                 doc.markdown_text()
             );
+        }
+    }
+
+    #[test]
+    fn gfm_alert_header_picker_and_format_toolbar_convert_entire_group_in_one_undo_step() {
+        let md = concat!(
+            "> [!NOTE]\n",
+            "> First alert paragraph.\n",
+            ">\n",
+            "> Second alert paragraph.\n",
+            "\n",
+            "Outside paragraph.\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        rt.frame(0.016);
+
+        let (id0, id1) = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 3);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(1).unwrap())
+        };
+
+        // Format block choice key selects the active alert instead of falling back to "para".
+        for idx in [0usize, 1usize] {
+            let doc = open_document(&rt.state);
+            let kind = doc
+                .blocks
+                .with_block(idx, None, |b| match b {
+                    EditorBlock::Rich { kind, .. } => *kind,
+                    other => panic!("expected rich block, got {other:?}"),
+                })
+                .unwrap();
+            assert_eq!(
+                crate::format::format_block_choice_key_for_kind(kind),
+                "alert-note"
+            );
+        }
+        for key in [
+            "alert-note",
+            "alert-tip",
+            "alert-important",
+            "alert-warning",
+            "alert-caution",
+        ] {
+            assert!(
+                crate::format::BLOCK_TYPE_CHOICES.iter().any(|c| c.0 == key),
+                "expected BLOCK_TYPE_CHOICES to include {key}"
+            );
+        }
+
+        // Only the head block renders the interactive alert header button; continuation omits it.
+        let header0_key = format!("alert-header-{id0}");
+        let header1_key = format!("alert-header-{id1}");
+        let tree = rt.accessibility_json();
+        let header_node =
+            find_a11y_node(&tree, &header0_key).expect("head alert header button a11y node");
+        assert_eq!(header_node["role"], "button");
+        assert!(
+            find_a11y_node(&tree, &header1_key).is_none(),
+            "continuation alert block must not render a duplicate header button"
+        );
+
+        // Open the alert picker by clicking the alert header button.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, Some(id0));
+        let open_tree = rt.accessibility_json();
+        for slug in ["note", "tip", "important", "warning", "caution", "quote"] {
+            let opt_key = format!("alert-picker-{slug}");
+            assert!(
+                find_a11y_node(&open_tree, &opt_key).is_some(),
+                "expected alert picker option {opt_key}"
+            );
+        }
+
+        // Pressing Escape dismisses the alert picker.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, None);
+
+        // Re-open and convert the entire multi-paragraph group to Warning.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        rt.click("alert-picker-warning");
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, None);
+        {
+            let doc = open_document(&rt.state);
+            let k0 = doc.blocks.with_block(0, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            let k1 = doc.blocks.with_block(1, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            assert_eq!(
+                k0,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(crate::rich_md::AlertKind::Warning),
+                    continuation: false,
+                })
+            );
+            assert_eq!(
+                k1,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(crate::rich_md::AlertKind::Warning),
+                    continuation: true,
+                })
+            );
+            let saved = doc.markdown_text();
+            assert_eq!(saved.matches("[!WARNING]").count(), 1);
+            assert!(saved.contains("> First alert paragraph.\n>\n> Second alert paragraph."));
+        }
+
+        // A single undo step reverts every block in the alert group back to Note.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.apply_undo(tx));
+        });
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            let saved = doc.markdown_text();
+            assert_eq!(saved.matches("[!NOTE]").count(), 1);
+            assert_eq!(saved.matches("[!WARNING]").count(), 0);
+            assert!(saved.contains("> First alert paragraph.\n>\n> Second alert paragraph."));
+        }
+
+        // Converting via the picker to a plain quote updates all blocks in the group in one undo step.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        rt.click("alert-picker-quote");
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            let k0 = doc.blocks.with_block(0, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            let k1 = doc.blocks.with_block(1, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            assert_eq!(
+                k0,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                })
+            );
+            assert_eq!(
+                k1,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                })
+            );
+        }
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.apply_undo(tx));
+        });
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.markdown_text().matches("[!NOTE]").count(), 1);
         }
     }
 
@@ -43097,6 +43273,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                 edit,
                 ..
@@ -43473,6 +43650,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                 edit,
                 ..

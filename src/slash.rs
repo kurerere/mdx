@@ -447,6 +447,7 @@ const CONVERT_CHOICES: &[(&str, &str, RichBlockKind)] = &[
         RichBlockKind::Quote {
             heading: None,
             alert: None,
+            continuation: false,
         },
     ),
 ];
@@ -550,19 +551,8 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     k,
                     move |s: &mut State, tx: &mut Tx| {
                         if let Some(doc) = s.active_document_mut() {
-                            let snap = doc.snapshot_block_for_history(block_id);
-                            if let Some(EditorBlock::Rich { kind, edit, .. }) =
-                                doc.blocks.materialize_mut(idx)
-                            {
-                                *kind = kind.convert_preserving(target_kind);
-                                edit.focused = true;
-                                doc.focused_block = Some(block_id);
-                            }
+                            doc.convert_rich_block_or_alert_group(block_id, target_kind);
                             doc.block_menu = None;
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_block_metadata();
-                            doc.mark_blocks_modified();
-                            doc.record_block_history(snap, false);
                             s.clear_overlay_focus(OverlayKind::BlockMenu);
                             tx.focus(format!("rich-block-{block_id}"), false);
                         }
@@ -810,6 +800,7 @@ mod tests {
             RichBlockKind::Quote {
                 heading: None,
                 alert: None,
+                continuation: false,
             },
         ] {
             let block = EditorBlock::Rich {
