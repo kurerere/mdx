@@ -3021,35 +3021,40 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                 });
             },
         ))
-        .child(table_toolbar_button(
-            "table-copy",
-            if copied { t.copied } else { t.copy },
-            true,
-            nav_for("table-copy"),
-            k,
-            move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let clip = doc
-                        .blocks
-                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                            EditorBlock::Table { table, .. } => {
-                                Some(crate::selection::table_slice_clipboard(
-                                    table,
-                                    0,
-                                    table.total_rows() - 1,
-                                    0,
-                                    table.col_count() - 1,
-                                ))
-                            }
-                            _ => None,
-                        })
-                        .flatten();
-                    if let Some(clip) = clip {
-                        tx.copy_rich(clip);
-                        doc.copied_block = Some(block_id);
+        .child(crate::ui::block_copy_with_status(
+            table_toolbar_button(
+                "table-copy",
+                if copied { t.copied } else { t.copy },
+                true,
+                nav_for("table-copy"),
+                k,
+                move |s, tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let clip = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Table { table, .. } => {
+                                    Some(crate::selection::table_slice_clipboard(
+                                        table,
+                                        0,
+                                        table.total_rows() - 1,
+                                        0,
+                                        table.col_count() - 1,
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .flatten();
+                        if let Some(clip) = clip {
+                            tx.copy_rich(clip);
+                            doc.copied_block = Some(block_id);
+                        }
                     }
-                }
-            },
+                },
+            ),
+            format!("table-copy-status-{block_id}"),
+            copied,
+            t.copied,
         ))
         .child(el().w(1.0).h(14.0).fill(hairline).a11y_hidden())
         .child(

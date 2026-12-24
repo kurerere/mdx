@@ -41998,6 +41998,270 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn active_mode_chips_show_on_toggle_and_restart_and_exit_on_click() {
+        let md = "First paragraph.\n\nSecond paragraph.\n";
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-mode-chips-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("modes.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        // Both modes off by default: chips must be hidden while word-count-pill is shown.
+        assert!(rt.find("word-count-pill").is_some());
+        assert!(rt.find("focus-mode-chip").is_none());
+        assert!(rt.find("typewriter-mode-chip").is_none());
+
+        // Enable Focus Mode (F8) and Typewriter Mode (F9).
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(9),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.focus_mode);
+        assert!(rt.state.typewriter_mode);
+        rt.state.flush_config_sync();
+
+        // Verify chips appear beside word-count-pill in Preview, Source, and Split views.
+        for mode in [
+            DocumentMode::Preview,
+            DocumentMode::Source,
+            DocumentMode::Split,
+        ] {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                match mode {
+                    DocumentMode::Preview => doc.switch_to_preview_with_tx(tx),
+                    DocumentMode::Source => doc.switch_to_source_with_tx(tx),
+                    DocumentMode::Split => {
+                        doc.mode = DocumentMode::Split;
+                    }
+                }
+            });
+            rt.frame(0.001);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+
+            let status = element_info(&rt, "document-status-cluster");
+            assert_eq!(status.role, "status");
+            let focus_chip = element_info(&rt, "focus-mode-chip");
+            let typewriter_chip = element_info(&rt, "typewriter-mode-chip");
+            let word_pill = element_info(&rt, "word-count-pill");
+            assert_eq!(focus_chip.role, "button");
+            assert_eq!(typewriter_chip.role, "button");
+            let tree = rt.accessibility_json();
+            let focus_node =
+                find_a11y_node(&tree, "focus-mode-chip").expect("focus-mode-chip a11y node");
+            assert!(a11y_states(focus_node).contains(&"checked"));
+            let typewriter_node = find_a11y_node(&tree, "typewriter-mode-chip")
+                .expect("typewriter-mode-chip a11y node");
+            assert!(a11y_states(typewriter_node).contains(&"checked"));
+            assert_in_viewport(&focus_chip, (1280.0, 800.0));
+            assert_in_viewport(&typewriter_chip, (1280.0, 800.0));
+            assert!(
+                focus_chip.rect[0] + focus_chip.rect[2] <= typewriter_chip.rect[0] + 0.5
+                    && typewriter_chip.rect[0] + typewriter_chip.rect[2] <= word_pill.rect[0] + 0.5,
+                "chips must sit cleanly left of word-count-pill without overlap in {mode:?}: focus={:?}, typewriter={:?}, word={:?}",
+                focus_chip.rect,
+                typewriter_chip.rect,
+                word_pill.rect
+            );
+        }
+
+        // Simulate app restart with persisted config: active chips must appear on launch.
+        let mut restarted = runtime();
+        restarted.set_viewport((1280.0, 800.0), 1.0);
+        restarted.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("modes.md")),
+            )];
+            s.active = 0;
+        });
+        restarted.frame(0.001);
+        assert!(restarted.state.focus_mode);
+        assert!(restarted.state.typewriter_mode);
+        assert!(restarted.find("focus-mode-chip").is_some());
+        assert!(restarted.find("typewriter-mode-chip").is_some());
+
+        // Click Focus Mode chip to disable Focus Mode and persist updated config.
+        click(&mut restarted, "focus-mode-chip");
+        restarted.frame(0.001);
+        restarted.state.flush_config_sync();
+        assert!(!restarted.state.focus_mode);
+        assert!(restarted.state.typewriter_mode);
+        assert!(restarted.find("focus-mode-chip").is_none());
+        assert!(restarted.find("typewriter-mode-chip").is_some());
+        let saved_mid = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after disabling focus mode");
+        assert!(!saved_mid.focus_mode);
+        assert!(saved_mid.typewriter_mode);
+
+        // Click Typewriter Mode chip to disable Typewriter Mode and remove the status cluster chips.
+        click(&mut restarted, "typewriter-mode-chip");
+        restarted.frame(0.001);
+        restarted.state.flush_config_sync();
+        assert!(!restarted.state.focus_mode);
+        assert!(!restarted.state.typewriter_mode);
+        assert!(restarted.find("focus-mode-chip").is_none());
+        assert!(restarted.find("typewriter-mode-chip").is_none());
+        assert!(restarted.find("word-count-pill").is_some());
+        let saved_end = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after disabling typewriter mode");
+        assert!(!saved_end.focus_mode);
+        assert!(!saved_end.typewriter_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_focus_paragraph_range_handles_multiline_blank_crlf_and_utf8() {
+        use crate::ui::preview::source_focus_paragraph_range;
+
+        assert_eq!(source_focus_paragraph_range("", 0), None);
+
+        let text = "Line one\nLine two\n\nSecond paragraph.\n   \t \n第三段内容\n";
+        // Cursor in first line of multi-line paragraph.
+        let r1 = source_focus_paragraph_range(text, 2).expect("first paragraph");
+        assert_eq!(&text[r1.clone()], "Line one\nLine two");
+        // Cursor in second line of same paragraph returns same range.
+        let r1b = source_focus_paragraph_range(text, 12).expect("first paragraph line 2");
+        assert_eq!(r1, r1b);
+
+        // Cursor on blank line returns None.
+        let blank_idx = text.find("\n\n").unwrap() + 1;
+        assert_eq!(source_focus_paragraph_range(text, blank_idx), None);
+
+        // Cursor in second paragraph.
+        let p2_idx = text.find("Second").unwrap() + 3;
+        let r2 = source_focus_paragraph_range(text, p2_idx).expect("second paragraph");
+        assert_eq!(&text[r2], "Second paragraph.");
+
+        // Cursor on whitespace-only blank line returns None.
+        let ws_blank = text.find("   \t ").unwrap() + 2;
+        assert_eq!(source_focus_paragraph_range(text, ws_blank), None);
+
+        // Cursor inside multi-byte UTF-8 paragraph (including non-char-boundary offset).
+        let zh_idx = text.find("第三段").unwrap() + 1;
+        let r3 = source_focus_paragraph_range(text, zh_idx).expect("chinese paragraph");
+        assert_eq!(&text[r3], "第三段内容");
+
+        // CRLF line endings.
+        let crlf = "Alpha\r\nBeta\r\n\r\nGamma\r\n";
+        let rc1 = source_focus_paragraph_range(crlf, 1).expect("crlf first paragraph");
+        assert_eq!(&crlf[rc1], "Alpha\r\nBeta");
+        let crlf_blank = crlf.find("\r\n\r\n").unwrap() + 2;
+        assert_eq!(source_focus_paragraph_range(crlf, crlf_blank), None);
+        let rc2 = source_focus_paragraph_range(crlf, crlf.find("Gamma").unwrap())
+            .expect("crlf second paragraph");
+        assert_eq!(&crlf[rc2], "Gamma");
+    }
+
+    #[test]
+    fn source_focus_mode_highlights_active_paragraph_and_layers_find_matches() {
+        let md = "First target paragraph.\n\nSecond target paragraph.\n\nThird paragraph.\n";
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("source-focus.md"));
+            doc.switch_to_source_with_tx(tx);
+            doc.edit.set_caret(0);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        // Focus mode off: no source-focus-highlight.
+        assert!(rt.find("source-focus-highlight").is_none());
+
+        // Enable Focus Mode via F8 in Source view.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        ));
+        let hl_p1 = element_info(&rt, "source-focus-highlight");
+
+        // Move cursor to second paragraph: highlight must move down and update range.
+        let p2_offset = md.find("Second").unwrap() + 2;
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret(p2_offset);
+        });
+        rt.frame(0.001);
+        let hl_p2 = element_info(&rt, "source-focus-highlight");
+        assert!(
+            hl_p2.rect[1] > hl_p1.rect[1] + 10.0,
+            "source focus highlight must move down with cursor (p1={:?}, p2={:?})",
+            hl_p1.rect,
+            hl_p2.rect
+        );
+
+        // Open Find & Replace matching "target" inside the active paragraph and verify layering:
+        // focus highlight is first (underneath), Find & Replace matches follow on top.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query.text = "target".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(0.001);
+        let kit = rune_kit::Kit::neutral(false);
+        let hls = crate::ui::preview::source_text_highlights(open_document(&rt.state), true, &kit);
+        assert!(
+            hls.len() >= 3,
+            "expected 1 focus highlight + 2 find highlights, got {}",
+            hls.len()
+        );
+        let p2_range = crate::ui::preview::source_focus_paragraph_range(md, p2_offset)
+            .expect("second paragraph range");
+        assert_eq!(hls[0].range(), p2_range);
+        assert!(
+            hls[1..].iter().all(|h| &md[h.range()] == "target"),
+            "find highlights must layer after the focus highlight"
+        );
+        assert!(rt.find("source-focus-highlight").is_some());
+        assert!(rt.find("find-active-match").is_some());
+
+        // Split View also highlights the active paragraph in the source pane.
+        rt.update(|s, _| {
+            open_document_mut(s).mode = DocumentMode::Split;
+        });
+        rt.frame(0.001);
+        assert!(rt.find("split-source-pane").is_some());
+        assert!(rt.find("source-focus-highlight").is_some());
+    }
+
+    #[test]
     fn prose_width_and_line_height_update_layout_caches_and_code_wrap() {
         let md = "A long paragraph with enough words to wrap across multiple lines when the prose column width changes from narrow to standard to wide to full width.\n\n```rust\nlet value = 1234567890;\n```\n";
         let mut rt = runtime();
@@ -48887,6 +49151,453 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_eq!(
             fn_node["name"],
             crate::i18n::footnote_ref_label(Language::Zh, "note")
+        );
+    }
+
+    #[test]
+    fn block_editor_exit_restores_focus_to_parent_cards() {
+        settings::register_bundled_fonts();
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (1200.0, 1400.0),
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt.set_font_families(settings::DEFAULT_BASE_FONT, settings::DEFAULT_CODE_FONT);
+        rt.frame(0.0);
+        let md = concat!(
+            "---\n",
+            "title: Focus Test\n",
+            "---\n\n",
+            "```rust\n",
+            "let x = 1;\n",
+            "```\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n\n",
+            "![diagram](missing.png)\n\n",
+            "Body[^1].\n\n",
+            "[^1]: Footnote body.\n",
+        );
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.into(), PathBuf::from("exit-focus.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let focused_key = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+
+        let doc = open_document(&rt.state);
+        let mut fm_id = None;
+        let mut code_id = None;
+        let mut math_id = None;
+        let mut img_id = None;
+        let mut fn_id = None;
+        for i in 0..doc.blocks.len() {
+            let Some(id) = doc.blocks.id_at(i) else {
+                continue;
+            };
+            doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { .. } => fm_id = Some(id),
+                EditorBlock::Code { .. } => code_id = Some(id),
+                EditorBlock::MathBlock { .. } => math_id = Some(id),
+                EditorBlock::Image { .. } => img_id = Some(id),
+                EditorBlock::FootnoteDef { .. } => fn_id = Some(id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let code_id = code_id.expect("code block");
+        let math_id = math_id.expect("math block");
+        let img_id = img_id.expect("image block");
+        let fn_id = fn_id.expect("footnote block");
+
+        let code_card = format!("code-block-{code_id}");
+        let math_card = format!("math-card-{math_id}");
+        let fm_edit = format!("frontmatter-edit-{fm_id}");
+        let fn_card = format!("footnote-block-{fn_id}");
+        let img_card = format!("rich-image-{img_id}");
+
+        let primary_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                ..Mods::default()
+            },
+        };
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+
+        // 1. Code editor: Done, on_submit (Cmd/Ctrl+Enter), and Escape focus code-block-{id}.
+        click(&mut rt, &code_card);
+        click(&mut rt, "finish-code-edit");
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(code_card.as_str()),
+            "code Done button must focus code card"
+        );
+
+        click(&mut rt, &code_card);
+        rt.key(primary_enter.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(code_card.as_str()),
+            "code on_submit must focus code card"
+        );
+
+        click(&mut rt, &code_card);
+        rt.key(esc.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(code_card.as_str()),
+            "code Escape must focus code card"
+        );
+
+        // 2. Math editor: Done and Escape focus math-card-{id}.
+        click(&mut rt, &math_card);
+        click(&mut rt, &format!("math-done-{math_id}"));
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(math_card.as_str()),
+            "math Done button must focus math card"
+        );
+
+        click(&mut rt, &math_card);
+        rt.key(esc.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(math_card.as_str()),
+            "math Escape must focus math card"
+        );
+
+        // 3. Frontmatter editor: Done and Escape focus frontmatter-edit-{id}.
+        click(&mut rt, &fm_edit);
+        click(&mut rt, &fm_edit);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(fm_edit.as_str()),
+            "frontmatter Done button must focus frontmatter edit toggle"
+        );
+
+        click(&mut rt, &fm_edit);
+        rt.key(esc.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(fm_edit.as_str()),
+            "frontmatter Escape must focus frontmatter edit toggle"
+        );
+
+        // 4. Footnote editor: Escape focuses footnote-block-{id}.
+        click(&mut rt, &fn_card);
+        rt.key(esc.clone());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(fn_card.as_str()),
+            "footnote Escape must focus inactive footnote button"
+        );
+        assert_eq!(
+            open_document(&rt.state).focused_block,
+            None,
+            "footnote Escape must exit editing"
+        );
+
+        // 5. Image editor: Done, Escape, and Enter (on_submit) focus rich-image-{id}.
+        click(&mut rt, &img_card);
+        click(&mut rt, &format!("image-edit-done-{img_id}"));
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(img_card.as_str()),
+            "image Done button must focus image card"
+        );
+
+        click(&mut rt, &img_card);
+        rt.key(esc);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(img_card.as_str()),
+            "image Escape must focus image card"
+        );
+
+        click(&mut rt, &img_card);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(img_card.as_str()),
+            "image Enter submit must focus image card"
+        );
+    }
+
+    #[test]
+    fn block_copy_buttons_announce_status_without_moving_focus() {
+        let mut rt = runtime();
+        let md = concat!(
+            "---\n",
+            "title: Copy Status\n",
+            "---\n\n",
+            "```rust\n",
+            "fn hi() {}\n",
+            "```\n\n",
+            "$$\n",
+            "a^2 + b^2 = c^2\n",
+            "$$\n\n",
+            "| A | B |\n",
+            "| - | - |\n",
+            "| 1 | 2 |\n",
+        );
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(md.into(), PathBuf::from("copy-status.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let focused_key = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+
+        let doc = open_document(&rt.state);
+        let mut fm_id = None;
+        let mut code_id = None;
+        let mut math_id = None;
+        let mut table_id = None;
+        for i in 0..doc.blocks.len() {
+            let Some(id) = doc.blocks.id_at(i) else {
+                continue;
+            };
+            doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                EditorBlock::Frontmatter { .. } => fm_id = Some(id),
+                EditorBlock::Code { .. } => code_id = Some(id),
+                EditorBlock::MathBlock { .. } => math_id = Some(id),
+                EditorBlock::Table { .. } => table_id = Some(id),
+                _ => {}
+            });
+        }
+        let fm_id = fm_id.expect("frontmatter block");
+        let code_id = code_id.expect("code block");
+        let math_id = math_id.expect("math block");
+        let table_id = table_id.expect("table block");
+        let copied_label = crate::i18n::strings(Language::En).copied;
+
+        // 1. Inactive code block copy.
+        let code_copy_btn = "copy-code-0";
+        let code_status = format!("copy-code-status-{code_id}");
+        rt.update(|_, tx| tx.focus(code_copy_btn, true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, code_copy_btn);
+        let tree = rt.accessibility_json();
+        let node = find_a11y_node(&tree, &code_status).expect("inactive code copy status");
+        assert_eq!(node["role"], "status");
+        assert_eq!(node["name"], copied_label);
+        assert_eq!(focused_key(&rt).as_deref(), Some(code_copy_btn));
+
+        // 2. Active code block copy.
+        click(&mut rt, &format!("code-block-{code_id}"));
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.copied_block = None;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.focus(code_copy_btn, true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, code_copy_btn);
+        let tree = rt.accessibility_json();
+        let node = find_a11y_node(&tree, &code_status).expect("active code copy status");
+        assert_eq!(node["role"], "status");
+        assert_eq!(node["name"], copied_label);
+        assert_eq!(focused_key(&rt).as_deref(), Some(code_copy_btn));
+        click(&mut rt, "finish-code-edit");
+
+        // 3. Math block copy.
+        let math_copy_btn = format!("math-copy-{math_id}");
+        let math_status = format!("math-copy-status-{math_id}");
+        rt.update(|_, tx| tx.focus(math_copy_btn.clone(), true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, &math_copy_btn);
+        let tree = rt.accessibility_json();
+        let node = find_a11y_node(&tree, &math_status).expect("math copy status");
+        assert_eq!(node["role"], "status");
+        assert_eq!(node["name"], copied_label);
+        assert_eq!(focused_key(&rt).as_deref(), Some(math_copy_btn.as_str()));
+
+        // 4. Frontmatter block copy.
+        let fm_copy_btn = format!("frontmatter-copy-{fm_id}");
+        let fm_status = format!("frontmatter-copy-status-{fm_id}");
+        rt.update(|_, tx| tx.focus(fm_copy_btn.clone(), true));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, &fm_copy_btn);
+        let tree = rt.accessibility_json();
+        let node = find_a11y_node(&tree, &fm_status).expect("frontmatter copy status");
+        assert_eq!(node["role"], "status");
+        assert_eq!(node["name"], copied_label);
+        assert_eq!(focused_key(&rt).as_deref(), Some(fm_copy_btn.as_str()));
+
+        // 5. Floating table toolbar copy.
+        rt.update(|s, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.clear_editor_focus();
+                doc.focused_block = Some(table_id);
+                doc.focused_table_toolbar = Some(table_id);
+                tx.focus("table-copy", true);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "table-copy");
+        let tree = rt.accessibility_json();
+        let table_status = format!("table-copy-status-{table_id}");
+        let node = find_a11y_node(&tree, &table_status).expect("table copy status");
+        assert_eq!(node["role"], "status");
+        assert_eq!(node["name"], copied_label);
+        assert_eq!(focused_key(&rt).as_deref(), Some("table-copy"));
+    }
+
+    #[test]
+    fn inactive_footnote_block_meets_minimum_target_height() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.0;
+            let mut doc = OpenDocument::file(
+                "Body[^n].\n\n[^n]: Single line note.\n".into(),
+                PathBuf::from("fn-height.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        let fn_id = (0..doc.blocks.len())
+            .find_map(|i| {
+                let id = doc.blocks.id_at(i)?;
+                doc.blocks
+                    .with_block(i, doc.focused_block, |b| {
+                        matches!(b, EditorBlock::FootnoteDef { .. }).then_some(id)
+                    })
+                    .flatten()
+            })
+            .expect("footnote def block");
+
+        let fn_key = format!("footnote-block-{fn_id}");
+        let rect_1x = element_rect(&mut rt, &fn_key);
+        assert!(
+            rect_1x[3] >= 24.0,
+            "inactive footnote block must be at least 24px tall at 1.0x scale, got {}",
+            rect_1x[3]
+        );
+
+        // Larger text scale continues to scale beyond 24px.
+        rt.update(|s, _| {
+            s.appearance.text_scale = 1.5;
+        });
+        rt.frame(1.0 / 60.0);
+        let rect_15x = element_rect(&mut rt, &fn_key);
+        assert!(
+            rect_15x[3] > rect_1x[3],
+            "inactive footnote block should preserve line-height scaling at 1.5x: 1x={}, 1.5x={}",
+            rect_1x[3],
+            rect_15x[3]
+        );
+    }
+
+    #[test]
+    fn word_count_pill_is_keyboard_focusable_with_focus_tooltip_and_escape_dismissal() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "One two three four five six seven eight nine ten.\n".into(),
+                PathBuf::from("word-count.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let pill = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("word-count-pill"))
+            .expect("word-count-pill element");
+        assert!(pill.focusable, "word-count-pill must be focusable");
+
+        // Focusing word-count-pill with keyboard opens the reading-time & character tooltip.
+        rt.pointer_move(0.0, 0.0);
+        rt.update(|_, tx| tx.focus("word-count-pill", true));
+        rt.frame(1.0 / 60.0);
+
+        let focused = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(focused.as_deref(), Some("word-count-pill"));
+
+        let stats = open_document(&rt.state).text_stats();
+        let expected_details = crate::i18n::word_count_details(
+            Language::En,
+            stats.words,
+            stats.chars,
+            stats.estimated_reading_minutes(),
+        );
+        assert_eq!(
+            rt.help_tooltip().map(|(t, _)| t),
+            Some(expected_details.as_str()),
+            "focusing word-count-pill must display character and reading-time details"
+        );
+
+        // Pressing Escape dismisses the tooltip without blurring word-count-pill.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.help_tooltip().is_none(),
+            "Escape must dismiss word-count-pill tooltip"
+        );
+        let focused_after_esc = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(
+            focused_after_esc.as_deref(),
+            Some("word-count-pill"),
+            "Escape must keep focus on word-count-pill"
         );
     }
 
