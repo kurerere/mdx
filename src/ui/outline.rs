@@ -271,7 +271,9 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .label(t.new_file_in_folder)
                         .help(t.new_file_in_folder)
                         .disabled(!has_root)
-                        .on_press(State::create_file_in_root)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.start_inline_create_file_in_root("files-new-file", tx);
+                        })
                         .build(k)
                         .key("files-new-file"),
                 )
@@ -419,7 +421,9 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         Button::new(t.new_file_in_folder)
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press(State::create_file_in_root)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                s.start_inline_create_file_in_root("files-empty-new-file", tx);
+                            })
                             .build(k)
                             .key("files-empty-new-file"),
                     ),
@@ -429,7 +433,9 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 Button::new(t.new_file_in_folder)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press(State::create_file_in_root)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.start_inline_create_file_in_root("files-empty-new-file", tx);
+                    })
                     .build(k)
                     .key("files-empty-new-file"),
             );
@@ -1137,9 +1143,7 @@ pub(crate) fn file_delete_confirm_dialog(
                 .key("file-delete-confirm-cancel"),
         )
         .child(
-            Button::new(accept_label)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
+            crate::ui::danger_button(accept_label, k)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.confirm_delete_entry(tx);
                 })

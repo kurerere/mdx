@@ -28073,8 +28073,13 @@ Tail paragraph
         assert_eq!(rt.state.folder_tree.flat_rows.len(), 1);
         assert_eq!(rt.state.folder_tree.flat_rows[0].name, "hello.md");
 
-        // Creating a new file in the root folder creates untitled.md and opens it in a tab.
+        // Creating a new file in the root folder opens inline naming and creates untitled.md on commit.
         click(&mut rt, "files-new-file");
+        assert!(!tmp.path().join("untitled.md").exists());
+        assert!(rt.find("files-inline-edit").is_some());
+        rt.update(|s, tx| {
+            s.commit_file_tree_inline_edit(tx);
+        });
         rt.state.folder_scan_worker.flush();
         rt.update(|s, _| {
             s.apply_completed_folder_scans();
@@ -42915,14 +42920,19 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let empty_tree = rt.accessibility_json().to_string();
         assert!(empty_tree.contains(crate::i18n::EN.empty_folder));
 
-        // Clicking New Markdown File creates untitled.md and opens it.
+        // Clicking New Markdown File opens inline naming and creates untitled.md on commit.
         click(&mut rt, "files-empty-new-file");
+        let created = truly_empty_dir.path().join("untitled.md");
+        assert!(!created.exists());
+        assert!(rt.find("files-inline-edit").is_some());
+        rt.update(|s, tx| {
+            s.commit_file_tree_inline_edit(tx);
+        });
         rt.state.folder_scan_worker.flush();
         rt.update(|s, _| {
             let _ = s.apply_completed_folder_scans();
         });
         rt.frame(1.0 / 60.0);
-        let created = truly_empty_dir.path().join("untitled.md");
         assert!(created.exists());
         assert_eq!(
             rt.state.active_document().and_then(OpenDocument::path),
@@ -48777,5 +48787,285 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             fn_node["name"],
             crate::i18n::footnote_ref_label(Language::Zh, "note")
         );
+    }
+
+    #[test]
+    fn files_toolbar_new_file_prompts_inline_and_restores_focus_on_escape() {
+        let dir = make_temp_test_dir("toolbar-inline-new-file");
+        std::fs::write(dir.join("existing.md"), "# Existing\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Clicking files-new-file opens inline naming with preselected stem and touches no files.
+        click(&mut rt, "files-new-file");
+        assert!(rt.find("files-inline-edit").is_some());
+        assert!(!dir.join("untitled.md").exists());
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("inline edit should be active");
+            assert_eq!(edit.edit.text, "untitled.md");
+            assert_eq!(edit.edit.anchor, 0);
+            assert_eq!(edit.edit.focus, "untitled".len());
+            assert_eq!(edit.trigger_key, "files-new-file");
+        }
+
+        // Pressing Escape cancels without creating any file and restores focus to files-new-file.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(rt.find("files-inline-edit").is_none());
+        assert!(!dir.join("untitled.md").exists());
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("files-new-file"),
+            "Escape during root inline file creation must restore focus to files-new-file"
+        );
+
+        // Duplicate filename validation still surfaces inline without closing the input.
+        click(&mut rt, "files-new-file");
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("existing.md");
+            }
+            assert!(!s.commit_file_tree_inline_edit(tx));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .file_tree_inline_edit
+                .as_ref()
+                .and_then(|st| st.error),
+            Some(crate::folder_tree::FileNameValidationError::AlreadyExists)
+        );
+
+        // Typing a new name and pressing Enter creates and opens the file.
+        rt.update(|s, _| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("notes.md");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let created = dir.join("notes.md");
+        assert!(created.is_file());
+        assert!(!dir.join("untitled.md").exists());
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert_eq!(open_document(&rt.state).path(), Some(created.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_empty_new_file_prompts_inline_and_restores_empty_state_on_escape() {
+        let dir = make_temp_test_dir("empty-inline-new-file");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-new-file").is_some());
+
+        // Clicking files-empty-new-file transitions from empty state to inline naming row.
+        click(&mut rt, "files-empty-new-file");
+        assert!(rt.find("files-empty").is_none());
+        assert!(rt.find("files-inline-edit").is_some());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+
+        // Pressing Escape restores empty state, leaves disk untouched, and returns focus to trigger.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(rt.find("files-empty").is_some());
+        assert!(rt.find("files-empty-new-file").is_some());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("files-empty-new-file"),
+            "Escape from empty-folder inline file creation must restore focus to files-empty-new-file"
+        );
+
+        // Clicking again, typing a name, and pressing Enter creates and opens the named file.
+        click(&mut rt, "files-empty-new-file");
+        rt.update(|s, _| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("first-note.md");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+        let created = dir.join("first-note.md");
+        assert!(created.is_file());
+        assert_eq!(open_document(&rt.state).path(), Some(created.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_confirm_and_save_conflict_use_danger_button_across_all_presets() {
+        let mut rt = runtime();
+        let button_fill = |rt: &mut Runtime<State>, key: &str| -> Option<Color> {
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            let out = rt.frame_snapshot(1.0 / 60.0);
+            let idx = rt
+                .elements()
+                .iter()
+                .position(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"));
+            out.snapshot.commands.iter().find_map(|cmd| match cmd {
+                PaintCommand::Fill {
+                    element_index,
+                    color,
+                    ..
+                } if *element_index == Some(idx) => Some(*color),
+                _ => None,
+            })
+        };
+
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let expected_danger_bg = Some(k.c.danger.bg);
+
+            // 1. file_delete_confirm_dialog: Move to Trash.
+            rt.update(|s, _| {
+                s.appearance.select_preset(preset);
+                s.save_conflict = None;
+                s.recovery_prompt = None;
+                s.file_delete_confirm = Some(crate::folder_tree::FileDeleteConfirmState {
+                    path: PathBuf::from("trash-me.md"),
+                    is_dir: false,
+                    dirty_tab_names: Vec::new(),
+                    permanent_fallback: false,
+                    fallback_reason: None,
+                    trigger_key: "tree-file-trash-me.md".to_owned(),
+                });
+            });
+            let trash_fill = button_fill(&mut rt, "file-delete-confirm-accept");
+            assert_eq!(
+                trash_fill, expected_danger_bg,
+                "Move to Trash must use danger_button fill in {preset:?}"
+            );
+            assert_ne!(
+                trash_fill,
+                Some(k.c.bg_contrast),
+                "Move to Trash must not use ButtonVariant::Contrast in {preset:?}"
+            );
+
+            // 2. file_delete_confirm_dialog: Delete Permanently.
+            rt.update(|s, _| {
+                if let Some(c) = &mut s.file_delete_confirm {
+                    c.permanent_fallback = true;
+                }
+            });
+            let perm_fill = button_fill(&mut rt, "file-delete-confirm-accept");
+            assert_eq!(
+                perm_fill, expected_danger_bg,
+                "Delete Permanently must use danger_button fill in {preset:?}"
+            );
+
+            // 3. save_conflict_dialog: Overwrite.
+            rt.update(|s, _| {
+                s.file_delete_confirm = None;
+                let tab_id = s.active_tab().id;
+                let disk = ConflictDiskContent::Utf8 {
+                    text: "# Disk\n".to_owned(),
+                    truncated: false,
+                };
+                s.open_save_conflict(SaveConflictDialogState::new(
+                    tab_id,
+                    PathBuf::from("conflict.md"),
+                    Some(&disk),
+                    "# Editor\n",
+                ));
+            });
+            let overwrite_fill = button_fill(&mut rt, "save-conflict-overwrite");
+            assert_eq!(
+                overwrite_fill, expected_danger_bg,
+                "Overwrite must use danger_button fill in {preset:?}"
+            );
+            assert_ne!(
+                overwrite_fill,
+                Some(k.c.bg_contrast),
+                "Overwrite must not use ButtonVariant::Contrast in {preset:?}"
+            );
+
+            // 4. Matches recovery_prompt_dialog discard button styling.
+            rt.update(|s, _| {
+                s.save_conflict = None;
+                s.recovery_prompt = Some(RecoveryPromptState {
+                    recovered_tabs: vec![],
+                    conflicts: vec![RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: 1,
+                        path: PathBuf::from("conflict.md"),
+                        draft_id: "draft-1".to_owned(),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    }],
+                    confirming_discard: false,
+                });
+            });
+            let recovery_fill = button_fill(&mut rt, "recovery-prompt-discard");
+            assert_eq!(
+                overwrite_fill, recovery_fill,
+                "save-conflict-overwrite must match recovery-prompt-discard fill in {preset:?}"
+            );
+            assert_eq!(
+                trash_fill, recovery_fill,
+                "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
+            );
+        }
     }
 }

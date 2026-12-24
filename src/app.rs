@@ -3154,6 +3154,12 @@ impl State {
                 && self.sidebar_mode == SidebarMode::Files
                 && self.folder_tree.root.is_some();
         }
+        if key == "files-empty-new-file" {
+            return self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Files
+                && self.folder_tree.root.is_some()
+                && self.folder_tree.flat_rows.is_empty();
+        }
         if key == "files-inline-edit" {
             return self.sidebar_open
                 && self.sidebar_mode == SidebarMode::Files
@@ -7839,6 +7845,13 @@ impl State {
         self.folder_tree
             .set_pending_inline_create(Some((parent_dir, true)));
         tx.focus_when_shown("files-inline-edit", false);
+    }
+
+    pub(crate) fn start_inline_create_file_in_root(&mut self, trigger_key: &str, tx: &mut Tx) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        self.start_inline_create_file(root, trigger_key.to_owned(), tx);
     }
 
     pub(crate) fn start_inline_create_folder_in_root(&mut self, tx: &mut Tx) {
