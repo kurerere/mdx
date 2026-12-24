@@ -110,6 +110,8 @@ struct WorkerInner<P: WorkerPolicy> {
     last_worker_thread_id: Option<std::thread::ThreadId>,
     #[cfg(test)]
     artificial_delay: Option<Duration>,
+    #[cfg(test)]
+    conflict_diffs_computed: usize,
 }
 
 impl<P: WorkerPolicy> WorkerInner<P> {
@@ -175,6 +177,8 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
             last_worker_thread_id: None,
             #[cfg(test)]
             artificial_delay: None,
+            #[cfg(test)]
+            conflict_diffs_computed: 0,
         };
         Self {
             shared: Arc::new((Mutex::new(inner), Condvar::new())),
@@ -249,6 +253,10 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
         lock(&self.shared.0).jobs_completed
     }
     #[cfg(test)]
+    pub(crate) fn conflict_diffs_computed(&self) -> usize {
+        lock(&self.shared.0).conflict_diffs_computed
+    }
+    #[cfg(test)]
     pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
         lock(&self.shared.0).last_worker_thread_id
     }
@@ -302,9 +310,18 @@ fn worker_loop<P: WorkerPolicy>(shared: SharedWorker<P>, cancel: Arc<AtomicBool>
             cancel: &cancel,
             is_fallback: false,
         };
+        #[cfg(test)]
+        let diffs_before = crate::app::save_conflict_diff_compute_count_on_current_thread();
         P::execute_with_context(job, &ctx);
+        #[cfg(test)]
+        let diffs_delta = crate::app::save_conflict_diff_compute_count_on_current_thread()
+            .saturating_sub(diffs_before);
         {
             let mut inner = lock(&shared.0);
+            #[cfg(test)]
+            {
+                inner.conflict_diffs_computed += diffs_delta;
+            }
             inner.in_flight = false;
             if inner.pending.is_empty() {
                 shared.1.notify_all();

@@ -320,43 +320,14 @@ thread_local! {
 }
 
 #[cfg(test)]
-static SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-static SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
 pub(crate) fn save_conflict_diff_compute_count_on_current_thread() -> usize {
     SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-pub(crate) fn save_conflict_diff_worker_compute_count() -> usize {
-    SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) fn save_conflict_diff_doc_io_worker_compute_count() -> usize {
-    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
 }
 
 impl SaveConflictDiff {
     pub(crate) fn compute(disk: Option<&ConflictDiskContent>, memory_text: &str) -> Self {
         #[cfg(test)]
-        {
-            SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
-            match std::thread::current().name() {
-                Some(DocumentSavePolicy::THREAD_NAME) => {
-                    SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(DocumentIoPolicy::THREAD_NAME) => {
-                    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }
-        }
+        SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
         let Some(disk) = disk else {
             return Self {
                 fallback: Some(SaveConflictDiffFallback::Unreadable),
@@ -12260,7 +12231,10 @@ fn folder_dir_needs_refresh(
             || dir_canon.is_some_and(|dc| p == dc)
             || p_canon.is_some_and(|pc| pc == dir || dir_canon.is_some_and(|dc| pc == dc));
         if is_dir_self {
-            return true;
+            if event.needs_rescan || !event.exists || !event.is_dir || loaded.is_none() {
+                return true;
+            }
+            continue;
         }
         let p_parent = p.parent();
         let raw_is_child =
@@ -12346,6 +12320,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: true,
             is_dir: false,
+            needs_rescan: false,
         }];
         assert!(folder_dir_needs_refresh(&tree, &dir, None, &added, &[]));
 
@@ -12355,6 +12330,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: false,
             is_dir: false,
+            needs_rescan: false,
         }];
         assert!(folder_dir_needs_refresh(&tree, &dir, None, &removed, &[]));
 
@@ -12364,6 +12340,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: false,
             is_dir: false,
+            needs_rescan: false,
         }];
         assert!(!folder_dir_needs_refresh(
             &tree,
@@ -12379,6 +12356,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: true,
             is_dir: false,
+            needs_rescan: false,
         }];
         assert!(!folder_dir_needs_refresh(&tree, &dir, None, &modified, &[]));
 
@@ -12388,6 +12366,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: true,
             is_dir: true,
+            needs_rescan: false,
         }];
         assert!(folder_dir_needs_refresh(
             &tree,
@@ -12403,6 +12382,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: true,
             is_dir: false,
+            needs_rescan: false,
         }];
         assert!(folder_dir_needs_refresh(
             &tree,
@@ -12419,12 +12399,14 @@ mod watcher_tests {
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             },
             WatcherEvent {
                 path: dir.join("config.json"),
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             },
         ];
         assert!(!folder_dir_needs_refresh(
@@ -12433,6 +12415,52 @@ mod watcher_tests {
             None,
             &temp_and_internal,
             &[dir.join("config.json")]
+        ));
+
+        // 8. Directory-self metadata event on a loaded folder -> no refresh unless rescan or missing.
+        let dir_self_meta = vec![WatcherEvent {
+            path: dir.clone(),
+            canonical_path: None,
+            exists: true,
+            is_dir: true,
+            needs_rescan: false,
+        }];
+        assert!(!folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &dir_self_meta,
+            &[]
+        ));
+
+        let dir_self_rescan = vec![WatcherEvent {
+            path: dir.clone(),
+            canonical_path: None,
+            exists: true,
+            is_dir: true,
+            needs_rescan: true,
+        }];
+        assert!(folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &dir_self_rescan,
+            &[]
+        ));
+
+        let dir_self_missing = vec![WatcherEvent {
+            path: dir.clone(),
+            canonical_path: None,
+            exists: false,
+            is_dir: false,
+            needs_rescan: false,
+        }];
+        assert!(folder_dir_needs_refresh(
+            &tree,
+            &dir,
+            None,
+            &dir_self_missing,
+            &[]
         ));
     }
 
@@ -12495,6 +12523,7 @@ mod watcher_tests {
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             }],
             &mut tx
         ));
@@ -12505,6 +12534,7 @@ mod watcher_tests {
                 canonical_path: Some(canon_doc.clone()),
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             }],
             &mut tx
         ));
@@ -12515,6 +12545,7 @@ mod watcher_tests {
                 canonical_path: Some(canon_dir.clone()),
                 exists: true,
                 is_dir: true,
+                needs_rescan: false,
             }],
             &mut tx
         ));
@@ -12525,6 +12556,7 @@ mod watcher_tests {
                 canonical_path: Some(canon_dir.join("other.md")),
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             }],
             &mut tx
         ));
@@ -13097,18 +13129,21 @@ mod watcher_tests {
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             },
             WatcherEvent {
                 path: root.join(".mdx-save-123.tmp"),
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             },
             WatcherEvent {
                 path: root.join("notes.txt"),
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             },
         ];
         assert!(classify_watcher_events_for_link_index(&tree, &ignored, &[]).is_none());
@@ -13119,6 +13154,7 @@ mod watcher_tests {
             canonical_path: None,
             exists: true,
             is_dir: true,
+            needs_rescan: false,
         }];
         assert!(matches!(
             classify_watcher_events_for_link_index(&tree, &dir_event, &[]),
@@ -13132,6 +13168,7 @@ mod watcher_tests {
                 canonical_path: None,
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             })
             .collect();
         assert!(matches!(

@@ -17,6 +17,7 @@ pub(crate) struct WatcherEvent {
     pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) exists: bool,
     pub(crate) is_dir: bool,
+    pub(crate) needs_rescan: bool,
 }
 
 /// Probes a debounced filesystem path on the watcher worker thread to populate
@@ -35,6 +36,7 @@ pub(crate) fn probe_watcher_event(path: PathBuf) -> WatcherEvent {
                 canonical_path,
                 exists: true,
                 is_dir,
+                needs_rescan: false,
             }
         }
         Err(_) => WatcherEvent {
@@ -42,6 +44,7 @@ pub(crate) fn probe_watcher_event(path: PathBuf) -> WatcherEvent {
             canonical_path: None,
             exists: false,
             is_dir: false,
+            needs_rescan: false,
         },
     }
 }
@@ -53,8 +56,9 @@ struct CompletedEventQueue {
 }
 
 impl CompletedEventQueue {
-    fn push(&mut self, event: WatcherEvent) {
+    fn push(&mut self, mut event: WatcherEvent) {
         if let Some(&idx) = self.index.get(&event.path) {
+            event.needs_rescan |= self.queue[idx].needs_rescan;
             self.queue[idx] = event;
         } else {
             let idx = self.queue.len();
@@ -83,7 +87,7 @@ struct FileWatcherInner {
     uncached_files: BTreeSet<PathBuf>,
     desired_dirty: bool,
     wake_handle: Option<rune::AppHandle<State>>,
-    pending_events: BTreeMap<PathBuf, Instant>,
+    pending_events: BTreeMap<PathBuf, (Instant, bool)>,
     in_flight_enrichment: bool,
     completed: CompletedEventQueue,
     shutdown: bool,
@@ -304,13 +308,21 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
                 return;
             }
             let deadline = Instant::now() + WATCH_DEBOUNCE;
+            let needs_rescan = event.need_rescan();
             let (lock, cvar) = &*cb_shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             if inner.shutdown {
                 return;
             }
             for path in event.paths {
-                inner.pending_events.insert(path, deadline);
+                inner
+                    .pending_events
+                    .entry(path)
+                    .and_modify(|(d, r)| {
+                        *d = deadline;
+                        *r |= needs_rescan;
+                    })
+                    .or_insert((deadline, needs_rescan));
             }
             cvar.notify_all();
         }) {
@@ -387,20 +399,22 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
             }
 
             let now = Instant::now();
-            let ready: Vec<PathBuf> = inner
+            let ready: Vec<(PathBuf, bool)> = inner
                 .pending_events
                 .iter()
-                .filter_map(|(path, deadline)| (*deadline <= now).then_some(path.clone()))
+                .filter_map(|(path, &(deadline, needs_rescan))| {
+                    (deadline <= now).then_some((path.clone(), needs_rescan))
+                })
                 .collect();
 
             if !ready.is_empty() {
-                for path in &ready {
+                for (path, _) in &ready {
                     inner.pending_events.remove(path);
                 }
                 inner.in_flight_enrichment = true;
                 ready
             } else {
-                if let Some(next_deadline) = inner.pending_events.values().min().copied() {
+                if let Some(next_deadline) = inner.pending_events.values().map(|&(d, _)| d).min() {
                     let wait = next_deadline.saturating_duration_since(now);
                     drop(
                         cvar.wait_timeout(inner, wait)
@@ -414,8 +428,14 @@ fn file_watcher_worker_loop(shared: Arc<(Mutex<FileWatcherInner>, Condvar)>) {
         };
 
         // Probe canonical path, existence, and file/dir kind off-lock on the worker thread.
-        let enriched: Vec<WatcherEvent> =
-            ready_paths.into_iter().map(probe_watcher_event).collect();
+        let enriched: Vec<WatcherEvent> = ready_paths
+            .into_iter()
+            .map(|(path, needs_rescan)| {
+                let mut ev = probe_watcher_event(path);
+                ev.needs_rescan = needs_rescan;
+                ev
+            })
+            .collect();
 
         let wake_to_notify = {
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,6 +499,7 @@ mod tests {
                 canonical_path: Some(p.clone()),
                 exists: true,
                 is_dir: false,
+                needs_rescan: false,
             });
         }
         assert_eq!(queue.len(), unique_count);
@@ -490,6 +511,7 @@ mod tests {
                 canonical_path: None,
                 exists: false,
                 is_dir: false,
+                needs_rescan: false,
             });
         }
         assert_eq!(queue.len(), unique_count);
