@@ -52054,6 +52054,229 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn split_scroll_sync_mapping_parity_across_edits_undo_redo_and_scale() {
+        fn ref_offset_for_scroll_y(text: &str, scale: f32, scroll_y: f32) -> usize {
+            if text.is_empty() || scroll_y <= 0.0 {
+                return 0;
+            }
+            let line_px = crate::ui::kit_with_scale(false, scale)
+                .ty
+                .mono
+                .line_px()
+                .max(1.0);
+            let target_line = ((scroll_y + 24.0) / line_px).floor().max(0.0) as usize;
+            if target_line == 0 {
+                return 0;
+            }
+            let mut line = 0usize;
+            for (idx, b) in text.bytes().enumerate() {
+                if b == b'\n' {
+                    line += 1;
+                    if line == target_line {
+                        return (idx + 1).min(text.len());
+                    }
+                }
+            }
+            text.len()
+        }
+
+        fn ref_scroll_y_for_offset(text: &str, scale: f32, offset: usize) -> f32 {
+            let clamped = text.floor_char_boundary(offset);
+            let line_idx = text[..clamped].bytes().filter(|&b| b == b'\n').count();
+            let line_px = crate::ui::kit_with_scale(false, scale).ty.mono.line_px();
+            (line_idx as f32 * line_px - 24.0).max(0.0)
+        }
+
+        let assert_doc_parity = |doc: &OpenDocument, label: &str| {
+            let text = &doc.edit.text;
+            let scale = doc.cached_text_scale;
+            for offset in 0..=text.len().saturating_add(2) {
+                let expected_y = ref_scroll_y_for_offset(text, scale, offset);
+                assert!(
+                    (doc.source_scroll_y_for_offset(offset) - expected_y).abs() < 1e-4,
+                    "{label}: scroll_y mismatch at offset={offset}"
+                );
+            }
+            for &scroll_y in &[-20.0, 0.0, 1.0, 12.0, 24.0, 48.0, 120.0, 500.0, 10_000.0] {
+                assert_eq!(
+                    doc.source_offset_for_scroll_y(scroll_y),
+                    ref_offset_for_scroll_y(text, scale, scroll_y),
+                    "{label}: offset mismatch at scroll_y={scroll_y}"
+                );
+            }
+            let clamped_focus = text.floor_char_boundary(doc.edit.focus);
+            let expected_caret_line = text[..clamped_focus]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            assert_eq!(
+                doc.source_caret_line(),
+                expected_caret_line,
+                "{label}: caret line mismatch"
+            );
+            let expected_line_px = crate::ui::kit_with_scale(false, scale).ty.mono.line_px();
+            let expected_tw =
+                (expected_caret_line as f32 * expected_line_px + expected_line_px * 0.5).max(0.0);
+            assert!(
+                (doc.source_typewriter_scroll_y() - expected_tw).abs() < 1e-4,
+                "{label}: typewriter scroll mismatch"
+            );
+        };
+
+        // 1. Empty document.
+        let empty = OpenDocument::new(String::new(), DocumentOrigin::Untitled);
+        assert_doc_parity(&empty, "empty");
+
+        // 2. CRLF + multi-byte UTF-8 document in Split mode.
+        let initial =
+            "# Héllo 🌍\r\n\r\nParagraph café line 1\r\nline 2 日本語\r\n\r\n## Tail\r\nEnd.\r\n";
+        let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+        let mut tx = Tx::default();
+        doc.switch_to_split_with_tx(&mut tx);
+        doc.edit.set_caret(initial.len());
+        assert_doc_parity(&doc, "initial crlf utf8");
+        // Line-start cache should have been built once and reused across all assertions.
+        assert_eq!(doc.source_line_starts_build_count.get(), 1);
+
+        // 3. Source edit invalidates cache and preserves exact parity.
+        let insert_pos = doc.edit.text.len();
+        assert!(doc.replace_source_range(
+            insert_pos..insert_pos,
+            "\n### Added Heading\nLine A\nLine B\nLine C\n",
+            false
+        ));
+        doc.edit.set_caret(doc.edit.text.len());
+        assert_doc_parity(&doc, "after edit");
+        assert_eq!(doc.source_line_starts_build_count.get(), 2);
+
+        // 4. Undo restores earlier edit_rev — cache must still invalidate and match reference.
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.edit.text, initial);
+        assert_doc_parity(&doc, "after undo");
+        assert_eq!(doc.source_line_starts_build_count.get(), 3);
+
+        // 5. Redo restores edited text — cache must invalidate and match reference.
+        assert!(doc.apply_redo(&mut tx));
+        assert_doc_parity(&doc, "after redo");
+        assert_eq!(doc.source_line_starts_build_count.get(), 4);
+
+        // 6. Text scale changes update cached_mono_line_px without rebuilding line starts.
+        assert!(doc.sync_text_scale(1.5));
+        assert_doc_parity(&doc, "scale 1.5");
+        assert!(doc.sync_text_scale(0.75));
+        assert_doc_parity(&doc, "scale 0.75");
+        assert_eq!(doc.source_line_starts_build_count.get(), 4);
+    }
+
+    #[test]
+    #[ignore = "repeatable split scroll sync before-vs-after benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_split_scroll_sync_before_vs_after() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut md = String::with_capacity(280 * 1024);
+        for i in 0..1_200 {
+            md.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with markdown **formatting**, `inline_code`, and enough text to represent a realistic document.\n\n- Bullet A {i}\n- Bullet B {i}\n\n"
+            ));
+        }
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        let mut tx = Tx::default();
+        doc.switch_to_split_with_tx(&mut tx);
+        let total_height = doc.cached_row_offsets.last().copied().unwrap_or(10_000.0);
+        const FRAMES: usize = 120;
+
+        // Baseline (before): preview -> source using to_markdown_with_target_offset + linear scan + kit_with_scale.
+        let t_before_p2s = Instant::now();
+        for frame in 0..FRAMES {
+            doc.canvas_y = -((frame as f32 + 1.0) / FRAMES as f32) * total_height * 0.8;
+            let block_idx = doc.cached_row_offsets.len() * (frame + 1) / (FRAMES + 2);
+            let (_, mapped_offset) = doc
+                .blocks
+                .to_markdown_with_target_offset(Some(block_idx), None);
+            let offset = mapped_offset.unwrap_or(0);
+            let clamped = doc.edit.text.floor_char_boundary(offset);
+            let line_idx = doc.edit.text[..clamped]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            let line_px = crate::ui::kit_with_scale(false, doc.cached_text_scale)
+                .ty
+                .mono
+                .line_px();
+            black_box((line_idx as f32 * line_px - 24.0).max(0.0));
+        }
+        let before_p2s = t_before_p2s.elapsed();
+
+        // After: preview -> source using sync_source_scroll_from_preview (source_offset_for_block + cached line starts & mono line height).
+        let t_after_p2s = Instant::now();
+        let mut now = 1.0;
+        for frame in 0..FRAMES {
+            doc.canvas_y = -((frame as f32 + 1.0) / FRAMES as f32) * total_height * 0.8;
+            black_box(doc.sync_source_scroll_from_preview(now, &mut tx));
+            now += 1.0;
+        }
+        let after_p2s = t_after_p2s.elapsed();
+
+        // Baseline (before): source -> preview using kit_with_scale + linear scan.
+        let t_before_s2p = Instant::now();
+        for frame in 0..FRAMES {
+            let scroll_y = (frame as f32 + 1.0) * 180.0;
+            let line_px = crate::ui::kit_with_scale(false, doc.cached_text_scale)
+                .ty
+                .mono
+                .line_px()
+                .max(1.0);
+            let target_line = ((scroll_y + 24.0) / line_px).floor().max(0.0) as usize;
+            let mut line = 0usize;
+            let mut offset = doc.edit.text.len();
+            if target_line == 0 {
+                offset = 0;
+            } else {
+                for (idx, b) in doc.edit.text.bytes().enumerate() {
+                    if b == b'\n' {
+                        line += 1;
+                        if line == target_line {
+                            offset = (idx + 1).min(doc.edit.text.len());
+                            break;
+                        }
+                    }
+                }
+            }
+            let block_idx = doc
+                .blocks
+                .map_source_offset_to_block(offset)
+                .map_or(0, |(idx, _, _)| idx);
+            black_box(doc.preview_scroll_y_for_block(block_idx));
+        }
+        let before_s2p = t_before_s2p.elapsed();
+
+        // After: source -> preview using sync_preview_scroll_from_source.
+        let t_after_s2p = Instant::now();
+        for frame in 0..FRAMES {
+            let scroll_y = (frame as f32 + 1.0) * 180.0;
+            black_box(doc.sync_preview_scroll_from_source(scroll_y, now, &mut tx));
+            now += 1.0;
+        }
+        let after_s2p = t_after_s2p.elapsed();
+
+        eprintln!(
+            "split scroll sync ({FRAMES} frames, {} bytes, {} blocks):\n  preview->source: before={before_p2s:?} ({:.1} us/frame), after={after_p2s:?} ({:.1} us/frame), speedup={:.1}x\n  source->preview: before={before_s2p:?} ({:.1} us/frame), after={after_s2p:?} ({:.1} us/frame), speedup={:.1}x",
+            doc.edit.text.len(),
+            doc.blocks.len(),
+            before_p2s.as_secs_f64() * 1e6 / FRAMES as f64,
+            after_p2s.as_secs_f64() * 1e6 / FRAMES as f64,
+            before_p2s.as_secs_f64() / after_p2s.as_secs_f64().max(1e-9),
+            before_s2p.as_secs_f64() * 1e6 / FRAMES as f64,
+            after_s2p.as_secs_f64() * 1e6 / FRAMES as f64,
+            before_s2p.as_secs_f64() / after_s2p.as_secs_f64().max(1e-9),
+        );
+        assert!(after_p2s < before_p2s);
+        assert!(after_s2p < before_s2p);
+    }
+
+    #[test]
     fn rename_note_auto_rewrites_closed_files_updates_index_and_supports_undo() {
         let dir = make_temp_test_dir("auto-link-rewrite-single");
         let note_path = dir.join("Note.md");
@@ -53308,6 +53531,189 @@ Second body.
             .expect("changelog-notes-scroll");
         assert_eq!(notes_scroll["role"], "region");
         assert_eq!(notes_scroll["name"], crate::i18n::EN.release_notes_label);
+    }
+
+    #[test]
+    fn mode_toggle_in_split_view_matches_preview_transition_and_a11y() {
+        for lang in [Language::En, Language::Zh] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.appearance.language = lang;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.switch_to_split_with_tx(tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+
+            let t = crate::i18n::strings(lang);
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Split);
+            assert!(rt.find("split-pane").is_some());
+
+            let toggle_el = element_info(&rt, "mode-toggle");
+            assert_eq!(toggle_el.label.as_deref(), Some(t.source));
+            assert!(
+                toggle_el
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains(t.preview)),
+                "mode-toggle tooltip in Split View should advertise Preview ({lang:?}): {:?}",
+                toggle_el.help
+            );
+
+            let split_tree = rt.accessibility_json();
+            let toggle_a11y =
+                find_a11y_node(&split_tree, "mode-toggle").expect("mode-toggle in split");
+            assert_eq!(toggle_a11y["role"], "button");
+            assert_eq!(toggle_a11y["name"], t.source);
+            assert!(a11y_states(toggle_a11y).contains(&"checked"));
+
+            // Clicking mode-toggle in Split View switches directly to Preview.
+            click(&mut rt, "mode-toggle");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+            let preview_el = element_info(&rt, "mode-toggle");
+            assert!(
+                preview_el
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains(t.source)),
+                "mode-toggle tooltip in Preview should advertise Source ({lang:?}): {:?}",
+                preview_el.help
+            );
+            let preview_tree = rt.accessibility_json();
+            let preview_a11y =
+                find_a11y_node(&preview_tree, "mode-toggle").expect("mode-toggle in preview");
+            assert_eq!(preview_a11y["name"], t.source);
+            assert!(a11y_states(preview_a11y).contains(&"unchecked"));
+        }
+    }
+
+    #[test]
+    fn narrow_split_view_shows_paused_toggle_and_inline_fallback_notice() {
+        for lang in [Language::En, Language::Zh] {
+            let t = crate::i18n::strings(lang);
+
+            // 1. Narrow viewport (< 560px) with sidebar closed.
+            let mut narrow_state = State::default();
+            narrow_state.appearance.language = lang;
+            narrow_state.open_document_in_tab(OpenDocument::new(
+                TEST_SAMPLE.to_owned(),
+                DocumentOrigin::Untitled,
+            ));
+            let mut narrow_rt = Runtime::new(
+                narrow_state,
+                view,
+                (520.0, 600.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            narrow_rt.update(|s, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.switch_to_split_with_tx(tx);
+                }
+            });
+            narrow_rt.frame(1.0 / 60.0);
+
+            assert_eq!(open_document(&narrow_rt.state).mode, DocumentMode::Split);
+            assert!(narrow_rt.find("split-pane").is_none());
+            assert!(narrow_rt.find("split-ratio-presets").is_none());
+            assert!(narrow_rt.find("split-toggle-paused-dot").is_some());
+
+            let split_btn = element_info(&narrow_rt, "split-toggle");
+            assert!(
+                split_btn
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains(t.split_paused_tooltip)),
+                "paused split-toggle tooltip should explain 560 px threshold ({lang:?}): {:?}",
+                split_btn.help
+            );
+
+            let tree = narrow_rt.accessibility_json();
+            let split_a11y = find_a11y_node(&tree, "split-toggle").expect("split-toggle a11y node");
+            assert!(a11y_states(split_a11y).contains(&"unchecked"));
+            assert_eq!(split_a11y["description"], t.split_paused_tooltip);
+
+            let notice = element_info(&narrow_rt, "split-fallback-notice");
+            assert_eq!(notice.role, "status");
+            assert_eq!(notice.label.as_deref(), Some(t.split_paused_notice));
+            assert_in_viewport(&notice, (520.0, 600.0));
+            let rail = element_info(&narrow_rt, "document-action-rail");
+            assert!(
+                notice.rect[0] + notice.rect[2] <= rail.rect[0] + 0.5,
+                "fallback notice must not overlap document-action-rail ({lang:?}): notice={:?}, rail={:?}",
+                notice.rect,
+                rail.rect
+            );
+            assert!(narrow_rt.find("split-fallback-close-sidebar").is_none());
+            assert!(narrow_rt.find("split-fallback-preview").is_some());
+
+            // Widening the viewport back to >= 560px resumes Split View automatically.
+            narrow_rt.set_viewport((900.0, 600.0), 1.0);
+            narrow_rt.frame(1.0 / 60.0);
+            assert_eq!(open_document(&narrow_rt.state).mode, DocumentMode::Split);
+            assert!(narrow_rt.find("split-pane").is_some());
+            assert!(narrow_rt.find("split-ratio-presets").is_some());
+            assert!(narrow_rt.find("split-fallback-notice").is_none());
+            assert!(narrow_rt.find("split-toggle-paused-dot").is_none());
+            let wide_tree = narrow_rt.accessibility_json();
+            let wide_split_a11y =
+                find_a11y_node(&wide_tree, "split-toggle").expect("wide split-toggle a11y");
+            assert!(a11y_states(wide_split_a11y).contains(&"checked"));
+
+            // Narrow again and click quick action to switch to Preview.
+            narrow_rt.set_viewport((520.0, 600.0), 1.0);
+            narrow_rt.frame(1.0 / 60.0);
+            assert!(narrow_rt.find("split-fallback-preview").is_some());
+            click(&mut narrow_rt, "split-fallback-preview");
+            narrow_rt.frame(1.0 / 60.0);
+            assert_eq!(open_document(&narrow_rt.state).mode, DocumentMode::Preview);
+            assert!(narrow_rt.find("split-fallback-notice").is_none());
+
+            // 2. Sidebar narrowing the pane below 560px offers one-click sidebar close to resume Split View.
+            let mut sidebar_state = State::default();
+            sidebar_state.appearance.language = lang;
+            sidebar_state.sidebar_open = true;
+            sidebar_state.outline_width = 240.0;
+            sidebar_state.open_document_in_tab(OpenDocument::new(
+                TEST_SAMPLE.to_owned(),
+                DocumentOrigin::Untitled,
+            ));
+            let mut sidebar_rt = Runtime::new(
+                sidebar_state,
+                view,
+                (720.0, 600.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            sidebar_rt.update(|s, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.switch_to_split_with_tx(tx);
+                }
+            });
+            sidebar_rt.frame(1.0 / 60.0);
+
+            assert!(sidebar_rt.state.sidebar_open);
+            assert_eq!(open_document(&sidebar_rt.state).mode, DocumentMode::Split);
+            assert!(sidebar_rt.find("split-pane").is_none());
+            assert!(sidebar_rt.find("split-fallback-notice").is_some());
+            let close_sidebar_btn = element_info(&sidebar_rt, "split-fallback-close-sidebar");
+            assert_in_viewport(&close_sidebar_btn, (720.0, 600.0));
+
+            click(&mut sidebar_rt, "split-fallback-close-sidebar");
+            sidebar_rt.frame(1.0 / 60.0);
+            assert!(!sidebar_rt.state.sidebar_open);
+            assert_eq!(open_document(&sidebar_rt.state).mode, DocumentMode::Split);
+            assert!(sidebar_rt.find("split-pane").is_some());
+            assert!(sidebar_rt.find("split-ratio-presets").is_some());
+            assert!(sidebar_rt.find("split-fallback-notice").is_none());
+            assert!(sidebar_rt.find("split-toggle-paused-dot").is_none());
+        }
     }
 
     #[test]
