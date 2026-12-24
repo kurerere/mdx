@@ -10621,6 +10621,7 @@ pub(crate) fn enqueue_export_for_tab(
         code_font.as_deref(),
     )
     .with_preset(preset)
+    .with_prose_width(s.appearance.prose_width)
     .with_custom_css_path(export_css_path);
     options.base_dir = base_dir;
     let in_progress_notice =
@@ -10693,6 +10694,7 @@ pub(crate) fn enqueue_print_for_tab(
         code_font.as_deref(),
     )
     .with_preset(preset)
+    .with_prose_width(s.appearance.prose_width)
     .with_custom_css_path(export_css_path);
     options.auto_print = true;
     options.base_dir = base_dir;
