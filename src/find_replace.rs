@@ -704,9 +704,30 @@ impl FindReplaceState {
 }
 
 pub(crate) fn find_highlight_colors(k: &Kit) -> (rune::Color, rune::Color, rune::Color) {
-    let inactive_bg = rune::oklch(0.84, 0.14, 85.0).alpha(if k.dark { 0.28 } else { 0.34 });
-    let active_bg = rune::oklch(0.76, 0.17, 65.0).alpha(if k.dark { 0.50 } else { 0.48 });
-    let active_ring = rune::oklch(if k.dark { 0.78 } else { 0.62 }, 0.18, 60.0).alpha(0.85);
+    use crate::settings::ThemePreset;
+    let preset = ThemePreset::from_kit(k);
+    let inactive_alpha = match preset {
+        ThemePreset::Light | ThemePreset::Sepia | ThemePreset::SolarizedLight => 0.34,
+        ThemePreset::Dark | ThemePreset::Nord | ThemePreset::SolarizedDark => 0.22,
+    };
+    let active_alpha = match preset {
+        ThemePreset::Light => 0.44,
+        ThemePreset::Dark => 0.34,
+        ThemePreset::Sepia => 0.40,
+        ThemePreset::Nord => 0.30,
+        ThemePreset::SolarizedLight => 0.38,
+        ThemePreset::SolarizedDark => 0.32,
+    };
+    let active_ring = match preset {
+        ThemePreset::Light => rune::oklch(0.55, 0.17, 55.0).alpha(0.95),
+        ThemePreset::Dark => rune::oklch(0.78, 0.17, 65.0).alpha(0.92),
+        ThemePreset::Sepia => rune::oklch(0.52, 0.16, 52.0).alpha(0.95),
+        ThemePreset::Nord => rune::oklch(0.82, 0.15, 70.0).alpha(0.95),
+        ThemePreset::SolarizedLight => rune::oklch(0.53, 0.16, 52.0).alpha(0.95),
+        ThemePreset::SolarizedDark => rune::oklch(0.78, 0.17, 65.0).alpha(0.92),
+    };
+    let inactive_bg = rune::oklch(0.84, 0.14, 85.0).alpha(inactive_alpha);
+    let active_bg = rune::oklch(0.76, 0.17, 65.0).alpha(active_alpha);
     (inactive_bg, active_bg, active_ring)
 }
 
@@ -2372,7 +2393,7 @@ pub(crate) fn option_toggle_button(
 ) -> El {
     let c = &k.c;
     let active_bg = k.alpha(c.border_focus, if k.dark { 0.24 } else { 0.16 });
-    let active_border = k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 });
+    let active_border = crate::ui::active_focus_border(k);
     let min_size = crate::ui::MIN_TARGET_SIZE;
     let mut btn = crate::ui::hit_target(content)
         .key(key)
@@ -2918,7 +2939,7 @@ pub(crate) fn find_replace_bar(
 
     if let Some(err) = fr.regex_error.as_ref() {
         let err_msg = crate::i18n::find_regex_error(lang, err);
-        let err_border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
+        let err_border = c.danger.border;
         let error_row = crate::ui::alert_banner(
             row()
                 .key("find-regex-error")

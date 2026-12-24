@@ -1951,7 +1951,7 @@ pub(crate) fn render_math_error_fallback(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
+    let border = c.danger.border;
     let bg = k.alpha(c.danger.bg, if k.dark { 0.45 } else { 0.75 });
     let pos = math_error_position(body.trim(), err.offset);
     let summary = crate::i18n::math_error_summary(lang, pos);
@@ -2135,7 +2135,7 @@ pub(crate) fn render_inline_math(
         Err(err) => {
             let c = &k.c;
             let bg = k.alpha(c.danger.bg, if k.dark { 0.50 } else { 0.80 });
-            let border = k.alpha(c.danger.icon, if k.dark { 0.45 } else { 0.35 });
+            let border = c.danger.border;
             let raw = format!("${tex}$");
             let pos = math_error_position(trimmed, err.offset);
             let localized_desc =
