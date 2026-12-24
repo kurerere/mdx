@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1221,6 +1221,10 @@ pub(crate) fn sanitize_effective_text_scale(scale: f32) -> f32 {
     }
 }
 
+fn mono_line_px_for_scale(scale: f32) -> f32 {
+    crate::ui::kit_with_scale(false, scale).ty.mono.line_px()
+}
+
 impl PreparedReload {
     pub(crate) fn from_contents(
         contents: String,
@@ -1575,6 +1579,8 @@ pub(crate) struct OpenDocument {
     pub(crate) source_scroll_origin_y: Option<f32>,
     pub(crate) split_scroll_lock: Option<SplitScrollLock>,
     pub(crate) cached_text_scale: f32,
+    pub(crate) cached_mono_line_px: f32,
+    cached_source_line_starts: RefCell<Option<Vec<usize>>>,
     pub(crate) cached_prose_width: crate::settings::ProseWidth,
     pub(crate) cached_line_height: f32,
     pub(crate) typewriter_last_target: Option<(u64, u64, u64)>,
@@ -1614,6 +1620,8 @@ pub(crate) struct OpenDocument {
     pub(crate) image_source_resolve_count: usize,
     #[cfg(test)]
     pub(crate) image_height_block_inspect_count: usize,
+    #[cfg(test)]
+    pub(crate) source_line_starts_build_count: Cell<usize>,
 }
 
 impl OpenDocument {
@@ -1718,6 +1726,8 @@ impl OpenDocument {
             source_scroll_origin_y: None,
             split_scroll_lock: None,
             cached_text_scale,
+            cached_mono_line_px: mono_line_px_for_scale(cached_text_scale),
+            cached_source_line_starts: RefCell::new(None),
             cached_prose_width: crate::settings::ProseWidth::Standard,
             cached_line_height: crate::settings::LINE_HEIGHT_DEFAULT,
             typewriter_last_target: None,
@@ -1757,6 +1767,8 @@ impl OpenDocument {
             image_source_resolve_count: 0,
             #[cfg(test)]
             image_height_block_inspect_count: 0,
+            #[cfg(test)]
+            source_line_starts_build_count: Cell::new(0),
         };
         match doc.mode {
             DocumentMode::Preview => doc.refresh_block_metadata(),
@@ -1863,29 +1875,47 @@ impl OpenDocument {
         }
     }
 
+    fn set_cached_text_scale(&mut self, scale: f32) {
+        self.cached_text_scale = scale;
+        self.cached_mono_line_px = mono_line_px_for_scale(scale);
+    }
+
+    pub(crate) fn invalidate_source_line_starts(&self) {
+        *self.cached_source_line_starts.borrow_mut() = None;
+    }
+
+    fn with_source_line_starts<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        let mut cache = self.cached_source_line_starts.borrow_mut();
+        let starts = cache.get_or_insert_with(|| {
+            #[cfg(test)]
+            self.source_line_starts_build_count
+                .set(self.source_line_starts_build_count.get() + 1);
+            let mut starts = vec![0usize];
+            for (idx, b) in self.edit.text.bytes().enumerate() {
+                if b == b'\n' {
+                    starts.push(idx + 1);
+                }
+            }
+            starts
+        });
+        f(starts)
+    }
+
     pub(crate) fn source_offset_for_scroll_y(&self, scroll_y: f32) -> usize {
         if self.edit.text.is_empty() || scroll_y <= 0.0 {
             return 0;
         }
-        let line_px = crate::ui::kit_with_scale(false, self.cached_text_scale)
-            .ty
-            .mono
-            .line_px()
-            .max(1.0);
+        let line_px = self.cached_mono_line_px.max(1.0);
         let target_line = ((scroll_y + 24.0) / line_px).floor().max(0.0) as usize;
         if target_line == 0 {
             return 0;
         }
-        let mut line = 0usize;
-        for (idx, b) in self.edit.text.bytes().enumerate() {
-            if b == b'\n' {
-                line += 1;
-                if line == target_line {
-                    return (idx + 1).min(self.edit.text.len());
-                }
-            }
-        }
-        self.edit.text.len()
+        self.with_source_line_starts(|starts| {
+            starts
+                .get(target_line)
+                .copied()
+                .unwrap_or(self.edit.text.len())
+        })
     }
 
     pub(crate) fn preview_scroll_y_for_block(&self, block_idx: usize) -> f32 {
@@ -1944,10 +1974,7 @@ impl OpenDocument {
             return false;
         }
         let block_idx = self.preview_top_visible_block_index().unwrap_or(0);
-        let (_, mapped_offset) = self
-            .blocks
-            .to_markdown_with_target_offset(Some(block_idx), None);
-        let offset = mapped_offset.unwrap_or(0);
+        let offset = self.blocks.source_offset_for_block(block_idx).unwrap_or(0);
         let target_y = self.source_scroll_y_for_offset(offset);
         self.source_scroll_y = target_y;
         self.lock_split_scroll(ScrollOrigin::Preview, now);
@@ -1972,14 +1999,9 @@ impl OpenDocument {
 
     pub(crate) fn source_scroll_y_for_offset(&self, offset: usize) -> f32 {
         let clamped = self.edit.text.floor_char_boundary(offset);
-        let line_idx = self.edit.text[..clamped]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count();
-        let line_px = crate::ui::kit_with_scale(false, self.cached_text_scale)
-            .ty
-            .mono
-            .line_px();
+        let line_idx =
+            self.with_source_line_starts(|starts| starts.partition_point(|&s| s <= clamped) - 1);
+        let line_px = self.cached_mono_line_px;
         (line_idx as f32 * line_px - 24.0).max(0.0)
     }
 
@@ -1993,18 +2015,12 @@ impl OpenDocument {
 
     pub(crate) fn source_caret_line(&self) -> usize {
         let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
-        self.edit.text[..clamped]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
+        self.with_source_line_starts(|starts| starts.partition_point(|&s| s <= clamped) - 1)
     }
 
     pub(crate) fn source_typewriter_scroll_y(&self) -> f32 {
         let line_idx = self.source_caret_line();
-        let line_px = crate::ui::kit_with_scale(false, self.cached_text_scale)
-            .ty
-            .mono
-            .line_px();
+        let line_px = self.cached_mono_line_px;
         (line_idx as f32 * line_px + line_px * 0.5).max(0.0)
     }
 
@@ -3083,7 +3099,7 @@ impl OpenDocument {
         {
             return false;
         }
-        self.cached_text_scale = scale;
+        self.set_cached_text_scale(scale);
         self.cached_prose_width = prose_width;
         self.cached_line_height = line_height;
         self.block_rects.clear();
@@ -3795,6 +3811,7 @@ impl OpenDocument {
     }
 
     pub(crate) fn ensure_source_snapshot(&mut self) {
+        self.invalidate_source_line_starts();
         let len = self.edit.text.len();
         let anchor = self.edit.anchor.min(len);
         let caret = self.edit.focus.min(len);
@@ -4250,6 +4267,7 @@ impl OpenDocument {
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
         self.split_scroll_lock = None;
+        self.invalidate_source_line_starts();
         match target_mode {
             DocumentMode::Source => {
                 self.source_metadata_debounce_at = None;
@@ -4564,6 +4582,7 @@ impl OpenDocument {
                     return false;
                 }
                 self.edit.text.replace_range(*start..end, insert);
+                *self.cached_source_line_starts.borrow_mut() = None;
                 let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
                 self.edit.set_caret(clamped);
                 fast_path_source_delta = Some((*start, remove_len, insert.len()));
@@ -4689,6 +4708,7 @@ impl OpenDocument {
             self.cached_image_blocks.clear();
             self.cached_image_key_index = None;
             self.edit = TextEdit::new(text);
+            self.invalidate_source_line_starts();
             if let Some(offset) = mapped_offset {
                 let clamped = self.edit.text.floor_char_boundary(offset);
                 self.edit.set_caret(clamped);
@@ -4814,6 +4834,7 @@ impl OpenDocument {
                 self.split_scroll_lock = None;
                 self.source_scroll_origin_y = None;
                 self.edit = TextEdit::new(text);
+                self.invalidate_source_line_starts();
                 if let Some(off) = offset {
                     let clamped = self.edit.text.floor_char_boundary(off);
                     self.edit.set_caret(clamped);
@@ -4965,6 +4986,7 @@ impl OpenDocument {
         self.cached_preview_snapshot = None;
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
+        self.invalidate_source_line_starts();
         self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
         self.mode = DocumentMode::Preview;
         self.refresh_block_metadata();
@@ -5069,6 +5091,7 @@ impl OpenDocument {
     }
 
     fn mark_source_modified_without_find_sync(&mut self) {
+        self.invalidate_source_line_starts();
         self.copied_block = None;
         if self.mode == DocumentMode::Split {
             if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -5428,6 +5451,7 @@ impl OpenDocument {
                     self.edit.anchor = self.edit.anchor.min(len);
                     self.edit.focus = self.edit.focus.min(len);
                     self.cached_source_snapshot = None;
+                    self.invalidate_source_line_starts();
                     if self.mode == DocumentMode::Split {
                         self.sync_split_preview_now();
                     }
@@ -8801,6 +8825,7 @@ impl OpenDocument {
         target_scale: f32,
     ) -> RetiredReloadData {
         self.edit = edit;
+        self.invalidate_source_line_starts();
         let old_blocks = std::mem::replace(&mut self.blocks, blocks);
         self.blocks.clear_pending_metadata_delta();
         self.next_block_id = self.next_block_id.max(next_block_id);
@@ -8827,9 +8852,9 @@ impl OpenDocument {
             let row_heights = self.blocks.all_row_heights(target_scale);
             self.cached_row_heights = row_heights;
             recompute_row_offsets_from(&mut self.cached_row_offsets, &self.cached_row_heights, 0);
-            self.cached_text_scale = target_scale;
+            self.set_cached_text_scale(target_scale);
         } else {
-            self.cached_text_scale = text_scale;
+            self.set_cached_text_scale(text_scale);
         }
         self.refresh_split_heading_offsets();
         self.structure_rev = self.structure_rev.wrapping_add(1);
@@ -8873,7 +8898,8 @@ impl OpenDocument {
                         BlockStore::from_markdown(edit.text.clone(), &mut self.next_block_id);
                     let old_blocks = std::mem::replace(&mut self.blocks, blocks);
                     self.edit = *edit;
-                    self.cached_text_scale = target_scale;
+                    self.invalidate_source_line_starts();
+                    self.set_cached_text_scale(target_scale);
                     let retired = RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
@@ -8899,8 +8925,9 @@ impl OpenDocument {
                     }
                     self.cached_source_headings_dirty = true;
                     self.edit = *edit;
+                    self.invalidate_source_line_starts();
                     let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
-                    self.cached_text_scale = target_scale;
+                    self.set_cached_text_scale(target_scale);
                     self.cached_image_key_index = None;
                     Some(RetiredReloadData {
                         _blocks: old_blocks,

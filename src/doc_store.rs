@@ -3538,6 +3538,24 @@ impl BlockStore {
         (out, offset)
     }
 
+    pub(crate) fn source_offset_for_block(&self, target_idx: usize) -> Option<usize> {
+        if target_idx >= self.slots.len() {
+            return None;
+        }
+        if !self.touched {
+            if let Some(range) = self.untouched_raw_range_for_slot(target_idx) {
+                let start = range.start.min(self.raw_source.len());
+                return Some(self.raw_source.floor_char_boundary(start));
+            }
+            let offset = count_slots_markdown_offset_to(&self.raw_source, &self.slots, target_idx);
+            return offset.map(|start| {
+                let clamped = start.min(self.raw_source.len());
+                self.raw_source.floor_char_boundary(clamped)
+            });
+        }
+        count_slots_markdown_offset_to(&self.raw_source, &self.slots, target_idx)
+    }
+
     pub(crate) fn content_fingerprint_with_ending(&self, ending: LineEnding) -> ContentFingerprint {
         if !self.touched {
             return ContentFingerprint::of_str(&self.raw_source);
@@ -3945,6 +3963,56 @@ fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
         tail_tracker.write_char('\n')?;
     }
     Ok(tracked_range)
+}
+
+fn count_slots_markdown_offset_to<S: MarkdownSlotSource>(
+    raw_source: &str,
+    slots: &[S],
+    target_idx: usize,
+) -> Option<usize> {
+    if target_idx >= slots.len() {
+        return None;
+    }
+    if target_idx == 0 {
+        return Some(0);
+    }
+
+    let mut ordered_counters = [0usize; 4];
+    let mut prev_list = false;
+    let mut counter = ByteCountWriter { bytes_written: 0 };
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let cur_list = slot.is_list();
+        if idx > 0 {
+            if cur_list && prev_list {
+                counter.bytes_written += 1;
+            } else {
+                counter.bytes_written += 2;
+            }
+        }
+        if idx == target_idx {
+            return Some(counter.bytes_written);
+        }
+        let _ = slot.write_markdown(&mut counter, raw_source, &mut ordered_counters);
+        prev_list = cur_list;
+    }
+    None
+}
+
+struct ByteCountWriter {
+    bytes_written: usize,
+}
+
+impl fmt::Write for ByteCountWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.bytes_written += s.len();
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> fmt::Result {
+        self.bytes_written += c.len_utf8();
+        Ok(())
+    }
 }
 
 struct CrLfFmtWriter<'a, W: fmt::Write> {
@@ -6506,5 +6574,76 @@ let count = 42;
                     .max(std::time::Duration::from_millis(100)),
             "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn source_offset_for_block_matches_to_markdown_with_target_offset() {
+        // 1. Untouched document with headings, lists, CRLF, and multi-byte UTF-8.
+        let mut id = 1u64;
+        let md = "# Héllo 🌍\r\n\r\nFirst paragraph with café.\r\n\r\n1. Item one\r\n2. Item two\r\n\r\n> Quote block\r\n\r\n```rust\nfn main() {}\n```\r\n";
+        let store = BlockStore::from_markdown(md.to_owned(), &mut id);
+        assert!(!store.is_touched());
+        for idx in 0..=store.len() + 1 {
+            let expected = store.to_markdown_with_target_offset(Some(idx), None).1;
+            assert_eq!(
+                store.source_offset_for_block(idx),
+                expected,
+                "untouched mismatch at idx={idx}"
+            );
+        }
+
+        // 2. Touched document after editing, inserting, and removing blocks.
+        let mut touched = store;
+        if let Some(EditorBlock::Rich { edit, .. }) = touched.materialize_mut(1) {
+            edit.text = "Edited paragraph with extra 日本語 content.".to_owned();
+        }
+        touched.mark_touched();
+        touched.insert_block(
+            2,
+            EditorBlock::Rich {
+                id,
+                kind: RichBlockKind::Paragraph,
+                edit: TextEdit::new("Inserted block"),
+            },
+        );
+        id += 1;
+        for idx in 0..=touched.len() + 1 {
+            let expected = touched.to_markdown_with_target_offset(Some(idx), None).1;
+            assert_eq!(
+                touched.source_offset_for_block(idx),
+                expected,
+                "touched mismatch at idx={idx}"
+            );
+        }
+
+        // 3. Single empty paragraph (both untouched and touched).
+        let empty_para = BlockStore::from_markdown(String::new(), &mut id);
+        for idx in 0..=2 {
+            assert_eq!(
+                empty_para.source_offset_for_block(idx),
+                empty_para.to_markdown_with_target_offset(Some(idx), None).1,
+                "empty paragraph untouched mismatch at idx={idx}"
+            );
+        }
+        let mut empty_para_touched = empty_para;
+        empty_para_touched.mark_touched();
+        for idx in 0..=2 {
+            assert_eq!(
+                empty_para_touched.source_offset_for_block(idx),
+                empty_para_touched
+                    .to_markdown_with_target_offset(Some(idx), None)
+                    .1,
+                "empty paragraph touched mismatch at idx={idx}"
+            );
+        }
+
+        // 4. Completely empty BlockStore.
+        let empty_store = BlockStore::empty();
+        assert_eq!(empty_store.source_offset_for_block(0), None);
+        assert_eq!(
+            empty_store.to_markdown_with_target_offset(Some(0), None).1,
+            None
+        );
+        let _ = id;
     }
 }
