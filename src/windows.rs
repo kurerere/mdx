@@ -7,7 +7,7 @@ use rune::{
 use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
-    DEFAULT_WINDOW_SIZE, FilesMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
+    ActivePane, DEFAULT_WINDOW_SIZE, FilesMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
     OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState,
     SplitDragState, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction,
     handle_close_request, handle_window_placement, load_file_with_persist_policy_and_scope,
@@ -30,6 +30,9 @@ pub(crate) const SINGLE_INSTANCE_ID: &str = "io.github.kurerere.mdx";
 pub(crate) struct WindowSlot {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
+    pub(crate) secondary_tab_id: Option<u64>,
+    pub(crate) focused_pane: ActivePane,
+    pub(crate) doc_split_ratio: f32,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
     pub(crate) files_menu: Option<FilesMenuState>,
@@ -53,6 +56,7 @@ pub(crate) struct WindowSlot {
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
     pub(crate) export_notice: Option<ExportNotice>,
+    pub(crate) link_rewrite_notice: Option<crate::link_rewrite::LinkRewriteNotice>,
 }
 
 impl WindowSlot {
@@ -82,6 +86,9 @@ impl WindowSlot {
         Self {
             tabs,
             active,
+            secondary_tab_id: None,
+            focused_pane: ActivePane::Primary,
+            doc_split_ratio: crate::settings::SPLIT_RATIO_DEFAULT,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
             files_menu: None,
@@ -105,6 +112,7 @@ impl WindowSlot {
             drag_over: false,
             errors: ErrorQueue::default(),
             export_notice: None,
+            link_rewrite_notice: None,
         }
     }
 }
@@ -169,6 +177,7 @@ impl State {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.sanitize_dual_pane_state();
     }
 
     pub(crate) fn swap_loaded_window(&mut self, target_key: &str) {
@@ -180,6 +189,9 @@ impl State {
         let outgoing = WindowSlot {
             tabs: std::mem::take(&mut self.tabs),
             active: self.active,
+            secondary_tab_id: self.secondary_tab_id.take(),
+            focused_pane: std::mem::replace(&mut self.focused_pane, ActivePane::Primary),
+            doc_split_ratio: self.doc_split_ratio,
             tab_drag: std::mem::take(&mut self.tab_drag),
             tab_context_menu: self.tab_context_menu.take(),
             files_menu: self.files_menu.take(),
@@ -203,6 +215,7 @@ impl State {
             drag_over: self.drag_over,
             errors: std::mem::take(&mut self.errors),
             export_notice: self.export_notice.take(),
+            link_rewrite_notice: self.link_rewrite_notice.take(),
         };
         self.other_windows.insert(outgoing_key, outgoing);
 
@@ -212,6 +225,9 @@ impl State {
         });
         self.tabs = incoming.tabs;
         self.active = incoming.active;
+        self.secondary_tab_id = incoming.secondary_tab_id;
+        self.focused_pane = incoming.focused_pane;
+        self.doc_split_ratio = crate::settings::sanitize_split_ratio(incoming.doc_split_ratio);
         self.tab_drag = incoming.tab_drag;
         self.tab_context_menu = incoming.tab_context_menu;
         self.files_menu = incoming.files_menu;
@@ -236,6 +252,7 @@ impl State {
         self.drag_over = incoming.drag_over;
         self.errors = incoming.errors;
         self.export_notice = incoming.export_notice;
+        self.link_rewrite_notice = incoming.link_rewrite_notice;
         self.ensure_loaded_tabs_non_empty();
         self.sync_active_document_text_scale();
     }
@@ -610,6 +627,11 @@ pub(crate) fn move_tab_to_window(
 
     s.commit_active_document_block();
     let tab = s.tabs.remove(tab_idx);
+    let moved_tab_id = tab.id;
+    if s.secondary_tab_id == Some(moved_tab_id) {
+        s.secondary_tab_id = None;
+        s.focused_pane = ActivePane::Primary;
+    }
     let target_slot = s
         .other_windows
         .get_mut(&target_key)
@@ -628,6 +650,8 @@ pub(crate) fn move_tab_to_window(
         let empty_id = s.alloc_tab_id();
         s.tabs.push(Tab::empty(empty_id));
         s.active = 0;
+        s.secondary_tab_id = None;
+        s.focused_pane = ActivePane::Primary;
         s.tab_drag = TabDragState::default();
         s.sidebar_open = false;
         s.folder_tree.clear();
@@ -643,11 +667,14 @@ pub(crate) fn move_tab_to_window(
         tx.close_window();
     } else if tab_idx < s.active {
         s.active -= 1;
+        s.sanitize_dual_pane_state();
         s.sync_active_document_text_scale();
     } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
+        s.sanitize_dual_pane_state();
         s.sync_active_document_text_scale();
     } else {
+        s.sanitize_dual_pane_state();
         s.sync_active_document_text_scale();
     }
     true
@@ -670,11 +697,17 @@ pub(crate) fn detach_tab_to_new_window(
     let source_key = s.loaded_window.clone();
     s.commit_active_document_block();
     let tab = s.tabs.remove(tab_idx);
+    let detached_tab_id = tab.id;
+    if s.secondary_tab_id == Some(detached_tab_id) {
+        s.secondary_tab_id = None;
+        s.focused_pane = ActivePane::Primary;
+    }
     if tab_idx < s.active {
         s.active -= 1;
     } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
     }
+    s.sanitize_dual_pane_state();
     s.sync_active_document_text_scale();
 
     let new_key = format!("win-{}", s.next_window_id);

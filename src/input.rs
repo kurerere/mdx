@@ -21,8 +21,12 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::CopyAsHtml
         | ShortcutAction::CopyAsMarkdown
         | ShortcutAction::ToggleMode
-        | ShortcutAction::ToggleSplit
         | ShortcutAction::ToggleOutline => s.active_document().is_some(),
+        ShortcutAction::ToggleSplit => s.active_document().is_some() && !s.has_secondary_pane(),
+        ShortcutAction::OpenToSide => true,
+        ShortcutAction::SwapSplitPanes
+        | ShortcutAction::FocusOtherPane
+        | ShortcutAction::CloseSecondaryPane => s.has_secondary_pane(),
         ShortcutAction::Reload => s.active_document().is_some_and(|d| d.path().is_some()),
         ShortcutAction::FindNext | ShortcutAction::FindPrev => s
             .active_document()
@@ -195,13 +199,17 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             }
         }
         ShortcutAction::ToggleSplit => {
-            if s.active_document().is_some() {
+            if !s.has_secondary_pane() && s.active_document().is_some() {
                 toggle_split_mode(s, tx);
                 true
             } else {
                 false
             }
         }
+        ShortcutAction::OpenToSide => s.open_to_side(),
+        ShortcutAction::SwapSplitPanes => s.swap_split_panes(),
+        ShortcutAction::FocusOtherPane => s.focus_other_pane(),
+        ShortcutAction::CloseSecondaryPane => s.close_secondary_pane(),
         ShortcutAction::ToggleSidebar => {
             s.toggle_sidebar();
             true
@@ -430,11 +438,13 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
-        && (!s.errors.is_empty() || s.export_notice.is_some())
+        && (!s.errors.is_empty() || s.export_notice.is_some() || s.link_rewrite_notice.is_some())
         && s.active_document()
             .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
     {
-        if s.export_notice.is_some() {
+        if s.link_rewrite_notice.is_some() {
+            s.link_rewrite_notice = None;
+        } else if s.export_notice.is_some() {
             s.export_notice = None;
         } else {
             s.errors.dismiss_latest();
@@ -736,10 +746,8 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.outline_minimap_open = false;
         if n == 9 {
             if s.tabs.len() > 1 {
-                s.commit_active_document_block();
-                s.active = s.tabs.len() - 1;
-                s.sync_active_document_text_scale();
-                s.sync_auto_folder_root();
+                let id = s.tabs[s.tabs.len() - 1].key_id();
+                s.select_tab_by_id(&id);
                 true
             } else {
                 false
@@ -747,10 +755,8 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             let idx = (n - 1) as usize;
             if idx < s.tabs.len() {
-                s.commit_active_document_block();
-                s.active = idx;
-                s.sync_active_document_text_scale();
-                s.sync_auto_folder_root();
+                let id = s.tabs[idx].key_id();
+                s.select_tab_by_id(&id);
                 true
             } else {
                 false
