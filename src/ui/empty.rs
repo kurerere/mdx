@@ -275,7 +275,8 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
 
     let action_group = col()
         .key("empty-actions")
-        .w(scaled_width(k, 260.0))
+        .w_full()
+        .max_w(scaled_width(k, 260.0))
         .gap(8.0)
         .child(open_btn)
         .child(open_folder_btn)
@@ -291,6 +292,8 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
 
     let mut hero_group = col()
         .key("empty-hero")
+        .w_full()
+        .px(24.0)
         .items_center()
         .gap(24.0)
         .child(hero_logo)
