@@ -7598,21 +7598,27 @@ impl State {
                     index_gen,
                     notes,
                     outgoing,
+                    backlinks,
                     truncated,
                 } => {
                     if !self.is_window_open(&window_key) {
+                        self.link_index_worker.clear_window(&window_key);
                         continue;
                     }
-                    let applied = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_full_scan(
+                    let (applied, retired) = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_full_scan_retiring(
                             root,
                             root_canonical,
                             index_gen,
                             notes,
                             outgoing,
+                            backlinks,
                             truncated,
                         )
                     });
+                    if let Some(retired) = retired {
+                        self.link_index_worker.retire_data(retired);
+                    }
                     if applied {
                         any_applied = true;
                     }
@@ -7624,19 +7630,25 @@ impl State {
                     note,
                     removed_canonical,
                     links,
+                    backlinks,
                 } => {
                     if !self.is_window_open(&window_key) {
+                        self.link_index_worker.clear_window(&window_key);
                         continue;
                     }
-                    let applied = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_file_refresh(
+                    let (applied, retired) = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_file_refresh_retiring(
                             &root,
                             index_gen,
                             note,
                             removed_canonical,
                             links,
+                            backlinks,
                         )
                     });
+                    if let Some(retired) = retired {
+                        self.link_index_worker.retire_data(retired);
+                    }
                     if applied {
                         any_applied = true;
                     }

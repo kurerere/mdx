@@ -151,6 +151,7 @@ pub(crate) fn leave_window_turn(s: &mut State, _key: Option<&str>) {
     for removed in removed_windows {
         if removed != PRIMARY_WINDOW_KEY {
             s.clear_window_open_activity(&removed);
+            s.link_index_worker.clear_window(&removed);
             if let Some(slot) = s.other_windows.remove(&removed) {
                 for tab in slot.tabs {
                     s.clear_tab_io_activity(tab.id);
@@ -631,6 +632,7 @@ pub(crate) fn move_tab_to_window(
         s.tab_drag = TabDragState::default();
         s.sidebar_open = false;
         s.folder_tree.clear();
+        s.link_index_worker.clear_window(&source_key);
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
@@ -827,6 +829,7 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         s.tab_context_menu = None;
         s.sidebar_open = false;
         s.folder_tree.clear();
+        s.link_index_worker.clear_window(&key);
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
