@@ -214,6 +214,12 @@ pub struct Strings {
     pub backlinks_open_folder_hint: &'static str,
     pub no_matching_notes: &'static str,
     pub wikilink_autocomplete_label: &'static str,
+    pub slash_menu_label: &'static str,
+    pub code_lang_list_label: &'static str,
+    pub format_toolbar_label: &'static str,
+    pub block_menu_label: &'static str,
+    pub search_results_label: &'static str,
+    pub release_notes_label: &'static str,
     pub open_folder: &'static str,
     pub open_folder_title: &'static str,
     pub new_file_in_folder: &'static str,
@@ -317,6 +323,19 @@ pub struct Strings {
     pub restore_session: &'static str,
     pub restore_session_description: &'static str,
     pub auto_pair: &'static str,
+    pub attachment_folder: &'static str,
+    pub attachment_folder_description: &'static str,
+    pub attachment_mode_same_folder: &'static str,
+    pub attachment_mode_subfolder: &'static str,
+    pub attachment_mode_custom_folder: &'static str,
+    pub attachment_subfolder: &'static str,
+    pub attachment_subfolder_hint: &'static str,
+    pub attachment_custom_folder: &'static str,
+    pub attachment_custom_folder_choose: &'static str,
+    pub attachment_custom_folder_none: &'static str,
+    pub attachment_custom_folder_dialog_title: &'static str,
+    pub copy_dropped_images: &'static str,
+    pub copy_dropped_images_description: &'static str,
     pub toggle_on: &'static str,
     pub toggle_off: &'static str,
     pub language: &'static str,
@@ -390,6 +409,7 @@ pub struct Strings {
     pub slash_mermaid: &'static str,
     pub slash_table: &'static str,
     pub slash_rule: &'static str,
+    pub slash_toc: &'static str,
     pub slash_math_block: &'static str,
     pub slash_frontmatter: &'static str,
     pub frontmatter_title: &'static str,
@@ -650,6 +670,12 @@ pub static ZH: Strings = Strings {
     backlinks_open_folder_hint: "打开文件夹中的文档以查看反向链接",
     no_matching_notes: "无匹配笔记",
     wikilink_autocomplete_label: "笔记链接补全",
+    slash_menu_label: "斜杠命令",
+    code_lang_list_label: "代码语言",
+    format_toolbar_label: "文本格式",
+    block_menu_label: "块操作",
+    search_results_label: "搜索结果",
+    release_notes_label: "更新日志",
     open_folder: "打开文件夹",
     open_folder_title: "打开文件夹",
     new_file_in_folder: "新建 Markdown 文件",
@@ -771,6 +797,19 @@ pub static ZH: Strings = Strings {
     restore_session: "启动时恢复上次标签页",
     restore_session_description: "正常启动时重新打开上次的标签页；关闭后，异常退出时的崩溃恢复仍会生效。",
     auto_pair: "自动配对括号与符号",
+    attachment_folder: "附件存放位置",
+    attachment_folder_description: "设置粘贴图片和复制拖入图片时的默认保存位置。",
+    attachment_mode_same_folder: "当前目录",
+    attachment_mode_subfolder: "子文件夹",
+    attachment_mode_custom_folder: "指定文件夹",
+    attachment_subfolder: "子文件夹路径",
+    attachment_subfolder_hint: "支持 ${filename} 变量（例如 assets 或 ${filename}.assets）。",
+    attachment_custom_folder: "自定义文件夹",
+    attachment_custom_folder_choose: "选择文件夹…",
+    attachment_custom_folder_none: "未设置（回退到文档所在目录）",
+    attachment_custom_folder_dialog_title: "选择附件保存文件夹",
+    copy_dropped_images: "拖入图片时复制到附件目录",
+    copy_dropped_images_description: "将拖入编辑器的本地图片复制到附件目录，而非直接链接原路径。",
     toggle_on: "已开启",
     toggle_off: "已关闭",
     language: "语言",
@@ -844,6 +883,7 @@ pub static ZH: Strings = Strings {
     slash_mermaid: "Mermaid 图表",
     slash_table: "表格",
     slash_rule: "分割线",
+    slash_toc: "目录",
     slash_math_block: "数学公式",
     slash_frontmatter: "YAML 元数据",
     frontmatter_title: "YAML 元数据",
@@ -1104,6 +1144,12 @@ pub static EN: Strings = Strings {
     backlinks_open_folder_hint: "Open a note in a folder to see backlinks",
     no_matching_notes: "No matching notes",
     wikilink_autocomplete_label: "Wiki-link note suggestions",
+    slash_menu_label: "Slash commands",
+    code_lang_list_label: "Code languages",
+    format_toolbar_label: "Text formatting",
+    block_menu_label: "Block actions",
+    search_results_label: "Search results",
+    release_notes_label: "Release notes",
     open_folder: "Open Folder",
     open_folder_title: "Open Folder",
     new_file_in_folder: "New Markdown File",
@@ -1227,6 +1273,19 @@ pub static EN: Strings = Strings {
     restore_session: "Restore Session on Startup",
     restore_session_description: "Reopens your previous tabs on normal startup. Crash recovery stays active even when turned off.",
     auto_pair: "Auto-Pair Brackets & Symbols",
+    attachment_folder: "Attachment Folder",
+    attachment_folder_description: "Choose where pasted and copied images are saved.",
+    attachment_mode_same_folder: "Same Folder",
+    attachment_mode_subfolder: "Subfolder",
+    attachment_mode_custom_folder: "Custom Folder",
+    attachment_subfolder: "Subfolder Path",
+    attachment_subfolder_hint: "Supports ${filename} (for example, assets or ${filename}.assets).",
+    attachment_custom_folder: "Custom Folder",
+    attachment_custom_folder_choose: "Choose Folder…",
+    attachment_custom_folder_none: "Not set (falls back to note folder)",
+    attachment_custom_folder_dialog_title: "Choose Attachment Folder",
+    copy_dropped_images: "Copy Dropped Images",
+    copy_dropped_images_description: "Copy dragged-and-dropped local images into the attachment folder instead of linking in place.",
     toggle_on: "On",
     toggle_off: "Off",
     language: "Language",
@@ -1300,6 +1359,7 @@ pub static EN: Strings = Strings {
     slash_mermaid: "Mermaid Diagram",
     slash_table: "Table",
     slash_rule: "Divider",
+    slash_toc: "Table of Contents",
     slash_math_block: "Math Block",
     slash_frontmatter: "YAML Frontmatter",
     frontmatter_title: "YAML Frontmatter",
@@ -1584,6 +1644,19 @@ pub fn wikilink_result_count(lang: Language, count: usize) -> String {
     }
 }
 
+pub fn slash_result_count(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("{count} 个匹配命令"),
+        Language::En => {
+            if count == 1 {
+                "1 matching command".to_owned()
+            } else {
+                format!("{count} matching commands")
+            }
+        }
+    }
+}
+
 pub(crate) fn link_target_error_message(
     lang: Language,
     err: &crate::document::LinkTargetError,
@@ -1709,6 +1782,13 @@ pub fn split_ratio_value_text(lang: Language, source_pct: u32) -> String {
     match lang {
         Language::Zh => format!("源码 {source}%，预览 {preview}%"),
         Language::En => format!("{source}% source, {preview}% preview"),
+    }
+}
+
+pub fn outline_width_value_text(lang: Language, px: u32) -> String {
+    match lang {
+        Language::Zh => format!("{px} 像素"),
+        Language::En => format!("{px} px"),
     }
 }
 
