@@ -3708,6 +3708,37 @@ impl OpenDocument {
         }
     }
 
+    pub(crate) fn begin_table_structural_history(
+        &self,
+        block_id: u64,
+    ) -> Option<(usize, u64, Option<history::FocusAnchor>, u64)> {
+        let index = self.blocks.position_by_id(block_id)?;
+        Some((index, block_id, self.current_focus_anchor(), self.edit_rev))
+    }
+
+    pub(crate) fn record_table_structural_history(
+        &mut self,
+        token: Option<(usize, u64, Option<history::FocusAnchor>, u64)>,
+        make_op: impl FnOnce(usize, u64) -> history::HistoryOp,
+    ) {
+        let Some((index, block_id, before_focus, before_rev)) = token else {
+            return;
+        };
+        if self.edit_rev == before_rev {
+            return;
+        }
+        self.pending_edit_snapshot = None;
+        self.history.push(history::HistoryEntry {
+            before_rev,
+            after_rev: self.edit_rev,
+            op: make_op(index, block_id),
+            before_focus,
+            after_focus: self.current_focus_anchor(),
+            coalesce_key: None,
+            timestamp_ms: now_ms(),
+        });
+    }
+
     pub(crate) fn snapshot_block_for_history(
         &self,
         block_id: u64,
@@ -4448,6 +4479,172 @@ impl OpenDocument {
                         *cell_edit = (**target_cell).clone();
                         table.mark_cell_dirty(*r, *c);
                         true
+                    },
+                ) else {
+                    return false;
+                };
+                bumped_block_ids.push(bid);
+                fast_path_block = Some((bid, height_changed));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableInsertRow {
+                    index,
+                    block_id,
+                    row_idx,
+                    row_id,
+                },
+            ) => {
+                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                    &mut self.blocks,
+                    &self.expanded_code,
+                    *index,
+                    *block_id,
+                    self.cached_text_scale,
+                    |block| {
+                        let EditorBlock::Table { table, .. } = block else {
+                            return false;
+                        };
+                        match dir {
+                            HistoryDirection::Undo => table.delete_row_at(*row_idx).is_some(),
+                            HistoryDirection::Redo => table.insert_blank_row_at(*row_idx, *row_id),
+                        }
+                    },
+                ) else {
+                    return false;
+                };
+                bumped_block_ids.push(bid);
+                fast_path_block = Some((bid, height_changed));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableDeleteRow {
+                    index,
+                    block_id,
+                    row_idx,
+                    row_id,
+                    cells,
+                },
+            ) => {
+                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                    &mut self.blocks,
+                    &self.expanded_code,
+                    *index,
+                    *block_id,
+                    self.cached_text_scale,
+                    |block| {
+                        let EditorBlock::Table { table, .. } = block else {
+                            return false;
+                        };
+                        match dir {
+                            HistoryDirection::Undo => {
+                                table.insert_row_at(*row_idx, cells.clone(), *row_id, true)
+                            }
+                            HistoryDirection::Redo => table.delete_row_at(*row_idx).is_some(),
+                        }
+                    },
+                ) else {
+                    return false;
+                };
+                bumped_block_ids.push(bid);
+                fast_path_block = Some((bid, height_changed));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableInsertCol {
+                    index,
+                    block_id,
+                    col_idx,
+                    align,
+                    header,
+                },
+            ) => {
+                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                    &mut self.blocks,
+                    &self.expanded_code,
+                    *index,
+                    *block_id,
+                    self.cached_text_scale,
+                    |block| {
+                        let EditorBlock::Table { table, .. } = block else {
+                            return false;
+                        };
+                        match dir {
+                            HistoryDirection::Undo => table.delete_col_at(*col_idx).is_some(),
+                            HistoryDirection::Redo => {
+                                table.insert_blank_col_at(*col_idx, *align, (**header).clone())
+                            }
+                        }
+                    },
+                ) else {
+                    return false;
+                };
+                bumped_block_ids.push(bid);
+                fast_path_block = Some((bid, height_changed));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableDeleteCol {
+                    index,
+                    block_id,
+                    col_idx,
+                    align,
+                    header,
+                    cells,
+                },
+            ) => {
+                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                    &mut self.blocks,
+                    &self.expanded_code,
+                    *index,
+                    *block_id,
+                    self.cached_text_scale,
+                    |block| {
+                        let EditorBlock::Table { table, .. } = block else {
+                            return false;
+                        };
+                        match dir {
+                            HistoryDirection::Undo => table.insert_col_at(
+                                *col_idx,
+                                *align,
+                                (**header).clone(),
+                                cells.clone(),
+                                true,
+                            ),
+                            HistoryDirection::Redo => table.delete_col_at(*col_idx).is_some(),
+                        }
+                    },
+                ) else {
+                    return false;
+                };
+                bumped_block_ids.push(bid);
+                fast_path_block = Some((bid, height_changed));
+            }
+            (
+                DocumentMode::Preview,
+                history::HistoryOp::TableSetColAlign {
+                    index,
+                    block_id,
+                    col_idx,
+                    before,
+                    after,
+                },
+            ) => {
+                let target_align = match dir {
+                    HistoryDirection::Undo => *before,
+                    HistoryDirection::Redo => *after,
+                };
+                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                    &mut self.blocks,
+                    &self.expanded_code,
+                    *index,
+                    *block_id,
+                    self.cached_text_scale,
+                    |block| {
+                        let EditorBlock::Table { table, .. } = block else {
+                            return false;
+                        };
+                        table.set_col_align(*col_idx, target_align).is_some()
                     },
                 ) else {
                     return false;

@@ -25482,7 +25482,11 @@ let c = 3;
             focused_key(&rt).as_deref(),
             Some(table::cell_key(table_id, 3, 0).as_str())
         );
-        assert!(crate::table::table_state_clones() > 0);
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert!(matches!(
+            open_document(&rt.state).history.top_undo_op(),
+            Some(crate::history::HistoryOp::TableInsertRow { .. })
+        ));
         rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
         rt.frame(1.0 / 60.0);
         assert_eq!(table_total_rows(&rt), 3);
@@ -25500,7 +25504,11 @@ let c = 3;
             focused_key(&rt).as_deref(),
             Some(table::cell_key(table_id, 3, 1).as_str())
         );
-        assert!(crate::table::table_state_clones() > 0);
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert!(matches!(
+            open_document(&rt.state).history.top_undo_op(),
+            Some(crate::history::HistoryOp::TableInsertRow { .. })
+        ));
         rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
         rt.frame(1.0 / 60.0);
         assert_eq!(table_total_rows(&rt), 3);
@@ -25723,7 +25731,11 @@ let c = 3;
             focused_key(&rt).as_deref(),
             Some(table::cell_key(table_id, 1, 0).as_str())
         );
-        assert!(crate::table::table_state_clones() > 0);
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert!(matches!(
+            open_document(&rt.state).history.top_undo_op(),
+            Some(crate::history::HistoryOp::TableInsertRow { .. })
+        ));
         rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
         rt.frame(1.0 / 60.0);
         assert_eq!(table_total_rows(&rt), 1);
@@ -25741,7 +25753,11 @@ let c = 3;
             focused_key(&rt).as_deref(),
             Some(table::cell_key(table_id, 1, 0).as_str())
         );
-        assert!(crate::table::table_state_clones() > 0);
+        assert_eq!(crate::table::table_state_clones(), 0);
+        assert!(matches!(
+            open_document(&rt.state).history.top_undo_op(),
+            Some(crate::history::HistoryOp::TableInsertRow { .. })
+        ));
         rt.update(|s, tx| assert!(open_document_mut(s).apply_undo(tx)));
         rt.frame(1.0 / 60.0);
         assert_eq!(table_total_rows(&rt), 1);
@@ -49067,5 +49083,520 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn table_structural_and_format_toolbar_edits_zero_clones_and_single_block_find() {
+        let md = concat!(
+            "# Document Heading with needle\n\n",
+            "Intro paragraph with needle one.\n\n",
+            "| Col A | Col B | Col C |\n",
+            "| :--- | :---: | ---: |\n",
+            "| **needle** cell | plain cell | `code` needle |\n",
+            "| row2 needle | mid cell | tail |\n\n",
+            "Trailing paragraph with needle two.\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        let (para_id, table_id) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(1).expect("intro paragraph"),
+                doc.blocks.first_table_id().expect("table block"),
+            )
+        };
+
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let verify_action =
+            |rt: &mut Runtime<State>, label: &str, action: &mut dyn FnMut(&mut Runtime<State>)| {
+                rt.update(|s, _| {
+                    let doc = s.active_document_mut().unwrap();
+                    doc.reset_find_scan_counts();
+                    doc.blocks.reset_searchable_block_visit_count();
+                });
+                table::reset_table_clone_counters();
+                action(rt);
+                assert_eq!(
+                    table::table_state_clones(),
+                    0,
+                    "{label} must perform zero TableEditState clones"
+                );
+                let (full_scans, visited, incremental_matches) = {
+                    let doc = open_document(&rt.state);
+                    (
+                        doc.full_find_scan_count(),
+                        doc.blocks.searchable_block_visit_count(),
+                        doc.find_replace.matches.clone(),
+                    )
+                };
+                assert_eq!(
+                    full_scans, 0,
+                    "{label} must not trigger full-document refresh_find_matches"
+                );
+                assert_eq!(
+                    visited, 1,
+                    "{label} must scan only the single edited block for Find"
+                );
+                rt.update(|s, _| {
+                    s.active_document_mut().unwrap().refresh_find_matches();
+                });
+                assert_eq!(
+                    incremental_matches,
+                    open_document(&rt.state).find_replace.matches,
+                    "{label} incremental Find matches must match full rescan"
+                );
+            };
+
+        // Focus last cell (2, 2) and test Tab append.
+        click(&mut rt, &table::cell_key(table_id, 2, 2));
+        verify_action(&mut rt, "Tab append", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        });
+
+        // Active cell is now (3, 0) on the last row; test Enter append.
+        verify_action(&mut rt, "Enter append", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        });
+
+        // Test all five table toolbar actions: Add Row, Add Col, Align Col, Del Col, Del Row.
+        verify_action(&mut rt, "table-add-row", &mut |rt| {
+            click(rt, "table-add-row");
+        });
+        verify_action(&mut rt, "table-add-col", &mut |rt| {
+            click(rt, "table-add-col");
+        });
+        verify_action(&mut rt, "table-align-col", &mut |rt| {
+            click(rt, "table-align-col");
+        });
+        verify_action(&mut rt, "table-del-col", &mut |rt| {
+            click(rt, "table-del-col");
+        });
+        verify_action(&mut rt, "table-del-row", &mut |rt| {
+            click(rt, "table-del-row");
+        });
+
+        // Test formatting toolbar clicks inside a table cell.
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        for btn_key in [
+            "format-bold",
+            "format-italic",
+            "format-strike",
+            "format-code",
+        ] {
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().unwrap();
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_id)
+                    && let Some(cell) = table.cell_mut(1, 1)
+                {
+                    cell.set_selection(0, cell.text.len());
+                    cell.focused = true;
+                    table.active_cell = (1, 1);
+                }
+                doc.focused_block = Some(table_id);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("format-toolbar").is_some(),
+                "format toolbar must mount for table cell selection before {btn_key}"
+            );
+            verify_action(&mut rt, btn_key, &mut |rt| {
+                click(rt, btn_key);
+            });
+        }
+
+        // Test formatting toolbar click on a Rich paragraph block.
+        click(&mut rt, &format!("rich-block-{para_id}"));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(para_id)
+            {
+                let pos = edit.text.find("needle").unwrap();
+                edit.set_selection(pos, pos + "needle".len());
+                edit.focused = true;
+            }
+            doc.focused_block = Some(para_id);
+        });
+        rt.frame(1.0 / 60.0);
+        verify_action(&mut rt, "rich format-bold", &mut |rt| {
+            click(rt, "format-bold");
+        });
+    }
+
+    #[test]
+    fn table_structural_history_round_trip_undo_redo_preserves_state_row_ids_focus_and_caches() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct TableSnapshot {
+            headers: Vec<(String, Vec<rune::MarkRange>)>,
+            rows: Vec<Vec<(String, Vec<rune::MarkRange>)>>,
+            alignments: Vec<table::TableAlign>,
+            row_ids: Vec<u64>,
+            active_cell: (usize, usize),
+            markdown: String,
+            dirty: bool,
+        }
+
+        let capture = |rt: &Runtime<State>, table_id: u64| -> TableSnapshot {
+            let doc = open_document(&rt.state);
+            let idx = doc.blocks.position_by_id(table_id).unwrap();
+            let (headers, rows, alignments, row_ids, active_cell) = doc
+                .blocks
+                .with_block(idx, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => (
+                        table
+                            .headers
+                            .iter()
+                            .map(|c| (c.text.clone(), c.marks().to_vec()))
+                            .collect(),
+                        table
+                            .rows
+                            .iter()
+                            .map(|r| {
+                                r.iter()
+                                    .map(|c| (c.text.clone(), c.marks().to_vec()))
+                                    .collect()
+                            })
+                            .collect(),
+                        table.alignments.clone(),
+                        table.row_ids.clone(),
+                        table.active_cell,
+                    ),
+                    _ => panic!("expected table block"),
+                })
+                .unwrap();
+            TableSnapshot {
+                headers,
+                rows,
+                alignments,
+                row_ids,
+                active_cell,
+                markdown: doc.markdown_text(),
+                dirty: doc.is_dirty(),
+            }
+        };
+
+        let md = concat!(
+            "Intro paragraph.\n\n",
+            "| Name | Status | Notes |\n",
+            "|:--|:-:|--:|\n",
+            "| **Alpha** | `ok` | first row |\n",
+            "| *Beta* | ~~old~~ | second row |\n\n",
+            "Outro paragraph.\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("table block");
+
+        // Warm cached_metrics and cached_heights before editing.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("Alpha");
+            doc.refresh_find_matches();
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                table.ensure_row_heights(1.0, 680.0);
+            }
+        });
+        click(&mut rt, &table::cell_key(table_id, 1, 0));
+
+        let mut snapshots = Vec::new();
+        snapshots.push(capture(&rt, table_id));
+
+        // 1. Type into cell (1, 0) so pending_edit_snapshot is populated.
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("!".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).pending_edit_snapshot.is_some());
+        snapshots.push(capture(&rt, table_id));
+
+        // 2. Add Row via toolbar: must clear previous cell's pending_edit_snapshot
+        //    (subsequent focus on the new row's cell may initialize a fresh snapshot for (2, 0)).
+        click(&mut rt, "table-add-row");
+        assert!(
+            !matches!(
+                &open_document(&rt.state).pending_edit_snapshot,
+                Some(snap) if matches!(
+                    &snap.target,
+                    PendingEditTarget::TableCell { cell: (1, 0), .. }
+                )
+            ),
+            "structural table delta must clear stale pending_edit_snapshot for previous cell"
+        );
+        snapshots.push(capture(&rt, table_id));
+
+        // 3. Type into the newly inserted row cell (2, 0).
+        rt.key(KeyEvent {
+            key: Key::Text("Inserted".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).pending_edit_snapshot.is_some());
+        snapshots.push(capture(&rt, table_id));
+
+        // 4. Move to last cell and Tab append.
+        click(&mut rt, &table::cell_key(table_id, 3, 2));
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !matches!(
+                &open_document(&rt.state).pending_edit_snapshot,
+                Some(snap) if matches!(
+                    &snap.target,
+                    PendingEditTarget::TableCell { cell: (3, 2), .. }
+                )
+            ),
+            "Tab append must clear stale pending_edit_snapshot for previous cell"
+        );
+        snapshots.push(capture(&rt, table_id));
+
+        // 5. Enter append on the newly appended last row.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        snapshots.push(capture(&rt, table_id));
+
+        // 6. Add Col via toolbar.
+        click(&mut rt, "table-add-col");
+        snapshots.push(capture(&rt, table_id));
+
+        // 7. Align Col via toolbar.
+        click(&mut rt, "table-align-col");
+        snapshots.push(capture(&rt, table_id));
+
+        // 8. Delete non-empty formatted row (row 1: "**Alpha** | `ok` | ...").
+        click(&mut rt, &table::cell_key(table_id, 1, 0));
+        click(&mut rt, "table-del-row");
+        snapshots.push(capture(&rt, table_id));
+
+        // 9. Delete non-empty formatted column (col 1: "Status | ~~old~~ | ...").
+        click(&mut rt, &table::cell_key(table_id, 1, 1));
+        click(&mut rt, "table-del-col");
+        snapshots.push(capture(&rt, table_id));
+
+        let total_steps = snapshots.len() - 1;
+        // Undo all steps back to initial state, verifying 0 clones, 0 full find scans,
+        // preserved caches, and exact state/row_id/alignment restoration.
+        for step in (0..total_steps).rev() {
+            rt.update(|s, _| {
+                s.active_document_mut().unwrap().reset_find_scan_counts();
+            });
+            table::reset_table_clone_counters();
+            rt.update(|s, tx| {
+                assert!(
+                    s.active_document_mut().unwrap().apply_undo(tx),
+                    "undo step {step} must succeed"
+                );
+            });
+            assert_eq!(
+                table::table_state_clones(),
+                0,
+                "undo step {step} must perform zero TableEditState clones"
+            );
+            assert_eq!(
+                open_document(&rt.state).full_find_scan_count(),
+                0,
+                "undo step {step} must not trigger full find rescan"
+            );
+            {
+                let doc = open_document(&rt.state);
+                let idx = doc.blocks.position_by_id(table_id).unwrap();
+                let has_metrics = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => table.has_cached_metrics(),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                assert!(
+                    has_metrics,
+                    "undo step {step} must preserve cached_metrics in place"
+                );
+            }
+            rt.frame(1.0 / 60.0);
+            let actual = capture(&rt, table_id);
+            let expected = &snapshots[step];
+            assert_eq!(actual.headers, expected.headers, "headers at undo {step}");
+            assert_eq!(actual.rows, expected.rows, "rows at undo {step}");
+            assert_eq!(
+                actual.alignments, expected.alignments,
+                "alignments at undo {step}"
+            );
+            assert_eq!(actual.row_ids, expected.row_ids, "row_ids at undo {step}");
+            assert_eq!(
+                actual.markdown, expected.markdown,
+                "markdown at undo {step}"
+            );
+            assert_eq!(actual.dirty, expected.dirty, "dirty at undo {step}");
+        }
+
+        // Redo all steps forward, verifying 0 clones and exact restoration.
+        for (step, expected) in snapshots.iter().enumerate().skip(1) {
+            rt.update(|s, _| {
+                s.active_document_mut().unwrap().reset_find_scan_counts();
+            });
+            table::reset_table_clone_counters();
+            rt.update(|s, tx| {
+                assert!(
+                    s.active_document_mut().unwrap().apply_redo(tx),
+                    "redo step {step} must succeed"
+                );
+            });
+            assert_eq!(
+                table::table_state_clones(),
+                0,
+                "redo step {step} must perform zero TableEditState clones"
+            );
+            assert_eq!(
+                open_document(&rt.state).full_find_scan_count(),
+                0,
+                "redo step {step} must not trigger full find rescan"
+            );
+            rt.frame(1.0 / 60.0);
+            let actual = capture(&rt, table_id);
+            assert_eq!(actual.headers, expected.headers, "headers at redo {step}");
+            assert_eq!(actual.rows, expected.rows, "rows at redo {step}");
+            assert_eq!(
+                actual.alignments, expected.alignments,
+                "alignments at redo {step}"
+            );
+            assert_eq!(actual.row_ids, expected.row_ids, "row_ids at redo {step}");
+            assert_eq!(
+                actual.active_cell, expected.active_cell,
+                "active_cell at redo {step}"
+            );
+            assert_eq!(
+                actual.markdown, expected.markdown,
+                "markdown at redo {step}"
+            );
+            assert_eq!(actual.dirty, expected.dirty, "dirty at redo {step}");
+        }
+    }
+
+    #[test]
+    fn benchmark_large_table_structural_edits_and_undo_redo_memory() {
+        let mut md = String::with_capacity(120_000);
+        for i in 0..3 {
+            md.push_str(&format!(
+                "Leading paragraph {i} with searchable token alpha_{i}.\n\n"
+            ));
+        }
+        md.push_str("| H0 | H1 | H2 | H3 | H4 | H5 | H6 | H7 |\n");
+        md.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        for r in 0..200 {
+            md.push('|');
+            for c in 0..8 {
+                md.push_str(&format!(" r{r}_c{c}_alpha |"));
+            }
+            md.push('\n');
+        }
+        md.push('\n');
+        for i in 0..80 {
+            md.push_str(&format!(
+                "Trailing paragraph {i} with searchable token alpha_{i}.\n\n"
+            ));
+        }
+
+        let mut rt = runtime_with_markdown(&md);
+        let table_id = open_document(&rt.state)
+            .blocks
+            .first_table_id()
+            .expect("large table");
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("alpha");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Focus cell (1, 0) on the windowed 200x8 table so the table toolbar mounts.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.focused_block = Some(table_id);
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                let key = table.focus_cell(table_id, 1, 0);
+                tx.focus(key, false);
+            }
+            doc.bump_block_rev(table_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("table-toolbar").is_some());
+        rt.update(|s, _| {
+            s.active_document_mut().unwrap().reset_find_scan_counts();
+        });
+        table::reset_table_clone_counters();
+
+        let start = std::time::Instant::now();
+        // 8 structural edits across rows, columns, and alignments.
+        click(&mut rt, "table-add-row");
+        click(&mut rt, "table-add-row");
+        click(&mut rt, "table-align-col");
+        click(&mut rt, "table-align-col");
+        click(&mut rt, "table-del-row");
+        click(&mut rt, "table-add-col");
+        click(&mut rt, "table-del-col");
+        click(&mut rt, "table-del-col");
+
+        let history_bytes = open_document(&rt.state).history.history_heap_bytes();
+
+        for _ in 0..8 {
+            rt.update(|s, tx| {
+                assert!(s.active_document_mut().unwrap().apply_undo(tx));
+            });
+        }
+        for _ in 0..8 {
+            rt.update(|s, tx| {
+                assert!(s.active_document_mut().unwrap().apply_redo(tx));
+            });
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            table::table_state_clones(),
+            0,
+            "large table structural edits + undo/redo must perform 0 TableEditState clones"
+        );
+        assert_eq!(
+            open_document(&rt.state).full_find_scan_count(),
+            0,
+            "large table structural edits + undo/redo must perform 0 full find rescans"
+        );
+        // A full 200x8 table snapshot would be > 25 KiB per side (> 400 KiB for 8 edits * 2 snapshots).
+        // Compact structural deltas store only the single deleted row/column + inserted header (< 20 KiB total).
+        assert!(
+            history_bytes < 20_000,
+            "expected compact structural history bytes < 20_000, got {history_bytes} (elapsed={elapsed:?})"
+        );
     }
 }

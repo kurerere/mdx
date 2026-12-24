@@ -80,6 +80,41 @@ pub(crate) enum HistoryOp {
         before: Box<TextEdit>,
         after: Box<TextEdit>,
     },
+    TableInsertRow {
+        index: usize,
+        block_id: u64,
+        row_idx: usize,
+        row_id: u64,
+    },
+    TableDeleteRow {
+        index: usize,
+        block_id: u64,
+        row_idx: usize,
+        row_id: u64,
+        cells: Vec<TextEdit>,
+    },
+    TableInsertCol {
+        index: usize,
+        block_id: u64,
+        col_idx: usize,
+        align: crate::table::TableAlign,
+        header: Box<TextEdit>,
+    },
+    TableDeleteCol {
+        index: usize,
+        block_id: u64,
+        col_idx: usize,
+        align: crate::table::TableAlign,
+        header: Box<TextEdit>,
+        cells: Vec<TextEdit>,
+    },
+    TableSetColAlign {
+        index: usize,
+        block_id: u64,
+        col_idx: usize,
+        before: crate::table::TableAlign,
+        after: crate::table::TableAlign,
+    },
     CodeText {
         index: usize,
         block_id: u64,
@@ -629,6 +664,12 @@ impl DocumentHistory {
                 HistoryOp::MoveBlock { .. } => 0,
                 HistoryOp::TableCell { before, after, .. } => {
                     text_edit_bytes(before) + text_edit_bytes(after)
+                }
+                HistoryOp::TableInsertRow { .. } | HistoryOp::TableSetColAlign { .. } => 0,
+                HistoryOp::TableDeleteRow { cells, .. } => cells.iter().map(text_edit_bytes).sum(),
+                HistoryOp::TableInsertCol { header, .. } => text_edit_bytes(header),
+                HistoryOp::TableDeleteCol { header, cells, .. } => {
+                    text_edit_bytes(header) + cells.iter().map(text_edit_bytes).sum::<usize>()
                 }
                 HistoryOp::CodeText {
                     removed, inserted, ..
