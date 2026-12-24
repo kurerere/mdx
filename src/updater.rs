@@ -2932,6 +2932,7 @@ pub(crate) fn changelog_markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
 fn render_release_notes(
     notes: &str,
     key: &'static str,
+    label: &'static str,
     k: &Kit,
     content_width: f32,
     max_height: f32,
@@ -2946,7 +2947,7 @@ fn render_release_notes(
         })
         .build(k);
 
-    let scroller = k.focus_ring(
+    let scroller = crate::ui::accessible_scroll_region(
         col()
             .key(format!("{key}-scroll"))
             .w_full()
@@ -2955,13 +2956,12 @@ fn render_release_notes(
             .radius(8.0)
             .fill(k.c.layer_02)
             .border(0.5, k.c.border_muted)
-            .focusable(true)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
             .child(md),
-        2.0,
-        2.0,
+        label,
+        k,
     );
 
     col()
@@ -3011,6 +3011,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 render_release_notes(
                     &changelog.notes,
                     "changelog-notes",
+                    t.release_notes_label,
                     k,
                     dialog_w - 32.0,
                     notes_max_h,
@@ -3084,6 +3085,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 dialog = dialog.child(render_release_notes(
                     &release.notes,
                     "update-notes",
+                    t.release_notes_label,
                     k,
                     (dialog_w - 32.0).max(120.0),
                     180.0,

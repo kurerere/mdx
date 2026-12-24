@@ -3333,9 +3333,10 @@ impl OpenDocument {
                         caret,
                     })
                 }
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
-                    None
-                }
+                EditorBlock::Rule { .. }
+                | EditorBlock::Toc { .. }
+                | EditorBlock::Html { .. }
+                | EditorBlock::Image { .. } => None,
             })
             .flatten()
     }
@@ -5413,13 +5414,14 @@ impl OpenDocument {
             DocumentMode::Source | DocumentMode::Split => {
                 let mut touched = false;
                 for (old, new) in replacements {
+                    let formatted_new = crate::format::format_markdown_destination(new);
                     let wrapped_old = format!("<{old}>");
                     if self.edit.text.contains(&wrapped_old) {
-                        self.edit.text = self.edit.text.replace(&wrapped_old, new);
+                        self.edit.text = self.edit.text.replace(&wrapped_old, &formatted_new);
                         touched = true;
                     }
                     if self.edit.text.contains(old.as_str()) {
-                        self.edit.text = self.edit.text.replace(old.as_str(), new);
+                        self.edit.text = self.edit.text.replace(old.as_str(), &formatted_new);
                         touched = true;
                     }
                 }
@@ -7551,6 +7553,13 @@ impl OpenDocument {
                 self.insert_paragraph_at_inner(idx + 1, tx);
                 self.finish_splice_history(tok, idx + 2);
             }
+            SlashCommand::Toc => {
+                let toc_id = self.alloc_block_id();
+                self.blocks
+                    .replace_block(idx, EditorBlock::Toc { id: toc_id });
+                self.insert_paragraph_at_inner(idx + 1, tx);
+                self.finish_splice_history(tok, idx + 2);
+            }
             SlashCommand::Table => {
                 let table_id = self.alloc_block_id();
                 self.blocks.replace_block(
@@ -7614,7 +7623,8 @@ impl OpenDocument {
                     | SlashCommand::MathBlock
                     | SlashCommand::Frontmatter
                     | SlashCommand::Table
-                    | SlashCommand::Rule => unreachable!(),
+                    | SlashCommand::Rule
+                    | SlashCommand::Toc => unreachable!(),
                 };
                 if let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx)
                 {
@@ -7915,6 +7925,7 @@ impl OpenDocument {
                                 })
                             }
                             EditorBlock::Rule { .. }
+                            | EditorBlock::Toc { .. }
                             | EditorBlock::Html { .. }
                             | EditorBlock::Image { .. } => None,
                         })
