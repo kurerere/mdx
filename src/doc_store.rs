@@ -1445,22 +1445,25 @@ impl FootnoteIndex {
         }
     }
 
+    fn membership_differs_from(&self, other: &Self) -> bool {
+        self.defined_labels.len() != other.defined_labels.len()
+            || self.referenced_labels.len() != other.referenced_labels.len()
+            || self
+                .defined_labels
+                .keys()
+                .any(|k| !other.defined_labels.contains_key(k))
+            || self
+                .referenced_labels
+                .keys()
+                .any(|k| !other.referenced_labels.contains_key(k))
+    }
+
     fn rebuild(&mut self, slots: &[BlockSlot], raw_source: &str) {
         let mut next = Self::default();
         for slot in slots {
             next.insert_slot(slot, raw_source);
         }
-        let membership_changed = self.defined_labels.len() != next.defined_labels.len()
-            || self.referenced_labels.len() != next.referenced_labels.len()
-            || self
-                .defined_labels
-                .keys()
-                .any(|k| !next.defined_labels.contains_key(k))
-            || self
-                .referenced_labels
-                .keys()
-                .any(|k| !next.referenced_labels.contains_key(k));
-        next.rev = if membership_changed {
+        next.rev = if self.membership_differs_from(&next) {
             self.rev.wrapping_add(1)
         } else {
             self.rev
@@ -2059,8 +2062,77 @@ impl BlockStore {
             focus_clear_visits: Cell::new(0),
         }
     }
+}
 
-    pub(crate) fn from_markdown(source: String, next_id: &mut u64) -> Self {
+pub(crate) struct ReconciledBlockStore {
+    pub(crate) store: BlockStore,
+    pub(crate) removed_ids: Vec<u64>,
+    pub(crate) ref_map_affected_ids: Vec<u64>,
+}
+
+fn raw_slots_match(
+    prev_src: &str,
+    prev_slot: &BlockSlot,
+    new_src: &str,
+    new_slot: &BlockSlot,
+) -> bool {
+    let (BlockSlot::Raw(prev_meta), BlockSlot::Raw(new_meta)) = (prev_slot, new_slot) else {
+        return false;
+    };
+    if prev_meta.kind_tag() != new_meta.kind_tag() {
+        return false;
+    }
+    match (&prev_meta.summary, &new_meta.summary) {
+        (
+            RawBlockSummary::Rich {
+                heading_text: prev_heading,
+                ..
+            },
+            RawBlockSummary::Rich {
+                heading_text: new_heading,
+                ..
+            },
+        ) if prev_heading != new_heading => return false,
+        (
+            RawBlockSummary::Image {
+                alt: prev_alt,
+                url: prev_url,
+                title: prev_title,
+            },
+            RawBlockSummary::Image {
+                alt: new_alt,
+                url: new_url,
+                title: new_title,
+            },
+        ) if prev_alt != new_alt || prev_url != new_url || prev_title != new_title => {
+            return false;
+        }
+        _ => {}
+    }
+    let prev_block = prev_src.get(prev_meta.block_range.clone());
+    let new_block = new_src.get(new_meta.block_range.clone());
+    let prev_source = prev_src.get(prev_meta.source_range.clone());
+    let new_source = new_src.get(new_meta.source_range.clone());
+    prev_block.is_some() && prev_block == new_block && prev_source == new_source
+}
+
+fn slot_may_use_link_refs(slot: &BlockSlot, raw_source: &str) -> bool {
+    let BlockSlot::Raw(meta) = slot else {
+        return false;
+    };
+    matches!(
+        meta.kind_tag(),
+        BlockKindTag::Rich(_) | BlockKindTag::FootnoteDef
+    ) && raw_source
+        .get(meta.source_range.clone())
+        .is_some_and(|slice| slice.contains('['))
+}
+
+impl BlockStore {
+    fn parse_raw_slots(
+        source: String,
+        next_id: &mut u64,
+    ) -> (Arc<str>, String, LinkRefMap, Vec<BlockSlot>) {
         #[cfg(test)]
         RECORD_PARSE_ON_THREAD.with(|c| c.set(c.get() + 1));
 
@@ -2073,15 +2145,23 @@ impl BlockStore {
 
         let ref_defs = extract_link_ref_defs(src, &covered_ranges);
         let ref_map = parse_link_ref_defs(&ref_defs);
-        let mut id_to_index = HashMap::with_capacity(slots.len());
-        let mut footnote_index = FootnoteIndex::default();
-        for (idx, slot) in slots.iter_mut().enumerate() {
+        for slot in &mut slots {
             if let BlockSlot::Raw(meta) = slot
                 && matches!(meta.summary, RawBlockSummary::Html)
             {
                 let raw_chunk = src.get(meta.source_range.clone()).unwrap_or("");
                 meta.content_height = raw_chunk.lines().count().max(1) as f32 * 22.0 + 12.0;
             }
+        }
+        (raw_source, ref_defs, ref_map, slots)
+    }
+
+    pub(crate) fn from_markdown(source: String, next_id: &mut u64) -> Self {
+        let (raw_source, ref_defs, ref_map, slots) = Self::parse_raw_slots(source, next_id);
+        let src: &str = &raw_source;
+        let mut id_to_index = HashMap::with_capacity(slots.len());
+        let mut footnote_index = FootnoteIndex::default();
+        for (idx, slot) in slots.iter().enumerate() {
             id_to_index.insert(slot.id(), idx);
             footnote_index.insert_slot(slot, src);
         }
@@ -2106,6 +2186,128 @@ impl BlockStore {
             raw_height_scans: Cell::new(0),
             #[cfg(test)]
             focus_clear_visits: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn from_markdown_reconciled(
+        source: String,
+        prev: &Self,
+        next_id: &mut u64,
+    ) -> ReconciledBlockStore {
+        let mut scratch_id = 0u64;
+        let (raw_source, ref_defs, ref_map, mut slots) =
+            Self::parse_raw_slots(source, &mut scratch_id);
+        let prev_src: &str = &prev.raw_source;
+        let new_src: &str = &raw_source;
+
+        let prev_len = prev.slots.len();
+        let new_len = slots.len();
+        let min_len = prev_len.min(new_len);
+
+        let mut prefix = 0usize;
+        while prefix < min_len
+            && raw_slots_match(prev_src, &prev.slots[prefix], new_src, &slots[prefix])
+        {
+            prefix += 1;
+        }
+
+        let max_suffix = (prev_len - prefix).min(new_len - prefix);
+        let mut suffix = 0usize;
+        while suffix < max_suffix
+            && raw_slots_match(
+                prev_src,
+                &prev.slots[prev_len - 1 - suffix],
+                new_src,
+                &slots[new_len - 1 - suffix],
+            )
+        {
+            suffix += 1;
+        }
+
+        let old_end = prev_len - suffix;
+        let new_end = new_len - suffix;
+
+        for (slot, prev_slot) in slots[..prefix].iter_mut().zip(&prev.slots[..prefix]) {
+            if let BlockSlot::Raw(meta) = slot {
+                meta.id = prev_slot.id();
+            }
+        }
+        for slot in &mut slots[prefix..new_end] {
+            if let BlockSlot::Raw(meta) = slot {
+                meta.id = *next_id;
+                *next_id += 1;
+            }
+        }
+        for k in 0..suffix {
+            if let BlockSlot::Raw(meta) = &mut slots[new_len - 1 - k] {
+                meta.id = prev.slots[prev_len - 1 - k].id();
+            }
+        }
+
+        let removed_ids: Vec<u64> = prev.slots[prefix..old_end]
+            .iter()
+            .map(BlockSlot::id)
+            .collect();
+
+        let ref_map_changed = prev.ref_map != ref_map;
+        let mut ref_map_affected_ids = Vec::new();
+        if ref_map_changed {
+            for slot in slots[..prefix].iter().chain(slots[new_end..].iter()) {
+                if slot_may_use_link_refs(slot, new_src) {
+                    ref_map_affected_ids.push(slot.id());
+                }
+            }
+        }
+
+        let mut id_to_index = HashMap::with_capacity(slots.len());
+        let mut footnote_index = FootnoteIndex::default();
+        for (idx, slot) in slots.iter().enumerate() {
+            id_to_index.insert(slot.id(), idx);
+            footnote_index.insert_slot(slot, new_src);
+        }
+        footnote_index.rev = if prev.footnote_index.membership_differs_from(&footnote_index) {
+            prev.footnote_index.rev.wrapping_add(1)
+        } else {
+            prev.footnote_index.rev
+        };
+
+        let pending_metadata_delta = if prefix == prev_len && prefix == new_len {
+            PendingMetadataDelta::None
+        } else {
+            PendingMetadataDelta::Splice(MetadataSpliceDelta {
+                start: prefix,
+                old_end,
+                new_end,
+                removed_ids: removed_ids.clone(),
+            })
+        };
+
+        let store = Self {
+            raw_source,
+            ref_defs,
+            ref_map,
+            slots,
+            id_to_index,
+            focused_candidates: HashSet::new(),
+            footnote_index: Box::new(footnote_index),
+            live_cache: RefCell::new(LazyBlockCache::default()),
+            search_cache: RefCell::new(SearchTextCache::default()),
+            touched: false,
+            pending_metadata_delta,
+            #[cfg(test)]
+            raw_materializations: Cell::new(0),
+            #[cfg(test)]
+            searchable_block_visits: Cell::new(0),
+            #[cfg(test)]
+            raw_height_scans: Cell::new(0),
+            #[cfg(test)]
+            focus_clear_visits: Cell::new(0),
+        };
+
+        ReconciledBlockStore {
+            store,
+            removed_ids,
+            ref_map_affected_ids,
         }
     }
 
@@ -2570,6 +2772,20 @@ impl BlockStore {
 
     pub(crate) fn heading_info_at(&self, idx: usize) -> Option<(u64, usize, &str)> {
         self.slots.get(idx).and_then(BlockSlot::heading_info)
+    }
+
+    pub(crate) fn heading_line_start_offset_at(&self, idx: usize) -> Option<usize> {
+        if self.touched {
+            return None;
+        }
+        match self.slots.get(idx)? {
+            BlockSlot::Raw(meta) => {
+                let start = meta.source_range.start.min(self.raw_source.len());
+                let start = self.raw_source.floor_char_boundary(start);
+                Some(self.raw_source[..start].rfind('\n').map_or(0, |i| i + 1))
+            }
+            BlockSlot::Edited(_) => None,
+        }
     }
 
     pub(crate) fn image_info_at(&self, idx: usize) -> Option<(u64, &str, &str)> {
