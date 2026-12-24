@@ -12,7 +12,10 @@ use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
 use crate::document::*;
 use crate::error::ErrorBannerItem;
-use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
+use crate::format::{
+    copy_image_into_dir, format_toolbar_overlay, is_image_path, markdown_image_for_path,
+    resolve_attachment_dir,
+};
 use crate::i18n::{
     Language, app_error_message, error_save_config, strings, warning_corrupt_config,
     warning_unreadable_config,
@@ -1681,7 +1684,41 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
     let doc_path = s
         .active_document()
         .and_then(|d| d.path().map(ToOwned::to_owned));
-    let md = images
+    let resolved_paths: Vec<PathBuf> = if s.attachments.copy_dropped_images {
+        if let Some(doc_path) = doc_path.as_deref() {
+            let target_dir =
+                resolve_attachment_dir(doc_path, s.folder_tree.root.as_deref(), &s.attachments);
+            images
+                .iter()
+                .map(|p| copy_image_into_dir(p, &target_dir).unwrap_or_else(|_| p.clone()))
+                .collect()
+        } else {
+            let staged_dir = s
+                .active_document()
+                .and_then(|d| d.staged_assets_dirs.first().cloned())
+                .or_else(|| {
+                    tempfile::Builder::new()
+                        .prefix("mdx-staged-")
+                        .tempdir()
+                        .ok()
+                        .map(std::sync::Arc::new)
+                });
+            if let Some(dir) = staged_dir {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.record_staged_assets_dir(dir.clone());
+                }
+                images
+                    .iter()
+                    .map(|p| copy_image_into_dir(p, dir.path()).unwrap_or_else(|_| p.clone()))
+                    .collect()
+            } else {
+                images.to_vec()
+            }
+        }
+    } else {
+        images.to_vec()
+    };
+    let md = resolved_paths
         .iter()
         .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
         .collect::<Vec<_>>()
@@ -1720,6 +1757,7 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
                     }
                     EditorBlock::Code { .. }
                     | EditorBlock::Rule { .. }
+                    | EditorBlock::Toc { .. }
                     | EditorBlock::Html { .. }
                     | EditorBlock::Frontmatter { .. }
                     | EditorBlock::MathBlock { .. }

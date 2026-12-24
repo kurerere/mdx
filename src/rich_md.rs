@@ -425,6 +425,9 @@ pub(crate) enum EditorBlock {
     Rule {
         id: u64,
     },
+    Toc {
+        id: u64,
+    },
     Html {
         id: u64,
         raw: String,
@@ -457,6 +460,7 @@ impl EditorBlock {
             | Self::Code { id, .. }
             | Self::Table { id, .. }
             | Self::Rule { id }
+            | Self::Toc { id }
             | Self::Html { id, .. }
             | Self::Frontmatter { id, .. }
             | Self::MathBlock { id, .. }
@@ -471,6 +475,7 @@ impl EditorBlock {
             Self::Code { .. } => "</>",
             Self::Table { .. } => "⊞",
             Self::Rule { .. } => "—",
+            Self::Toc { .. } => "TOC",
             Self::Html { .. } => "H",
             Self::Frontmatter { .. } => "YAML",
             Self::MathBlock { .. } => "∑",
@@ -518,6 +523,7 @@ impl EditorBlock {
                 Self::Table { id, table: cloned }
             }
             Self::Rule { .. } => Self::Rule { id },
+            Self::Toc { .. } => Self::Toc { id },
             Self::Html { raw, .. } => Self::Html {
                 id,
                 raw: raw.clone(),
@@ -558,6 +564,7 @@ impl EditorBlock {
             Self::Code { .. } => BlockKindTag::Code,
             Self::Table { .. } => BlockKindTag::Table,
             Self::Rule { .. } => BlockKindTag::Rule,
+            Self::Toc { .. } => BlockKindTag::Toc,
             Self::Html { .. } => BlockKindTag::Html,
             Self::Frontmatter { .. } => BlockKindTag::Frontmatter,
             Self::MathBlock { .. } => BlockKindTag::MathBlock,
@@ -573,6 +580,7 @@ pub(crate) enum BlockKindTag {
     Code,
     Table,
     Rule,
+    Toc,
     Html,
     Frontmatter,
     MathBlock,
@@ -587,6 +595,7 @@ impl BlockKindTag {
             Self::Code => (10.0, 16.0),
             Self::Table => (10.0, 14.0),
             Self::Rule => (20.0, 20.0),
+            Self::Toc => (10.0, 14.0),
             Self::Html => (4.0, 10.0),
             Self::Frontmatter => (0.0, 16.0),
             Self::MathBlock => (10.0, 14.0),
@@ -703,6 +712,51 @@ impl StandaloneImageState {
         match std::mem::take(self) {
             Self::Complete { alt, url, title } => Some((alt, url, title)),
             _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum StandaloneTocState {
+    #[default]
+    Inactive,
+    Collecting(String),
+    NotStandalone,
+}
+
+impl StandaloneTocState {
+    fn begin_paragraph(&mut self, is_plain_paragraph: bool) {
+        *self = if is_plain_paragraph {
+            Self::Collecting(String::new())
+        } else {
+            Self::Inactive
+        };
+    }
+
+    fn on_text(&mut self, text: &str) {
+        if let Self::Collecting(buf) = self {
+            if buf.len() + text.len() <= 64 {
+                buf.push_str(text);
+            } else {
+                *self = Self::NotStandalone;
+            }
+        }
+    }
+
+    fn on_non_plain(&mut self) {
+        if matches!(self, Self::Collecting(_)) {
+            *self = Self::NotStandalone;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::Inactive;
+    }
+
+    fn take_is_toc(&mut self) -> bool {
+        match std::mem::take(self) {
+            Self::Collecting(buf) => buf.trim().eq_ignore_ascii_case("[TOC]"),
+            _ => false,
         }
     }
 }
@@ -1490,6 +1544,7 @@ pub(crate) trait MarkdownBlockSink {
         block_start: usize,
         block_end: usize,
     );
+    fn emit_toc(&mut self, block_start: usize, block_end: usize);
     fn emit_empty_alert(&mut self, alert: AlertKind, block_start: usize, block_end: usize);
     fn clear_paragraph_math(&mut self);
     fn on_frontmatter(&mut self, range: Range<usize>);
@@ -1551,6 +1606,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
     let mut skip_depth = 0usize;
     let mut img_depth = 0usize;
     let mut standalone_img = StandaloneImageState::Inactive;
+    let mut standalone_toc = StandaloneTocState::Inactive;
 
     let flush_pending_rich = |in_text_container: &mut Option<RichBlockKind>,
                               container_block_start: &mut Option<usize>,
@@ -1727,6 +1783,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                         container_block_start = Some(bs);
                         in_text_container = Some(kind);
                         standalone_img.begin_paragraph(kind == RichBlockKind::Paragraph);
+                        standalone_toc.begin_paragraph(kind == RichBlockKind::Paragraph);
                     }
                     Tag::MetadataBlock(MetadataBlockKind::YamlStyle) => {
                         let ls = line_start_at(src, range.start);
@@ -1782,6 +1839,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                             range.start,
                         );
                         standalone_img.on_other_inline_tag();
+                        standalone_toc.on_non_plain();
                         sink.on_inline_tag_start(tag, &range);
                     }
                     Tag::Image {
@@ -1797,6 +1855,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                             range.start,
                         );
                         standalone_img.on_image_start(dest_url.as_ref(), title.as_ref());
+                        standalone_toc.on_non_plain();
                         img_depth += 1;
                         sink.on_image_start(dest_url, &range);
                     }
@@ -1823,18 +1882,30 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                                 && sink.try_finish_display_math(bs, block_end)
                             {
                                 standalone_img.reset();
+                                standalone_toc.reset();
                             } else if kind == RichBlockKind::Paragraph
                                 && let Some((alt, url, title)) = standalone_img.take_complete()
                             {
+                                standalone_toc.reset();
                                 sink.emit_standalone_image(alt, url, title, bs, block_end);
+                            } else if kind == RichBlockKind::Paragraph
+                                && standalone_toc.take_is_toc()
+                                && src
+                                    .get(bs..block_end)
+                                    .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("[TOC]"))
+                            {
+                                standalone_img.reset();
+                                sink.emit_toc(bs, block_end);
                             } else {
                                 sink.clear_paragraph_math();
                                 standalone_img.reset();
+                                standalone_toc.reset();
                                 sink.flush_rich(kind, bs, range.end);
                             }
                         } else {
                             sink.clear_paragraph_math();
                             standalone_img.reset();
+                            standalone_toc.reset();
                         }
                     }
                     TagEnd::Item => {
@@ -1892,6 +1963,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                     range.start,
                 );
                 standalone_img.on_text(&t);
+                standalone_toc.on_text(&t);
                 sink.on_text(&t, &range);
             }
             Event::InlineMath(tex) => {
@@ -1905,6 +1977,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                     range.start,
                 );
                 standalone_img.on_other_inline_tag();
+                standalone_toc.on_non_plain();
                 sink.on_inline_math(&tex, &range);
             }
             Event::DisplayMath(tex) => {
@@ -1918,6 +1991,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                     range.start,
                 );
                 standalone_img.on_other_inline_tag();
+                standalone_toc.on_non_plain();
                 sink.on_display_math(
                     &tex,
                     in_text_container == Some(RichBlockKind::Paragraph),
@@ -1935,6 +2009,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                     range.start,
                 );
                 standalone_img.on_other_inline_tag();
+                standalone_toc.on_non_plain();
                 sink.on_footnote_ref(&label, &range);
             }
             Event::Code(code) => {
@@ -1948,6 +2023,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                     range.start,
                 );
                 standalone_img.on_code(&code);
+                standalone_toc.on_non_plain();
                 sink.on_code(&code, img_depth > 0, &range);
             }
             Event::InlineHtml(html) => {
@@ -1961,10 +2037,12 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                     range.start,
                 );
                 standalone_img.on_inline_html();
+                standalone_toc.on_non_plain();
                 sink.on_inline_html(&html, &range);
             }
             Event::SoftBreak | Event::HardBreak => {
                 standalone_img.on_break();
+                standalone_toc.on_non_plain();
                 sink.on_break(&range);
             }
             Event::Rule => {
@@ -2114,6 +2192,15 @@ impl MarkdownBlockSink for EagerBlockSink<'_> {
             url,
             title,
         });
+    }
+
+    fn emit_toc(&mut self, _block_start: usize, _block_end: usize) {
+        self.para_display_math = None;
+        self.cur_text.clear();
+        self.cur_marks.clear();
+        self.inline_stack.clear();
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Toc { id });
     }
 
     fn emit_empty_alert(&mut self, alert: AlertKind, _block_start: usize, _block_end: usize) {
@@ -2397,6 +2484,7 @@ pub(crate) enum EditedBlockSnapshot {
         markdown: String,
     },
     Rule,
+    Toc,
     Html {
         raw: String,
     },
@@ -2432,6 +2520,7 @@ impl EditedBlockSnapshot {
                 markdown: serialize_gfm_table(table),
             },
             EditorBlock::Rule { .. } => Self::Rule,
+            EditorBlock::Toc { .. } => Self::Toc,
             EditorBlock::Html { raw, .. } => Self::Html { raw: raw.clone() },
             EditorBlock::Frontmatter { edit, .. } => Self::Frontmatter {
                 text: edit.text.clone(),
@@ -2482,6 +2571,7 @@ impl EditedBlockSnapshot {
             Self::Code { fence, text } => out.write_str(&serialize_code_block(fence, text)),
             Self::Table { markdown } => out.write_str(markdown),
             Self::Rule => out.write_str("---"),
+            Self::Toc => out.write_str("[TOC]"),
             Self::Html { raw } => out.write_str(raw),
             Self::Frontmatter { text } => write_frontmatter_markdown(out, text),
             Self::MathBlock { text } => write_math_block_markdown(out, text),
@@ -2613,6 +2703,9 @@ pub(crate) fn write_editor_block_markdown<W: std::fmt::Write>(
         }
         EditorBlock::Rule { .. } => {
             out.write_str("---")?;
+        }
+        EditorBlock::Toc { .. } => {
+            out.write_str("[TOC]")?;
         }
         EditorBlock::Html { raw, .. } => {
             out.write_str(raw)?;
@@ -3926,5 +4019,78 @@ mod tests {
                 _ => panic!("mismatched block kinds after roundtrip"),
             }
         }
+    }
+
+    #[test]
+    fn toc_parses_case_insensitively_and_roundtrips() {
+        let md = concat!(
+            "[TOC]\n\n",
+            "[toc]\n\n",
+            "  [Toc]  \n\n",
+            "# Heading One\n\n",
+            "See [TOC] inline text.\n\n",
+            "`[TOC]`\n\n",
+            "\\[TOC\\]\n\n",
+            "```markdown\n[TOC]\n```\n\n",
+            "> [TOC]\n\n",
+            "- [TOC]\n",
+        );
+
+        let mut next_id = 1u64;
+        let (blocks, ref_defs) = markdown_to_blocks(md, &mut next_id);
+        assert_eq!(blocks.len(), 10);
+        assert!(matches!(blocks[0], EditorBlock::Toc { .. }));
+        assert!(matches!(blocks[1], EditorBlock::Toc { .. }));
+        assert!(matches!(blocks[2], EditorBlock::Toc { .. }));
+        assert!(matches!(
+            blocks[3],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Heading(1),
+                ..
+            }
+        ));
+        assert!(matches!(
+            blocks[4],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                ..
+            }
+        ));
+        assert!(matches!(
+            blocks[5],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                ..
+            }
+        ));
+        assert!(matches!(
+            blocks[6],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Paragraph,
+                ..
+            }
+        ));
+        assert!(matches!(blocks[7], EditorBlock::Code { .. }));
+        assert!(matches!(
+            blocks[8],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Quote { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            blocks[9],
+            EditorBlock::Rich {
+                kind: RichBlockKind::Bullet { .. },
+                ..
+            }
+        ));
+
+        let serialized = blocks_to_markdown(&blocks[..4], &ref_defs);
+        assert_eq!(serialized, "[TOC]\n\n[TOC]\n\n[TOC]\n\n# Heading One\n");
+        assert!(matches!(
+            EditedBlockSnapshot::from_editor_block(&blocks[0]),
+            EditedBlockSnapshot::Toc
+        ));
     }
 }
