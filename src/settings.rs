@@ -116,7 +116,7 @@ impl Theme {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
     #[default]
@@ -139,8 +139,13 @@ pub struct ThemePalette {
     pub text_faint: Color,
     pub text_accent: Color,
     pub border_base: Color,
+    pub border_muted: Color,
     pub border_focus: Color,
     pub icon_faint: Color,
+    pub danger_fg: Color,
+    pub danger_border: Color,
+    pub warning_fg: Color,
+    pub warning_border: Color,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,84 +232,132 @@ impl ThemePreset {
 
     pub fn native_palette(self) -> ThemePalette {
         match self {
-            Self::Light => ThemePalette {
-                page: hex_color("#ffffff"),
-                bg_base: hex_color("#ffffff"),
-                layer_01: rune::oklch(0.958, 0.004, 265.0),
-                layer_02: hex_color("#e4e6eb"),
-                text_base: rune::oklch(0.225, 0.006, 265.0),
-                text_muted: hex_color("#52565e"),
-                text_faint: hex_color("#5f646d"),
-                text_accent: hex_color("#175cc0"),
-                border_base: hex_color("#757a82"),
-                border_focus: hex_color("#175cc0"),
-                icon_faint: hex_color("#696e77"),
-            },
-            Self::Dark => ThemePalette {
-                page: rune::oklch(0.185, 0.004, 265.0),
-                bg_base: rune::oklch(0.232, 0.005, 265.0),
-                layer_01: rune::oklch(0.185, 0.004, 265.0),
-                layer_02: hex_color("#28292b"),
-                text_base: rune::oklch(0.955, 0.003, 265.0),
-                text_muted: hex_color("#b2b6bd"),
-                text_faint: hex_color("#9ca1aa"),
-                text_accent: hex_color("#6cb0ff"),
-                border_base: hex_color("#7d818a"),
-                border_focus: hex_color("#6cb0ff"),
-                icon_faint: hex_color("#8c919a"),
-            },
-            Self::Sepia => ThemePalette {
-                page: hex_color("#f6f0e4"),
-                bg_base: hex_color("#f1e9da"),
-                layer_01: hex_color("#ebe1ce"),
-                layer_02: hex_color("#e3d7c0"),
-                text_base: hex_color("#33261a"),
-                text_muted: hex_color("#544230"),
-                text_faint: hex_color("#63503d"),
-                text_accent: hex_color("#8e4312"),
-                border_base: hex_color("#7a6854"),
-                border_focus: hex_color("#8e4312"),
-                icon_faint: hex_color("#73614d"),
-            },
-            Self::Nord => ThemePalette {
-                page: hex_color("#2e3440"),
-                bg_base: hex_color("#272c36"),
-                layer_01: hex_color("#3b4252"),
-                layer_02: hex_color("#434c5e"),
-                text_base: hex_color("#eceff4"),
-                text_muted: hex_color("#cfd7e3"),
-                text_faint: hex_color("#b8c2d2"),
-                text_accent: hex_color("#98cedc"),
-                border_base: hex_color("#9aa5b8"),
-                border_focus: hex_color("#98cedc"),
-                icon_faint: hex_color("#a4afc2"),
-            },
-            Self::SolarizedLight => ThemePalette {
-                page: hex_color("#fdf6e3"),
-                bg_base: hex_color("#f5eedb"),
-                layer_01: hex_color("#eee8d5"),
-                layer_02: hex_color("#e5dec9"),
-                text_base: hex_color("#2f444c"),
-                text_muted: hex_color("#43565d"),
-                text_faint: hex_color("#4f6269"),
-                text_accent: hex_color("#146296"),
-                border_base: hex_color("#6d7b7f"),
-                border_focus: hex_color("#146296"),
-                icon_faint: hex_color("#65757a"),
-            },
-            Self::SolarizedDark => ThemePalette {
-                page: hex_color("#002b36"),
-                bg_base: hex_color("#00252f"),
-                layer_01: hex_color("#073642"),
-                layer_02: hex_color("#0d4452"),
-                text_base: hex_color("#d3dfdf"),
-                text_muted: hex_color("#b2c5c8"),
-                text_faint: hex_color("#9db3b7"),
-                text_accent: hex_color("#67b8f0"),
-                border_base: hex_color("#7f979c"),
-                border_focus: hex_color("#67b8f0"),
-                icon_faint: hex_color("#8aa1a6"),
-            },
+            Self::Light => {
+                let text_base = rune::oklch(0.225, 0.006, 265.0);
+                ThemePalette {
+                    page: hex_color("#ffffff"),
+                    bg_base: hex_color("#ffffff"),
+                    layer_01: rune::oklch(0.958, 0.004, 265.0),
+                    layer_02: hex_color("#e4e6eb"),
+                    text_base,
+                    text_muted: hex_color("#52565e"),
+                    text_faint: hex_color("#5f646d"),
+                    text_accent: hex_color("#175cc0"),
+                    border_base: hex_color("#757a82"),
+                    border_muted: text_base.alpha(0.56),
+                    border_focus: hex_color("#175cc0"),
+                    icon_faint: hex_color("#696e77"),
+                    danger_fg: hex_color("#b42318"),
+                    danger_border: hex_color("#c8372d"),
+                    warning_fg: hex_color("#7a4f00"),
+                    warning_border: hex_color("#8c5e00"),
+                }
+            }
+            Self::Dark => {
+                let text_base = rune::oklch(0.955, 0.003, 265.0);
+                ThemePalette {
+                    page: rune::oklch(0.185, 0.004, 265.0),
+                    bg_base: rune::oklch(0.232, 0.005, 265.0),
+                    layer_01: rune::oklch(0.185, 0.004, 265.0),
+                    layer_02: hex_color("#28292b"),
+                    text_base,
+                    text_muted: hex_color("#b2b6bd"),
+                    text_faint: hex_color("#9ca1aa"),
+                    text_accent: hex_color("#6cb0ff"),
+                    border_base: hex_color("#7d818a"),
+                    border_muted: text_base.alpha(0.52),
+                    border_focus: hex_color("#6cb0ff"),
+                    icon_faint: hex_color("#8c919a"),
+                    danger_fg: hex_color("#ff8b85"),
+                    danger_border: hex_color("#f06b65"),
+                    warning_fg: hex_color("#f5c242"),
+                    warning_border: hex_color("#d9a326"),
+                }
+            }
+            Self::Sepia => {
+                let text_base = hex_color("#33261a");
+                ThemePalette {
+                    page: hex_color("#f6f0e4"),
+                    bg_base: hex_color("#f1e9da"),
+                    layer_01: hex_color("#ebe1ce"),
+                    layer_02: hex_color("#e3d7c0"),
+                    text_base,
+                    text_muted: hex_color("#544230"),
+                    text_faint: hex_color("#63503d"),
+                    text_accent: hex_color("#8e4312"),
+                    border_base: hex_color("#7a6854"),
+                    border_muted: text_base.alpha(0.60),
+                    border_focus: hex_color("#8e4312"),
+                    icon_faint: hex_color("#73614d"),
+                    danger_fg: hex_color("#9e221b"),
+                    danger_border: hex_color("#b5332b"),
+                    warning_fg: hex_color("#6e4700"),
+                    warning_border: hex_color("#805600"),
+                }
+            }
+            Self::Nord => {
+                let text_base = hex_color("#eceff4");
+                ThemePalette {
+                    page: hex_color("#2e3440"),
+                    bg_base: hex_color("#272c36"),
+                    layer_01: hex_color("#3b4252"),
+                    layer_02: hex_color("#434c5e"),
+                    text_base,
+                    text_muted: hex_color("#cfd7e3"),
+                    text_faint: hex_color("#b8c2d2"),
+                    text_accent: hex_color("#98cedc"),
+                    border_base: hex_color("#9aa5b8"),
+                    border_muted: text_base.alpha(0.60),
+                    border_focus: hex_color("#98cedc"),
+                    icon_faint: hex_color("#a4afc2"),
+                    danger_fg: hex_color("#ffa6a8"),
+                    danger_border: hex_color("#f08286"),
+                    warning_fg: hex_color("#f2d080"),
+                    warning_border: hex_color("#ddb55c"),
+                }
+            }
+            Self::SolarizedLight => {
+                let text_base = hex_color("#2f444c");
+                ThemePalette {
+                    page: hex_color("#fdf6e3"),
+                    bg_base: hex_color("#f5eedb"),
+                    layer_01: hex_color("#eee8d5"),
+                    layer_02: hex_color("#e5dec9"),
+                    text_base,
+                    text_muted: hex_color("#43565d"),
+                    text_faint: hex_color("#4f6269"),
+                    text_accent: hex_color("#146296"),
+                    border_base: hex_color("#6d7b7f"),
+                    border_muted: text_base.alpha(0.64),
+                    border_focus: hex_color("#146296"),
+                    icon_faint: hex_color("#65757a"),
+                    danger_fg: hex_color("#a31f24"),
+                    danger_border: hex_color("#b83034"),
+                    warning_fg: hex_color("#6e4c00"),
+                    warning_border: hex_color("#805a00"),
+                }
+            }
+            Self::SolarizedDark => {
+                let text_base = hex_color("#d3dfdf");
+                ThemePalette {
+                    page: hex_color("#002b36"),
+                    bg_base: hex_color("#00252f"),
+                    layer_01: hex_color("#073642"),
+                    layer_02: hex_color("#0d4452"),
+                    text_base,
+                    text_muted: hex_color("#b2c5c8"),
+                    text_faint: hex_color("#9db3b7"),
+                    text_accent: hex_color("#67b8f0"),
+                    border_base: hex_color("#7f979c"),
+                    border_muted: text_base.alpha(0.58),
+                    border_focus: hex_color("#67b8f0"),
+                    icon_faint: hex_color("#8aa1a6"),
+                    danger_fg: hex_color("#ff958e"),
+                    danger_border: hex_color("#f2726b"),
+                    warning_fg: hex_color("#f0c24b"),
+                    warning_border: hex_color("#d6a52e"),
+                }
+            }
         }
     }
 
