@@ -87,6 +87,71 @@ pub(crate) fn control_border_strong(k: &Kit) -> Color {
     k.alpha(k.c.text_base, alpha)
 }
 
+pub(crate) fn active_focus_border(k: &Kit) -> Color {
+    k.alpha(k.c.border_focus, 0.88)
+}
+
+pub(crate) fn blockquote_bar_color(k: &Kit) -> Color {
+    control_border(k)
+}
+
+pub(crate) fn workspace_search_match_bg(k: &Kit) -> Color {
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light | ThemePreset::Sepia | ThemePreset::SolarizedLight => 0.40,
+        ThemePreset::Dark => 0.18,
+        ThemePreset::Nord => 0.24,
+        ThemePreset::SolarizedDark => 0.22,
+    };
+    rune::oklch(0.84, 0.14, 85.0).alpha(alpha)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FootnoteChipPalette {
+    pub(crate) bg: Color,
+    pub(crate) hover: Color,
+    pub(crate) fg: Color,
+    pub(crate) border: Option<(f32, Color)>,
+}
+
+pub(crate) fn footnote_chip_palette(k: &Kit, defined: bool) -> FootnoteChipPalette {
+    use crate::settings::ThemePreset;
+    let c = &k.c;
+    let preset = ThemePreset::from_kit(k);
+    if defined {
+        let rest_alpha = if k.dark { 0.14 } else { 0.10 };
+        let hover_alpha = match preset {
+            ThemePreset::Light => 0.18,
+            ThemePreset::Dark => 0.24,
+            ThemePreset::Sepia => 0.15,
+            ThemePreset::Nord => 0.18,
+            ThemePreset::SolarizedLight => 0.13,
+            ThemePreset::SolarizedDark => 0.20,
+        };
+        FootnoteChipPalette {
+            bg: k.alpha(c.border_focus, rest_alpha),
+            hover: k.alpha(c.border_focus, hover_alpha),
+            fg: c.border_focus,
+            border: None,
+        }
+    } else {
+        let hover_alpha = match preset {
+            ThemePreset::Light => 0.16,
+            ThemePreset::Dark => 0.20,
+            ThemePreset::Sepia => 0.14,
+            ThemePreset::Nord => 0.16,
+            ThemePreset::SolarizedLight => 0.14,
+            ThemePreset::SolarizedDark => 0.18,
+        };
+        FootnoteChipPalette {
+            bg: c.warning.bg,
+            hover: k.alpha(c.warning.fg, hover_alpha),
+            fg: c.warning.fg,
+            border: Some((0.75, c.warning.border)),
+        }
+    }
+}
+
 pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
     use crate::settings::ThemePreset;
     let (rest, hover) = match ThemePreset::from_kit(k) {
@@ -536,6 +601,26 @@ pub(crate) fn focusable_button_ring(el: El, k: &Kit) -> El {
     k.focus_ring(el, 2.0, 2.0)
 }
 
+pub(crate) fn danger_button(label: &'static str, k: &Kit) -> Button {
+    let danger_fg = k.c.danger.fg;
+    let danger_bg = k.c.danger.bg;
+    let danger_border = k.c.danger.border;
+    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
+    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
+    Button::new(label)
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular)
+        .skin_with(move |skin| {
+            skin.fill(danger_bg)
+                .ring(Some((1.0, danger_border)))
+                .ink(danger_fg)
+                .icon(danger_fg)
+                .hover(danger_hover)
+                .pressed(danger_pressed)
+                .shadows(Vec::new())
+        })
+}
+
 pub(crate) fn focus_border_color(focused: bool, hairline: Color, k: &Kit) -> Color {
     if focused { k.c.border_focus } else { hairline }
 }
@@ -775,6 +860,7 @@ fn dual_pane_slot_view(
                 lang,
                 k,
                 pane_content_h,
+                pane_layout.focus_mode,
                 pane_layout.typewriter_mode,
                 drawer_spring,
                 reduced_motion,
@@ -982,6 +1068,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 lang,
                 k,
                 height,
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -1004,6 +1091,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             lang,
                             k,
                             height,
+                            s.focus_mode,
                             s.typewriter_mode,
                             drawer_spring,
                             cx.is_reduced_motion(),
@@ -1047,6 +1135,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 lang,
                 k,
                 height,
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -1103,7 +1192,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 k,
                 cx.is_reduced_motion(),
             ))
-            .child(word_count_pill(document, lang, k));
+            .child(document_status_cluster(s, document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(
                 document, pane_w, lang, k,
@@ -1372,11 +1461,21 @@ pub(crate) fn document_notice_bar(
                 .gap(6.0)
                 .center_y()
                 .child(
+                    Button::new(t.external_change_review_action)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            request_conflict_diff_for_tab(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-review-changes"),
+                )
+                .child(
                     Button::new(t.reload_confirm_action)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            reload_tab_from_disk_force(s, tab_id, tx);
+                            request_reload_tab(s, tab_id, tx);
                         })
                         .build(k)
                         .key("notice-reload"),
@@ -1774,10 +1873,17 @@ pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: 
     k.c.text_faint = palette.text_faint;
     k.c.text_accent = palette.text_accent;
     k.c.border_base = palette.border_base;
+    k.c.border_muted = palette.border_muted;
     k.c.border_focus = palette.border_focus;
     k.c.icon_accent = palette.text_accent;
     k.c.icon_muted = palette.text_muted;
     k.c.icon_faint = palette.icon_faint;
+    k.c.danger.fg = palette.danger_fg;
+    k.c.danger.border = palette.danger_border;
+    k.c.danger.icon = palette.danger_fg;
+    k.c.warning.fg = palette.warning_fg;
+    k.c.warning.border = palette.warning_border;
+    k.c.warning.icon = palette.warning_fg;
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
         ..DialogMetrics::kit(&k)
@@ -2029,6 +2135,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
     let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
+    cx.help_look(rune::HelpLook::system(k.dark).on_focus(true));
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
     let mut root = col()

@@ -146,7 +146,7 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::Print => {
             if s.active_document().is_some() {
-                request_print_active_document(s, tx)
+                request_print_active_document(s)
             } else {
                 false
             }
@@ -211,12 +211,12 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         ShortcutAction::FocusOtherPane => s.focus_other_pane(),
         ShortcutAction::CloseSecondaryPane => s.close_secondary_pane(),
         ShortcutAction::ToggleSidebar => {
-            s.toggle_sidebar(tx);
+            s.toggle_sidebar();
             true
         }
         ShortcutAction::ToggleOutline => {
             if s.active_document().is_some() {
-                toggle_outline(s, tx);
+                toggle_outline(s);
                 true
             } else {
                 false
@@ -292,7 +292,7 @@ pub(crate) fn toggle_split_mode(s: &mut State, tx: &mut Tx) {
     }
 }
 
-pub(crate) fn toggle_outline(s: &mut State, _tx: &mut Tx) {
+pub(crate) fn toggle_outline(s: &mut State) {
     s.outline_drag = None;
     s.split_drag = None;
     s.reset_outline_minimap_state();

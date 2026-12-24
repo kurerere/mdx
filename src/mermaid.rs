@@ -132,12 +132,25 @@ pub(crate) fn mermaid_node_border(k: &Kit) -> rune::Color {
     crate::ui::control_border(k)
 }
 
+pub(crate) fn mermaid_line_color(k: &Kit) -> rune::Color {
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => 0.58,
+        ThemePreset::Dark => 0.56,
+        ThemePreset::Sepia => 0.62,
+        ThemePreset::Nord => 0.62,
+        ThemePreset::SolarizedLight => 0.66,
+        ThemePreset::SolarizedDark => 0.60,
+    };
+    k.alpha(k.c.text_base, alpha)
+}
+
 pub(crate) fn mermaid_style(k: &Kit, max_width: f32) -> MarkdownStyle {
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.12 });
     let node_fill = if k.dark { c.layer_02 } else { c.bg_base };
     let node_border = mermaid_node_border(k);
-    let line = k.alpha(c.text_base, if k.dark { 0.56 } else { 0.48 });
+    let line = mermaid_line_color(k);
     let cluster_fill = k.alpha(c.text_base, if k.dark { 0.04 } else { 0.03 });
     MarkdownStyle::from_kit(k)
         .diagram(node_fill, node_border, line)
@@ -528,7 +541,7 @@ impl MermaidWorker {
             let fallback_results = {
                 let mut worker = lock(&self.worker);
                 worker.enqueue(job);
-                if worker.has_pending_or_in_flight() {
+                if worker.has_worker() {
                     Vec::new()
                 } else {
                     // Synchronous fallback ran when OS thread creation failed.
@@ -1214,7 +1227,7 @@ pub(crate) fn render_mermaid_error_banner(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let border = k.alpha(c.danger.icon, if k.dark { 0.35 } else { 0.25 });
+    let border = c.danger.border;
     let bg = k.alpha(c.danger.bg, if k.dark { 0.55 } else { 0.85 });
     let a11y_label = if message.trim().is_empty() {
         format!("{}. {}", t.mermaid_error_title, t.mermaid_error_hint)
