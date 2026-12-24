@@ -6872,7 +6872,7 @@ mod suite {
 
         // Resolve Save As -> completes untitled save -> invokes confirm_restart.
         rt.update(|s, tx| {
-            save_dialog_result_for_tab(s, 11, Ok(Some(untitled_path.clone())), tx);
+            save_dialog_result_for_tab(s, 11, Ok(Some(untitled_path.clone())));
             s.doc_save_worker.flush();
             assert!(s.apply_completed_document_saves(tx));
         });
@@ -7019,8 +7019,8 @@ mod suite {
                 .as_ref()
                 .is_some_and(|p| p.awaiting_save_as)
         );
-        rt.update(|s, tx| {
-            save_dialog_result_for_tab(s, 1, Ok(None), tx);
+        rt.update(|s, _| {
+            save_dialog_result_for_tab(s, 1, Ok(None));
         });
         assert!(rt.state.pending_after_save.is_none());
         assert!(matches!(
@@ -20115,7 +20115,7 @@ let c = 3;
 
         // save_dialog_result_for_tab also enqueues without UI-thread sync_all.
         let tab_id = s.active_tab().id;
-        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(save_as_path.clone())), &mut tx);
+        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(save_as_path.clone())));
         assert_eq!(
             document_save_sync_all_count_on_current_thread(),
             sync_before,
@@ -20595,7 +20595,7 @@ let c = 3;
         assert_eq!(s.active_tab().id, untitled_id);
 
         // Resolving Save As enqueues untitled save; completing it finishes CloseWindow.
-        save_dialog_result_for_tab(&mut s, untitled_id, Ok(Some(p_untitled.clone())), &mut tx);
+        save_dialog_result_for_tab(&mut s, untitled_id, Ok(Some(p_untitled.clone())));
         s.doc_save_worker.flush();
         assert!(s.apply_completed_document_saves(&mut tx));
         assert_eq!(
@@ -27843,7 +27843,7 @@ Tail paragraph
         let mut tx = Tx::default();
 
         // Hide sidebar, create a file externally, verify focus does not scan, then reopen sidebar.
-        state.toggle_sidebar(&mut tx);
+        state.toggle_sidebar();
         assert!(!state.sidebar_open);
         std::fs::write(root.join("created-while-closed.md"), "# Closed\n").unwrap();
 
@@ -27852,7 +27852,7 @@ Tail paragraph
         state.folder_scan_worker.flush();
         assert_eq!(state.folder_scan_worker.jobs_completed(), jobs_before_focus);
 
-        state.toggle_sidebar(&mut tx);
+        state.toggle_sidebar();
         assert!(state.sidebar_open);
         assert_eq!(state.sidebar_mode, crate::folder_tree::SidebarMode::Files);
         state.folder_scan_worker.flush();
@@ -30508,7 +30508,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         s.resolve_save_conflict_save_as(&mut tx);
         assert!(s.save_conflict.is_none());
-        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(alt_path.clone())), &mut tx);
+        save_dialog_result_for_tab(&mut s, tab_id, Ok(Some(alt_path.clone())));
         s.doc_save_worker.flush();
         assert!(s.apply_completed_document_saves(&mut tx));
         assert_eq!(
@@ -31593,12 +31593,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         let mut tx = Tx::default();
         // Save As source_tab over dirty_target.
-        save_dialog_result_for_tab(
-            &mut s,
-            source_tab_id,
-            Ok(Some(dirty_target.clone())),
-            &mut tx,
-        );
+        save_dialog_result_for_tab(&mut s, source_tab_id, Ok(Some(dirty_target.clone())));
         s.doc_save_worker.flush();
         assert!(s.apply_completed_document_saves(&mut tx));
 
@@ -31623,12 +31618,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
 
         // Save As source_tab over clean_target still removes the clean duplicate tab.
-        save_dialog_result_for_tab(
-            &mut s,
-            source_tab_id,
-            Ok(Some(clean_target.clone())),
-            &mut tx,
-        );
+        save_dialog_result_for_tab(&mut s, source_tab_id, Ok(Some(clean_target.clone())));
         s.doc_save_worker.flush();
         assert!(s.apply_completed_document_saves(&mut tx));
         assert!(
@@ -37238,7 +37228,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         // Opening the outline via toggle_outline immediately refreshes dirty headings and jumps to exact byte offset.
-        rt.update(toggle_outline);
+        rt.update(|s, _| toggle_outline(s));
         rt.frame(1.0 / 60.0);
         {
             let doc = open_document(&rt.state);
@@ -37352,7 +37342,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             doc.commit_source_snapshot_with_tx(tx);
         });
         assert!(open_document(&rt.state).cached_source_headings_dirty);
-        rt.update(|s, tx| s.toggle_sidebar(tx));
+        rt.update(|s, _| s.toggle_sidebar());
         assert!(!open_document(&rt.state).cached_source_headings_dirty);
         assert_eq!(
             open_document(&rt.state)
@@ -46505,7 +46495,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         // Opening outline refreshes headings on demand.
-        rt.update(toggle_outline);
+        rt.update(|s, _| toggle_outline(s));
         rt.frame(1.0 / 60.0);
         {
             let doc = open_document(&rt.state);
