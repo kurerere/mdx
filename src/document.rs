@@ -5413,13 +5413,14 @@ impl OpenDocument {
             DocumentMode::Source | DocumentMode::Split => {
                 let mut touched = false;
                 for (old, new) in replacements {
+                    let formatted_new = crate::format::format_markdown_destination(new);
                     let wrapped_old = format!("<{old}>");
                     if self.edit.text.contains(&wrapped_old) {
-                        self.edit.text = self.edit.text.replace(&wrapped_old, new);
+                        self.edit.text = self.edit.text.replace(&wrapped_old, &formatted_new);
                         touched = true;
                     }
                     if self.edit.text.contains(old.as_str()) {
-                        self.edit.text = self.edit.text.replace(old.as_str(), new);
+                        self.edit.text = self.edit.text.replace(old.as_str(), &formatted_new);
                         touched = true;
                     }
                 }

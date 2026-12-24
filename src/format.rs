@@ -16,6 +16,7 @@ use crate::doc_store::BlockStore;
 use crate::document::OpenDocument;
 use crate::i18n::{Language, strings};
 use crate::rich_md::{EditorBlock, RichBlockKind, apply_block_input_rule};
+use crate::settings::{AttachmentFolderMode, AttachmentSettings, sanitize_attachment_subfolder};
 use crate::table::cell_key;
 use crate::{DocumentMode, State};
 
@@ -708,14 +709,15 @@ fn relative_path_from_dir(target: &Path, base_dir: &Path) -> Option<PathBuf> {
     Some(rel)
 }
 
-pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> String {
-    let alt = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("image");
+pub(crate) fn format_markdown_destination(url: &str) -> String {
+    if url.chars().any(char::is_whitespace) || url.contains('(') || url.contains(')') {
+        format!("<{url}>")
+    } else {
+        url.to_owned()
+    }
+}
 
+fn relative_image_url_for_doc(path: &Path, doc_path: Option<&Path>) -> String {
     let resolved = doc_path
         .and_then(|p| p.parent())
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -733,11 +735,19 @@ pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> S
             relative_path_from_dir(&abs_target, &abs_dir)
         })
         .unwrap_or_else(|| path.to_path_buf());
+    resolved.to_string_lossy().replace('\\', "/")
+}
 
-    let mut dest = resolved.to_string_lossy().replace('\\', "/");
-    if dest.chars().any(char::is_whitespace) || dest.contains('(') || dest.contains(')') {
-        dest = format!("<{dest}>");
-    }
+pub(crate) fn markdown_image_for_path(path: &Path, doc_path: Option<&Path>) -> String {
+    let alt = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+
+    let url = relative_image_url_for_doc(path, doc_path);
+    let dest = format_markdown_destination(&url);
     format!("![{alt}]({dest})")
 }
 
@@ -775,12 +785,96 @@ pub(crate) fn parse_local_image_text(raw: &str) -> Option<PathBuf> {
     is_image_path(&path).then_some(path)
 }
 
-pub(crate) fn save_pasted_png(png: &[u8], doc_path: &Path) -> std::io::Result<PathBuf> {
-    let dir = doc_path
+pub(crate) fn resolve_attachment_dir(
+    doc_path: &Path,
+    workspace_root: Option<&Path>,
+    settings: &AttachmentSettings,
+) -> PathBuf {
+    let doc_parent = doc_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("assets");
+        .unwrap_or_else(|| Path::new("."));
+    match settings.folder_mode {
+        AttachmentFolderMode::SameFolder => doc_parent.to_path_buf(),
+        AttachmentFolderMode::Subfolder => {
+            let pattern = sanitize_attachment_subfolder(&settings.subfolder);
+            let stem = doc_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("untitled");
+            let expanded = pattern.replace("${filename}", stem);
+            let safe_rel = sanitize_attachment_subfolder(&expanded);
+            doc_parent.join(safe_rel)
+        }
+        AttachmentFolderMode::CustomFolder => {
+            let Some(custom) = settings
+                .custom_folder
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+            else {
+                return doc_parent.to_path_buf();
+            };
+            if custom.is_absolute() {
+                custom.to_path_buf()
+            } else if let Some(root) = workspace_root.filter(|p| !p.as_os_str().is_empty()) {
+                root.join(custom)
+            } else {
+                doc_parent.to_path_buf()
+            }
+        }
+    }
+}
+
+fn is_in_directory(file_path: &Path, dir: &Path) -> bool {
+    let Some(parent) = file_path.parent() else {
+        return false;
+    };
+    if let (Ok(canon_parent), Ok(canon_dir)) =
+        (std::fs::canonicalize(parent), std::fs::canonicalize(dir))
+    {
+        return canon_parent == canon_dir;
+    }
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(parent)
+    } else {
+        parent.to_path_buf()
+    };
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    normalize_components(&abs_parent) == normalize_components(&abs_dir)
+}
+
+pub(crate) fn copy_image_into_dir(src_path: &Path, target_dir: &Path) -> std::io::Result<PathBuf> {
+    if is_in_directory(src_path, target_dir) {
+        return Ok(src_path.to_path_buf());
+    }
+    std::fs::create_dir_all(target_dir)?;
+    let fname = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("image.png");
+    let dst_path = allocate_unique_asset_target(target_dir, fname)?;
+    std::fs::copy(src_path, &dst_path)?;
+    Ok(dst_path)
+}
+
+pub(crate) fn save_pasted_png(
+    png: &[u8],
+    doc_path: &Path,
+    workspace_root: Option<&Path>,
+    attachments: &AttachmentSettings,
+) -> std::io::Result<PathBuf> {
+    let dir = resolve_attachment_dir(doc_path, workspace_root, attachments);
     save_pasted_png_in_dir(png, &dir)
 }
 
@@ -797,11 +891,7 @@ fn save_pasted_png_with_millis(
     doc_path: &Path,
     millis: u128,
 ) -> std::io::Result<PathBuf> {
-    let dir = doc_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("assets");
+    let dir = resolve_attachment_dir(doc_path, None, &AttachmentSettings::default());
     save_pasted_png_in_dir_with_millis(png, &dir, millis)
 }
 
@@ -897,15 +987,13 @@ pub(crate) fn migrate_staged_images_in_markdown(
     md: &str,
     staged_dirs: &[std::sync::Arc<tempfile::TempDir>],
     target_doc_path: &Path,
+    workspace_root: Option<&Path>,
+    attachments: &AttachmentSettings,
 ) -> std::io::Result<(String, Vec<MigratedImage>)> {
     if staged_dirs.is_empty() {
         return Ok((md.to_owned(), Vec::new()));
     }
-    let assets_dir = target_doc_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("assets");
+    let assets_dir = resolve_attachment_dir(target_doc_path, workspace_root, attachments);
 
     let mut rewritten = md.to_owned();
     let mut migrated = Vec::new();
@@ -948,19 +1036,8 @@ pub(crate) fn migrate_staged_images_in_markdown(
             let dst_path = allocate_unique_asset_target(&assets_dir, fname)?;
             move_file_cross_device(&src_path, &dst_path)?;
 
-            let rel_name = dst_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(fname);
-            let new_url = format!("assets/{rel_name}");
-            let new_dest = if new_url.chars().any(char::is_whitespace)
-                || new_url.contains('(')
-                || new_url.contains(')')
-            {
-                format!("<{new_url}>")
-            } else {
-                new_url.clone()
-            };
+            let new_url = relative_image_url_for_doc(&dst_path, Some(target_doc_path));
+            let new_dest = format_markdown_destination(&new_url);
             for candidate in &candidate_urls {
                 let wrapped = format!("<{candidate}>");
                 if rewritten.contains(&wrapped) {
@@ -2442,5 +2519,170 @@ mod tests {
         );
         assert!(!apply_auto_pair_backspace(&mut edit));
         assert_eq!(edit.text, "()");
+    }
+
+    #[test]
+    fn resolve_attachment_dir_supports_all_modes_and_fallbacks() {
+        let doc_path = Path::new("/workspace/notes/my note.md");
+        let workspace = Path::new("/workspace");
+
+        let same = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::SameFolder,
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &same),
+            PathBuf::from("/workspace/notes")
+        );
+
+        let default_sub = AttachmentSettings::default();
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &default_sub),
+            PathBuf::from("/workspace/notes/assets")
+        );
+
+        let filename_sub = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: "${filename}.assets".to_owned(),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &filename_sub),
+            PathBuf::from("/workspace/notes/my note.assets")
+        );
+
+        let escaping_sub = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: "../escape".to_owned(),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &escaping_sub),
+            PathBuf::from("/workspace/notes/assets")
+        );
+
+        let custom_abs = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: Some(PathBuf::from("/shared/media")),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &custom_abs),
+            PathBuf::from("/shared/media")
+        );
+
+        let custom_rel = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: Some(PathBuf::from("attachments")),
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &custom_rel),
+            PathBuf::from("/workspace/attachments")
+        );
+        // Without a workspace root, relative custom folder falls back to doc parent.
+        assert_eq!(
+            resolve_attachment_dir(doc_path, None, &custom_rel),
+            PathBuf::from("/workspace/notes")
+        );
+
+        // Unset custom folder falls back to doc parent.
+        let custom_unset = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: None,
+            ..AttachmentSettings::default()
+        };
+        assert_eq!(
+            resolve_attachment_dir(doc_path, Some(workspace), &custom_unset),
+            PathBuf::from("/workspace/notes")
+        );
+    }
+
+    #[test]
+    fn migrate_staged_images_uses_resolved_attachment_dir_and_relative_links() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let notes_dir = root.path().join("notes");
+        std::fs::create_dir_all(&notes_dir).expect("create notes dir");
+
+        // 1. Subfolder with ${filename}.assets on a note whose name contains spaces.
+        let staged1 = std::sync::Arc::new(tempfile::tempdir().expect("staged1"));
+        let staged_img1 = staged1.path().join("paste-1.png");
+        std::fs::write(&staged_img1, b"png-1").expect("write staged1");
+        let md1 = format!(
+            "![paste-1]({})",
+            staged_img1.to_string_lossy().replace('\\', "/")
+        );
+        let doc1 = notes_dir.join("my note.md");
+        let settings1 = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: "${filename}.assets".to_owned(),
+            ..AttachmentSettings::default()
+        };
+        let (rewritten1, migrated1) = migrate_staged_images_in_markdown(
+            &md1,
+            &[staged1],
+            &doc1,
+            Some(root.path()),
+            &settings1,
+        )
+        .expect("migrate1");
+        assert_eq!(migrated1.len(), 1);
+        assert_eq!(migrated1[0].new_url, "my note.assets/paste-1.png");
+        assert_eq!(rewritten1, "![paste-1](<my note.assets/paste-1.png>)");
+        assert!(notes_dir.join("my note.assets/paste-1.png").is_file());
+
+        // 2. CustomFolder relative to workspace root computes relative ../ link.
+        let staged2 = std::sync::Arc::new(tempfile::tempdir().expect("staged2"));
+        let staged_img2 = staged2.path().join("paste-2.png");
+        std::fs::write(&staged_img2, b"png-2").expect("write staged2");
+        let md2 = format!(
+            "![paste-2]({})",
+            staged_img2.to_string_lossy().replace('\\', "/")
+        );
+        let doc2 = notes_dir.join("other.md");
+        let settings2 = AttachmentSettings {
+            folder_mode: AttachmentFolderMode::CustomFolder,
+            custom_folder: Some(PathBuf::from("shared")),
+            ..AttachmentSettings::default()
+        };
+        let (rewritten2, migrated2) = migrate_staged_images_in_markdown(
+            &md2,
+            &[staged2],
+            &doc2,
+            Some(root.path()),
+            &settings2,
+        )
+        .expect("migrate2");
+        assert_eq!(migrated2.len(), 1);
+        assert_eq!(migrated2[0].new_url, "../shared/paste-2.png");
+        assert_eq!(rewritten2, "![paste-2](../shared/paste-2.png)");
+        assert!(root.path().join("shared/paste-2.png").is_file());
+    }
+
+    #[test]
+    fn copy_image_into_dir_copies_deduplicates_and_skips_same_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_dir = dir.path().join("incoming");
+        let target_dir = dir.path().join("assets");
+        std::fs::create_dir_all(&src_dir).expect("create src");
+        let src_img = src_dir.join("photo.png");
+        std::fs::write(&src_img, b"img-a").expect("write src");
+
+        let copied1 = copy_image_into_dir(&src_img, &target_dir).expect("copy 1");
+        assert_eq!(copied1, target_dir.join("photo.png"));
+        assert_eq!(std::fs::read(&copied1).expect("read"), b"img-a");
+
+        // Second copy from outside avoids overwriting existing file.
+        let copied2 = copy_image_into_dir(&src_img, &target_dir).expect("copy 2");
+        assert_eq!(copied2, target_dir.join("photo-1.png"));
+
+        // Dropping an image already in target_dir skips copying and returns original path.
+        let same = copy_image_into_dir(&copied1, &target_dir).expect("same dir");
+        assert_eq!(same, copied1);
+        let count = std::fs::read_dir(&target_dir).expect("read dir").count();
+        assert_eq!(
+            count, 2,
+            "must not create duplicate when already in target dir"
+        );
     }
 }
