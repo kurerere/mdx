@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{
+    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd, html,
+};
 
 use crate::app::{State, file_name};
 use crate::doc_store::FingerprintSnapshot;
@@ -19,8 +21,8 @@ use crate::math::render_tex_to_mathml;
 use crate::mermaid::{is_mermaid_language, mermaid_diagram_alt, mermaid_style};
 use crate::rich_md::{AlertKind, markdown_options};
 use crate::selection::sanitize_html_link_href;
-use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ThemePreset};
-use crate::ui::{PROSE_MAX_WIDTH, kit_with_preset};
+use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ProseWidth, ThemePreset};
+use crate::ui::kit_with_preset;
 use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,7 +49,7 @@ impl ExportFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ExportJobKind {
     Export(ExportFormat),
     Print,
@@ -115,6 +117,7 @@ pub(crate) struct HtmlExportOptions {
     pub(crate) dark: bool,
     pub(crate) preset: ThemePreset,
     pub(crate) lang: Language,
+    pub(crate) prose_width: ProseWidth,
     pub(crate) base_font: String,
     pub(crate) code_font: String,
     pub(crate) include_outline: bool,
@@ -155,6 +158,7 @@ impl HtmlExportOptions {
             dark,
             preset,
             lang,
+            prose_width: ProseWidth::Standard,
             base_font: base_font
                 .map(sanitize_css_font_family)
                 .filter(|s| !s.is_empty())
@@ -176,6 +180,11 @@ impl HtmlExportOptions {
     pub(crate) fn with_preset(mut self, preset: ThemePreset) -> Self {
         self.preset = preset;
         self.dark = preset.is_dark();
+        self
+    }
+
+    pub(crate) fn with_prose_width(mut self, prose_width: ProseWidth) -> Self {
+        self.prose_width = prose_width;
         self
     }
 
@@ -393,8 +402,12 @@ pub(crate) fn temp_print_html_path(doc_title: &str) -> PathBuf {
 pub(crate) fn render_markdown_to_html_fragment_with_lang(markdown: &str, lang: Language) -> String {
     let events: Vec<Event<'_>> = Parser::new_ext(markdown, markdown_options()).collect();
     let sanitized_events = sanitize_export_events(events, ImageUrlPolicy::HtmlFragment);
-    let accessible_events =
-        enhance_export_accessibility(sanitized_events, lang, ThemePreset::Light);
+    let accessible_events = enhance_export_accessibility(
+        sanitized_events,
+        lang,
+        ThemePreset::Light,
+        ProseWidth::Standard,
+    );
     let mut out = String::new();
     html::push_html(&mut out, accessible_events.into_iter());
     out
@@ -649,8 +662,12 @@ pub(crate) fn render_markdown_to_html_document(
         match segment {
             ExportSegment::Events(events) => {
                 let sanitized_events = sanitize_export_events(events, image_policy);
-                let accessible_events =
-                    enhance_export_accessibility(sanitized_events, options.lang, options.preset);
+                let accessible_events = enhance_export_accessibility(
+                    sanitized_events,
+                    options.lang,
+                    options.preset,
+                    options.prose_width,
+                );
                 html::push_html(&mut body_html, accessible_events.into_iter());
             }
             ExportSegment::Toc => {
@@ -921,12 +938,19 @@ fn sanitize_image_dest_url(raw_url: &str, policy: ImageUrlPolicy<'_>) -> Option<
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkEndAction {
+    CloseLink,
+    CloseWikiSpan,
+    Drop,
+}
+
 fn sanitize_export_events<'a>(
     events: Vec<Event<'a>>,
     image_policy: ImageUrlPolicy<'_>,
 ) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
-    let mut link_allowed_stack: Vec<bool> = Vec::new();
+    let mut link_stack: Vec<LinkEndAction> = Vec::new();
     let mut image_allowed_stack: Vec<bool> = Vec::new();
 
     for event in events {
@@ -935,13 +959,39 @@ fn sanitize_export_events<'a>(
                 out.push(Event::Text(raw));
             }
             Event::Start(Tag::Link {
+                link_type: LinkType::WikiLink { .. },
+                dest_url,
+                title,
+                id,
+            }) => {
+                let (target, heading) = crate::wikilink::split_target_and_heading(&dest_url);
+                if target.is_empty()
+                    && let Some(heading) = heading
+                {
+                    let href = format!("#{}", slugify_heading(heading));
+                    link_stack.push(LinkEndAction::CloseLink);
+                    out.push(Event::Start(Tag::Link {
+                        link_type: LinkType::Inline,
+                        dest_url: CowStr::from(href),
+                        title,
+                        id,
+                    }));
+                } else {
+                    let target_attr = escape_html(dest_url.trim());
+                    link_stack.push(LinkEndAction::CloseWikiSpan);
+                    out.push(Event::InlineHtml(CowStr::from(format!(
+                        "<span class=\"mdx-wikilink\" data-wikilink-target=\"{target_attr}\">"
+                    ))));
+                }
+            }
+            Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 title,
                 id,
             }) => {
                 if let Some(safe_url) = sanitize_html_link_href(&dest_url) {
-                    link_allowed_stack.push(true);
+                    link_stack.push(LinkEndAction::CloseLink);
                     out.push(Event::Start(Tag::Link {
                         link_type,
                         dest_url: CowStr::from(safe_url.to_owned()),
@@ -949,14 +999,16 @@ fn sanitize_export_events<'a>(
                         id,
                     }));
                 } else {
-                    link_allowed_stack.push(false);
+                    link_stack.push(LinkEndAction::Drop);
                 }
             }
-            Event::End(TagEnd::Link) => {
-                if link_allowed_stack.pop().unwrap_or(false) {
-                    out.push(Event::End(TagEnd::Link));
+            Event::End(TagEnd::Link) => match link_stack.pop().unwrap_or(LinkEndAction::Drop) {
+                LinkEndAction::CloseLink => out.push(Event::End(TagEnd::Link)),
+                LinkEndAction::CloseWikiSpan => {
+                    out.push(Event::InlineHtml(CowStr::from("</span>")));
                 }
-            }
+                LinkEndAction::Drop => {}
+            },
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
@@ -1386,9 +1438,14 @@ pub(crate) fn sanitize_mermaid_svg(svg: &str) -> Option<String> {
     }
 }
 
-fn render_mermaid_svg_for_export(body: &str, preset: ThemePreset) -> Option<String> {
+fn render_mermaid_svg_for_export(
+    body: &str,
+    preset: ThemePreset,
+    prose_width: ProseWidth,
+) -> Option<String> {
     let kit = kit_with_preset(preset, 1.0);
-    let style = mermaid_style(&kit, (PROSE_MAX_WIDTH - 32.0).max(240.0));
+    let max_width = (prose_width.max_width().unwrap_or(960.0) - 32.0).max(240.0);
+    let style = mermaid_style(&kit, max_width);
     let raw_svg = rune_kit::mermaid::try_svg_bare(body, &style).ok()?;
     sanitize_mermaid_svg(&raw_svg)
 }
@@ -1398,8 +1455,9 @@ fn render_mermaid_code_block_html(
     source: &str,
     lang: Language,
     preset: ThemePreset,
+    prose_width: ProseWidth,
 ) -> String {
-    if let Some(safe_svg) = render_mermaid_svg_for_export(source, preset) {
+    if let Some(safe_svg) = render_mermaid_svg_for_export(source, preset, prose_width) {
         let alt = escape_html(&mermaid_diagram_alt(lang, source));
         format!(
             "<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\"{alt}\">\n{safe_svg}\n</figure>\n"
@@ -1474,6 +1532,7 @@ fn enhance_export_accessibility<'a>(
     events: Vec<Event<'a>>,
     lang: Language,
     preset: ThemePreset,
+    prose_width: ProseWidth,
 ) -> Vec<Event<'a>> {
     let fallback_task_label = strings(lang).task_item;
     let mut labels: Vec<Option<String>> = vec![None; events.len()];
@@ -1497,12 +1556,22 @@ fn enhance_export_accessibility<'a>(
     while let Some((idx, event)) = iter.next() {
         if let Some((lang_tag, mut source)) = active_mermaid.take() {
             match event {
-                Event::Text(chunk) => {
+                Event::Text(chunk) | Event::Code(chunk) => {
                     source.push_str(&chunk);
                     active_mermaid = Some((lang_tag, source));
                 }
+                Event::SoftBreak | Event::HardBreak => {
+                    source.push('\n');
+                    active_mermaid = Some((lang_tag, source));
+                }
                 Event::End(TagEnd::CodeBlock) => {
-                    let rendered = render_mermaid_code_block_html(&lang_tag, &source, lang, preset);
+                    let rendered = render_mermaid_code_block_html(
+                        &lang_tag,
+                        &source,
+                        lang,
+                        preset,
+                        prose_width,
+                    );
                     out.push(Event::Html(CowStr::from(rendered)));
                 }
                 other => {
@@ -1626,9 +1695,9 @@ fn enhance_export_accessibility<'a>(
             other => out.push(other),
         }
     }
-
     if let Some((lang_tag, source)) = active_mermaid {
-        let rendered = render_mermaid_code_block_html(&lang_tag, &source, lang, preset);
+        let rendered =
+            render_mermaid_code_block_html(&lang_tag, &source, lang, preset, prose_width);
         out.push(Event::Html(CowStr::from(rendered)));
     }
     out
@@ -1684,7 +1753,10 @@ fn render_inline_toc_nav(headings: &[OutlineHeading], lang: Language) -> String 
 }
 
 fn build_export_css(options: &HtmlExportOptions) -> String {
-    let prose_w = PROSE_MAX_WIDTH as u32;
+    let prose_max_width_css = match options.prose_width.max_width() {
+        Some(w) => format!("{}px", w as u32),
+        None => "none".to_owned(),
+    };
     let tokens = options.preset.export_tokens();
     let (bg, surface, fg, fg_muted, border, soft_fill, code_bg, inline_code_bg, link, quote_border) = (
         tokens.bg,
@@ -1783,7 +1855,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       -webkit-font-smoothing: antialiased;
     }}
     .mdx-document {{
-      max-width: {prose_w}px;
+      max-width: {prose_max_width_css};
       margin: 0 auto;
       padding: 48px 24px 72px;
     }}
@@ -2063,6 +2135,15 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     .mdx-prose del {{
       color: var(--mdx-fg-muted);
     }}
+    .mdx-prose .mdx-wikilink {{
+      display: inline;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--mdx-soft-fill);
+      border: 1px solid var(--mdx-border);
+      color: var(--mdx-fg);
+      font-size: 0.94em;
+    }}
     .mdx-prose .mdx-mermaid {{
       margin: 16px 0 22px;
       padding: 16px;
@@ -2087,6 +2168,9 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     }}
     .mdx-prose .mdx-math-inline {{
       display: inline;
+    }}
+    .mdx-prose .mdx-math-fallback {{
+      font-family: var(--mdx-font-mono);
     }}
     .mdx-prose math {{
       font-size: 1.04em;
@@ -2198,7 +2282,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         alert_caution_bg = alert_caution_bg,
         base_font = options.base_font,
         code_font = options.code_font,
-        prose_w = prose_w,
+        prose_max_width_css = prose_max_width_css,
     );
     if let Some(custom_css) = options.custom_css.as_deref()
         && !custom_css.trim().is_empty()
@@ -3543,6 +3627,7 @@ mod tests {
                     ThemePreset::Light
                 },
                 lang,
+                prose_width: ProseWidth::Standard,
                 base_font: DEFAULT_BASE_FONT.to_owned(),
                 code_font: DEFAULT_CODE_FONT.to_owned(),
                 include_outline: false,
@@ -4126,6 +4211,129 @@ mod tests {
                 other => panic!("expected BrowserTimeout with fallback HTML, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn build_export_css_honors_all_prose_width_presets() {
+        let default_opts = HtmlExportOptions::new("Default", false, Language::En, None, None);
+        assert_eq!(default_opts.prose_width, ProseWidth::Standard);
+        let default_css = build_export_css(&default_opts);
+        assert!(
+            default_css.contains(".mdx-document {\n      max-width: 760px;"),
+            "default export options must emit 760px max-width"
+        );
+
+        let cases = [
+            (ProseWidth::Narrow, "max-width: 640px;"),
+            (ProseWidth::Standard, "max-width: 760px;"),
+            (ProseWidth::Wide, "max-width: 960px;"),
+            (ProseWidth::Full, "max-width: none;"),
+        ];
+        for (preset, expected_rule) in cases {
+            let opts = HtmlExportOptions::new("Width", false, Language::En, None, None)
+                .with_prose_width(preset);
+            let css = build_export_css(&opts);
+            let expected_block = format!(".mdx-document {{\n      {expected_rule}");
+            assert!(
+                css.contains(&expected_block),
+                "preset {preset:?} expected `{expected_block}` in export CSS"
+            );
+            assert!(
+                css.contains(
+                    "@media print {\n      html, body {\n        -webkit-print-color-adjust: exact;\n        print-color-adjust: exact;\n        background: var(--mdx-bg);\n        color: var(--mdx-fg);\n      }\n      .mdx-document {\n        max-width: none;\n        padding: 0;\n      }"
+                ),
+                "preset {preset:?} must keep @media print max-width: none intact"
+            );
+        }
+    }
+
+    #[test]
+    fn render_markdown_to_html_document_renders_mathml_mermaid_svg_and_wikilinks() {
+        let md = concat!(
+            "# Architecture Overview\n\n",
+            "Inline energy $E = mc^2$ and jump to [[#Architecture Overview]] or [[#Architecture Overview|Overview]].\n\n",
+            "See also [[Design Notes]] and [[Design Notes|the design doc]].\n\n",
+            "$$\\frac{a + b}{c} = \\sqrt{x_1^2 + y_1^2}$$\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Input] --> B[Output]\n",
+            "```\n\n",
+            "<script>alert('xss')</script>\n",
+        );
+        let opts = HtmlExportOptions::new("Tech Spec", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+        let html = &rendered.html;
+
+        // Strict offline CSP preserved.
+        assert!(html.contains(EXPORT_HTML_CSP));
+        assert!(!html.contains("<script>alert('xss')</script>"));
+        assert!(html.contains("&lt;script&gt;alert('xss')&lt;/script&gt;"));
+
+        // Inline and display math serialized as MathML.
+        assert!(html.contains("<span class=\"mdx-math-inline\"><math>"));
+        assert!(html.contains("<div class=\"mdx-math-block\"><math display=\"block\">"));
+        assert!(html.contains("<mfrac>"));
+        assert!(html.contains("<msqrt>"));
+        assert!(html.contains("<msubsup>"));
+
+        // Mermaid flowchart rendered as inline SVG inside an accessible figure.
+        assert!(html.contains("<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\""));
+        assert!(html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(html.contains("</svg>"));
+
+        // Same-document wikilinks resolve to heading anchors; cross-note wikilinks render as spans.
+        assert!(html.contains("<a href=\"#architecture-overview\">#Architecture Overview</a>"));
+        assert!(html.contains("<a href=\"#architecture-overview\">Overview</a>"));
+        assert!(html.contains(
+            "<span class=\"mdx-wikilink\" data-wikilink-target=\"Design Notes\">Design Notes</span>"
+        ));
+        assert!(
+            html.contains("<span class=\"mdx-wikilink\" data-wikilink-target=\"Design Notes\">the design doc</span>")
+        );
+        assert!(!html.contains("href=\"Design Notes\""));
+    }
+
+    #[test]
+    fn invalid_math_and_malformed_mermaid_fall_back_cleanly_and_escape_markup() {
+        let md = concat!(
+            "Broken inline $^2$ end.\n\n",
+            "$$\\begin{pmatrix} a & b$$\n\n",
+            "```mermaid\n",
+            "not-a-valid-mermaid-diagram <script>evil()</script>\n",
+            "```\n",
+        );
+        let opts = HtmlExportOptions::new("Fallback", false, Language::En, None, None);
+        let html = render_markdown_to_html_document(md, &opts).html;
+
+        assert!(html.contains("<code class=\"mdx-math-fallback\">^2</code>"));
+        assert!(html.contains(
+            "<pre tabindex=\"0\" class=\"mdx-math-fallback\"><code class=\"language-math\">"
+        ));
+        assert!(html.contains(
+            "<pre tabindex=\"0\" class=\"mdx-mermaid-fallback\"><code class=\"language-mermaid\">"
+        ));
+        assert!(!html.contains("<figure class=\"mdx-mermaid\""));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+
+        let xss_math = render_inline_math_html("x + } <script>alert(1)</script>");
+        assert!(xss_math.contains("<code class=\"mdx-math-fallback\">"));
+        assert!(!xss_math.contains("<script>"));
+        assert!(xss_math.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn render_markdown_to_html_fragment_renders_mathml_and_wikilinks() {
+        let frag = render_markdown_to_html_fragment(
+            "Area $A = \\pi r^2$, see [[#Summary|Summary]] and [[Other Note]].",
+        );
+        assert!(frag.contains("<span class=\"mdx-math-inline\"><math>"));
+        assert!(frag.contains("<msup>"));
+        assert!(frag.contains("<a href=\"#summary\">Summary</a>"));
+        assert!(frag.contains(
+            "<span class=\"mdx-wikilink\" data-wikilink-target=\"Other Note\">Other Note</span>"
+        ));
+        assert!(!frag.contains("href=\"Other Note\""));
     }
 
     #[test]

@@ -11,8 +11,8 @@ use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
-    ExportFormat, ExportJob, ExportJobKind, ExportNotice, ExportNoticeKind, ExportOutcome,
-    ExportWorker, HtmlExportOptions, default_export_file_name, file_path_to_uri,
+    ExportError, ExportFormat, ExportJob, ExportJobKind, ExportNotice, ExportNoticeKind,
+    ExportOutcome, ExportWorker, HtmlExportOptions, default_export_file_name, file_path_to_uri,
     render_markdown_to_html_fragment_with_lang, temp_print_html_path,
 };
 use crate::file_watcher::{FileWatcher, WatcherEvent};
@@ -28,7 +28,7 @@ use crate::folder_tree::{
 };
 use crate::i18n::{
     Language, export_css_fallback_notice, export_in_progress_message, export_pdf_fallback_message,
-    export_succeeded_message, print_ready_message, strings,
+    export_succeeded_message, print_in_progress_message, print_ready_message, strings,
 };
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
@@ -46,8 +46,7 @@ use crate::worker::{
     SingleThreadWorker, WorkerContext, WorkerFlushHandle, WorkerPolicy, WorkerQueue,
 };
 use crate::workspace_search::{
-    PendingSearchNavigation, WORKSPACE_SEARCH_DEBOUNCE_SECS, WorkspaceSearchJob,
-    WorkspaceSearchState, WorkspaceSearchWorker,
+    WORKSPACE_SEARCH_DEBOUNCE_SECS, WorkspaceSearchJob, WorkspaceSearchState, WorkspaceSearchWorker,
 };
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -233,6 +232,7 @@ pub(crate) struct SplitDragState {
 pub(crate) enum OverlayKind {
     CommandPalette,
     TabContextMenu,
+    SpellcheckContextMenu,
     FileTreeContextMenu,
     FileDeleteConfirm,
     FilesMenu,
@@ -822,7 +822,7 @@ pub(crate) struct IoActivityState {
     pub(crate) reload_by_tab: BTreeMap<u64, usize>,
     pub(crate) save_by_tab: BTreeMap<u64, usize>,
     pub(crate) image_save_by_tab: BTreeMap<u64, usize>,
-    pub(crate) export_by_tab: BTreeMap<(u64, ExportFormat), usize>,
+    pub(crate) export_by_tab: BTreeMap<(u64, ExportJobKind), usize>,
     pub(crate) saved_badge_by_tab: BTreeMap<u64, SavedBadgeState>,
 }
 
@@ -904,6 +904,30 @@ impl RecoveryPromptState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSearchMatchTarget {
+    pub(crate) byte_offset: usize,
+    pub(crate) match_idx: usize,
+    pub(crate) query: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) use_regex: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDocumentNavigationTarget {
+    SearchMatch(PendingSearchMatchTarget),
+    BacklinkOffset { byte_offset: usize },
+    Heading { heading: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDocumentNavigation {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) target: PendingDocumentNavigationTarget,
+}
+
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -913,6 +937,7 @@ pub(crate) struct State {
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) spellcheck_menu: Option<crate::spellcheck::SpellcheckContextMenuState>,
     pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
@@ -921,6 +946,7 @@ pub(crate) struct State {
     pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
     pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
     pub(crate) workspace_search: WorkspaceSearchState,
+    pub(crate) pending_navigation: Option<PendingDocumentNavigation>,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_ratio: f32,
@@ -955,6 +981,11 @@ pub(crate) struct State {
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
     pub(crate) auto_pair_enabled: bool,
+    pub(crate) spellcheck_enabled: bool,
+    pub(crate) spellcheck_language: String,
+    pub(crate) custom_dictionary_words: Vec<String>,
+    pub(crate) spellcheck_settings_epoch: u64,
+    pub(crate) next_spellcheck_suggest_id: u64,
     pub(crate) auto_update_links_on_rename: bool,
     pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) last_system_text_scale: AtomicU32,
@@ -988,6 +1019,7 @@ pub(crate) struct State {
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) image_loader: crate::image_loader::ImageLoader,
     pub(crate) mermaid_worker: crate::mermaid::MermaidWorker,
+    pub(crate) spellcheck_worker: crate::spellcheck::SpellcheckWorker,
     pub(crate) session_worker: SessionRecoveryWorker,
     pub(crate) startup_restore_worker: StartupRestoreWorker,
     pub(crate) startup_restore: Option<StartupRestoreState>,
@@ -2403,6 +2435,7 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            spellcheck_menu: None,
             files_menu: None,
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
@@ -2411,6 +2444,7 @@ impl Default for State {
             file_tree_inline_edit: None,
             file_delete_confirm: None,
             workspace_search: WorkspaceSearchState::default(),
+            pending_navigation: None,
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
             split_ratio: settings::SPLIT_RATIO_DEFAULT,
@@ -2445,6 +2479,11 @@ impl Default for State {
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
+            spellcheck_enabled: true,
+            spellcheck_language: crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE.to_owned(),
+            custom_dictionary_words: Vec::new(),
+            spellcheck_settings_epoch: 1,
+            next_spellcheck_suggest_id: 1,
             auto_update_links_on_rename: true,
             attachments: settings::AttachmentSettings::default(),
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
@@ -2478,6 +2517,7 @@ impl Default for State {
             image_save_worker: ImageSaveWorker::new(),
             image_loader: crate::image_loader::ImageLoader::new(),
             mermaid_worker: crate::mermaid::MermaidWorker::new(),
+            spellcheck_worker: crate::spellcheck::SpellcheckWorker::default(),
             session_worker: SessionRecoveryWorker::new(),
             startup_restore_worker: StartupRestoreWorker::new(),
             startup_restore: None,
@@ -2831,6 +2871,9 @@ impl State {
             ),
             restore_session_on_startup: self.restore_session_on_startup,
             auto_pair_enabled: self.auto_pair_enabled,
+            spellcheck_enabled: self.spellcheck_enabled,
+            spellcheck_language: self.spellcheck_language.clone(),
+            custom_dictionary_words: self.custom_dictionary_words.clone(),
             auto_update_links_on_rename: self.auto_update_links_on_rename,
             attachment_folder_mode: self.attachments.folder_mode,
             attachment_subfolder: settings::sanitize_attachment_subfolder(
@@ -2876,6 +2919,120 @@ impl State {
         self.persist_config();
     }
 
+    fn invalidate_all_documents_spellcheck(&mut self, clear_results: bool, immediate: bool) {
+        let reset_doc = |doc: &mut OpenDocument| {
+            if clear_results {
+                doc.spellcheck.clear_results();
+            } else {
+                doc.spellcheck.invalidate();
+            }
+            if immediate {
+                doc.spellcheck.debounce_at = Some(0.0);
+            }
+        };
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                reset_doc(doc);
+            }
+        }
+        for slot in self.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    reset_doc(doc);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_spellcheck_enabled(&mut self, enabled: bool) {
+        if self.spellcheck_enabled == enabled {
+            return;
+        }
+        self.spellcheck_enabled = enabled;
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        if !enabled {
+            self.spellcheck_menu = None;
+            self.clear_overlay_focus(OverlayKind::SpellcheckContextMenu);
+        }
+        self.invalidate_all_documents_spellcheck(!enabled, enabled);
+        self.persist_config();
+    }
+
+    pub(crate) fn set_spellcheck_language(&mut self, language: &str) {
+        let sanitized = crate::spellcheck::sanitize_spellcheck_language(language);
+        if self.spellcheck_language == sanitized {
+            return;
+        }
+        self.spellcheck_language = sanitized;
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.spellcheck_menu = None;
+        self.clear_overlay_focus(OverlayKind::SpellcheckContextMenu);
+        self.invalidate_all_documents_spellcheck(false, true);
+        self.persist_config();
+    }
+
+    pub(crate) fn add_custom_dictionary_word(&mut self, raw_word: &str) -> bool {
+        let Some(clean) = crate::spellcheck::normalize_custom_word(raw_word) else {
+            return false;
+        };
+        let mut next = self.custom_dictionary_words.clone();
+        next.push(clean);
+        let normalized = crate::spellcheck::normalize_custom_words(next);
+        if normalized == self.custom_dictionary_words {
+            return false;
+        }
+        self.custom_dictionary_words = normalized;
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.invalidate_all_documents_spellcheck(false, true);
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn remove_custom_dictionary_word(&mut self, word: &str) -> bool {
+        let needle = word.trim().to_lowercase();
+        let before = self.custom_dictionary_words.len();
+        self.custom_dictionary_words
+            .retain(|w| w.to_lowercase() != needle);
+        if self.custom_dictionary_words.len() == before {
+            return false;
+        }
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.invalidate_all_documents_spellcheck(false, true);
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn submit_settings_custom_dictionary_word(&mut self) -> bool {
+        let raw = self
+            .settings
+            .as_ref()
+            .map(|d| d.custom_dict_input.text.clone())
+            .unwrap_or_default();
+        let added = self.add_custom_dictionary_word(&raw);
+        if let Some(d) = &mut self.settings {
+            d.custom_dict_input.text.clear();
+            d.custom_dict_input.set_caret(0);
+            d.custom_dict_input.sync_invariants();
+        }
+        added
+    }
+
+    pub(crate) fn ignore_word_in_active_document(&mut self, word: &str) -> bool {
+        let Some(clean) = crate::spellcheck::normalize_custom_word(word) else {
+            return false;
+        };
+        let lower = clean.to_lowercase();
+        let Some(doc) = self.active_document_mut() else {
+            return false;
+        };
+        if !doc.spellcheck.ignored_words.insert(lower) {
+            return false;
+        }
+        doc.spellcheck.invalidate();
+        doc.spellcheck.debounce_at = Some(0.0);
+        true
+    }
+
     pub(crate) fn set_auto_update_links_on_rename(&mut self, enabled: bool) {
         if self.auto_update_links_on_rename == enabled {
             return;
@@ -2883,7 +3040,6 @@ impl State {
         self.auto_update_links_on_rename = enabled;
         self.persist_config();
     }
-
     pub(crate) fn set_attachment_folder_mode(&mut self, mode: settings::AttachmentFolderMode) {
         if self.attachments.folder_mode == mode {
             return;
@@ -3313,6 +3469,13 @@ impl State {
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
         self.restore_session_on_startup = cfg.restore_session_on_startup;
         self.auto_pair_enabled = cfg.auto_pair_enabled;
+        self.spellcheck_enabled = cfg.spellcheck_enabled;
+        self.spellcheck_language =
+            crate::spellcheck::sanitize_spellcheck_language(&cfg.spellcheck_language);
+        self.custom_dictionary_words =
+            crate::spellcheck::normalize_custom_words(cfg.custom_dictionary_words);
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.invalidate_all_documents_spellcheck(!self.spellcheck_enabled, self.spellcheck_enabled);
         self.auto_update_links_on_rename = cfg.auto_update_links_on_rename;
         self.attachments = settings::AttachmentSettings {
             folder_mode: cfg.attachment_folder_mode,
@@ -3886,6 +4049,335 @@ impl State {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_spellcheck_menu(
+        &mut self,
+        tab_id: u64,
+        target: crate::spellcheck::SpellcheckTarget,
+        word: String,
+        x: f32,
+        y: f32,
+        trigger_key: String,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if !self.spellcheck_enabled || word.is_empty() {
+            return;
+        }
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        let request_id = self.next_spellcheck_suggest_id;
+        self.next_spellcheck_suggest_id = self.next_spellcheck_suggest_id.wrapping_add(1);
+        self.push_overlay_focus(OverlayKind::SpellcheckContextMenu, trigger_key, keyboard);
+        self.spellcheck_menu = Some(crate::spellcheck::SpellcheckContextMenuState {
+            tab_id,
+            target,
+            word: word.clone(),
+            suggestions: Vec::new(),
+            loading_suggestions: true,
+            suggest_request_id: request_id,
+            x,
+            y,
+        });
+        self.spellcheck_worker
+            .enqueue_suggest(crate::spellcheck::SuggestWordJob {
+                request_id,
+                word,
+                language: self.spellcheck_language.clone(),
+                dicts_dir: crate::spellcheck::dictionaries_dir_from_config(
+                    self.config_path.as_deref(),
+                ),
+                custom_words_epoch: self.spellcheck_settings_epoch,
+                custom_words: self.custom_dictionary_words.clone(),
+                handle: self.primary_handle.clone(),
+            });
+        if self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(crate) fn open_spellcheck_menu_at_cursor(&mut self, tx: &mut Tx) -> bool {
+        if !self.spellcheck_enabled {
+            return false;
+        }
+        let tab_id = self.active_tab().id;
+        let Some(doc) = self.active_document() else {
+            return false;
+        };
+        let found: Option<(crate::spellcheck::SpellcheckTarget, String, String)> =
+            if doc.mode.uses_source_buffer()
+                && (doc.edit.focused
+                    || tx.focused() == Some("input")
+                    || doc.mode == DocumentMode::Source)
+            {
+                let cursor = doc.edit.focus.min(doc.edit.text.len());
+                doc.spellcheck
+                    .misspelled_range_at_source(cursor)
+                    .and_then(|range| {
+                        doc.edit.text.get(range.clone()).map(|w| {
+                            (
+                                crate::spellcheck::SpellcheckTarget::Source { range },
+                                w.to_owned(),
+                                "input".to_owned(),
+                            )
+                        })
+                    })
+            } else if let Some(block_id) = doc.focused_block {
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| {
+                        let edit = b.rich_edit()?;
+                        let cursor = edit.focus.min(edit.text.len());
+                        let range = doc.spellcheck.misspelled_range_at_block(block_id, cursor)?;
+                        let word = edit.text.get(range.clone())?.to_owned();
+                        Some((
+                            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, range },
+                            word,
+                            format!("rich-block-{block_id}"),
+                        ))
+                    })
+                    .flatten()
+            } else {
+                None
+            };
+        let Some((target, word, anchor_key)) = found else {
+            return false;
+        };
+        let fallback_x = 120.0;
+        let fallback_y = TITLEBAR_HEIGHT + 96.0;
+        let anchor_for_layout = anchor_key.clone();
+        self.open_spellcheck_menu(
+            tab_id, target, word, fallback_x, fallback_y, anchor_key, true, tx,
+        );
+        let req_id = self.spellcheck_menu.as_ref().map(|m| m.suggest_request_id);
+        tx.read_layout(anchor_for_layout, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, _]) = rect
+                && let Some(menu) = &mut s.spellcheck_menu
+                && Some(menu.suggest_request_id) == req_id
+            {
+                menu.x = x + 16.0;
+                menu.y = y + 24.0;
+            }
+        });
+        true
+    }
+
+    pub(crate) fn dismiss_spellcheck_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(menu) = self.spellcheck_menu.take() else {
+            return false;
+        };
+        let fallback = match menu.target {
+            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, .. } => {
+                format!("rich-block-{block_id}")
+            }
+            crate::spellcheck::SpellcheckTarget::Source { .. } => "input".to_owned(),
+        };
+        self.restore_overlay_focus(OverlayKind::SpellcheckContextMenu, Some(&fallback), tx);
+        true
+    }
+
+    pub(crate) fn apply_spellcheck_suggestion(&mut self, suggestion: &str, tx: &mut Tx) -> bool {
+        let Some(menu) = self.spellcheck_menu.take() else {
+            return false;
+        };
+        let fallback = match &menu.target {
+            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, .. } => {
+                format!("rich-block-{block_id}")
+            }
+            crate::spellcheck::SpellcheckTarget::Source { .. } => "input".to_owned(),
+        };
+        let applied = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == menu.tab_id)
+            && let Some(doc) = tab.as_document_mut()
+        {
+            match menu.target {
+                crate::spellcheck::SpellcheckTarget::RichBlock { block_id, range } => {
+                    doc.replace_rich_range_with_undo(block_id, range, suggestion)
+                }
+                crate::spellcheck::SpellcheckTarget::Source { range } => {
+                    doc.replace_source_range_with_undo(range, suggestion, Some(tx))
+                }
+            }
+        } else {
+            false
+        };
+        self.restore_overlay_focus(OverlayKind::SpellcheckContextMenu, Some(&fallback), tx);
+        applied
+    }
+
+    pub(crate) fn poll_spellcheck(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let completed = self.spellcheck_worker.drain_completed();
+        for res in completed {
+            match res {
+                crate::spellcheck::SpellcheckResult::Suggest {
+                    request_id,
+                    suggestions,
+                } => {
+                    if let Some(menu) = &mut self.spellcheck_menu
+                        && menu.suggest_request_id == request_id
+                    {
+                        menu.suggestions = suggestions;
+                        menu.loading_suggestions = false;
+                        changed = true;
+                    }
+                }
+                crate::spellcheck::SpellcheckResult::Check {
+                    tab_id,
+                    edit_rev,
+                    settings_epoch,
+                    mode_tag,
+                    block_errors,
+                    source_errors,
+                } => {
+                    if !self.spellcheck_enabled || settings_epoch != self.spellcheck_settings_epoch
+                    {
+                        continue;
+                    }
+                    let doc_opt = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id)
+                        .and_then(Tab::as_document_mut)
+                        .or_else(|| {
+                            self.other_windows
+                                .values_mut()
+                                .flat_map(|slot| slot.tabs.iter_mut())
+                                .find(|t| t.id == tab_id)
+                                .and_then(Tab::as_document_mut)
+                        });
+                    if let Some(doc) = doc_opt {
+                        let cur_mode_tag = match doc.mode {
+                            DocumentMode::Preview => 1u8,
+                            DocumentMode::Source => 2u8,
+                            DocumentMode::Split => 3u8,
+                        };
+                        if doc.edit_rev == edit_rev && cur_mode_tag == mode_tag {
+                            let mut updated = false;
+                            if let Some(next_blocks) = block_errors
+                                && doc.spellcheck.block_errors != next_blocks
+                            {
+                                doc.spellcheck.block_errors = next_blocks;
+                                updated = true;
+                            }
+                            if let Some(next_source) = source_errors
+                                && doc.spellcheck.source_errors != next_source
+                            {
+                                doc.spellcheck.source_errors = next_source;
+                                updated = true;
+                            }
+                            if updated {
+                                doc.spellcheck.results_rev =
+                                    doc.spellcheck.results_rev.wrapping_add(1);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.spellcheck_enabled {
+            for tab in &mut self.tabs {
+                if let Some(doc) = tab.as_document_mut()
+                    && doc.spellcheck.clear_results()
+                {
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        let settings_epoch = self.spellcheck_settings_epoch;
+        let language = self.spellcheck_language.clone();
+        let dicts_dir =
+            crate::spellcheck::dictionaries_dir_from_config(self.config_path.as_deref());
+        let custom_words = self.custom_dictionary_words.clone();
+        let handle = self.primary_handle.clone();
+        let mut next_wake: Option<f64> = None;
+
+        for tab in &mut self.tabs {
+            let tab_id = tab.id;
+            let Some(doc) = tab.as_document_mut() else {
+                continue;
+            };
+            let mode_tag = match doc.mode {
+                DocumentMode::Preview => 1u8,
+                DocumentMode::Source => 2u8,
+                DocumentMode::Split => 3u8,
+            };
+            let desired_key = (doc.edit_rev, settings_epoch, mode_tag);
+            if doc.spellcheck.checked_key == Some(desired_key) {
+                continue;
+            }
+            if doc.spellcheck.debounce_key != Some(desired_key) {
+                doc.spellcheck.debounce_key = Some(desired_key);
+                doc.spellcheck.debounce_at =
+                    Some(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+            }
+            let due = doc
+                .spellcheck
+                .debounce_at
+                .unwrap_or(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+            if now < due {
+                let rem = (due - now).max(0.001);
+                next_wake = Some(next_wake.map_or(rem, |prev| prev.min(rem)));
+                continue;
+            }
+            doc.spellcheck.checked_key = Some(desired_key);
+            doc.spellcheck.debounce_key = None;
+            doc.spellcheck.debounce_at = None;
+            let rich_blocks = if doc.mode.shows_preview() {
+                let mut items = Vec::new();
+                for idx in 0..doc.blocks.len() {
+                    if let Some(block_id) = doc.blocks.id_at(idx) {
+                        doc.blocks.with_block(idx, doc.focused_block, |b| {
+                            if let Some(edit) = b.rich_edit()
+                                && !edit.text.is_empty()
+                            {
+                                items.push(crate::spellcheck::SpellcheckRichBlockInput {
+                                    block_id,
+                                    text: edit.text.clone(),
+                                    marks: edit.marks().to_vec(),
+                                });
+                            }
+                        });
+                    }
+                }
+                Some(items)
+            } else {
+                None
+            };
+            let source_text = if doc.mode.uses_source_buffer() {
+                Some(doc.edit.text.clone())
+            } else {
+                None
+            };
+            self.spellcheck_worker
+                .enqueue_check(crate::spellcheck::CheckDocumentJob {
+                    tab_id,
+                    edit_rev: doc.edit_rev,
+                    settings_epoch,
+                    mode_tag,
+                    language: language.clone(),
+                    dicts_dir: dicts_dir.clone(),
+                    custom_words: custom_words.clone(),
+                    ignored_words: doc.spellcheck.ignored_words.clone(),
+                    rich_blocks,
+                    source_text,
+                    handle: handle.clone(),
+                });
+        }
+
+        if let Some(rem) = next_wake {
+            tx.wake_after(Duration::from_secs_f64(rem));
+        }
+        if self.primary_handle.is_none() && self.spellcheck_worker.has_pending_or_in_flight() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed
+    }
+
     pub(crate) fn open_files_menu_for_anchor(
         &mut self,
         kind: FilesMenuKind,
@@ -4091,6 +4583,9 @@ impl State {
             return true;
         }
         if self.dismiss_tab_context_menu(tx) {
+            return true;
+        }
+        if self.dismiss_spellcheck_menu(tx) {
             return true;
         }
         if self.dismiss_files_menu(tx) {
@@ -5222,16 +5717,25 @@ impl State {
             .is_some_and(|&n| n > 0)
     }
 
-    pub(crate) fn is_tab_exporting(&self, tab_id: u64, format: ExportFormat) -> bool {
+    pub(crate) fn is_tab_export_job_active(&self, tab_id: u64, kind: ExportJobKind) -> bool {
         self.io_activity
             .export_by_tab
-            .get(&(tab_id, format))
+            .get(&(tab_id, kind))
             .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_exporting(&self, tab_id: u64, format: ExportFormat) -> bool {
+        self.is_tab_export_job_active(tab_id, ExportJobKind::Export(format))
+    }
+
+    pub(crate) fn is_tab_printing(&self, tab_id: u64) -> bool {
+        self.is_tab_export_job_active(tab_id, ExportJobKind::Print)
     }
 
     pub(crate) fn is_tab_exporting_any(&self, tab_id: u64) -> bool {
         self.is_tab_exporting(tab_id, ExportFormat::Html)
             || self.is_tab_exporting(tab_id, ExportFormat::Pdf)
+            || self.is_tab_printing(tab_id)
     }
 
     pub(crate) fn is_tab_busy(&self, tab_id: u64) -> bool {
@@ -5274,20 +5778,20 @@ impl State {
         IoActivityState::dec_tab(&mut self.io_activity.image_save_by_tab, tab_id)
     }
 
-    pub(crate) fn start_export_job(&mut self, tab_id: u64, format: ExportFormat) {
+    pub(crate) fn start_export_job(&mut self, tab_id: u64, kind: ExportJobKind) {
         *self
             .io_activity
             .export_by_tab
-            .entry((tab_id, format))
+            .entry((tab_id, kind))
             .or_insert(0) += 1;
     }
 
-    pub(crate) fn finish_export_job(&mut self, tab_id: u64, format: ExportFormat) -> bool {
-        let Some(count) = self.io_activity.export_by_tab.get_mut(&(tab_id, format)) else {
+    pub(crate) fn finish_export_job(&mut self, tab_id: u64, kind: ExportJobKind) -> bool {
+        let Some(count) = self.io_activity.export_by_tab.get_mut(&(tab_id, kind)) else {
             return false;
         };
         if *count <= 1 {
-            self.io_activity.export_by_tab.remove(&(tab_id, format));
+            self.io_activity.export_by_tab.remove(&(tab_id, kind));
         } else {
             *count -= 1;
         }
@@ -5300,10 +5804,13 @@ impl State {
         self.io_activity.image_save_by_tab.remove(&tab_id);
         self.io_activity
             .export_by_tab
-            .remove(&(tab_id, ExportFormat::Html));
+            .remove(&(tab_id, ExportJobKind::Export(ExportFormat::Html)));
         self.io_activity
             .export_by_tab
-            .remove(&(tab_id, ExportFormat::Pdf));
+            .remove(&(tab_id, ExportJobKind::Export(ExportFormat::Pdf)));
+        self.io_activity
+            .export_by_tab
+            .remove(&(tab_id, ExportJobKind::Print));
         self.io_activity.saved_badge_by_tab.remove(&tab_id);
     }
 
@@ -5379,14 +5886,40 @@ impl State {
                         && let Some((matched_win_key, tab_idx)) =
                             self.find_open_file_cached_across_windows(&path, doc.canonical_path())
                     {
+                        let opened_canonical = doc.canonical_path().map(Path::to_path_buf);
+                        let pending_nav = if self.is_window_open(&window_key) {
+                            self.with_window_slot(&window_key, |s| {
+                                s.take_matching_pending_navigation(
+                                    &path,
+                                    opened_canonical.as_deref(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         self.with_window_slot(&matched_win_key, |s| {
                             s.tab_context_menu = None;
                             s.outline_drag = None;
                             s.outline_minimap_open = false;
-                            s.commit_active_document_block();
-                            s.active = tab_idx;
-                            s.sync_active_document_text_scale();
+                            if s.active != tab_idx {
+                                s.commit_active_document_block();
+                                s.active = tab_idx;
+                                s.sync_active_document_text_scale();
+                            }
                             s.errors.clear_for_path(&path);
+                            if let Some(nav) = pending_nav {
+                                s.apply_navigation_if_active_matches(
+                                    nav,
+                                    Some((&path, opened_canonical.as_deref())),
+                                    tx,
+                                );
+                            } else {
+                                s.apply_pending_navigation_for_open(
+                                    &path,
+                                    opened_canonical.as_deref(),
+                                    tx,
+                                );
+                            }
                         });
                         self.note_window_focus(&matched_win_key);
                         tx.focus_window(matched_win_key);
@@ -5402,37 +5935,43 @@ impl State {
                         }
                         continue;
                     }
-                    let loaded = self.with_window_slot(&window_key, |s| match outcome {
-                        Ok(doc) => {
-                            s.outline_drag = None;
-                            s.outline_minimap_open = false;
-                            s.open_document_in_tab(*doc);
-                            s.errors.clear_for_path(&path);
-                            record_recent(&mut s.recent, path);
-                            s.apply_pending_search_navigation(tx);
-                            true
-                        }
-                        Err(e) => {
-                            if s.workspace_search
-                                .pending_navigation
-                                .as_ref()
-                                .is_some_and(|nav| nav.path == path)
-                            {
-                                s.workspace_search.pending_navigation = None;
+                    let (loaded, pruned_recent) =
+                        self.with_window_slot(&window_key, |s| match outcome {
+                            Ok(doc) => {
+                                let opened_canonical = doc.canonical_path().map(Path::to_path_buf);
+                                s.outline_drag = None;
+                                s.outline_minimap_open = false;
+                                s.open_document_in_tab(*doc);
+                                s.errors.clear_for_path(&path);
+                                record_recent(&mut s.recent, path.clone());
+                                s.apply_pending_navigation_for_open(
+                                    &path,
+                                    opened_canonical.as_deref(),
+                                    tx,
+                                );
+                                (true, false)
                             }
-                            s.push_error(AppError::read_file(path, &e, None, false));
-                            false
-                        }
-                    });
+                            Err(e) => {
+                                s.clear_pending_navigation_for_path(&path);
+                                let pruned = e.kind() == std::io::ErrorKind::NotFound
+                                    && prune_recent_path(&mut s.recent, &path);
+                                s.push_error(AppError::read_file(path, &e, None, false));
+                                (false, pruned)
+                            }
+                        });
                     match persist {
-                        OpenPersistPolicy::None => {}
+                        OpenPersistPolicy::None => {
+                            if pruned_recent {
+                                self.persist_config();
+                            }
+                        }
                         OpenPersistPolicy::Immediate => {
-                            if loaded {
+                            if loaded || pruned_recent {
                                 self.persist_config();
                             }
                         }
                         OpenPersistPolicy::Batch(batch_id) => {
-                            self.complete_open_batch_item(batch_id, loaded);
+                            self.complete_open_batch_item(batch_id, loaded || pruned_recent);
                         }
                     }
                     changed = true;
@@ -5630,9 +6169,7 @@ impl State {
         }
         let lang = self.appearance.language;
         for res in results {
-            if let ExportJobKind::Export(format) = res.kind {
-                let _ = self.finish_export_job(res.tab_id, format);
-            }
+            let _ = self.finish_export_job(res.tab_id, res.kind);
             let error_format = match res.kind {
                 ExportJobKind::Export(format) => format,
                 ExportJobKind::Print => ExportFormat::Html,
@@ -5640,8 +6177,10 @@ impl State {
             let target_window = self
                 .find_window_for_tab(res.tab_id)
                 .unwrap_or_else(|| res.window_key.clone());
-            let open_print_uri = match &res.outcome {
-                ExportOutcome::PrintReady { html_path } => Some(file_path_to_uri(html_path)),
+            let open_print_target = match &res.outcome {
+                ExportOutcome::PrintReady { html_path } => {
+                    Some((html_path.clone(), file_path_to_uri(html_path)))
+                }
                 _ => None,
             };
             let apply_to = |s: &mut State| match &res.outcome {
@@ -5669,10 +6208,14 @@ impl State {
                 }
                 ExportOutcome::PrintReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice::print_ready(
-                        print_ready_message(lang, &file_name(html_path)),
-                        html_path.clone(),
-                    ));
+                    let base = print_ready_message(lang, &file_name(html_path));
+                    let message = match &res.css_fallback {
+                        Some(fallback) => {
+                            format!("{base} {}", export_css_fallback_notice(lang, fallback))
+                        }
+                        None => base,
+                    };
+                    s.export_notice = Some(ExportNotice::print_ready(message, html_path.clone()));
                 }
                 ExportOutcome::Failed {
                     error,
@@ -5700,8 +6243,25 @@ impl State {
             } else {
                 apply_to(self);
             }
-            if let Some(uri) = open_print_uri {
-                let _ = tx.open_url(&uri);
+            if let Some((html_path, uri)) = open_print_target
+                && let Err(err) = tx.open_url(&uri)
+            {
+                let push_launch_err = |s: &mut State| {
+                    s.push_error(AppError::export_document(
+                        html_path.clone(),
+                        ExportFormat::Html,
+                        ExportError::BrowserLaunch(err.to_string()),
+                        Some(html_path.clone()),
+                        res.tab_id,
+                    ));
+                };
+                if target_window == self.loaded_window
+                    || self.other_windows.contains_key(&target_window)
+                {
+                    self.with_window_slot(&target_window, push_launch_err);
+                } else {
+                    push_launch_err(self);
+                }
             }
         }
         true
@@ -8032,6 +8592,32 @@ impl State {
         }
     }
 
+    pub(crate) fn remove_recent_file(&mut self, path: &Path) {
+        if prune_recent_path(&mut self.recent, path) {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn clear_recent_files(&mut self) {
+        if !self.recent.is_empty() {
+            self.recent.clear();
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn remove_recent_folder(&mut self, path: &Path) {
+        if prune_recent_path(&mut self.recent_folders, path) {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn clear_recent_folders(&mut self) {
+        if !self.recent_folders.is_empty() {
+            self.recent_folders.clear();
+            self.persist_config();
+        }
+    }
+
     pub(crate) fn sync_auto_folder_root(&mut self) {
         if self.folder_tree.pinned {
             return;
@@ -9586,8 +10172,12 @@ impl State {
                 s.folder_tree.prune_deleted_path(deleted_path);
             });
         }
+        let recent_len = self.recent.len();
         self.recent
             .retain(|p| !path_matches_or_descends(p, deleted_path));
+        if self.recent.len() != recent_len {
+            self.persist_config();
+        }
         self.mark_session_manifest_dirty();
     }
 
@@ -9901,54 +10491,200 @@ impl State {
         let parsed_nav = crate::workspace_search::parse_workspace_search_query(
             &self.workspace_search.query.text,
         );
-        let nav = PendingSearchNavigation {
-            path: path.clone(),
-            canonical_path: canonical_path.clone(),
+        let target = PendingDocumentNavigationTarget::SearchMatch(PendingSearchMatchTarget {
             byte_offset: m.byte_offset,
-            byte_end: m.byte_end,
-            line_number: m.line_number,
             match_idx,
             query: parsed_nav.text_query,
             case_sensitive: self.workspace_search.case_sensitive,
             whole_word: self.workspace_search.whole_word,
             use_regex: self.workspace_search.use_regex,
-        };
-        self.workspace_search.pending_navigation = Some(nav);
+        });
+        self.open_document_with_navigation(
+            &path,
+            canonical_path,
+            target,
+            OpenScope::Window,
+            OpenPersistPolicy::Immediate,
+            tx,
+        );
+    }
 
-        // If the file is already open in a tab in this window, activate it immediately.
-        let existing_idx = self.tabs.iter().position(|t| {
+    pub(crate) fn open_backlink(&mut self, path: &Path, byte_offset: usize, tx: &mut Tx) {
+        self.open_document_with_navigation(
+            path,
+            None,
+            PendingDocumentNavigationTarget::BacklinkOffset { byte_offset },
+            OpenScope::AcrossWindows,
+            OpenPersistPolicy::Immediate,
+            tx,
+        );
+    }
+
+    pub(crate) fn open_heading_link(&mut self, path: &Path, heading: String, tx: &mut Tx) {
+        self.open_document_with_navigation(
+            path,
+            Some(path.to_path_buf()),
+            PendingDocumentNavigationTarget::Heading { heading },
+            OpenScope::AcrossWindows,
+            OpenPersistPolicy::Immediate,
+            tx,
+        );
+    }
+
+    fn find_open_tab_in_current_window(
+        &self,
+        path: &Path,
+        canonical_path: Option<&Path>,
+    ) -> Option<usize> {
+        self.tabs.iter().position(|t| {
             t.as_document().is_some_and(|d| {
                 d.path().is_some_and(|p| {
-                    crate::windows::cached_paths_match(
-                        p,
-                        d.canonical_path(),
-                        &path,
-                        canonical_path.as_deref(),
-                    )
+                    crate::windows::cached_paths_match(p, d.canonical_path(), path, canonical_path)
                 })
             })
-        });
-        if let Some(idx) = existing_idx {
-            self.tab_context_menu = None;
-            self.outline_drag = None;
-            self.outline_minimap_open = false;
-            self.commit_active_document_block();
-            self.active = idx;
-            self.sync_active_document_text_scale();
-            self.apply_pending_search_navigation(tx);
+        })
+    }
+
+    fn find_open_tab_for_navigation(
+        &self,
+        path: &Path,
+        canonical_path: Option<&Path>,
+        scope: OpenScope,
+    ) -> Option<(String, usize, Option<PathBuf>)> {
+        if let Some(idx) = self.find_open_tab_in_current_window(path, canonical_path) {
+            return Some((
+                self.loaded_window.clone(),
+                idx,
+                canonical_path.map(Path::to_path_buf),
+            ));
+        }
+        if scope == OpenScope::AcrossWindows
+            && let Some((win_key, idx)) =
+                self.find_open_file_cached_across_windows(path, canonical_path)
+        {
+            return Some((win_key, idx, canonical_path.map(Path::to_path_buf)));
+        }
+        if self.should_use_async_doc_io() || canonical_path.is_some() {
+            return None;
+        }
+        let has_canonical = match scope {
+            OpenScope::Window => self.tabs.iter().any(|t| {
+                t.as_document()
+                    .and_then(OpenDocument::canonical_path)
+                    .is_some()
+            }),
+            OpenScope::AcrossWindows => self.has_any_cached_canonical_across_windows(),
+        };
+        if !has_canonical {
+            return None;
+        }
+        let target_canonical = crate::windows::canonicalize_path(path)?;
+        if let Some(idx) =
+            self.find_open_tab_in_current_window(path, Some(target_canonical.as_path()))
+        {
+            return Some((self.loaded_window.clone(), idx, Some(target_canonical)));
+        }
+        if scope == OpenScope::AcrossWindows
+            && let Some((win_key, idx)) =
+                self.find_open_file_cached_across_windows(path, Some(target_canonical.as_path()))
+        {
+            return Some((win_key, idx, Some(target_canonical)));
+        }
+        None
+    }
+
+    pub(crate) fn open_document_with_navigation(
+        &mut self,
+        path: &Path,
+        canonical_path: Option<PathBuf>,
+        target: PendingDocumentNavigationTarget,
+        scope: OpenScope,
+        persist: OpenPersistPolicy,
+        tx: &mut Tx,
+    ) {
+        if let Some((win_key, tab_idx, resolved_canonical)) =
+            self.find_open_tab_for_navigation(path, canonical_path.as_deref(), scope)
+        {
+            self.pending_navigation = None;
+            let same_window = win_key == self.loaded_window;
+            let nav = PendingDocumentNavigation {
+                path: path.to_path_buf(),
+                canonical_path: resolved_canonical,
+                target,
+            };
+            self.with_window_slot(&win_key, |s| {
+                s.tab_context_menu = None;
+                s.outline_drag = None;
+                s.outline_minimap_open = false;
+                if s.active != tab_idx {
+                    s.commit_active_document_block();
+                    s.active = tab_idx;
+                    s.sync_active_document_text_scale();
+                }
+                s.errors.clear_for_path(path);
+                s.pending_navigation = None;
+                s.apply_navigation_if_active_matches(nav, None, tx);
+            });
+            if !same_window {
+                self.note_window_focus(&win_key);
+                tx.focus_window(win_key);
+            }
             return;
         }
 
-        let loaded = load_file_with_persist(self, &path, true);
-        if loaded && !self.should_use_async_doc_io() {
-            self.apply_pending_search_navigation(tx);
-        } else if !loaded {
-            self.workspace_search.pending_navigation = None;
+        self.pending_navigation = Some(PendingDocumentNavigation {
+            path: path.to_path_buf(),
+            canonical_path,
+            target,
+        });
+
+        let loaded = load_file_with_persist_policy_and_scope(self, path, persist, scope);
+        if !loaded {
+            self.pending_navigation = None;
+        } else if !self.should_use_async_doc_io() {
+            self.apply_pending_navigation(tx);
+            if self
+                .pending_navigation
+                .as_ref()
+                .is_some_and(|nav| nav.path == path)
+            {
+                self.pending_navigation = None;
+            }
         }
     }
 
-    pub(crate) fn apply_pending_search_navigation(&mut self, tx: &mut Tx) {
-        let Some(nav) = self.workspace_search.pending_navigation.as_ref() else {
+    fn take_matching_pending_navigation(
+        &mut self,
+        opened_path: &Path,
+        opened_canonical: Option<&Path>,
+    ) -> Option<PendingDocumentNavigation> {
+        let matches = self.pending_navigation.as_ref().is_some_and(|nav| {
+            crate::windows::cached_paths_match(
+                &nav.path,
+                nav.canonical_path.as_deref(),
+                opened_path,
+                opened_canonical,
+            )
+        });
+        if matches {
+            self.pending_navigation.take()
+        } else {
+            None
+        }
+    }
+
+    fn clear_pending_navigation_for_path(&mut self, path: &Path) {
+        if self
+            .pending_navigation
+            .as_ref()
+            .is_some_and(|nav| nav.path == path)
+        {
+            self.pending_navigation = None;
+        }
+    }
+
+    pub(crate) fn apply_pending_navigation(&mut self, tx: &mut Tx) {
+        let Some(nav) = self.pending_navigation.as_ref() else {
             return;
         };
         let matches_active = self.active_document().is_some_and(|doc| {
@@ -9964,71 +10700,132 @@ impl State {
         if !matches_active {
             return;
         }
-        let Some(nav) = self.workspace_search.pending_navigation.take() else {
+        let Some(nav) = self.pending_navigation.take() else {
             return;
         };
-        let Some(doc) = self.active_document_mut() else {
-            return;
-        };
+        if let Some(doc) = self.active_document_mut() {
+            Self::apply_document_navigation_target(doc, nav.target, tx);
+        }
+    }
 
-        if nav.query.is_empty() {
-            doc.jump_to_backlink_offset(nav.byte_offset, tx);
+    fn apply_pending_navigation_for_open(
+        &mut self,
+        opened_path: &Path,
+        opened_canonical: Option<&Path>,
+        tx: &mut Tx,
+    ) {
+        let Some(nav) = self.take_matching_pending_navigation(opened_path, opened_canonical) else {
+            return;
+        };
+        self.apply_navigation_if_active_matches(nav, Some((opened_path, opened_canonical)), tx);
+    }
+
+    fn apply_navigation_if_active_matches(
+        &mut self,
+        nav: PendingDocumentNavigation,
+        opened: Option<(&Path, Option<&Path>)>,
+        tx: &mut Tx,
+    ) {
+        let matches_active = self.active_document().is_some_and(|doc| {
+            doc.path().is_some_and(|p| {
+                crate::windows::cached_paths_match(
+                    p,
+                    doc.canonical_path(),
+                    &nav.path,
+                    nav.canonical_path.as_deref(),
+                ) || opened.is_some_and(|(opened_path, opened_canonical)| {
+                    crate::windows::cached_paths_match(
+                        p,
+                        doc.canonical_path(),
+                        opened_path,
+                        opened_canonical,
+                    )
+                })
+            })
+        });
+        if !matches_active {
             return;
         }
+        if let Some(doc) = self.active_document_mut() {
+            Self::apply_document_navigation_target(doc, nav.target, tx);
+        }
+    }
 
-        doc.find_replace.open = true;
-        doc.find_replace.query = rune::TextEdit::new(nav.query);
-        doc.find_replace.case_sensitive = nav.case_sensitive;
-        doc.find_replace.whole_word = nav.whole_word;
-        doc.find_replace.use_regex = nav.use_regex;
-        doc.refresh_find_matches();
-
-        match doc.mode {
-            DocumentMode::Source | DocumentMode::Split => {
-                if !doc.find_replace.matches.is_empty() {
-                    let best_idx = doc
-                        .find_replace
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, loc)| match loc {
-                            MatchLocation::Source { range } => {
-                                range.start.abs_diff(nav.byte_offset)
-                            }
-                            _ => usize::MAX,
-                        })
-                        .map_or(0, |(i, _)| i);
-                    doc.find_replace.current = best_idx;
-                    doc.find_replace.bump_rev();
+    fn apply_document_navigation_target(
+        doc: &mut OpenDocument,
+        target: PendingDocumentNavigationTarget,
+        tx: &mut Tx,
+    ) {
+        match target {
+            PendingDocumentNavigationTarget::SearchMatch(nav) => {
+                if nav.query.is_empty() {
+                    doc.jump_to_backlink_offset(nav.byte_offset, tx);
+                    return;
                 }
-                doc.jump_to_source_offset(nav.byte_offset, tx);
-            }
-            DocumentMode::Preview => {
-                if !doc.find_replace.matches.is_empty() {
-                    let target_idx = doc
-                        .blocks
-                        .map_source_offset_to_block(nav.byte_offset)
-                        .and_then(|(_, block_id, _)| {
-                            doc.find_replace
+
+                doc.find_replace.open = true;
+                doc.find_replace.query = rune::TextEdit::new(nav.query);
+                doc.find_replace.case_sensitive = nav.case_sensitive;
+                doc.find_replace.whole_word = nav.whole_word;
+                doc.find_replace.use_regex = nav.use_regex;
+                doc.refresh_find_matches();
+
+                match doc.mode {
+                    DocumentMode::Source | DocumentMode::Split => {
+                        if !doc.find_replace.matches.is_empty() {
+                            let best_idx = doc
+                                .find_replace
                                 .matches
                                 .iter()
-                                .position(|loc| loc.block_id() == Some(block_id))
-                        })
-                        .unwrap_or_else(|| {
-                            nav.match_idx
-                                .min(doc.find_replace.matches.len().saturating_sub(1))
-                        });
-                    doc.find_replace.current = target_idx;
-                    doc.find_replace.bump_rev();
-                    doc.scroll_to_current_find_match(tx);
-                } else if let Some((block_idx, _, _)) =
-                    doc.blocks.map_source_offset_to_block(nav.byte_offset)
-                    && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
-                {
-                    let scroll_key = doc.document_scroll_key();
-                    let scoped_row = doc.scoped_row_key(&row_key);
-                    tx.scroll_center_in(scroll_key, scoped_row);
+                                .enumerate()
+                                .min_by_key(|(_, loc)| match loc {
+                                    MatchLocation::Source { range } => {
+                                        range.start.abs_diff(nav.byte_offset)
+                                    }
+                                    _ => usize::MAX,
+                                })
+                                .map_or(0, |(i, _)| i);
+                            doc.find_replace.current = best_idx;
+                            doc.find_replace.bump_rev();
+                        }
+                        doc.jump_to_source_offset(nav.byte_offset, tx);
+                    }
+                    DocumentMode::Preview => {
+                        if !doc.find_replace.matches.is_empty() {
+                            let target_idx = doc
+                                .blocks
+                                .map_source_offset_to_block(nav.byte_offset)
+                                .and_then(|(_, block_id, _)| {
+                                    doc.find_replace
+                                        .matches
+                                        .iter()
+                                        .position(|loc| loc.block_id() == Some(block_id))
+                                })
+                                .unwrap_or_else(|| {
+                                    nav.match_idx
+                                        .min(doc.find_replace.matches.len().saturating_sub(1))
+                                });
+                            doc.find_replace.current = target_idx;
+                            doc.find_replace.bump_rev();
+                            doc.scroll_to_current_find_match(tx);
+                        } else if let Some((block_idx, _, _)) =
+                            doc.blocks.map_source_offset_to_block(nav.byte_offset)
+                        {
+                            doc.unfold_ancestors_of_block(block_idx);
+                            if let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned() {
+                                let scroll_key = doc.document_scroll_key();
+                                let scoped_row = doc.scoped_row_key(&row_key);
+                                tx.scroll_center_in(scroll_key, scoped_row);
+                            }
+                        }
+                    }
                 }
+            }
+            PendingDocumentNavigationTarget::BacklinkOffset { byte_offset } => {
+                doc.jump_to_backlink_offset(byte_offset, tx);
+            }
+            PendingDocumentNavigationTarget::Heading { heading } => {
+                doc.jump_to_heading_text(&heading, tx);
             }
         }
     }
@@ -10046,6 +10843,12 @@ pub(crate) fn parent_name(path: &Path) -> Option<String> {
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn prune_recent_path(recent: &mut Vec<PathBuf>, path: &Path) -> bool {
+    let before = recent.len();
+    recent.retain(|p| p != path);
+    recent.len() != before
 }
 
 pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
@@ -10182,6 +10985,12 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
             true
         }
         Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound && prune_recent_path(&mut s.recent, path) {
+                match persist {
+                    OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
+                    OpenPersistPolicy::Immediate | OpenPersistPolicy::None => s.persist_config(),
+                }
+            }
             s.push_error(AppError::read_file(path.to_path_buf(), &e, None, false));
             false
         }
@@ -10537,11 +11346,12 @@ pub(crate) fn enqueue_export_for_tab(
         code_font.as_deref(),
     )
     .with_preset(preset)
+    .with_prose_width(s.appearance.prose_width)
     .with_custom_css_path(export_css_path);
     options.base_dir = base_dir;
     let in_progress_notice =
         ExportNotice::in_progress(export_in_progress_message(lang, format, &file_name(&path)));
-    s.start_export_job(tab_id, format);
+    s.start_export_job(tab_id, ExportJobKind::Export(format));
     let apply_notice = |win: &mut State| {
         win.errors.clear_for_export(tab_id);
         win.export_notice = Some(in_progress_notice.clone());
@@ -10570,6 +11380,9 @@ pub(crate) fn enqueue_print_for_tab(
     tab_id: u64,
     path_override: Option<PathBuf>,
 ) -> bool {
+    if s.is_tab_printing(tab_id) {
+        return false;
+    }
     let lang = s.appearance.language;
     let preset = s.active_theme_preset();
     let dark = preset.is_dark();
@@ -10606,9 +11419,22 @@ pub(crate) fn enqueue_print_for_tab(
         code_font.as_deref(),
     )
     .with_preset(preset)
+    .with_prose_width(s.appearance.prose_width)
     .with_custom_css_path(export_css_path);
     options.auto_print = true;
     options.base_dir = base_dir;
+    let in_progress_notice =
+        ExportNotice::in_progress(print_in_progress_message(lang, &file_name(&path)));
+    s.start_export_job(tab_id, ExportJobKind::Print);
+    let apply_notice = |win: &mut State| {
+        win.errors.clear_for_export(tab_id);
+        win.export_notice = Some(in_progress_notice.clone());
+    };
+    if window_key == s.loaded_window || s.other_windows.contains_key(&window_key) {
+        s.with_window_slot(&window_key, apply_notice);
+    } else {
+        apply_notice(s);
+    }
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
@@ -10701,8 +11527,13 @@ pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat
 }
 
 pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64) -> bool {
+    if s.is_tab_printing(tab_id) {
+        return false;
+    }
     s.errors.clear_for_export(tab_id);
-    s.export_notice = None;
+    if !s.is_tab_exporting_any(tab_id) {
+        s.export_notice = None;
+    }
     enqueue_print_for_tab(s, tab_id, None)
 }
 
@@ -10725,7 +11556,11 @@ pub(crate) fn copy_tab_as_markdown(s: &mut State, tab_id: u64, tx: &mut Tx) -> b
         else {
             return false;
         };
-        if doc.mode == DocumentMode::Preview
+        if doc.mode.uses_source_buffer()
+            && let Some(range) = crate::format::selection_range(&doc.edit)
+        {
+            doc.edit.text[range].to_owned()
+        } else if doc.mode.shows_preview()
             && let Some(sel) = doc.selection
             && let Some(clip) =
                 crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel)
@@ -10765,7 +11600,11 @@ pub(crate) fn copy_tab_as_html(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool 
         else {
             return false;
         };
-        if doc.mode == DocumentMode::Preview
+        if doc.mode.uses_source_buffer()
+            && let Some(range) = crate::format::selection_range(&doc.edit)
+        {
+            render_markdown_to_html_fragment_with_lang(&doc.edit.text[range], lang)
+        } else if doc.mode.shows_preview()
             && let Some(sel) = doc.selection
             && let Some(clip) =
                 crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel)
@@ -11143,6 +11982,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.mermaid_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let spellcheck_changed = s.poll_spellcheck(now, tx);
     let folder_scan_changed = s.apply_completed_folder_scans();
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -11184,6 +12024,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || mermaid_render_changed
+        || spellcheck_changed
         || folder_scan_changed
         || file_tree_op_changed
         || workspace_search_changed

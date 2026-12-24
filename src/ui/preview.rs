@@ -101,6 +101,107 @@ fn record_rich_field_layout(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_rich_secondary_press(
+    s: &mut State,
+    doc_tab_id: u64,
+    block_id: u64,
+    font_style: TextStyle,
+    rich_style: RichStyle,
+    ev: rune::PointerEvent,
+    tx: &mut Tx,
+) {
+    if !s.spellcheck_enabled {
+        return;
+    }
+    let (sans, mono) = s.appearance.font_families();
+    let found = s.active_document().and_then(|doc| {
+        doc.blocks
+            .with_block_by_id(block_id, doc.focused_block, |b| {
+                let edit = b.rich_edit()?;
+                let offset = hit_test_rich_edit(
+                    edit,
+                    font_style,
+                    rich_style,
+                    Align::Start,
+                    false,
+                    &sans,
+                    &mono,
+                    ev.w,
+                    ev.h,
+                    ev.x,
+                    ev.y,
+                );
+                let range = doc.spellcheck.misspelled_range_at_block(block_id, offset)?;
+                let word = edit.text.get(range.clone())?.to_owned();
+                Some((range, word))
+            })
+            .flatten()
+    });
+    if let Some((range, word)) = found {
+        s.open_spellcheck_menu(
+            doc_tab_id,
+            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, range },
+            word,
+            ev.window_x,
+            ev.window_y,
+            format!("rich-block-{block_id}"),
+            false,
+            tx,
+        );
+    }
+}
+
+fn handle_source_secondary_press(
+    s: &mut State,
+    style: TextStyle,
+    rich_style: RichStyle,
+    ev: rune::PointerEvent,
+    tx: &mut Tx,
+) {
+    if !s.spellcheck_enabled {
+        return;
+    }
+    let tab_id = s.active_tab().id;
+    let (sans, mono) = s.appearance.font_families();
+    let found = s.active_document().and_then(|doc| {
+        let offset = hit_test_rich_edit(
+            &doc.edit,
+            style,
+            rich_style,
+            Align::Start,
+            false,
+            &sans,
+            &mono,
+            ev.w,
+            ev.h,
+            ev.x,
+            ev.y,
+        );
+        let range = doc
+            .spellcheck
+            .misspelled_range_at_source(offset)
+            .or_else(|| {
+                doc.spellcheck
+                    .misspelled_range_at_source(doc.edit.focus.min(doc.edit.text.len()))
+            })?;
+        let word = doc.edit.text.get(range.clone())?.to_owned();
+        Some((range, word))
+    });
+    if let Some((range, word)) = found {
+        s.open_spellcheck_menu(
+            tab_id,
+            crate::spellcheck::SpellcheckTarget::Source { range },
+            word,
+            ev.window_x,
+            ev.window_y,
+            "input".to_owned(),
+            false,
+            tx,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rich_unfocused_field(
     doc_tab_id: u64,
     block_id: u64,
@@ -112,6 +213,7 @@ fn rich_unfocused_field(
     rich_style: RichStyle,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -236,6 +338,9 @@ fn rich_unfocused_field(
             });
             doc.bump_block_rev(block_id);
             tx.focus(format!("rich-block-{block_id}"), false);
+        })
+        .on_secondary_press_local(move |s: &mut State, ev, tx| {
+            handle_rich_secondary_press(s, doc_tab_id, block_id, font_style, rich_style, ev, tx);
         });
     let valid_highlight = selection.and_then(|(sa, sb)| {
         let a = edit.text.floor_char_boundary(sa);
@@ -246,6 +351,11 @@ fn rich_unfocused_field(
     if let Some(hl) = valid_highlight {
         hls.push(hl);
     }
+    hls.extend(crate::spellcheck::spellcheck_highlights_for_ranges(
+        spell_ranges,
+        &edit.text,
+        k,
+    ));
     hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !edit.text.is_empty() {
         let inline_tokens = math::scan_rich_inline_tokens(&edit.text, edit.marks());
@@ -260,6 +370,7 @@ fn rich_unfocused_field(
                 rich_style,
                 selection,
                 find_ranges,
+                spell_ranges,
                 lang,
                 k,
             ));
@@ -316,6 +427,7 @@ fn rich_focused_field(
     text_color: Color,
     rich_style: RichStyle,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     wikilink_open: bool,
     wikilink_active_option: Option<usize>,
     slash_open: bool,
@@ -358,7 +470,8 @@ fn rich_focused_field(
     } else {
         field = field.label(label);
     }
-    let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+    let mut hls = crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
+    hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !hls.is_empty() {
         field = field.text_highlights(hls);
     }
@@ -368,6 +481,9 @@ fn rich_focused_field(
     }
 
     field
+        .on_secondary_press_local(move |s: &mut State, ev, tx| {
+            handle_rich_secondary_press(s, doc_tab_id, block_id, font_style, rich_style, ev, tx);
+        })
         .on_edit(move |s: &mut State| {
             let doc = s
                 .active_document_mut()
@@ -1320,6 +1436,7 @@ pub(crate) fn rich_block_widget(
     slash_active_option: Option<&'static str>,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     line_height: f32,
     lang: Language,
     k: &Kit,
@@ -1343,6 +1460,7 @@ pub(crate) fn rich_block_widget(
             rich_style,
             selection,
             find_ranges,
+            spell_ranges,
             lang,
             k,
         )
@@ -1356,6 +1474,7 @@ pub(crate) fn rich_block_widget(
             text_color,
             rich_style,
             find_ranges,
+            spell_ranges,
             wikilink_open,
             wikilink_active_option,
             slash_open,
@@ -1522,6 +1641,7 @@ pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     overlays.push(anchored);
 }
 
+#[cfg(test)]
 pub(crate) fn compute_target_slot(
     blocks: &BlockStore,
     block_rects: &HashMap<u64, [f32; 4]>,
@@ -1531,17 +1651,42 @@ pub(crate) fn compute_target_slot(
     canvas_y: f32,
     y: f32,
 ) -> usize {
+    compute_target_slot_visible(
+        blocks,
+        None,
+        block_rects,
+        block_doc_y,
+        cached_row_heights,
+        cached_row_offsets,
+        canvas_y,
+        y,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_target_slot_visible(
+    blocks: &BlockStore,
+    visible_blocks: Option<&[usize]>,
+    block_rects: &HashMap<u64, [f32; 4]>,
+    block_doc_y: &HashMap<u64, f32>,
+    cached_row_heights: &[f32],
+    cached_row_offsets: &[f32],
+    canvas_y: f32,
+    y: f32,
+) -> usize {
+    let vis_len = visible_blocks.map_or_else(|| blocks.len(), |v| v.len());
     let mut lo = 0usize;
-    let mut hi = blocks.len();
+    let mut hi = vis_len;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
+        let block_idx = visible_blocks.map_or(mid, |v| v[mid]);
         let est_h = cached_row_heights.get(mid).copied().unwrap_or(48.0);
         let fallback_doc_y = 48.0
             + cached_row_offsets
                 .get(mid)
                 .copied()
                 .unwrap_or(48.0 * mid as f32);
-        let Some(id) = blocks.id_at(mid) else {
+        let Some(id) = blocks.id_at(block_idx) else {
             hi = mid;
             continue;
         };
@@ -1558,7 +1703,10 @@ pub(crate) fn compute_target_slot(
             hi = mid;
         }
     }
-    lo
+    match visible_blocks {
+        Some(v) => v.get(lo).copied().unwrap_or_else(|| blocks.len()),
+        None => lo,
+    }
 }
 
 struct InlineMarkCursor<'a> {
@@ -1831,6 +1979,40 @@ pub(crate) fn slice_segment_highlights(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn slice_segment_spell_highlights(
+    seg: &str,
+    abs_start: usize,
+    spell_ranges: &[std::ops::Range<usize>],
+    k: &Kit,
+    out: &mut Vec<TextHighlight>,
+) {
+    if seg.is_empty() || spell_ranges.is_empty() {
+        return;
+    }
+    let abs_end = abs_start + seg.len();
+    let (bg, ring) = crate::spellcheck::spellcheck_highlight_colors(k);
+    for r in spell_ranges {
+        if r.start >= r.end {
+            continue;
+        }
+        let ov_start = r.start.max(abs_start);
+        let ov_end = r.end.min(abs_end);
+        if ov_start < ov_end {
+            let lo = seg.floor_char_boundary(ov_start - abs_start);
+            let hi = seg.ceil_char_boundary(ov_end - abs_start);
+            if lo < hi {
+                out.push(
+                    TextHighlight::new(lo..hi, bg)
+                        .ring(ring, 1.0)
+                        .pad(1.0)
+                        .radius(3.0),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_inline_rich_flow(
     block_id: u64,
     edit: &TextEdit,
@@ -1841,6 +2023,7 @@ fn render_inline_rich_flow(
     rich_style: RichStyle,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -1881,14 +2064,22 @@ fn render_inline_rich_flow(
                                 i += 1;
                             }
                             let seg = &slice[chunk_start..i];
-                            let seg_hls = slice_segment_highlights(
+                            let mut seg_hls = Vec::new();
+                            slice_segment_spell_highlights(
+                                seg,
+                                run_start + chunk_start,
+                                spell_ranges,
+                                k,
+                                &mut seg_hls,
+                            );
+                            seg_hls.extend(slice_segment_highlights(
                                 seg,
                                 run_start + chunk_start,
                                 selection,
                                 find_ranges,
                                 &mut active_key_emitted,
                                 k,
-                            );
+                            ));
                             flow = flow.child(render_inline_text_segment(
                                 seg,
                                 run_start + chunk_start,
@@ -1905,14 +2096,22 @@ fn render_inline_rich_flow(
                     }
                     if chunk_start < slice.len() {
                         let seg = &slice[chunk_start..];
-                        let seg_hls = slice_segment_highlights(
+                        let mut seg_hls = Vec::new();
+                        slice_segment_spell_highlights(
+                            seg,
+                            run_start + chunk_start,
+                            spell_ranges,
+                            k,
+                            &mut seg_hls,
+                        );
+                        seg_hls.extend(slice_segment_highlights(
                             seg,
                             run_start + chunk_start,
                             selection,
                             find_ranges,
                             &mut active_key_emitted,
                             k,
-                        );
+                        ));
                         flow = flow.child(render_inline_text_segment(
                             seg,
                             run_start + chunk_start,
@@ -2851,6 +3050,7 @@ fn render_footnote_def_block(
     rich_style: RichStyle,
     focused_here: bool,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -2917,9 +3117,18 @@ fn render_footnote_def_block(
                 }
                 false
             });
-        apply_find_highlights(input, find_ranges, &edit.text, k)
+        let mut hls =
+            crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
+        hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
+        if !hls.is_empty() {
+            input.text_highlights(hls)
+        } else {
+            input
+        }
     } else {
-        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+        let mut hls =
+            crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
+        hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
         let content = if !edit.text.is_empty() {
             if let Some(tokens) = math::scan_rich_inline_tokens(&edit.text, edit.marks()) {
                 render_inline_rich_flow(
@@ -2932,6 +3141,7 @@ fn render_footnote_def_block(
                     rich_style,
                     None,
                     find_ranges,
+                    spell_ranges,
                     lang,
                     k,
                 )
@@ -3185,6 +3395,7 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
                                 doc.jump_to_source_offset(offset, tx);
                             }
                         }
+                        doc.unfold_ancestors_of_heading_key(&key_for_state);
                     }
                     tx.scroll_key_to(key.clone(), 24.0);
                 },
@@ -3658,6 +3869,9 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) doc_tab_id: u64,
     pub(crate) block_id: u64,
     pub(crate) is_heading: bool,
+    pub(crate) foldable: bool,
+    pub(crate) folded: bool,
+    pub(crate) folded_count: usize,
     pub(crate) badge: &'static str,
     pub(crate) top_gap: f32,
     pub(crate) handle_top_offset: f32,
@@ -3670,6 +3884,84 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) prose_width: crate::settings::ProseWidth,
 }
 
+fn fold_disclosure_button(block_id: u64, folded: bool, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let label = if folded {
+        t.unfold_section
+    } else {
+        t.fold_section
+    };
+    let glyph = if folded {
+        &glyphs::CHEVRON_RIGHT
+    } else {
+        &glyphs::CHEVRON_DOWN
+    };
+    accessible_disclosure_button(
+        accessible_button(
+            hit_target(icon(glyph, 12.0).color(c.icon_muted).a11y_hidden())
+                .key(format!("block-fold-{block_id}"))
+                .help(label)
+                .radius(5.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .on_focus_change(move |s: &mut State, focused, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        if focused {
+                            doc.focused_gutter_block = Some(block_id);
+                        } else if doc.focused_gutter_block == Some(block_id) {
+                            doc.focused_gutter_block = None;
+                        }
+                    }
+                }),
+            label,
+            true,
+            k,
+            move |s: &mut State| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.toggle_fold_block(block_id);
+                }
+            },
+        ),
+        !folded,
+        None,
+    )
+}
+
+fn folded_indicator_pill(block_id: u64, folded_count: usize, lang: Language, k: &Kit) -> El {
+    let c = &k.c;
+    let label = crate::i18n::folded_blocks_label(lang, folded_count);
+    let pill_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.06 });
+    accessible_button(
+        ensure_min_target(
+            row()
+                .key(format!("block-folded-pill-{block_id}"))
+                .px(6.0)
+                .py(1.0)
+                .center()
+                .radius(4.0)
+                .fill(pill_bg)
+                .hover(c.hover)
+                .press(c.pressed)
+                .help(label.clone())
+                .child(
+                    text("⋯")
+                        .font(k.text(TextStyle::new(11.0, 600.0).lh(14.0)))
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+        ),
+        label,
+        true,
+        k,
+        move |s: &mut State| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.toggle_fold_block(block_id);
+            }
+        },
+    )
+}
+
 pub(crate) fn render_block_with_gutter(
     spec: GutterBlockSpec,
     content: El,
@@ -3680,6 +3972,9 @@ pub(crate) fn render_block_with_gutter(
         doc_tab_id,
         block_id,
         is_heading,
+        foldable,
+        folded,
+        folded_count,
         badge,
         top_gap,
         handle_top_offset,
@@ -3821,8 +4116,11 @@ pub(crate) fn render_block_with_gutter(
                         let moved = prev_moved || d.dy.abs() > 4.0;
                         let pointer_y = drag.origin_y + d.dy;
                         let target_slot = if moved {
-                            compute_target_slot(
+                            let visible_slice = (!doc.folded_blocks.is_empty())
+                                .then_some(doc.cached_visible_blocks.as_slice());
+                            compute_target_slot_visible(
                                 &doc.blocks,
+                                visible_slice,
                                 &doc.block_rects,
                                 &doc.block_doc_y,
                                 &doc.cached_row_heights,
@@ -3883,18 +4181,39 @@ pub(crate) fn render_block_with_gutter(
     );
 
     let gutter_w = crate::ui::gutter_width(k);
-    let mut gutter = row()
+    let mut handles = row().gap(2.0).center_y().child(add_btn).child(drag_btn);
+    if !always_show_handles && !menu_open && !dragging_this {
+        handles = handles.group_opacity(0.0, 1.0);
+    }
+    let fold_slot = if foldable {
+        let mut fold_btn = fold_disclosure_button(block_id, folded, lang, k);
+        if !folded && !always_show_handles && !menu_open && !dragging_this {
+            fold_btn = fold_btn.group_opacity(0.0, 1.0);
+        }
+        fold_btn
+    } else {
+        el().w(24.0)
+    };
+    let gutter = row()
         .key("gutter")
         .w(gutter_w)
         .pr(6.0)
         .pt(handle_top_offset)
         .gap(2.0)
         .center_y()
-        .child(add_btn)
-        .child(drag_btn);
-    if !always_show_handles && !menu_open && !dragging_this {
-        gutter = gutter.group_opacity(0.0, 1.0);
-    }
+        .child(handles)
+        .child(fold_slot);
+
+    let content = if folded && folded_count > 0 {
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(col().grow(1.0).min_w(0.0).child(content))
+            .child(folded_indicator_pill(block_id, folded_count, lang, k))
+    } else {
+        content
+    };
 
     let prose_max_w = prose_width.max_width();
     let column_max_w = prose_max_w.map(|w| w + gutter_w);
@@ -4034,6 +4353,7 @@ pub(crate) fn markdown_document_with_options(
     let gutter_w = crate::ui::gutter_width(k);
     let column_max_w = prose_width.max_width().map(|w| w + gutter_w);
     let total_blocks = document.blocks.len();
+    let visible_blocks_len = document.visible_row_count();
     if total_blocks == 0 {
         if read_only {
             return col()
@@ -4127,14 +4447,16 @@ pub(crate) fn markdown_document_with_options(
         ))
         .virtual_row_heights(move |s: &State, i: usize| -> Option<f32> {
             let doc = s.document_by_tab_id(tab_id)?;
-            if i == doc.blocks.len() {
+            let vis_len = doc.visible_row_count();
+            if i == vis_len {
                 return Some(96.0);
             }
-            if let Some(block_id) = doc.blocks.id_at(i)
+            let block_idx = doc.visible_block_at(i)?;
+            if let Some(block_id) = doc.blocks.id_at(block_idx)
                 && doc.expanded_code.contains(&block_id)
             {
                 return Some(doc.blocks.estimate_slot_height_with_layout(
-                    i,
+                    block_idx,
                     true,
                     text_scale,
                     prose_width,
@@ -4148,7 +4470,7 @@ pub(crate) fn markdown_document_with_options(
                 doc.cached_row_heights.get(i).copied()
             } else {
                 Some(doc.blocks.estimate_slot_height_with_layout(
-                    i,
+                    block_idx,
                     false,
                     text_scale,
                     prose_width,
@@ -4158,9 +4480,9 @@ pub(crate) fn markdown_document_with_options(
         })
         .virtual_rows(
             if read_only {
-                total_blocks
+                visible_blocks_len
             } else {
-                total_blocks + 1
+                visible_blocks_len + 1
             },
             48.0,
             move |s: &State, i: usize| -> Cow<'_, str> {
@@ -4170,12 +4492,14 @@ pub(crate) fn markdown_document_with_options(
                         None => Cow::Borrowed("empty-row"),
                     };
                 };
-                if let Some(k) = doc.cached_row_keys.get(i) {
+                if let Some(block_idx) = doc.visible_block_at(i)
+                    && let Some(k) = doc.cached_row_keys.get(block_idx)
+                {
                     match pane_slot {
                         Some(pane) => Cow::Owned(format!("{}-{tab_id}-{k}", pane.key_tag())),
                         None => Cow::Borrowed(k.as_str()),
                     }
-                } else if i == doc.blocks.len() {
+                } else if i == doc.visible_row_count() {
                     match pane_slot {
                         Some(pane) => {
                             Cow::Owned(format!("{}-{tab_id}-append-block-area", pane.key_tag()))
@@ -4189,18 +4513,19 @@ pub(crate) fn markdown_document_with_options(
                     }
                 }
             },
-            move |s: &State, idx: usize| -> El {
+            move |s: &State, vis_idx: usize| -> El {
                 let Some(doc) = s.document_by_tab_id(tab_id) else {
                     return el().key("empty-row");
                 };
                 let doc_tab_id = tab_id;
                 let total = doc.blocks.len();
+                let vis_len = doc.visible_row_count();
                 let drop_slot = doc
                     .block_drag
                     .as_ref()
                     .filter(|d| d.moved)
                     .map(|d| d.target_slot);
-                if idx == total {
+                if vis_idx == vis_len {
                     let drop_at_end = drop_slot == Some(total);
                     let lang = s.appearance.language;
                     let append_label = strings(lang).insert_block_below;
@@ -4232,8 +4557,18 @@ pub(crate) fn markdown_document_with_options(
                         },
                     );
                 }
+                let Some(idx) = doc.visible_block_at(vis_idx) else {
+                    return el().key("empty-row");
+                };
                 let Some(block_id) = doc.blocks.id_at(idx) else {
                     return el().key("empty-row");
+                };
+                let foldable_here = doc.blocks.is_foldable_at(idx);
+                let folded_here = foldable_here && doc.is_block_folded(block_id);
+                let folded_count_here = if folded_here {
+                    doc.blocks.folded_descendant_count_at(idx)
+                } else {
+                    0
                 };
                 let top_gap = doc.blocks.collapsed_gap_at(idx);
                 let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
@@ -4380,6 +4715,7 @@ pub(crate) fn markdown_document_with_options(
                                     .and_then(|sel| sel.blocks_sel())
                                     .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
                         let find_sig = doc.find_replace.block_find_sig(block_id);
+                        let spell_sig = doc.spellcheck.block_spell_sig(block_id);
                         let (table_viewport, table_window) = match block {
                             EditorBlock::Table { table, .. }
                                 if table.rows.len() > table::TABLE_VIRTUALIZE_MIN_BODY_ROWS =>
@@ -4400,7 +4736,7 @@ pub(crate) fn markdown_document_with_options(
                                     doc.canvas_y + table_top_doc_y,
                                     viewport_h,
                                     text_scale,
-                                    crate::ui::quantize_preview_width(prose_w).min(760.0),
+                                    quantize_preview_width_for(prose_w, prose_width),
                                     mounted_window,
                                 );
                                 let vp = table::TableViewport {
@@ -4427,6 +4763,7 @@ pub(crate) fn markdown_document_with_options(
                             table_window: Option<(usize, usize)>,
                             block_selected: bool,
                             find_sig: u64,
+                            spell_sig: u64,
                             prose_key: u32,
                             prose_width: crate::settings::ProseWidth,
                             line_height_bits: u32,
@@ -4439,6 +4776,7 @@ pub(crate) fn markdown_document_with_options(
                             toc_structure_rev: u64,
                             wikilink_active_option: Option<usize>,
                             slash_active_option: Option<&'static str>,
+                            folded_count: usize,
                         }
                         let is_heading = matches!(
                             block,
@@ -4508,7 +4846,9 @@ pub(crate) fn markdown_document_with_options(
                             | (u32::from(slash_open_here) << 18)
                             | (u32::from(alert_picker_here) << 19)
                             | (u32::from(alert_join_prev) << 20)
-                            | (u32::from(alert_join_next) << 21);
+                            | (u32::from(alert_join_next) << 21)
+                            | (u32::from(foldable_here) << 22)
+                            | (u32::from(folded_here) << 23);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
@@ -4531,6 +4871,7 @@ pub(crate) fn markdown_document_with_options(
                             table_window,
                             block_selected,
                             find_sig,
+                            spell_sig,
                             prose_key: row_prose_key,
                             prose_width,
                             line_height_bits,
@@ -4543,6 +4884,7 @@ pub(crate) fn markdown_document_with_options(
                             toc_structure_rev,
                             wikilink_active_option,
                             slash_active_option,
+                            folded_count: folded_count_here,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -4555,6 +4897,7 @@ pub(crate) fn markdown_document_with_options(
                                 EditorBlock::Rich { kind, edit, .. } => {
                                     let find_linear =
                                         doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    let spell_ranges = doc.spellcheck.block_ranges(block_id);
                                     rich_block_widget(
                                         doc_tab_id,
                                         block_id,
@@ -4573,6 +4916,7 @@ pub(crate) fn markdown_document_with_options(
                                         slash_active_option,
                                         sel_range,
                                         &find_linear,
+                                        spell_ranges,
                                         line_height,
                                         lang,
                                         &row_kit,
@@ -4595,6 +4939,7 @@ pub(crate) fn markdown_document_with_options(
                                             edit,
                                             c_idx,
                                             prose_w,
+                                            prose_width,
                                             &row_kit,
                                             copied_here,
                                             lang_picker_here,
@@ -4666,6 +5011,7 @@ pub(crate) fn markdown_document_with_options(
                                 EditorBlock::FootnoteDef { label, edit, .. } => {
                                     let find_linear =
                                         doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    let spell_ranges = doc.spellcheck.block_ranges(block_id);
                                     render_footnote_def_block(
                                         block_id,
                                         label,
@@ -4674,6 +5020,7 @@ pub(crate) fn markdown_document_with_options(
                                         rich_style,
                                         focused_here,
                                         &find_linear,
+                                        spell_ranges,
                                         lang,
                                         &row_kit,
                                     )
@@ -4698,6 +5045,7 @@ pub(crate) fn markdown_document_with_options(
                                         table_sel,
                                         &find_table,
                                         prose_w,
+                                        prose_width,
                                         table_viewport,
                                         lang,
                                         &row_kit,
@@ -4821,40 +5169,92 @@ pub(crate) fn markdown_document_with_options(
                             }
 
                             if read_only {
-                                col().w_full().pt(top_gap).child(apply_optional_max_w(
-                                    col()
-                                        .key(format!("center-{doc_tab_id}-{block_id}"))
+                                let ro_content = if folded_here && folded_count_here > 0 {
+                                    row()
                                         .w_full()
-                                        .self_center()
-                                        .on_layout_tx(move |s: &mut State, rect, tx| {
-                                            let changed = s
-                                                .document_by_tab_id_mut(doc_tab_id)
-                                                .is_some_and(|doc| {
-                                                    let doc_y = rect[1] - doc.canvas_y;
-                                                    let doc_y_changed =
-                                                        doc.block_doc_y.get(&block_id).is_none_or(
-                                                            |prev| (*prev - doc_y).abs() > 0.5,
-                                                        );
-                                                    if doc_y_changed {
-                                                        doc.block_doc_y.insert(block_id, doc_y);
-                                                    }
-                                                    is_heading
-                                                        && doc_y_changed
-                                                        && doc.update_active_heading_from_scroll()
-                                                });
-                                            if !changed {
-                                                tx.live_only();
-                                            }
-                                        })
-                                        .child(content),
-                                    prose_width.max_width(),
-                                ))
+                                        .items_center()
+                                        .gap(6.0)
+                                        .child(col().grow(1.0).min_w(0.0).child(content))
+                                        .child(folded_indicator_pill(
+                                            block_id,
+                                            folded_count_here,
+                                            lang,
+                                            &row_kit,
+                                        ))
+                                } else {
+                                    content
+                                };
+                                let ro_fold_slot = if foldable_here {
+                                    let mut fold_btn = fold_disclosure_button(
+                                        block_id,
+                                        folded_here,
+                                        lang,
+                                        &row_kit,
+                                    );
+                                    if !folded_here && !always_show_handles {
+                                        fold_btn = fold_btn.group_opacity(0.0, 1.0);
+                                    }
+                                    row()
+                                        .w(24.0)
+                                        .pt(block_handle_top_offset(block))
+                                        .center_y()
+                                        .child(fold_btn)
+                                } else {
+                                    el().w(24.0)
+                                };
+                                let ro_max_w = prose_width.max_width().map(|w| w + 24.0);
+                                col()
+                                    .w_full()
+                                    .pt(top_gap)
+                                    .hover_group()
+                                    .child(apply_optional_max_w(
+                                        row()
+                                            .w_full()
+                                            .self_center()
+                                            .items_start()
+                                            .child(ro_fold_slot)
+                                            .child(
+                                                col()
+                                                    .key(format!("center-{doc_tab_id}-{block_id}"))
+                                                    .grow(1.0)
+                                                    .min_w(0.0)
+                                                    .on_layout_tx(move |s: &mut State, rect, tx| {
+                                                        let changed = s
+                                                            .document_by_tab_id_mut(doc_tab_id)
+                                                            .is_some_and(|doc| {
+                                                                let doc_y = rect[1] - doc.canvas_y;
+                                                                let doc_y_changed = doc
+                                                                    .block_doc_y
+                                                                    .get(&block_id)
+                                                                    .is_none_or(|prev| {
+                                                                        (*prev - doc_y).abs() > 0.5
+                                                                    });
+                                                                if doc_y_changed {
+                                                                    doc.block_doc_y
+                                                                        .insert(block_id, doc_y);
+                                                                }
+                                                                is_heading
+                                                                    && doc_y_changed
+                                                                    && doc
+                                                                        .update_active_heading_from_scroll()
+                                                            });
+                                                        if !changed {
+                                                            tx.live_only();
+                                                        }
+                                                    })
+                                                    .child(ro_content),
+                                            ),
+                                        ro_max_w,
+                                    ))
                             } else {
                                 render_block_with_gutter(
                                     GutterBlockSpec {
                                         doc_tab_id,
                                         block_id,
                                         is_heading,
+                                        foldable: foldable_here,
+                                        folded: folded_here,
+                                        folded_count: folded_count_here,
                                         badge: block.badge(),
                                         top_gap,
                                         handle_top_offset: block_handle_top_offset(block),
@@ -5598,23 +5998,31 @@ pub(crate) fn source_text_highlights(
     focus_mode: bool,
     k: &Kit,
 ) -> Vec<TextHighlight> {
+    let spell_hls = crate::spellcheck::spellcheck_highlights_for_ranges(
+        &document.spellcheck.source_errors,
+        &document.edit.text,
+        k,
+    );
     let find_hls = document
         .find_replace
         .source_highlights(&document.edit.text, k);
-    if !focus_mode {
-        return find_hls;
-    }
-    let Some(range) = source_focus_paragraph_range(&document.edit.text, document.edit.focus) else {
-        return find_hls;
+    let focus_range = if focus_mode {
+        source_focus_paragraph_range(&document.edit.text, document.edit.focus)
+    } else {
+        None
     };
-    let focus_bg = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.055 });
-    let mut out = Vec::with_capacity(1 + find_hls.len());
-    out.push(
-        TextHighlight::new(range, focus_bg)
-            .pad(1.5)
-            .radius(4.0)
-            .key("source-focus-highlight"),
-    );
+    let mut out =
+        Vec::with_capacity(usize::from(focus_range.is_some()) + spell_hls.len() + find_hls.len());
+    if let Some(range) = focus_range {
+        let focus_bg = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.055 });
+        out.push(
+            TextHighlight::new(range, focus_bg)
+                .pad(1.5)
+                .radius(4.0)
+                .key("source-focus-highlight"),
+        );
+    }
+    out.extend(spell_hls);
     out.extend(find_hls);
     out
 }
@@ -5745,15 +6153,22 @@ fn source_content_inner(
     let line = style.line_px();
     let max_inner = (height - 2.0 * padding).max(line);
     let min_inner = (28.0 * line).max(min_height - 2.0 * padding).min(max_inner);
+    let source_rich_style = rich_style_for_kit(k);
     let mut field = text_input(&document.edit, style)
         .key(scope_key("input"))
         .color(c.text_base)
-        .rich_style(rich_style_for_kit(k))
+        .rich_style(source_rich_style)
         .placeholder(t.markdown_placeholder, c.text_faint)
         .caret(c.text_base, k.selection())
         .label(t.markdown_source)
         .description_static(t.source_editor_a11y_description)
         .w_full()
+        .on_secondary_press_local(move |s: &mut State, ev, tx| {
+            if let Some(pane) = pane_slot {
+                s.focus_pane(pane);
+            }
+            handle_source_secondary_press(s, style, source_rich_style, ev, tx);
+        })
         .on_edit(move |s: &mut State| {
             if let Some(pane) = pane_slot {
                 s.focus_pane(pane);
