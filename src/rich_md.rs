@@ -28,6 +28,14 @@ pub(crate) enum AlertKind {
 }
 
 impl AlertKind {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Note,
+        Self::Tip,
+        Self::Important,
+        Self::Warning,
+        Self::Caution,
+    ];
+
     pub(crate) fn from_cmark(kind: BlockQuoteKind) -> Self {
         match kind {
             BlockQuoteKind::Note => Self::Note,
@@ -35,6 +43,23 @@ impl AlertKind {
             BlockQuoteKind::Important => Self::Important,
             BlockQuoteKind::Warning => Self::Warning,
             BlockQuoteKind::Caution => Self::Caution,
+        }
+    }
+
+    pub(crate) fn from_marker(marker: &str) -> Option<Self> {
+        let trimmed = marker.trim();
+        if trimmed.eq_ignore_ascii_case("NOTE") {
+            Some(Self::Note)
+        } else if trimmed.eq_ignore_ascii_case("TIP") {
+            Some(Self::Tip)
+        } else if trimmed.eq_ignore_ascii_case("IMPORTANT") {
+            Some(Self::Important)
+        } else if trimmed.eq_ignore_ascii_case("WARNING") {
+            Some(Self::Warning)
+        } else if trimmed.eq_ignore_ascii_case("CAUTION") {
+            Some(Self::Caution)
+        } else {
+            None
         }
     }
 
@@ -69,7 +94,7 @@ impl AlertKind {
         }
     }
 
-    pub(crate) fn badge(self) -> &'static str {
+    pub(crate) const fn badge(self) -> &'static str {
         match self {
             Self::Note => "i",
             Self::Tip => "✦",
@@ -87,6 +112,7 @@ pub(crate) enum RichBlockKind {
     Quote {
         heading: Option<u8>,
         alert: Option<AlertKind>,
+        continuation: bool,
     },
     Bullet {
         level: u8,
@@ -130,6 +156,17 @@ impl RichBlockKind {
         }
     }
 
+    pub(crate) fn is_alert_continuation(self) -> bool {
+        matches!(
+            self,
+            Self::Quote {
+                alert: Some(_),
+                continuation: true,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn is_numbered(self) -> bool {
         matches!(self, Self::Numbered { .. })
     }
@@ -166,10 +203,12 @@ impl RichBlockKind {
             Self::Quote {
                 heading: None,
                 alert: None,
+                ..
             } => Cow::Borrowed(t.slash_quote),
             Self::Quote {
                 heading: Some(h),
                 alert: None,
+                ..
             } => Cow::Owned(nested_block_heading(
                 lang,
                 t.slash_quote,
@@ -178,10 +217,12 @@ impl RichBlockKind {
             Self::Quote {
                 heading: None,
                 alert: Some(alert),
+                ..
             } => Cow::Borrowed(alert.label(lang)),
             Self::Quote {
                 heading: Some(h),
                 alert: Some(alert),
+                ..
             } => Cow::Owned(nested_block_heading(
                 lang,
                 alert.label(lang),
@@ -299,7 +340,15 @@ impl RichBlockKind {
                 Some(h) => Self::Heading(h),
                 None => Self::Paragraph,
             },
-            Self::Quote { alert, .. } => Self::Quote { heading, alert },
+            Self::Quote {
+                alert,
+                continuation,
+                ..
+            } => Self::Quote {
+                heading,
+                alert,
+                continuation,
+            },
             Self::Bullet { level, .. } => Self::Bullet { level, heading },
             Self::Numbered { level, .. } => Self::Numbered { level, heading },
             Self::Task { .. } => self,
@@ -354,9 +403,18 @@ impl RichBlockKind {
                 }
                 _ => Self::Heading(h),
             },
-            Self::Quote { alert, .. } => Self::Quote {
+            Self::Quote {
+                alert,
+                continuation,
+                ..
+            } => Self::Quote {
                 heading: self.heading_level(),
                 alert,
+                continuation: if alert.is_some() && self.alert_kind().is_some() {
+                    self.is_alert_continuation()
+                } else {
+                    continuation
+                },
             },
             Self::Bullet { .. } => Self::Bullet {
                 level: self.list_level().unwrap_or(0),
@@ -383,10 +441,12 @@ impl RichBlockKind {
             Self::Quote {
                 heading: None,
                 alert: None,
+                ..
             } => (10.0, 12.0),
             Self::Quote {
                 heading: Some(_),
                 alert: None,
+                ..
             } => (12.0, 12.0),
             Self::Bullet { heading: None, .. }
             | Self::Numbered { heading: None, .. }
@@ -767,11 +827,16 @@ pub(crate) fn collapsed_gap_for_tags(prev: Option<BlockKindTag>, cur: BlockKindT
     };
     let (_, prev_mb) = prev_tag.margins();
     let (cur_mt, _) = cur.margins();
-    if let (BlockKindTag::Rich(pk), BlockKindTag::Rich(ck)) = (prev_tag, cur)
-        && pk.is_list()
-        && ck.is_list()
-    {
-        return 3.0;
+    if let (BlockKindTag::Rich(pk), BlockKindTag::Rich(ck)) = (prev_tag, cur) {
+        if pk.is_list() && ck.is_list() {
+            return 3.0;
+        }
+        if ck.is_alert_continuation()
+            && pk.alert_kind().is_some()
+            && pk.alert_kind() == ck.alert_kind()
+        {
+            return 0.0;
+        }
     }
     if matches!(cur, BlockKindTag::Rich(k) if k.heading_level().is_some())
         || matches!(cur, BlockKindTag::Rule)
@@ -1734,6 +1799,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                                 .unwrap_or_else(|| line_start_at(src, range.start));
                             (kind, bs)
                         } else if let Some((alert, quote_start, emitted)) = quote_stack.last_mut() {
+                            let continuation = alert.is_some() && *emitted;
                             *emitted = true;
                             let bs = quote_start
                                 .take()
@@ -1742,6 +1808,7 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                                 RichBlockKind::Quote {
                                     heading: Some(h),
                                     alert: *alert,
+                                    continuation,
                                 },
                                 bs,
                             )
@@ -1762,11 +1829,13 @@ pub(crate) fn parse_markdown_blocks<S: MarkdownBlockSink>(
                             }
                             list_item_kind(ctx, &mut task_for_item)
                         } else if let Some((alert, quote_start, emitted)) = quote_stack.last_mut() {
+                            let continuation = alert.is_some() && *emitted;
                             *emitted = true;
                             alert_block_start = quote_start.take();
                             RichBlockKind::Quote {
                                 heading: None,
                                 alert: *alert,
+                                continuation,
                             }
                         } else {
                             RichBlockKind::Paragraph
@@ -2210,6 +2279,7 @@ impl MarkdownBlockSink for EagerBlockSink<'_> {
             kind: RichBlockKind::Quote {
                 heading: None,
                 alert: Some(alert),
+                continuation: false,
             },
             edit: new_rich_edit("", Vec::new()),
         });
@@ -2546,6 +2616,13 @@ impl EditedBlockSnapshot {
         matches!(self, Self::Rich { kind, .. } if kind.is_list())
     }
 
+    pub(crate) fn alert_group_info(&self) -> (Option<AlertKind>, bool) {
+        match self {
+            Self::Rich { kind, .. } => (kind.alert_kind(), kind.is_alert_continuation()),
+            _ => (None, false),
+        }
+    }
+
     pub(crate) fn is_empty_paragraph(&self) -> bool {
         matches!(
             self,
@@ -2596,8 +2673,14 @@ fn write_rich_block_markdown<W: std::fmt::Write>(
             write_heading_hashes(out, Some(lvl))?;
             out.write_str(&inline)
         }
-        RichBlockKind::Quote { heading, alert } => {
-            if let Some(alert_kind) = alert {
+        RichBlockKind::Quote {
+            heading,
+            alert,
+            continuation,
+        } => {
+            if let Some(alert_kind) = alert
+                && !continuation
+            {
                 writeln!(out, "> [!{}]", alert_kind.marker())?;
             }
             for (line_idx, line) in inline.split('\n').enumerate() {
@@ -2748,20 +2831,37 @@ pub(crate) fn blocks_to_markdown(blocks: &[EditorBlock], ref_defs: &str) -> Stri
     let mut out = String::new();
     let mut ordered_counters = [0usize; 4];
     let mut prev_list = false;
+    let mut prev_alert: Option<AlertKind> = None;
 
     for (idx, block) in blocks.iter().enumerate() {
         let cur_list = matches!(block, EditorBlock::Rich { kind, .. } if kind.is_list());
+        let (cur_alert, cur_continuation) = match block {
+            EditorBlock::Rich { kind, .. } => (kind.alert_kind(), kind.is_alert_continuation()),
+            _ => (None, false),
+        };
+        let joins_alert = cur_continuation && cur_alert.is_some() && prev_alert == cur_alert;
 
         if idx > 0 {
-            if cur_list && prev_list {
+            if joins_alert {
+                out.push_str("\n>\n");
+            } else if cur_list && prev_list {
                 out.push('\n');
             } else {
                 out.push_str("\n\n");
             }
         }
 
+        if cur_continuation
+            && !joins_alert
+            && let Some(alert_kind) = cur_alert
+        {
+            out.push_str("> [!");
+            out.push_str(alert_kind.marker());
+            out.push_str("]\n");
+        }
         let _ = write_editor_block_markdown(&mut out, block, &mut ordered_counters);
         prev_list = cur_list;
+        prev_alert = cur_alert;
     }
 
     if !ref_defs.trim().is_empty() {
@@ -2884,12 +2984,38 @@ fn apply_block_input_rule_once(kind: &mut RichBlockKind, edit: &mut TextEdit) ->
         }
     }
 
+    if let RichBlockKind::Quote {
+        heading,
+        alert: None,
+        ..
+    } = *kind
+        && let Some((alert, prefix_len)) = match_alert_marker_prefix(text)
+    {
+        *kind = RichBlockKind::Quote {
+            heading,
+            alert: Some(alert),
+            continuation: false,
+        };
+        shift_edit_prefix(edit, prefix_len);
+        return true;
+    }
+
     if matches!(*kind, RichBlockKind::Paragraph | RichBlockKind::Heading(_)) {
         let heading = kind.heading_level();
-        if text.starts_with("> ") {
+        if let Some(after_gt) = text.strip_prefix("> ") {
+            if let Some((alert, prefix_len)) = match_alert_marker_prefix(after_gt) {
+                *kind = RichBlockKind::Quote {
+                    heading,
+                    alert: Some(alert),
+                    continuation: false,
+                };
+                shift_edit_prefix(edit, 2 + prefix_len);
+                return true;
+            }
             *kind = RichBlockKind::Quote {
                 heading,
                 alert: None,
+                continuation: false,
             };
             shift_edit_prefix(edit, 2);
             return true;
@@ -2909,6 +3035,25 @@ fn apply_block_input_rule_once(kind: &mut RichBlockKind, edit: &mut TextEdit) ->
         }
     }
     false
+}
+
+pub(crate) fn match_alert_marker_prefix(text: &str) -> Option<(AlertKind, usize)> {
+    const PREFIXES: [(&str, AlertKind); 5] = [
+        ("[!NOTE] ", AlertKind::Note),
+        ("[!TIP] ", AlertKind::Tip),
+        ("[!IMPORTANT] ", AlertKind::Important),
+        ("[!WARNING] ", AlertKind::Warning),
+        ("[!CAUTION] ", AlertKind::Caution),
+    ];
+    for (prefix, alert) in PREFIXES {
+        if text.len() >= prefix.len()
+            && text.is_char_boundary(prefix.len())
+            && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some((alert, prefix.len()));
+        }
+    }
+    None
 }
 
 pub(crate) fn apply_block_input_rule(kind: &mut RichBlockKind, edit: &mut TextEdit) -> bool {
@@ -3069,6 +3214,7 @@ mod tests {
                 kind: RichBlockKind::Quote {
                     heading: None,
                     alert: None,
+                    continuation: false,
                 },
                 ..
             }
@@ -3190,6 +3336,7 @@ mod tests {
             RichBlockKind::Quote {
                 heading: Some(2),
                 alert: None,
+                continuation: false,
             }
         );
 
@@ -3980,6 +4127,7 @@ mod tests {
                         RichBlockKind::Quote {
                             heading: None,
                             alert: expected_alert,
+                            continuation: false,
                         }
                     );
                     assert_eq!(edit.text, expected_text);
@@ -4019,6 +4167,138 @@ mod tests {
                 _ => panic!("mismatched block kinds after roundtrip"),
             }
         }
+    }
+
+    #[test]
+    fn gfm_alert_multi_paragraph_and_heading_group_roundtrip() {
+        let md = concat!(
+            "> [!WARNING]\n",
+            "> ## Watch out\n",
+            ">\n",
+            "> First paragraph.\n",
+            ">\n",
+            "> Second paragraph.\n",
+            "\n",
+            "After alert.\n",
+        );
+
+        let mut next_id = 1u64;
+        let (blocks, ref_defs) = markdown_to_blocks(md, &mut next_id);
+        assert_eq!(blocks.len(), 4);
+
+        let expected = [
+            (
+                RichBlockKind::Quote {
+                    heading: Some(2),
+                    alert: Some(AlertKind::Warning),
+                    continuation: false,
+                },
+                "Watch out",
+            ),
+            (
+                RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(AlertKind::Warning),
+                    continuation: true,
+                },
+                "First paragraph.",
+            ),
+            (
+                RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(AlertKind::Warning),
+                    continuation: true,
+                },
+                "Second paragraph.",
+            ),
+            (RichBlockKind::Paragraph, "After alert."),
+        ];
+
+        for (block, (expected_kind, expected_text)) in blocks.iter().zip(expected) {
+            match block {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    assert_eq!(*kind, expected_kind);
+                    assert_eq!(edit.text, expected_text);
+                }
+                other => panic!("expected rich block, got {other:?}"),
+            }
+        }
+
+        // Consecutive blocks in the same alert group collapse to zero vertical gap.
+        let t0 = blocks[0].kind_tag();
+        let t1 = blocks[1].kind_tag();
+        let t2 = blocks[2].kind_tag();
+        let t3 = blocks[3].kind_tag();
+        assert_eq!(collapsed_gap_for_tags(Some(t0), t1), 0.0);
+        assert_eq!(collapsed_gap_for_tags(Some(t1), t2), 0.0);
+        assert!(collapsed_gap_for_tags(Some(t2), t3) > 0.0);
+
+        let serialized = blocks_to_markdown(&blocks, &ref_defs);
+        assert_eq!(
+            serialized, md,
+            "multi-paragraph alert should roundtrip with a single header and `\\n>\\n` joins"
+        );
+    }
+
+    #[test]
+    fn input_rules_convert_paragraphs_headings_and_plain_quotes_to_gfm_alerts() {
+        let cases = [
+            ("> [!NOTE] Body", AlertKind::Note, "Body"),
+            ("> [!tip] Helpful", AlertKind::Tip, "Helpful"),
+            ("> [!Important] Key", AlertKind::Important, "Key"),
+            ("> [!WARNING] Careful", AlertKind::Warning, "Careful"),
+            ("> [!caution] Danger", AlertKind::Caution, "Danger"),
+        ];
+
+        for (input, expected_alert, expected_text) in cases {
+            let mut kind = RichBlockKind::Paragraph;
+            let mut edit = new_rich_edit(input, Vec::new());
+            assert!(
+                apply_block_input_rule(&mut kind, &mut edit),
+                "expected input rule to match {input:?}"
+            );
+            assert_eq!(
+                kind,
+                RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(expected_alert),
+                    continuation: false,
+                }
+            );
+            assert_eq!(edit.text, expected_text);
+
+            // Heading should also convert to an alert while preserving its heading level.
+            let mut h_kind = RichBlockKind::Heading(2);
+            let mut h_edit = new_rich_edit(input, Vec::new());
+            assert!(apply_block_input_rule(&mut h_kind, &mut h_edit));
+            assert_eq!(
+                h_kind,
+                RichBlockKind::Quote {
+                    heading: Some(2),
+                    alert: Some(expected_alert),
+                    continuation: false,
+                }
+            );
+            assert_eq!(h_edit.text, expected_text);
+        }
+
+        // Plain quote converts on `[!TYPE] `.
+        let mut q_kind = RichBlockKind::Quote {
+            heading: None,
+            alert: None,
+            continuation: false,
+        };
+        let mut q_edit = new_rich_edit("[!tip] Inside quote", Vec::new());
+        assert!(apply_block_input_rule(&mut q_kind, &mut q_edit));
+        assert_eq!(
+            q_kind,
+            RichBlockKind::Quote {
+                heading: None,
+                alert: Some(AlertKind::Tip),
+                continuation: false,
+            }
+        );
+        assert_eq!(q_edit.text, "Inside quote");
     }
 
     #[test]
