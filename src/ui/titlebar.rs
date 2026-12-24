@@ -1116,18 +1116,42 @@ pub(crate) fn tab_bar(
             )
     });
     let update_indicator = updater::update_indicator(s, k, cx.is_reduced_motion());
-    match (opening_indicator, update_indicator) {
-        (Some(open_el), Some(upd_el)) => {
-            titlebar = titlebar.trailing(row().gap(6.0).center_y().child(open_el).child(upd_el));
-        }
-        (Some(open_el), None) => {
-            titlebar = titlebar.trailing(open_el);
-        }
-        (None, Some(upd_el)) => {
-            titlebar = titlebar.trailing(upd_el);
-        }
-        (None, None) => {}
+    let cmd_palette_sc = s.shortcuts.label(ShortcutAction::CommandPalette);
+    let cmd_palette_help = if cmd_palette_sc.is_empty() {
+        t.shortcut_command_palette.to_owned()
+    } else {
+        format!("{} ({cmd_palette_sc})", t.shortcut_command_palette)
+    };
+    let command_palette_button = IconButton::new(&COMMAND_PALETTE_ICON)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.shortcut_command_palette)
+        .help(cmd_palette_help)
+        .expanded(s.command_palette.is_some())
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if s.command_palette.is_some() {
+                s.dismiss_command_palette(tx);
+            } else {
+                s.open_command_palette(crate::palette::CommandPaletteMode::Commands, tx);
+                if s.command_palette.is_some() {
+                    s.push_overlay_focus(
+                        OverlayKind::CommandPalette,
+                        "command-palette-button",
+                        true,
+                    );
+                }
+            }
+        })
+        .build(k)
+        .key("command-palette-button")
+        .no_window_drag();
+    if let Some(open_el) = opening_indicator {
+        titlebar = titlebar.trailing(open_el);
     }
+    if let Some(upd_el) = update_indicator {
+        titlebar = titlebar.trailing(upd_el);
+    }
+    titlebar = titlebar.trailing(command_palette_button);
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
         s.record_tab_bar_rect(rect);
         tx.live_only();

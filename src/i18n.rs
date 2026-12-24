@@ -10,7 +10,7 @@ use crate::default_editor::DefaultEditorError;
 use crate::error::AppError;
 use crate::export::ExportCssFallback;
 use crate::image_loader::ImageLoadError;
-use crate::settings::ThemePreset;
+use crate::settings::{ProseWidth, ThemePreset};
 use crate::updater::UpdateError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -588,6 +588,11 @@ pub struct Strings {
     pub palette_open_badge: &'static str,
     pub palette_recent_badge: &'static str,
     pub palette_folder_badge: &'static str,
+    pub palette_active_badge: &'static str,
+    pub palette_group_appearance: &'static str,
+    pub palette_cmd_follow_system_theme: &'static str,
+    pub palette_cmd_language_en: &'static str,
+    pub palette_cmd_language_zh: &'static str,
     pub palette_no_files: &'static str,
     pub palette_no_commands: &'static str,
     pub palette_indexing: &'static str,
@@ -1024,6 +1029,11 @@ pub static ZH: Strings = Strings {
     palette_open_badge: "已打开",
     palette_recent_badge: "最近",
     palette_folder_badge: "文件夹",
+    palette_active_badge: "当前",
+    palette_group_appearance: "外观",
+    palette_cmd_follow_system_theme: "主题：跟随系统",
+    palette_cmd_language_en: "语言：English",
+    palette_cmd_language_zh: "语言：简体中文",
     palette_no_files: "没有匹配的文件",
     palette_no_commands: "没有匹配的命令",
     palette_indexing: "正在索引文件夹…",
@@ -1462,6 +1472,11 @@ pub static EN: Strings = Strings {
     palette_open_badge: "Open",
     palette_recent_badge: "Recent",
     palette_folder_badge: "Folder",
+    palette_active_badge: "Active",
+    palette_group_appearance: "Appearance",
+    palette_cmd_follow_system_theme: "Theme: Follow System",
+    palette_cmd_language_en: "Language: English",
+    palette_cmd_language_zh: "Language: Chinese (简体中文)",
     palette_no_files: "No matching files",
     palette_no_commands: "No matching commands",
     palette_indexing: "Indexing folder…",
@@ -1473,6 +1488,22 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub fn palette_theme_command_label(lang: Language, preset: ThemePreset) -> String {
+    let t = strings(lang);
+    match lang {
+        Language::Zh => format!("{}：{}", t.theme, theme_preset_name(lang, preset)),
+        Language::En => format!("{}: {}", t.theme, theme_preset_name(lang, preset)),
+    }
+}
+
+pub fn palette_prose_width_command_label(lang: Language, width: ProseWidth) -> String {
+    let t = strings(lang);
+    match lang {
+        Language::Zh => format!("{}：{}", t.prose_width, width.label(lang)),
+        Language::En => format!("{}: {}", t.prose_width, width.label(lang)),
     }
 }
 

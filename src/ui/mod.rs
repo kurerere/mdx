@@ -414,6 +414,15 @@ pub(crate) static MORE_HORIZONTAL_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static COMMAND_PALETTE_ICON: Icon = Icon {
+    name: "mdx-command-palette",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M8 9.5L11 12L8 14.5M12.5 14.5H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
 pub(crate) static SAVE_ICON: Icon = Icon {
     name: "mdx-save",
     view: 24.0,
