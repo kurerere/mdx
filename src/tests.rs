@@ -42841,6 +42841,164 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn preview_auto_pair_converts_fenced_code_and_triple_asterisk_rule_on_enter() {
+        let make_empty_paragraph_runtime = || {
+            let mut rt = runtime_with_markdown("placeholder\n");
+            assert!(rt.state.auto_pair_enabled);
+            let block_id = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("first block");
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                    edit.text.clear();
+                    edit.set_caret(0);
+                }
+                doc.focus_rich_block(block_id, Some(0));
+                tx.focus(format!("rich-block-{block_id}"), false);
+            });
+            rt.frame(0.0);
+            rt
+        };
+
+        // Preview mode: typing ```rust + Enter creates EditorBlock::Code with clean language/info.
+        let mut rt = make_empty_paragraph_runtime();
+
+        for ch in ["`", "`", "`", "r", "u", "s", "t"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        let before_enter = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph before enter");
+        assert_eq!(before_enter, "```rust");
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        let code_info = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::Code {
+                    language,
+                    fence:
+                        crate::blocks::FenceKind::Fenced {
+                            marker, len, info, ..
+                        },
+                    ..
+                } => Some((language.clone(), *marker, *len, info.clone())),
+                _ => None,
+            })
+            .flatten();
+        assert_eq!(
+            code_info,
+            Some((Some("rust".to_owned()), '`', 3, "rust".to_owned()))
+        );
+
+        // Preview mode: typing *** + Enter creates EditorBlock::Rule.
+        let mut rt_rule = make_empty_paragraph_runtime();
+
+        for _ in 0..3 {
+            rt_rule.key(KeyEvent {
+                key: Key::Text("*".into()),
+                mods: Mods::default(),
+            });
+            rt_rule.frame(0.0);
+        }
+        let rule_text = open_document(&rt_rule.state)
+            .blocks
+            .with_block(0, open_document(&rt_rule.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph before rule enter");
+        assert_eq!(rule_text, "***");
+
+        rt_rule.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt_rule.frame(0.0);
+
+        let is_rule = open_document(&rt_rule.state)
+            .blocks
+            .with_block(0, open_document(&rt_rule.state).focused_block, |b| {
+                matches!(b, EditorBlock::Rule { .. })
+            })
+            .unwrap_or(false);
+        assert!(is_rule, "typing *** and pressing Enter should create Rule");
+
+        // Preview mode: inline **bold** and ~~strike~~ still trigger inline marks.
+        let mut rt_inline = make_empty_paragraph_runtime();
+
+        for ch in [
+            "*", "*", "b", "o", "l", "d", "*", "*", " ", "~", "~", "s", "t", "r", "i", "k", "e",
+            "~", "~",
+        ] {
+            rt_inline.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt_inline.frame(0.0);
+        }
+        let (inline_text, has_bold, has_strike) = open_document(&rt_inline.state)
+            .blocks
+            .with_block(0, open_document(&rt_inline.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                let bold = e
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == rune::Mark::Bold && &e.text[m.range()] == "bold");
+                let strike = e
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == rune::Mark::Strike && &e.text[m.range()] == "strike");
+                Some((e.text.clone(), bold, strike))
+            })
+            .flatten()
+            .expect("inline formatted paragraph");
+        assert_eq!(inline_text, "bold strike");
+        assert!(has_bold, "**bold** should still apply Bold mark");
+        assert!(has_strike, "~~strike~~ should still apply Strike mark");
+    }
+
+    #[test]
+    fn source_mode_auto_pair_triple_backtick_fence_has_no_trailing_backtick() {
+        let mut rt = runtime_with_markdown("");
+        assert!(rt.state.auto_pair_enabled);
+        click(&mut rt, "mode-toggle");
+        assert!(rt.find("source-editor").is_some());
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.focused = true;
+            doc.edit.set_caret(0);
+        });
+        rt.frame(0.0);
+
+        for ch in ["`", "`", "`", "r", "u", "s", "t"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        assert_eq!(open_document(&rt.state).edit.text, "```rust");
+        assert_eq!(open_document(&rt.state).edit.focus, 7);
+    }
+
+    #[test]
     fn general_settings_auto_pair_toggle_updates_state_and_persists() {
         let dir = make_temp_test_dir("auto-pair-setting");
         let cfg_path = dir.join("config.json");
