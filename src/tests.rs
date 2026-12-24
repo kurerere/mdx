@@ -13155,6 +13155,107 @@ let c = 3;
     }
 
     #[test]
+    fn table_toolbar_align_preserves_cell_rects_and_records_history_while_structural_edits_refresh_layout()
+     {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.open_document_in_tab(OpenDocument::file(
+                "| H1 | H2 |\n|:--|:--|\n| R1 | R2 |\n".into(),
+                PathBuf::from("toolbar-rects.md"),
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        let table_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        click(&mut rt, &table::cell_key(table_id, 1, 0));
+        assert!(rt.find("table-toolbar").is_some());
+
+        // Seed a sentinel row in table_cell_doc_rects: non-layout edits (table-align-col)
+        // preserve the entry across frames, whereas structural edits remove the table entry
+        // so the sentinel disappears even after subsequent layout frames.
+        const SENTINEL_ROW: usize = 99;
+        let seed_sentinel_rect = |rt: &mut Runtime<State>| {
+            rt.update(|s, _| {
+                let doc = open_document_mut(s);
+                doc.table_cell_doc_rects
+                    .entry(table_id)
+                    .or_default()
+                    .record_cell(SENTINEL_ROW, 0, [1234.0, 5678.0, 1334.0, 5702.0]);
+            });
+        };
+        let has_sentinel_rect = |rt: &Runtime<State>| {
+            open_document(&rt.state)
+                .table_cell_doc_rects
+                .get(&table_id)
+                .and_then(|rects| rects.rows.get(SENTINEL_ROW))
+                .is_some()
+        };
+
+        // 1. table-align-col: preserves cached cell rects, records undoable history, refocuses cell.
+        let before_align = open_document(&rt.state).markdown_text();
+        seed_sentinel_rect(&mut rt);
+        focus_and_press(&mut rt, "table-align-col", Key::Enter);
+        {
+            let doc = open_document(&rt.state);
+            assert!(
+                has_sentinel_rect(&rt),
+                "table-align-col must preserve cached cell rects"
+            );
+            assert_eq!(doc.focused_table_toolbar, None);
+            assert_eq!(doc.focused_block, Some(table_id));
+            assert!(doc.history.has_undo());
+            assert_ne!(doc.markdown_text(), before_align);
+        }
+        dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).markdown_text(), before_align);
+
+        // 2. Structural edit (table-add-row): clears cached cell rects, refreshes metadata, records history.
+        click(&mut rt, &table::cell_key(table_id, 1, 0));
+        let height_before = open_document(&rt.state).cached_row_heights[0];
+        seed_sentinel_rect(&mut rt);
+        focus_and_press(&mut rt, "table-add-row", Key::Enter);
+        {
+            let doc = open_document(&rt.state);
+            assert!(
+                !has_sentinel_rect(&rt),
+                "table-add-row must clear cached cell rects"
+            );
+            assert!(
+                doc.cached_row_heights[0] > height_before,
+                "table-add-row must refresh block metadata"
+            );
+            assert!(doc.history.has_undo());
+        }
+        assert!(rt.find(&table::cell_key(table_id, 2, 0)).is_some());
+
+        // 3. Structural edit (table-del-row): clears cached cell rects and refreshes metadata back.
+        let height_with_extra_row = open_document(&rt.state).cached_row_heights[0];
+        seed_sentinel_rect(&mut rt);
+        focus_and_press(&mut rt, "table-del-row", Key::Enter);
+        {
+            let doc = open_document(&rt.state);
+            assert!(
+                !has_sentinel_rect(&rt),
+                "table-del-row must clear cached cell rects"
+            );
+            assert!(
+                doc.cached_row_heights[0] < height_with_extra_row,
+                "table-del-row must refresh block metadata"
+            );
+        }
+        assert!(rt.find(&table::cell_key(table_id, 2, 0)).is_none());
+    }
+
+    #[test]
     fn unfocused_editor_surfaces_support_keyboard_focus_and_activation() {
         let mut rt = runtime();
         rt.update(|s, _| {

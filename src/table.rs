@@ -1485,6 +1485,34 @@ fn focus_active_table_cell(
     }
 }
 
+fn apply_table_toolbar_edit(
+    s: &mut State,
+    tx: &mut rune::Tx,
+    block_id: u64,
+    refresh_layout: bool,
+    mutate: impl FnOnce(&mut TableEditState, Language) -> Option<String>,
+) {
+    let lang = s.appearance.language;
+    if let Some(doc) = s.active_document_mut() {
+        let snap = doc.snapshot_block_for_history(block_id);
+        let next = find_table_mut(&mut doc.blocks, block_id).and_then(|t| mutate(t, lang));
+        if let Some(key) = next {
+            doc.focused_block = Some(block_id);
+            doc.focused_table_toolbar = None;
+            if refresh_layout {
+                doc.table_cell_doc_rects.remove(&block_id);
+            }
+            doc.bump_block_rev(block_id);
+            if refresh_layout {
+                doc.refresh_block_metadata();
+            }
+            doc.mark_blocks_modified();
+            doc.record_block_history(snap, false);
+            tx.focus(key, false);
+        }
+    }
+}
+
 fn table_toolbar_button(
     key: &'static str,
     label: &'static str,
@@ -2939,21 +2967,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-add-row"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .map(|t| t.insert_row_below(block_id));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
+                    Some(t.insert_row_below(block_id))
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -2963,22 +2979,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-add-col"),
             k,
             move |s, tx| {
-                let lang = s.appearance.language;
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .map(|t| t.insert_col_right(block_id, lang));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, lang| {
+                    Some(t.insert_col_right(block_id, lang))
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -2988,21 +2991,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-del-row"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .and_then(|t| t.delete_active_row(block_id));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
+                    t.delete_active_row(block_id)
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -3012,21 +3003,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-del-col"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .and_then(|t| t.delete_active_col(block_id));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
+                    t.delete_active_col(block_id)
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -3036,21 +3015,10 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-align-col"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let refocus = find_table_mut(&mut doc.blocks, block_id).map(|t| {
-                        t.cycle_active_col_align();
-                        t.focus_cell(block_id, t.active_cell.0, t.active_cell.1)
-                    });
-                    if let Some(key) = refocus {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.bump_block_rev(block_id);
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, false, |t, _| {
+                    t.cycle_active_col_align();
+                    Some(t.focus_cell(block_id, t.active_cell.0, t.active_cell.1))
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -5214,5 +5182,86 @@ mod tests {
         let _ = table.focus_cell(1, 0, 0);
         assert!(table.delete_active_row(1).is_none());
         assert_eq!(table.row_revs, revs_before);
+    }
+
+    #[test]
+    fn apply_table_toolbar_edit_handles_layout_refresh_and_noop_cases() {
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            "| H1 |\n|:--|\n| R1 |\n".into(),
+            std::path::PathBuf::from("toolbar-helper.md"),
+        ));
+        let block_id = state
+            .active_document()
+            .unwrap()
+            .blocks
+            .id_at(0)
+            .expect("table block");
+        let mut tx = rune::Tx::default();
+
+        // Seed cached cell rects and toolbar focus.
+        {
+            let doc = state.active_document_mut().unwrap();
+            let mut rects = crate::document::TableLayoutRects::default();
+            rects.record_cell(0, 0, [0.0, 0.0, 120.0, 28.0]);
+            doc.table_cell_doc_rects.insert(block_id, rects);
+            doc.focused_table_toolbar = Some(block_id);
+        }
+
+        // 1. No-op mutation (returning None) skips all side effects.
+        let rev_before = state
+            .active_document()
+            .unwrap()
+            .block_revs
+            .get(&block_id)
+            .copied()
+            .unwrap_or(0);
+        apply_table_toolbar_edit(&mut state, &mut tx, block_id, true, |t, _| {
+            t.delete_active_row(block_id)
+        });
+        {
+            let doc = state.active_document().unwrap();
+            assert_eq!(
+                doc.block_revs.get(&block_id).copied().unwrap_or(0),
+                rev_before
+            );
+            assert!(doc.table_cell_doc_rects.contains_key(&block_id));
+            assert_eq!(doc.focused_table_toolbar, Some(block_id));
+            assert!(!doc.is_dirty());
+            assert!(!doc.history.has_undo());
+        }
+
+        // 2. Non-layout edit (refresh_layout = false) preserves cached cell rects,
+        //    bumps block rev, clears toolbar focus, and records undoable history.
+        apply_table_toolbar_edit(&mut state, &mut tx, block_id, false, |t, _| {
+            t.cycle_active_col_align();
+            Some(t.focus_cell(block_id, t.active_cell.0, t.active_cell.1))
+        });
+        let rev_after_align = {
+            let doc = state.active_document().unwrap();
+            let rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+            assert!(rev > rev_before);
+            assert!(doc.table_cell_doc_rects.contains_key(&block_id));
+            assert_eq!(doc.focused_block, Some(block_id));
+            assert_eq!(doc.focused_table_toolbar, None);
+            assert!(doc.is_dirty());
+            assert!(doc.history.has_undo());
+            rev
+        };
+
+        // 3. Structural edit (refresh_layout = true) clears cached cell rects,
+        //    refreshes block metadata, and bumps block rev.
+        let height_before = state.active_document().unwrap().cached_row_heights[0];
+        apply_table_toolbar_edit(&mut state, &mut tx, block_id, true, |t, _| {
+            Some(t.insert_row_below(block_id))
+        });
+        {
+            let doc = state.active_document().unwrap();
+            assert!(doc.block_revs.get(&block_id).copied().unwrap_or(0) > rev_after_align);
+            assert!(!doc.table_cell_doc_rects.contains_key(&block_id));
+            assert!(doc.cached_row_heights[0] > height_before);
+            assert_eq!(doc.focused_block, Some(block_id));
+            assert_eq!(doc.focused_table_toolbar, None);
+        }
     }
 }
