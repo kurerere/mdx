@@ -49880,4 +49880,94 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             );
         }
     }
+
+    #[test]
+    fn titlebar_command_palette_trigger_opens_commands_mode_and_restores_focus() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Visible on empty tab with localized label + shortcut tooltip.
+        let sc = rt
+            .state
+            .shortcuts
+            .label(crate::shortcuts::ShortcutAction::CommandPalette);
+        let btn_en = element_info(&rt, "command-palette-button");
+        assert_in_viewport(&btn_en, DEFAULT_WINDOW_SIZE);
+        assert_eq!(btn_en.label.as_deref(), Some("Command Palette"));
+        assert_eq!(
+            btn_en.help.as_deref(),
+            Some(format!("Command Palette ({sc})").as_str())
+        );
+
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert!(
+            tab_actions.rect[0] + tab_actions.rect[2] <= btn_en.rect[0] + 0.5,
+            "tab-actions-button must not overlap command-palette-button: tab_actions={:?}, cmd_btn={:?}",
+            tab_actions.rect,
+            btn_en.rect
+        );
+
+        // Clicking opens Command Palette in Commands mode on empty tab.
+        click(&mut rt, "command-palette-button");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .command_palette
+                .as_ref()
+                .map(crate::palette::CommandPaletteState::mode),
+            Some(crate::palette::CommandPaletteMode::Commands)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-input"));
+
+        // Pressing Escape dismisses and restores focus to the trigger button.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-button"));
+
+        // Switch to a document tab and Chinese UI; verify localized label/tooltip and Escape restore.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.tabs = vec![Tab::document(
+                2,
+                OpenDocument::new("# Doc\n".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_zh = element_info(&rt, "command-palette-button");
+        assert_in_viewport(&btn_zh, DEFAULT_WINDOW_SIZE);
+        assert_eq!(btn_zh.label.as_deref(), Some("命令面板"));
+        assert_eq!(
+            btn_zh.help.as_deref(),
+            Some(format!("命令面板 ({sc})").as_str())
+        );
+
+        click(&mut rt, "command-palette-button");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .command_palette
+                .as_ref()
+                .map(crate::palette::CommandPaletteState::mode),
+            Some(crate::palette::CommandPaletteMode::Commands)
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-button"));
+    }
 }

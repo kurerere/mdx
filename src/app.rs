@@ -3146,7 +3146,7 @@ impl State {
         if key.is_empty() {
             return false;
         }
-        if key == "settings-button" {
+        if key == "settings-button" || key == "command-palette-button" {
             return true;
         }
         if key == "files-new-folder" || key == "files-new-file" {
