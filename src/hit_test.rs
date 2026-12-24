@@ -155,17 +155,12 @@ impl LayoutCacheEntry {
 
 pub(crate) fn rich_style_for_kit(k: &Kit) -> RichStyle {
     let c = &k.c;
-    let link_color = if k.dark {
-        rune::oklch(0.72, 0.14, 250.0)
-    } else {
-        rune::oklch(0.52, 0.16, 252.0)
-    };
     RichStyle {
         code_fg: Some(c.text_base),
         code_bg: k.alpha(c.text_base, if k.dark { 0.12 } else { 0.06 }),
         code_block_bg: k.alpha(c.text_base, if k.dark { 0.09 } else { 0.032 }),
-        link: link_color,
-        quote_bar: k.alpha(c.text_base, if k.dark { 0.28 } else { 0.18 }),
+        link: c.text_accent,
+        quote_bar: crate::ui::blockquote_bar_color(k),
         marker: Some(c.text_muted),
     }
 }

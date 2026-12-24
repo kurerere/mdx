@@ -291,6 +291,10 @@ static SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 pub(crate) fn save_conflict_diff_compute_count_on_current_thread() -> usize {
     SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(std::cell::Cell::get)
 }
@@ -300,13 +304,24 @@ pub(crate) fn save_conflict_diff_worker_compute_count() -> usize {
     SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn save_conflict_diff_doc_io_worker_compute_count() -> usize {
+    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
+}
+
 impl SaveConflictDiff {
     pub(crate) fn compute(disk: Option<&ConflictDiskContent>, memory_text: &str) -> Self {
         #[cfg(test)]
         {
             SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
-            if std::thread::current().name() == Some(DocumentSavePolicy::THREAD_NAME) {
-                SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+            match std::thread::current().name() {
+                Some(DocumentSavePolicy::THREAD_NAME) => {
+                    SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(DocumentIoPolicy::THREAD_NAME) => {
+                    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
         let Some(disk) = disk else {
@@ -1055,6 +1070,12 @@ pub(crate) enum DocumentIoJob {
         reload_gen: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
+    ComputeConflictDiff {
+        tab_id: u64,
+        path: PathBuf,
+        snapshot: Arc<FingerprintSnapshot>,
+        wake_handle: Option<rune::AppHandle<State>>,
+    },
     DropRetired(Box<RetiredReloadData>),
 }
 
@@ -1092,6 +1113,11 @@ pub(crate) enum DocumentIoResult {
         path: PathBuf,
         reload_gen: u64,
         status: FreshnessStatus,
+    },
+    ConflictDiff {
+        tab_id: u64,
+        path: PathBuf,
+        diff: SaveConflictDiff,
     },
 }
 
@@ -1133,6 +1159,17 @@ impl WorkerPolicy for DocumentIoPolicy {
     fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
         match &job {
             DocumentIoJob::Open { .. } | DocumentIoJob::Reload { .. } => {
+                queue.high_priority.push_back(job);
+            }
+            DocumentIoJob::ComputeConflictDiff { tab_id, .. } => {
+                let target_tab_id = *tab_id;
+                queue.high_priority.retain(|existing| {
+                    !matches!(
+                        existing,
+                        DocumentIoJob::ComputeConflictDiff { tab_id, .. }
+                            if *tab_id == target_tab_id
+                    )
+                });
                 queue.high_priority.push_back(job);
             }
             DocumentIoJob::CheckFreshness { tab_id, .. } => {
@@ -1284,6 +1321,26 @@ pub(crate) fn execute_document_io_job(
                 }
                 Ok(DiskFingerprintCheck::Missing) | Err(_) => None,
             }
+        }
+        DocumentIoJob::ComputeConflictDiff {
+            tab_id,
+            path,
+            snapshot,
+            wake_handle,
+        } => {
+            let target_path =
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate::windows::canonicalize_path(&path).unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+            let disk_content = read_bounded_conflict_disk_content(&target_path);
+            let memory_text = snapshot.markdown_text();
+            let diff = SaveConflictDiff::compute(Some(&disk_content), &memory_text);
+            Some((
+                DocumentIoResult::ConflictDiff { tab_id, path, diff },
+                wake_handle,
+            ))
         }
         DocumentIoJob::DropRetired(retired) => {
             drop(retired);
@@ -2397,6 +2454,18 @@ impl State {
         id
     }
 
+    pub(crate) fn window_title_for_tab(tab: &Tab, lang: Language) -> String {
+        if tab.is_empty() {
+            "mdx".to_owned()
+        } else {
+            format!("{} - mdx", tab.title(lang))
+        }
+    }
+
+    pub(crate) fn window_title(&self) -> String {
+        Self::window_title_for_tab(self.active_tab(), self.appearance.language)
+    }
+
     pub(crate) fn active_tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -3084,6 +3153,12 @@ impl State {
             return self.sidebar_open
                 && self.sidebar_mode == SidebarMode::Files
                 && self.folder_tree.root.is_some();
+        }
+        if key == "files-empty-new-file" {
+            return self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Files
+                && self.folder_tree.root.is_some()
+                && self.folder_tree.flat_rows.is_empty();
         }
         if key == "files-inline-edit" {
             return self.sidebar_open
@@ -5073,6 +5148,35 @@ impl State {
                         changed = true;
                     }
                 }
+                DocumentIoResult::ConflictDiff { tab_id, path, diff } => {
+                    let Some(win_key) = self.find_window_for_tab(tab_id) else {
+                        continue;
+                    };
+                    if !self.is_window_open(&win_key) {
+                        continue;
+                    }
+                    let opened = self.with_window_slot(&win_key, |s| {
+                        if s.save_conflict.is_some() {
+                            return false;
+                        }
+                        let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        let Some(doc) = s.tabs[tab_idx].as_document() else {
+                            return false;
+                        };
+                        if doc.path() != Some(path.as_path()) {
+                            return false;
+                        }
+                        s.open_save_conflict(SaveConflictDialogState::with_diff(
+                            tab_id, path, diff,
+                        ));
+                        true
+                    });
+                    if opened {
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
@@ -6352,11 +6456,15 @@ impl State {
     ) {
         let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
         let has_pinned_root = pinned_folder_root.is_some();
+        let title = tabs
+            .get(active.min(tabs.len().saturating_sub(1)))
+            .map(|tab| Self::window_title_for_tab(tab, self.appearance.language))
+            .unwrap_or_else(|| "mdx".to_owned());
         self.other_windows.insert(
             new_key.clone(),
             WindowSlot::with_tabs_and_sidebar(tabs, active, sidebar_open, pinned_folder_root),
         );
-        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
+        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), title, size, None);
         let handle = tx.open_shared_window(spec);
         let focus_seq = self.next_focus_seq;
         self.next_focus_seq += 1;
@@ -7263,7 +7371,7 @@ impl State {
         self.reconcile_file_watcher();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, _tx: &mut Tx) {
+    pub(crate) fn toggle_sidebar(&mut self) {
         self.outline_drag = None;
         self.reset_outline_minimap_state();
         if self.sidebar_open {
@@ -7909,6 +8017,13 @@ impl State {
         tx.focus_when_shown("files-inline-edit", false);
     }
 
+    pub(crate) fn start_inline_create_file_in_root(&mut self, trigger_key: &str, tx: &mut Tx) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        self.start_inline_create_file(root, trigger_key.to_owned(), tx);
+    }
+
     pub(crate) fn start_inline_create_folder_in_root(&mut self, tx: &mut Tx) {
         let Some(root) = self.folder_tree.root.clone() else {
             return;
@@ -7963,6 +8078,60 @@ impl State {
         true
     }
 
+    fn set_file_tree_inline_edit_error(&mut self, err: FileNameValidationError, tx: &mut Tx) {
+        if let Some(st) = &mut self.file_tree_inline_edit {
+            st.error = Some(err);
+            st.rev = st.rev.wrapping_add(1);
+        }
+        tx.focus("files-inline-edit", false);
+    }
+
+    fn handle_file_tree_inline_edit_fs_error(
+        &mut self,
+        op: FileTreeOpKind,
+        path: PathBuf,
+        clear_pending_create: bool,
+        err: std::io::Error,
+        tx: &mut Tx,
+    ) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            self.set_file_tree_inline_edit_error(FileNameValidationError::AlreadyExists, tx);
+        } else {
+            self.file_tree_inline_edit = None;
+            if clear_pending_create {
+                self.folder_tree.set_pending_inline_create(None);
+            }
+            self.push_error(AppError::file_tree_op(
+                op,
+                path,
+                err.kind(),
+                err.to_string(),
+            ));
+        }
+    }
+
+    fn finish_file_tree_inline_create(
+        &mut self,
+        parent_dir: &Path,
+        created_path: &Path,
+        is_dir: bool,
+        tx: &mut Tx,
+    ) {
+        self.file_tree_inline_edit = None;
+        self.folder_tree.set_pending_inline_create(None);
+        self.refresh_directory_and_tree(parent_dir);
+        if !is_dir && is_markdown_file(created_path) {
+            self.refresh_link_index_for_file(created_path);
+            load_file(self, created_path);
+        }
+        let focus_key = if is_dir {
+            format!("tree-dir-{}", created_path.to_string_lossy())
+        } else {
+            format!("tree-file-{}", created_path.to_string_lossy())
+        };
+        self.focus_validated_target(focus_key, true, tx);
+    }
+
     pub(crate) fn commit_file_tree_inline_edit(&mut self, tx: &mut Tx) -> bool {
         let Some(root) = self.folder_tree.root.clone() else {
             self.file_tree_inline_edit = None;
@@ -7988,43 +8157,27 @@ impl State {
                 ) {
                     Ok(valid_name) => match create_named_file(&parent_dir, &valid_name) {
                         Ok(created_path) => {
-                            self.file_tree_inline_edit = None;
-                            self.folder_tree.set_pending_inline_create(None);
-                            self.refresh_directory_and_tree(&parent_dir);
-                            if is_markdown_file(&created_path) {
-                                self.refresh_link_index_for_file(&created_path);
-                                load_file(self, &created_path);
-                            }
-                            let focus_key = format!("tree-file-{}", created_path.to_string_lossy());
-                            self.focus_validated_target(focus_key, true, tx);
+                            self.finish_file_tree_inline_create(
+                                &parent_dir,
+                                &created_path,
+                                false,
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                if let Some(st) = &mut self.file_tree_inline_edit {
-                                    st.error = Some(FileNameValidationError::AlreadyExists);
-                                    st.rev = st.rev.wrapping_add(1);
-                                }
-                                tx.focus("files-inline-edit", false);
-                            } else {
-                                self.file_tree_inline_edit = None;
-                                self.folder_tree.set_pending_inline_create(None);
-                                self.push_error(AppError::file_tree_op(
-                                    FileTreeOpKind::CreateFile,
-                                    parent_dir.join(&valid_name),
-                                    e.kind(),
-                                    e.to_string(),
-                                ));
-                            }
+                            self.handle_file_tree_inline_edit_fs_error(
+                                FileTreeOpKind::CreateFile,
+                                parent_dir.join(&valid_name),
+                                true,
+                                e,
+                                tx,
+                            );
                             false
                         }
                     },
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -8039,39 +8192,27 @@ impl State {
                 ) {
                     Ok(valid_name) => match create_named_subfolder(&parent_dir, &valid_name) {
                         Ok(created_path) => {
-                            self.file_tree_inline_edit = None;
-                            self.folder_tree.set_pending_inline_create(None);
-                            self.refresh_directory_and_tree(&parent_dir);
-                            let focus_key = format!("tree-dir-{}", created_path.to_string_lossy());
-                            self.focus_validated_target(focus_key, true, tx);
+                            self.finish_file_tree_inline_create(
+                                &parent_dir,
+                                &created_path,
+                                true,
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                if let Some(st) = &mut self.file_tree_inline_edit {
-                                    st.error = Some(FileNameValidationError::AlreadyExists);
-                                    st.rev = st.rev.wrapping_add(1);
-                                }
-                                tx.focus("files-inline-edit", false);
-                            } else {
-                                self.file_tree_inline_edit = None;
-                                self.folder_tree.set_pending_inline_create(None);
-                                self.push_error(AppError::file_tree_op(
-                                    FileTreeOpKind::CreateFolder,
-                                    parent_dir.join(&valid_name),
-                                    e.kind(),
-                                    e.to_string(),
-                                ));
-                            }
+                            self.handle_file_tree_inline_edit_fs_error(
+                                FileTreeOpKind::CreateFolder,
+                                parent_dir.join(&valid_name),
+                                true,
+                                e,
+                                tx,
+                            );
                             false
                         }
                     },
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -8140,31 +8281,19 @@ impl State {
                                 true
                             }
                             Err(e) => {
-                                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                    if let Some(st) = &mut self.file_tree_inline_edit {
-                                        st.error = Some(FileNameValidationError::AlreadyExists);
-                                        st.rev = st.rev.wrapping_add(1);
-                                    }
-                                    tx.focus("files-inline-edit", false);
-                                } else {
-                                    self.file_tree_inline_edit = None;
-                                    self.push_error(AppError::file_tree_op(
-                                        FileTreeOpKind::Rename,
-                                        path,
-                                        e.kind(),
-                                        e.to_string(),
-                                    ));
-                                }
+                                self.handle_file_tree_inline_edit_fs_error(
+                                    FileTreeOpKind::Rename,
+                                    path,
+                                    false,
+                                    e,
+                                    tx,
+                                );
                                 false
                             }
                         }
                     }
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -9260,12 +9389,7 @@ pub(crate) fn write_document_to_path(s: &mut State, path: PathBuf) {
     }
 }
 
-pub(crate) fn save_dialog_result_for_tab(
-    s: &mut State,
-    tab_id: u64,
-    result: FileDialogResult,
-    _tx: &mut Tx,
-) {
+pub(crate) fn save_dialog_result_for_tab(s: &mut State, tab_id: u64, result: FileDialogResult) {
     match result {
         Ok(Some(path)) => {
             if let Some(job_id) = enqueue_document_save_for_tab_with_options(s, tab_id, path, true)
@@ -9314,8 +9438,8 @@ pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
         ],
         ..Default::default()
     };
-    tx.save_file(options, move |s: &mut State, result, tx| {
-        save_dialog_result_for_tab(s, tab_id, result, tx);
+    tx.save_file(options, move |s: &mut State, result, _| {
+        save_dialog_result_for_tab(s, tab_id, result);
     });
 }
 
@@ -9532,15 +9656,15 @@ pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat
     request_export_for_tab(s, tab_id, format, tx);
 }
 
-pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64, _tx: &mut Tx) -> bool {
+pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64) -> bool {
     s.errors.clear_for_export(tab_id);
     s.export_notice = None;
     enqueue_print_for_tab(s, tab_id, None)
 }
 
-pub(crate) fn request_print_active_document(s: &mut State, tx: &mut Tx) -> bool {
+pub(crate) fn request_print_active_document(s: &mut State) -> bool {
     let tab_id = s.active_tab().id;
-    request_print_for_tab(s, tab_id, tx)
+    request_print_for_tab(s, tab_id)
 }
 
 fn read_snapshot_markdown(snapshot: &FingerprintSnapshot) -> Option<String> {
@@ -9763,19 +9887,54 @@ pub(crate) fn reload_tab_from_disk_force_with_manual(
     }
 }
 
-pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
-    let Some(doc) = s.active_document() else {
+pub(crate) fn request_conflict_diff_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    if s.save_conflict.is_some() {
+        return false;
+    }
+    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    let Some((path, snapshot)) = s.tabs[tab_idx].as_document_mut().and_then(|doc| {
+        let path = doc.path()?.to_path_buf();
+        let snapshot = doc.fingerprint_snapshot();
+        Some((path, snapshot))
+    }) else {
+        return false;
+    };
+    s.doc_io_worker.enqueue(DocumentIoJob::ComputeConflictDiff {
+        tab_id,
+        path,
+        snapshot,
+        wake_handle: s.primary_handle.clone(),
+    });
+    if s.primary_handle.is_none() {
+        tx.wake_after(Duration::from_millis(16));
+    }
+    true
+}
+
+pub(crate) fn request_reload_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    let Some(doc) = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document)
+    else {
         return false;
     };
     if doc.path().is_none() {
         return true;
     }
-    let tab_id = s.active_tab().id;
     if s.is_tab_reloading(tab_id) {
         return true;
     }
     s.reconcile_dirty_flags_for(UnsavedConfirmAction::ReloadTab(tab_id));
-    let Some(doc) = s.active_document() else {
+    let Some(doc) = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document)
+    else {
         return false;
     };
     if doc.is_dirty() {
@@ -9784,6 +9943,17 @@ pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool
     }
     reload_tab_from_disk_force(s, tab_id, tx);
     true
+}
+
+pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
+    if doc.path().is_none() {
+        return true;
+    }
+    let tab_id = s.active_tab().id;
+    request_reload_tab(s, tab_id, tx)
 }
 
 pub(crate) fn continue_pending_save_and_close(
@@ -9957,6 +10127,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
     s.sync_typewriter_scroll(tx);
+    tx.set_title(s.window_title());
     config_write_changed
         || doc_io_changed
         || startup_restore_changed
