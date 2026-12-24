@@ -961,6 +961,7 @@ pub struct PersistedConfig {
     pub auto_save_interval_secs: u64,
     pub restore_session_on_startup: bool,
     pub auto_pair_enabled: bool,
+    pub auto_update_links_on_rename: bool,
     pub attachment_folder_mode: AttachmentFolderMode,
     pub attachment_subfolder: String,
     pub attachment_custom_folder: Option<PathBuf>,
@@ -997,6 +998,7 @@ impl Default for PersistedConfig {
             auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
+            auto_update_links_on_rename: true,
             attachment_folder_mode: AttachmentFolderMode::default(),
             attachment_subfolder: DEFAULT_ATTACHMENT_SUBFOLDER.to_owned(),
             attachment_custom_folder: None,
@@ -2829,6 +2831,28 @@ pub fn settings_dialog(
                 auto_pair,
             );
 
+            let auto_update_links = s.auto_update_links_on_rename;
+            let auto_update_links_toggle = crate::ui::with_pressed_state(
+                Button::new(if auto_update_links {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if auto_update_links {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_auto_update_links_on_rename(!s.auto_update_links_on_rename);
+                })
+                .build(k)
+                .key("auto-update-links-toggle")
+                .label(t.auto_update_links),
+                auto_update_links,
+            );
+
             let attachment_mode = s.attachments.folder_mode;
             let mut attachment_mode_buttons = row().w_full().flex_wrap().center_y().gap(6.0);
             for (mode, key_name, label) in [
@@ -3180,6 +3204,28 @@ pub fn settings_dialog(
                     text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
                     auto_pair_toggle,
                 ))
+                .child(horizontal_rule(k))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(settings_row(
+                            "setting-auto-update-links",
+                            is_narrow,
+                            text(t.auto_update_links)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            auto_update_links_toggle,
+                        ))
+                        .child(
+                            text(t.auto_update_links_description)
+                                .key("auto-update-links-description")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        ),
+                )
                 .child(horizontal_rule(k))
                 .child(attachments_group)
         }
@@ -3845,6 +3891,7 @@ mod tests {
             auto_save_interval_secs: 120,
             restore_session_on_startup: false,
             auto_pair_enabled: false,
+            auto_update_links_on_rename: false,
             attachment_folder_mode: AttachmentFolderMode::CustomFolder,
             attachment_subfolder: "${filename}.assets".to_owned(),
             attachment_custom_folder: Some(PathBuf::from("media/uploads")),
@@ -3884,6 +3931,7 @@ mod tests {
         );
         assert!(parsed.restore_session_on_startup);
         assert!(parsed.auto_pair_enabled);
+        assert!(parsed.auto_update_links_on_rename);
         assert_eq!(
             parsed.attachment_folder_mode,
             AttachmentFolderMode::Subfolder

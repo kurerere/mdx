@@ -392,13 +392,19 @@ pub(crate) fn temp_print_html_path(doc_title: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mdx-print-{safe_stem}-{pid}-{seq}.print.html"))
 }
 
-pub(crate) fn render_markdown_to_html_fragment(markdown: &str) -> String {
+pub(crate) fn render_markdown_to_html_fragment_with_lang(markdown: &str, lang: Language) -> String {
     let events: Vec<Event<'_>> = Parser::new_ext(markdown, markdown_options()).collect();
     let sanitized_events = sanitize_export_events(events, ImageUrlPolicy::HtmlFragment);
-    let math_events = transform_math_events(sanitized_events);
+    let accessible_events =
+        enhance_export_accessibility(sanitized_events, lang, ThemePreset::Light);
     let mut out = String::new();
-    html::push_html(&mut out, math_events.into_iter());
+    html::push_html(&mut out, accessible_events.into_iter());
     out
+}
+
+#[cfg(test)]
+pub(crate) fn render_markdown_to_html_fragment(markdown: &str) -> String {
+    render_markdown_to_html_fragment_with_lang(markdown, Language::En)
 }
 
 pub(crate) fn default_export_file_name(doc_title: &str, format: ExportFormat) -> String {
@@ -1015,48 +1021,6 @@ fn sanitize_export_events<'a>(
         }
     }
 
-    out
-}
-
-fn transform_math_events<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
-    let mut out = Vec::with_capacity(events.len());
-    let mut iter = events.into_iter().peekable();
-    while let Some(event) = iter.next() {
-        if matches!(event, Event::Start(Tag::Paragraph))
-            && matches!(iter.peek(), Some(Event::DisplayMath(_)))
-        {
-            let math_ev = iter.next().expect("peeked DisplayMath");
-            if matches!(iter.peek(), Some(Event::End(TagEnd::Paragraph))) {
-                let _ = iter.next();
-                if let Event::DisplayMath(tex) = math_ev {
-                    out.push(Event::Html(CowStr::from(render_display_math_html(
-                        &tex, true,
-                    ))));
-                }
-                continue;
-            }
-            out.push(event);
-            if let Event::DisplayMath(tex) = math_ev {
-                out.push(Event::InlineHtml(CowStr::from(render_display_math_html(
-                    &tex, false,
-                ))));
-            }
-            continue;
-        }
-        match event {
-            Event::InlineMath(tex) => {
-                out.push(Event::InlineHtml(CowStr::from(render_inline_math_html(
-                    &tex,
-                ))));
-            }
-            Event::DisplayMath(tex) => {
-                out.push(Event::InlineHtml(CowStr::from(render_display_math_html(
-                    &tex, false,
-                ))));
-            }
-            other => out.push(other),
-        }
-    }
     out
 }
 
@@ -4303,6 +4267,23 @@ mod tests {
             "<span class=\"mdx-wikilink\" data-wikilink-target=\"Other Note\">Other Note</span>"
         ));
         assert!(!frag.contains("href=\"Other Note\""));
+    }
+
+    #[test]
+    fn html_fragment_enhances_gfm_alerts_for_copy_as_html() {
+        let md = "> [!NOTE]\n> First line.\n>\n> Second line.\n";
+        let en = render_markdown_to_html_fragment(md);
+        assert!(en.contains("<div class=\"mdx-alert mdx-alert-note\" role=\"note\">"));
+        assert!(en.contains("class=\"mdx-alert-title\""));
+        assert!(en.contains("class=\"mdx-alert-icon\""));
+        assert!(en.contains("<span>Note</span></p>"));
+        assert!(en.contains("<p>First line.</p>"));
+        assert!(en.contains("<p>Second line.</p>"));
+        assert!(!en.contains("[!NOTE]"));
+
+        let zh = render_markdown_to_html_fragment_with_lang(md, Language::Zh);
+        assert!(zh.contains("<div class=\"mdx-alert mdx-alert-note\" role=\"note\">"));
+        assert!(zh.contains("<span>注意</span></p>"));
     }
 
     #[test]

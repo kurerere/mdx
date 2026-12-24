@@ -19,6 +19,7 @@ mod http_redirect;
 mod i18n;
 mod image_loader;
 mod input;
+mod link_rewrite;
 mod math;
 mod mermaid;
 mod palette;

@@ -19628,6 +19628,7 @@ let c = 3;
             let quote_h2 = RichBlockKind::Quote {
                 heading: Some(2),
                 alert: None,
+                continuation: false,
             }
             .a11y_label(lang);
             assert!(quote_h2.contains(t.slash_quote));
@@ -27337,6 +27338,8 @@ Tail paragraph
                     ],
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -27361,6 +27364,8 @@ Tail paragraph
                     ],
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
             ],
         };
@@ -27530,6 +27535,8 @@ Tail paragraph
                 ],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &original_manifest)
@@ -27761,6 +27768,8 @@ Tail paragraph
                 ],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(
@@ -27850,6 +27859,8 @@ Tail paragraph
                 }],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
@@ -27908,6 +27919,8 @@ Tail paragraph
                     tabs: win1_tabs,
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -27915,6 +27928,8 @@ Tail paragraph
                     tabs: win2_tabs,
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
             ],
         };
@@ -40640,6 +40655,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 Some(RichBlockKind::Quote {
                     heading: None,
                     alert: Some(expected_alert),
+                    continuation: false,
                 })
             );
             assert!(
@@ -40647,6 +40663,180 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "expected markdown to start with {expected_marker}, got {:?}",
                 doc.markdown_text()
             );
+        }
+    }
+
+    #[test]
+    fn gfm_alert_header_picker_and_format_toolbar_convert_entire_group_in_one_undo_step() {
+        let md = concat!(
+            "> [!NOTE]\n",
+            "> First alert paragraph.\n",
+            ">\n",
+            "> Second alert paragraph.\n",
+            "\n",
+            "Outside paragraph.\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        rt.frame(0.016);
+
+        let (id0, id1) = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 3);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(1).unwrap())
+        };
+
+        // Format block choice key selects the active alert instead of falling back to "para".
+        for idx in [0usize, 1usize] {
+            let doc = open_document(&rt.state);
+            let kind = doc
+                .blocks
+                .with_block(idx, None, |b| match b {
+                    EditorBlock::Rich { kind, .. } => *kind,
+                    other => panic!("expected rich block, got {other:?}"),
+                })
+                .unwrap();
+            assert_eq!(
+                crate::format::format_block_choice_key_for_kind(kind),
+                "alert-note"
+            );
+        }
+        for key in [
+            "alert-note",
+            "alert-tip",
+            "alert-important",
+            "alert-warning",
+            "alert-caution",
+        ] {
+            assert!(
+                crate::format::BLOCK_TYPE_CHOICES.iter().any(|c| c.0 == key),
+                "expected BLOCK_TYPE_CHOICES to include {key}"
+            );
+        }
+
+        // Only the head block renders the interactive alert header button; continuation omits it.
+        let header0_key = format!("alert-header-{id0}");
+        let header1_key = format!("alert-header-{id1}");
+        let tree = rt.accessibility_json();
+        let header_node =
+            find_a11y_node(&tree, &header0_key).expect("head alert header button a11y node");
+        assert_eq!(header_node["role"], "button");
+        assert!(
+            find_a11y_node(&tree, &header1_key).is_none(),
+            "continuation alert block must not render a duplicate header button"
+        );
+
+        // Open the alert picker by clicking the alert header button.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, Some(id0));
+        let open_tree = rt.accessibility_json();
+        for slug in ["note", "tip", "important", "warning", "caution", "quote"] {
+            let opt_key = format!("alert-picker-{slug}");
+            assert!(
+                find_a11y_node(&open_tree, &opt_key).is_some(),
+                "expected alert picker option {opt_key}"
+            );
+        }
+
+        // Pressing Escape dismisses the alert picker.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, None);
+
+        // Re-open and convert the entire multi-paragraph group to Warning.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        rt.click("alert-picker-warning");
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, None);
+        {
+            let doc = open_document(&rt.state);
+            let k0 = doc.blocks.with_block(0, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            let k1 = doc.blocks.with_block(1, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            assert_eq!(
+                k0,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(crate::rich_md::AlertKind::Warning),
+                    continuation: false,
+                })
+            );
+            assert_eq!(
+                k1,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(crate::rich_md::AlertKind::Warning),
+                    continuation: true,
+                })
+            );
+            let saved = doc.markdown_text();
+            assert_eq!(saved.matches("[!WARNING]").count(), 1);
+            assert!(saved.contains("> First alert paragraph.\n>\n> Second alert paragraph."));
+        }
+
+        // A single undo step reverts every block in the alert group back to Note.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.apply_undo(tx));
+        });
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            let saved = doc.markdown_text();
+            assert_eq!(saved.matches("[!NOTE]").count(), 1);
+            assert_eq!(saved.matches("[!WARNING]").count(), 0);
+            assert!(saved.contains("> First alert paragraph.\n>\n> Second alert paragraph."));
+        }
+
+        // Converting via the picker to a plain quote updates all blocks in the group in one undo step.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        rt.click("alert-picker-quote");
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            let k0 = doc.blocks.with_block(0, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            let k1 = doc.blocks.with_block(1, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            assert_eq!(
+                k0,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                })
+            );
+            assert_eq!(
+                k1,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                })
+            );
+        }
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.apply_undo(tx));
+        });
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.markdown_text().matches("[!NOTE]").count(), 1);
         }
     }
 
@@ -44750,6 +44940,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                 edit,
                 ..
@@ -45126,6 +45317,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                 edit,
                 ..
@@ -49354,6 +49546,284 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn dual_pane_open_focus_swap_and_close_lifecycle() {
+        let mut s = State::default();
+        let doc_a = OpenDocument::file("# Alpha\n\nPrimary body.\n".into(), PathBuf::from("a.md"));
+        let doc_b = OpenDocument::file("# Beta\n\nSecondary body.\n".into(), PathBuf::from("b.md"));
+        s.tabs = vec![Tab::document(1, doc_a), Tab::document(2, doc_b)];
+        s.active = 0;
+        s.next_tab_id = 3;
+
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.active_tab().id, 1);
+
+        // Open tab 2 to the side: secondary pane is set and focused.
+        assert!(s.open_tab_to_side(2));
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert_eq!(s.active_tab().id, 2);
+
+        // Active document mut edits secondary document while primary remains untouched.
+        s.active_document_mut()
+            .expect("secondary doc")
+            .switch_to_source();
+        assert_eq!(
+            s.document_by_tab_id(2).expect("doc 2").mode,
+            DocumentMode::Source
+        );
+        assert_eq!(
+            s.document_by_tab_id(1).expect("doc 1").mode,
+            DocumentMode::Preview
+        );
+
+        // Focus other pane toggles between Secondary and Primary.
+        assert!(s.focus_other_pane());
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Swap panes exchanges primary and secondary tab IDs and keeps focus on the same document.
+        assert!(s.swap_split_panes());
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(1));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Closing primary pane promotes secondary tab to primary and exits dual-pane.
+        assert!(s.close_primary_pane());
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Re-open tab 2 to the side, then close secondary pane.
+        assert!(s.open_tab_to_side(2));
+        assert!(s.close_secondary_pane());
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+    }
+
+    #[test]
+    fn dual_pane_select_tab_never_duplicates_tab_id() {
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+                Tab::document(3, OpenDocument::file("# C\n".into(), PathBuf::from("c.md"))),
+            ],
+            active: 0,
+            next_tab_id: 4,
+            ..Default::default()
+        };
+
+        assert!(s.open_tab_to_side(2));
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+        // Selecting tab 3 while Secondary is focused replaces secondary tab.
+        s.select_tab_by_id("3");
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+        // Selecting tab 1 (already in Primary) while Secondary is focused switches focus to Primary without duplicating.
+        s.select_tab_by_id("1");
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Selecting tab 2 while Primary is focused replaces primary tab.
+        s.select_tab_by_id("2");
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Selecting tab 3 (already in Secondary) while Primary is focused switches focus to Secondary without duplicating.
+        s.select_tab_by_id("3");
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+    }
+
+    #[test]
+    fn dual_pane_window_swap_and_tear_out_preserve_or_clear_secondary() {
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+                Tab::document(3, OpenDocument::file("# C\n".into(), PathBuf::from("c.md"))),
+            ],
+            active: 0,
+            next_tab_id: 4,
+            ..Default::default()
+        };
+        assert!(s.open_tab_to_side(2));
+        s.doc_split_ratio = 0.62;
+        s.focused_pane = ActivePane::Secondary;
+
+        // Tear out secondary tab 2 (index 1) into a new OS window: source window clears secondary_tab_id.
+        let mut tx = Tx::default();
+        let new_win_key = windows::detach_tab_to_new_window(&mut s, 1, None, None, &mut tx)
+            .expect("detach secondary tab");
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.secondary_tab_id, None);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Re-open tab 3 to the side in primary window, swap to new window and back:
+        // dual-pane state and doc_split_ratio are preserved per window.
+        assert!(s.open_tab_to_side(3));
+        s.doc_split_ratio = 0.38;
+        s.focused_pane = ActivePane::Secondary;
+        let primary_key = windows::PRIMARY_WINDOW_KEY.to_owned();
+
+        s.swap_loaded_window(&new_win_key);
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].id, 2);
+
+        s.swap_loaded_window(&primary_key);
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert!((s.doc_split_ratio - 0.38).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dual_pane_narrow_width_collapses_without_clearing_secondary() {
+        let make_state = || {
+            let mut s = State::default();
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::file(
+                        "# Primary Doc\n\nBody 1.\n".into(),
+                        PathBuf::from("primary.md"),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::file(
+                        "# Secondary Doc\n\nBody 2.\n".into(),
+                        PathBuf::from("secondary.md"),
+                    ),
+                ),
+            ];
+            s.active = 0;
+            s.next_tab_id = 3;
+            assert!(s.open_tab_to_side(2));
+            s
+        };
+
+        // At 1200px wide, both primary and secondary panes + split divider are rendered.
+        let mut wide_rt = Runtime::new(
+            make_state(),
+            view,
+            (1200.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        wide_rt.frame(1.0 / 60.0);
+        wide_rt.update(|_, _| {});
+        wide_rt.frame(1.0 / 60.0);
+        assert!(wide_rt.find("dual-pane-header-p").is_some());
+        assert!(wide_rt.find("dual-pane-header-s").is_some());
+        assert!(wide_rt.find("split-resize-handle").is_some());
+
+        // Narrow below SPLIT_MIN_TOTAL_WIDTH (560px): collapses to focused secondary pane only,
+        // without clearing secondary_tab_id.
+        let mut narrow_rt = Runtime::new(
+            make_state(),
+            view,
+            (520.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.frame(1.0 / 60.0);
+        narrow_rt.update(|_, _| {});
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(narrow_rt.state.secondary_tab_id, Some(2));
+        assert_eq!(narrow_rt.state.focused_pane, ActivePane::Secondary);
+        assert!(narrow_rt.find("dual-pane-header-s").is_some());
+        assert!(narrow_rt.find("dual-pane-header-p").is_none());
+        assert!(narrow_rt.find("split-resize-handle").is_none());
+    }
+
+    #[test]
+    fn dual_pane_session_manifest_roundtrip_and_v1_backward_compat() {
+        // 1. Legacy v1 JSON without secondary_tab_index / doc_split_ratio deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "clean_shutdown": true,
+            "windows": [{
+                "key": "main",
+                "active": 0,
+                "tabs": [],
+                "sidebar_open": false,
+                "pinned_folder_root": null
+            }]
+        }"#;
+        let legacy: crate::session::SessionManifest =
+            serde_json::from_str(legacy_json).expect("deserialize legacy v1 manifest");
+        assert_eq!(legacy.windows.len(), 1);
+        assert_eq!(legacy.windows[0].secondary_tab_index, None);
+        assert_eq!(legacy.windows[0].doc_split_ratio, None);
+
+        // 2. Round-trip snapshot + async restore preserves secondary_tab_index and doc_split_ratio.
+        let dir = make_temp_test_dir("dual-pane-session-roundtrip");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+
+        let mut writer = State::default();
+        writer.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        writer.tabs = vec![
+            Tab::document(1, OpenDocument::file("# A\n".into(), a_path.clone())),
+            Tab::document(2, OpenDocument::file("# B\n".into(), b_path.clone())),
+        ];
+        writer.active = 0;
+        writer.next_tab_id = 3;
+        assert!(writer.open_tab_to_side(2));
+        writer.doc_split_ratio = 0.58;
+
+        let manifest = writer.snapshot_session_manifest(true);
+        assert_eq!(manifest.windows[0].secondary_tab_index, Some(1));
+        assert!((manifest.windows[0].doc_split_ratio.unwrap() - 0.58).abs() < 1e-5);
+        crate::session::save_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+            &manifest,
+        )
+        .expect("save manifest");
+
+        let mut reader = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        reader.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        let mut tx = Tx::default();
+        reader.restore_startup_session(&mut tx);
+        reader.startup_restore_worker.flush();
+        assert!(reader.apply_completed_startup_restore(&mut tx));
+
+        assert_eq!(reader.tabs.len(), 2);
+        assert!(reader.has_secondary_pane());
+        assert_eq!(reader.secondary_tab_index(), Some(1));
+        assert!((reader.doc_split_ratio - 0.58).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn general_settings_attachment_controls_update_state_and_persist() {
         let dir = make_temp_test_dir("attachment-settings");
         let cfg_path = dir.join("config.json");
@@ -50429,6 +50899,78 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn dual_pane_shortcuts_availability_and_dispatch() {
+        use crate::shortcuts::ShortcutAction;
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+            ],
+            active: 0,
+            next_tab_id: 3,
+            ..Default::default()
+        };
+
+        assert!(is_shortcut_action_available(&s, ShortcutAction::OpenToSide));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::SwapSplitPanes
+        ));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::FocusOtherPane
+        ));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::CloseSecondaryPane
+        ));
+
+        let mut tx = Tx::default();
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::OpenToSide,
+            &mut tx
+        ));
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::SwapSplitPanes
+        ));
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::FocusOtherPane
+        ));
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::CloseSecondaryPane
+        ));
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::FocusOtherPane,
+            &mut tx
+        ));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::SwapSplitPanes,
+            &mut tx
+        ));
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(1));
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::CloseSecondaryPane,
+            &mut tx
+        ));
+        assert!(!s.has_secondary_pane());
+    }
+
+    #[test]
     fn files_empty_new_file_prompts_inline_and_restores_empty_state_on_escape() {
         let dir = make_temp_test_dir("empty-inline-new-file");
 
@@ -50612,6 +51154,374 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn rename_note_auto_rewrites_closed_files_updates_index_and_supports_undo() {
+        let dir = make_temp_test_dir("auto-link-rewrite-single");
+        let note_path = dir.join("Note.md");
+        let index_path = dir.join("Index.md");
+        let original_index = "\
+See [[Note]], [[Note|Alias]], [[Note#Heading]], and [rel](Note.md).
+Keep `[[Note]]` and `[code](Note.md)` unchanged.
+
+```markdown
+[[Note]]
+[fenced](Note.md)
+```
+";
+        std::fs::write(&note_path, "# Note\n").unwrap();
+        std::fs::write(&index_path, original_index).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Start inline rename of Note.md -> Renamed.md.
+        rt.update(|s, tx| {
+            s.start_inline_rename(note_path.clone(), false, "tree-file-note".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("Renamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Verify background thread executed the rewrite.
+        assert_ne!(
+            rt.state.link_rewrite_worker.last_worker_thread_id(),
+            Some(std::thread::current().id())
+        );
+
+        // Verify closed file was rewritten while code spans & fenced blocks were untouched.
+        let updated_index = std::fs::read_to_string(&index_path).unwrap();
+        assert!(updated_index.contains("[[Renamed]]"));
+        assert!(updated_index.contains("[[Renamed|Alias]]"));
+        assert!(updated_index.contains("[[Renamed#Heading]]"));
+        assert!(updated_index.contains("[rel](Renamed.md)"));
+        assert!(updated_index.contains("`[[Note]]`"));
+        assert!(updated_index.contains("`[code](Note.md)`"));
+        assert!(updated_index.contains("```markdown\n[[Note]]\n[fenced](Note.md)\n```"));
+
+        // Verify completion notice banner and Undo button are visible.
+        let notice = rt
+            .state
+            .link_rewrite_notice
+            .as_ref()
+            .expect("completion notice");
+        assert!(notice.message.contains("4 links"));
+        assert!(notice.message.contains("1 file"));
+        assert!(rt.find("link-rewrite-notice-bar").is_some());
+        assert!(rt.find("link-rewrite-notice-undo").is_some());
+
+        // Verify WorkspaceLinkIndex refreshed backlinks for Renamed.md.
+        let renamed_path = dir.join("Renamed.md");
+        let renamed_canon = std::fs::canonicalize(&renamed_path).ok();
+        let backlinks = rt
+            .state
+            .folder_tree
+            .link_index
+            .backlinks_for(Some(&renamed_path), renamed_canon.as_deref());
+        assert!(
+            !backlinks.is_empty(),
+            "backlinks should resolve to Renamed.md"
+        );
+
+        // Click Undo button in completion banner and verify file is restored.
+        rt.click("link-rewrite-notice-undo");
+        rt.frame(1.0 / 60.0);
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let restored_index = std::fs::read_to_string(&index_path).unwrap();
+        assert_eq!(restored_index, original_index);
+        assert!(rt.state.link_rewrite_undo.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_folder_auto_rewrites_descendant_links() {
+        let dir = make_temp_test_dir("auto-link-rewrite-folder");
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("intro.md"), "See [API](api.md)\n").unwrap();
+        std::fs::write(docs_dir.join("api.md"), "# API\n").unwrap();
+        let index_path = dir.join("index.md");
+        std::fs::write(
+            &index_path,
+            "Links: [[docs/intro]], [[docs/api|API]], [Intro](./docs/intro.md)\n",
+        )
+        .unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(docs_dir.clone(), true, "tree-dir-docs".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("guides");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let updated_index = std::fs::read_to_string(&index_path).unwrap();
+        assert_eq!(
+            updated_index,
+            "Links: [[guides/intro]], [[guides/api|API]], [Intro](./guides/intro.md)\n"
+        );
+        // Sibling relative link inside the renamed folder stays intact.
+        let updated_intro = std::fs::read_to_string(dir.join("guides/intro.md")).unwrap();
+        assert_eq!(updated_intro, "See [API](api.md)\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_note_updates_open_dirty_and_clean_tabs_without_external_change_notice() {
+        let dir = make_temp_test_dir("auto-link-rewrite-open-tabs");
+        let target_path = dir.join("Target.md");
+        let dirty_path = dir.join("Dirty.md");
+        let clean_path = dir.join("Clean.md");
+        std::fs::write(&target_path, "# Target\n").unwrap();
+        std::fs::write(&dirty_path, "Original [[Target]]\n").unwrap();
+        std::fs::write(&clean_path, "Clean [[Target]]\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &dirty_path);
+            let dirty_doc = s.active_document_mut().expect("dirty doc");
+            dirty_doc.switch_to_source();
+            dirty_doc.apply_rewritten_markdown(
+                "Unsaved edit\nSee [[Target]] and [t](Target.md)\n".to_owned(),
+                None,
+            );
+            assert!(dirty_doc.is_dirty());
+
+            load_file(s, &clean_path);
+            let clean_doc = s.active_document().expect("clean doc");
+            assert!(!clean_doc.is_dirty());
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(
+                target_path.clone(),
+                false,
+                "tree-file-target".to_owned(),
+                tx,
+            );
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("TargetRenamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        // Flush clean-tab background disk write as well.
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            s.apply_completed_link_rewrites(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Verify dirty open tab kept unsaved edits, updated links, stayed dirty, no ExternalChange.
+        let dirty_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&dirty_path)))
+            .expect("dirty tab");
+        assert!(dirty_tab.is_dirty());
+        assert!(dirty_tab.notice.is_none());
+        assert_eq!(
+            dirty_tab.markdown_text(),
+            "Unsaved edit\nSee [[TargetRenamed]] and [t](TargetRenamed.md)\n"
+        );
+        // Dirty tab's disk file was NOT overwritten.
+        assert_eq!(
+            std::fs::read_to_string(&dirty_path).unwrap(),
+            "Original [[Target]]\n"
+        );
+
+        // Verify clean open tab updated in memory AND on disk, stayed clean, no ExternalChange.
+        let clean_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&clean_path)))
+            .expect("clean tab");
+        assert!(!clean_tab.is_dirty());
+        assert!(clean_tab.notice.is_none());
+        assert!(clean_tab.markdown_text().contains("[[TargetRenamed]]"));
+        assert!(
+            std::fs::read_to_string(&clean_path)
+                .unwrap()
+                .contains("[[TargetRenamed]]")
+        );
+
+        // Undo restores both open tabs properly.
+        rt.update(|s, tx| {
+            assert!(s.undo_last_link_rewrite(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            s.apply_completed_link_rewrites(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let dirty_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&dirty_path)))
+            .expect("dirty tab");
+        assert!(dirty_tab.is_dirty());
+        assert_eq!(
+            dirty_tab.markdown_text(),
+            "Unsaved edit\nSee [[Target]] and [t](Target.md)\n"
+        );
+
+        let clean_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&clean_path)))
+            .expect("clean tab");
+        assert!(!clean_tab.is_dirty());
+        assert!(clean_tab.markdown_text().contains("[[Target]]"));
+        assert_eq!(
+            std::fs::read_to_string(&clean_path).unwrap(),
+            "Clean [[Target]]\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_auto_update_links_in_settings_persists_and_skips_rewrite_while_refreshing_index() {
+        let dir = make_temp_test_dir("auto-link-rewrite-disabled");
+        let cfg_path = dir.join("config.json");
+        let vault_dir = dir.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let note_path = vault_dir.join("Note.md");
+        let index_path = vault_dir.join("Index.md");
+        std::fs::write(&note_path, "# Note\n").unwrap();
+        std::fs::write(&index_path, "See [[Note]]\n").unwrap();
+
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(state.auto_update_links_on_rename);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in("settings-content", "auto-update-links-toggle");
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-update-links").is_some());
+        assert!(rt.find("auto-update-links-toggle").is_some());
+
+        rt.click("auto-update-links-toggle");
+        rt.frame(0.1);
+        assert!(!rt.state.auto_update_links_on_rename);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(!persisted.auto_update_links_on_rename);
+
+        // Close settings, open folder, rename Note.md -> Renamed.md.
+        rt.update(|s, tx| {
+            s.close_settings(tx);
+            s.open_folder(&vault_dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(note_path.clone(), false, "tree-file-note".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("Renamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+
+        // File content was NOT modified, no rewrite notice was shown, and link_index refreshed.
+        assert_eq!(
+            std::fs::read_to_string(&index_path).unwrap(),
+            "See [[Note]]\n"
+        );
+        assert!(rt.state.link_rewrite_notice.is_none());
+        assert!(
+            rt.state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.stem == "Renamed"),
+            "link_index should refresh even when auto_update_links_on_rename is false"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
