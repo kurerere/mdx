@@ -2401,7 +2401,6 @@ impl OpenDocument {
     }
 
     pub(crate) fn refresh_block_metadata(&mut self) {
-        self.blocks.refresh_footnote_index();
         let delta = self.blocks.take_pending_metadata_delta();
         let old_len = self.cached_row_keys.len();
         let new_len = self.blocks.len();
@@ -2414,11 +2413,17 @@ impl OpenDocument {
 
         match delta {
             PendingMetadataDelta::None if caches_consistent && old_len == new_len => {}
-            PendingMetadataDelta::Sparse(sparse)
+            PendingMetadataDelta::Sparse(mut sparse)
                 if caches_consistent
                     && old_len == new_len
                     && sparse.indices.iter().all(|&idx| idx < new_len) =>
             {
+                sparse.indices.sort_unstable();
+                sparse.indices.dedup();
+                self.blocks.refresh_footnote_index_for_delta(
+                    &sparse.removed_ids,
+                    sparse.indices.iter().copied(),
+                );
                 self.apply_metadata_sparse(sparse);
             }
             PendingMetadataDelta::Splice(splice)
@@ -2429,9 +2434,14 @@ impl OpenDocument {
                     && splice.new_end <= new_len
                     && old_len - splice.old_end == new_len - splice.new_end =>
             {
+                self.blocks.refresh_footnote_index_for_delta(
+                    &splice.removed_ids,
+                    splice.start..splice.new_end,
+                );
                 self.apply_metadata_splice(splice);
             }
             _ => {
+                self.blocks.refresh_footnote_index();
                 #[cfg(test)]
                 {
                     self.full_block_metadata_compute_count += 1;

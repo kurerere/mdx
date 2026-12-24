@@ -1,17 +1,146 @@
+use std::borrow::Cow;
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use rune::{ClipboardContent, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 use crate::blocks::FenceKind;
 use crate::doc_store::BlockStore;
-use crate::rich_md::{AlertKind, EditorBlock, RichBlockKind, new_rich_edit, parse_inline_markdown};
+use crate::rich_md::{
+    AlertKind, EditorBlock, RichBlockKind, is_html_br, markdown_options, new_rich_edit,
+};
 use crate::selection::sanitize_html_link_href;
 use crate::table::{TableEditState, new_cell_edit, parse_gfm_table};
 
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut chunk_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&text[chunk_start..i]);
+            out.push('\n');
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[chunk_start..]);
+    Cow::Owned(out)
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(m) if m != ch => return false,
+            Some(_) => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn has_inline_markdown_marks(text: &str) -> bool {
+    if !text
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'`' | b'[' | b'<'))
+    {
+        return false;
+    }
+
+    enum OpenInline {
+        Mark(usize),
+        Image { start: usize, url_len: usize },
+    }
+
+    let mut text_len = 0usize;
+    let mut img_depth = 0usize;
+    let mut stack: Vec<OpenInline> = Vec::new();
+
+    for event in Parser::new_ext(text, markdown_options()) {
+        match event {
+            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. }) => {
+                stack.push(OpenInline::Mark(text_len));
+            }
+            Event::End(
+                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link,
+            ) => {
+                if let Some(OpenInline::Mark(start)) = stack.pop()
+                    && start < text_len
+                {
+                    return true;
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                img_depth += 1;
+                stack.push(OpenInline::Image {
+                    start: text_len,
+                    url_len: dest_url.len(),
+                });
+            }
+            Event::End(TagEnd::Image) => {
+                img_depth = img_depth.saturating_sub(1);
+                if let Some(OpenInline::Image { start, url_len }) = stack.pop() {
+                    let alt_len = text_len.saturating_sub(start);
+                    text_len = start + 2 + alt_len + 2 + url_len + 1;
+                }
+            }
+            Event::Text(t) => text_len += t.len(),
+            Event::Code(code) => {
+                text_len += code.len();
+                if img_depth == 0 && !code.is_empty() {
+                    return true;
+                }
+            }
+            Event::InlineMath(tex) => text_len += 2 + tex.len(),
+            Event::DisplayMath(tex) => text_len += 4 + tex.len(),
+            Event::FootnoteReference(label) => text_len += 3 + label.len(),
+            Event::SoftBreak | Event::HardBreak if text_len > 0 => text_len += 1,
+            Event::InlineHtml(html) => {
+                if is_html_br(&html) {
+                    if text_len > 0 {
+                        text_len += 1;
+                    }
+                } else {
+                    text_len += html.len();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn looks_like_markdown(text: &str) -> bool {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(text);
+    looks_like_markdown_normalized(&normalized)
+}
+
+fn looks_like_markdown_normalized(normalized: &str) -> bool {
     if normalized.trim().is_empty() {
         return false;
     }
-    if parse_gfm_table(&normalized).is_some() {
+    if parse_gfm_table(normalized).is_some() {
         return true;
     }
     for line in normalized.lines() {
@@ -59,12 +188,7 @@ pub(crate) fn looks_like_markdown(text: &str) -> bool {
             return true;
         }
         // Thematic break (`---`, `***`, `___`)
-        let no_spaces: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        if no_spaces.len() >= 3
-            && (no_spaces.bytes().all(|b| b == b'-')
-                || no_spaces.bytes().all(|b| b == b'*')
-                || no_spaces.bytes().all(|b| b == b'_'))
-        {
+        if is_thematic_break(trimmed) {
             return true;
         }
     }
@@ -75,18 +199,17 @@ pub(crate) fn looks_like_markdown(text: &str) -> bool {
     }
 
     // Inline formatting marks (bold, italic, code, strike, links)
-    let inline = parse_inline_markdown(&normalized);
-    !inline.marks().is_empty()
+    has_inline_markdown_marks(normalized)
 }
 
 pub(crate) fn parse_clipboard_blocks(
     content: &ClipboardContent,
     next_id: &mut u64,
 ) -> Vec<EditorBlock> {
-    let normalized = content.text().replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(content.text());
     if let Some(html) = content.html()
         && !html.trim().is_empty()
-        && !looks_like_markdown(&normalized)
+        && !looks_like_markdown_normalized(&normalized)
     {
         let blocks = parse_html_to_blocks(html, next_id);
         if !blocks.is_empty() {
@@ -96,11 +219,11 @@ pub(crate) fn parse_clipboard_blocks(
     if normalized.is_empty() {
         return Vec::new();
     }
-    BlockStore::from_markdown(normalized, next_id).into_blocks()
+    BlockStore::from_markdown(normalized.into_owned(), next_id).into_blocks()
 }
 
 pub(crate) fn parse_clipboard_table_grid(content: &ClipboardContent) -> Option<Vec<Vec<TextEdit>>> {
-    let normalized = content.text().replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(content.text());
 
     // 1. GFM Markdown table
     if let Some(table) = parse_gfm_table(&normalized) {
@@ -121,7 +244,7 @@ pub(crate) fn parse_clipboard_table_grid(content: &ClipboardContent) -> Option<V
     }
 
     // 3. Tab-separated or multi-line plain text
-    let trimmed_trailing_nl = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let trimmed_trailing_nl = normalized.strip_suffix('\n').unwrap_or(normalized.as_ref());
     if !trimmed_trailing_nl.is_empty()
         && (trimmed_trailing_nl.contains('\t') || trimmed_trailing_nl.contains('\n'))
     {
@@ -147,7 +270,7 @@ pub(crate) fn parse_clipboard_table_grid(content: &ClipboardContent) -> Option<V
     // 4. Single-cell HTML inline or Markdown inline
     if let Some(html) = content.html()
         && !html.trim().is_empty()
-        && !looks_like_markdown(&normalized)
+        && !looks_like_markdown_normalized(&normalized)
         && let Some(edit) = parse_html_inline(html)
     {
         return Some(vec![vec![edit]]);
@@ -176,6 +299,8 @@ enum HtmlToken {
 }
 
 fn decode_html_entities(input: &str) -> String {
+    const MAX_ENTITY_LEN: usize = 12;
+
     if !input.contains('&') {
         return input.to_owned();
     }
@@ -183,32 +308,32 @@ fn decode_html_entities(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi_rel) = input[i + 1..].find(';')
-            && semi_rel <= 12
-        {
-            let entity = &input[i + 1..i + 1 + semi_rel];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some(' '),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
+        if bytes[i] == b'&' {
+            let search_end = (i + 1 + MAX_ENTITY_LEN + 1).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
                 }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                i += semi_rel + 2;
-                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap_or('\0');
@@ -311,6 +436,7 @@ fn is_void_tag(name: &str) -> bool {
 fn tokenize_html(html: &str) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let bytes = html.as_bytes();
+    let last_gt = bytes.iter().rposition(|&b| b == b'>');
     let mut i = 0;
     let mut skip_until_close: Option<&'static str> = None;
 
@@ -346,6 +472,13 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken> {
                 if let Some(end_rel) = html[i + 2..].find('>') {
                     i += 2 + end_rel + 1;
                     continue;
+                }
+                break;
+            }
+            if last_gt.is_none_or(|gt| i >= gt) {
+                let decoded = decode_html_entities(&html[i..]);
+                if !decoded.is_empty() {
+                    tokens.push(HtmlToken::Text(decoded));
                 }
                 break;
             }
@@ -440,6 +573,8 @@ fn find_tag_end(html: &str, start: usize) -> Option<usize> {
             }
         } else if b == b'"' || b == b'\'' {
             in_quote = Some(b);
+        } else if b == b'<' {
+            return None;
         } else if b == b'>' {
             return Some(i - start);
         }
@@ -979,8 +1114,8 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                     }
                 }
                 HtmlToken::CloseTag(name) if name == "pre" => {
-                    let body = pre_buf.replace("\r\n", "\n").replace('\r', "\n");
-                    let body = body.strip_suffix('\n').unwrap_or(&body).to_owned();
+                    let body = normalize_line_endings(&pre_buf);
+                    let body = body.strip_suffix('\n').unwrap_or(body.as_ref()).to_owned();
                     let lang = pre_lang.take();
                     let info = lang.clone().unwrap_or_default();
                     let mut edit = TextEdit::new(body);
@@ -1274,6 +1409,252 @@ mod tests {
         assert_eq!(
             links,
             vec!["/docs/guide", "./page.md", "https://example.com"]
+        );
+    }
+
+    #[test]
+    fn decode_html_entities_respects_length_boundary_and_utf8() {
+        assert_eq!(
+            decode_html_entities("&amp;&lt;&gt;&quot;&apos;&nbsp;"),
+            "&<>\"' "
+        );
+        // 12-byte entity bodies (semi_rel == 12) are decoded; 13-byte bodies are left literal.
+        assert_eq!(decode_html_entities("&#00000000065;"), "A"); // 12 bytes between & and ;
+        assert_eq!(decode_html_entities("&#000000000065;"), "&#000000000065;"); // 13 bytes
+        assert_eq!(decode_html_entities("&#x0000000041;"), "A"); // 12 bytes between & and ;
+        assert_eq!(decode_html_entities("&#X0000000041;"), "A"); // 12 bytes between & and ;
+        assert_eq!(decode_html_entities("&#x00000000041;"), "&#x00000000041;"); // 13 bytes
+
+        // Unknown, empty, and unescaped '&' near multibyte UTF-8 remain literal.
+        assert_eq!(
+            decode_html_entities("&unknown; &; a & b"),
+            "&unknown; &; a & b"
+        );
+        assert_eq!(decode_html_entities("&é😀;&amp;"), "&é😀;&");
+        assert_eq!(decode_html_entities("a&b&c&d;"), "a&b&c&d;");
+    }
+
+    #[test]
+    fn tokenize_html_preserves_quoted_lt_and_handles_stray_lt() {
+        // Quoted '<' in attributes must not terminate tag scanning.
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks(
+            r#"<p><a title="a < b" href="https://example.com">double</a> <a title='c < d' href="https://example.org">single</a></p>"#,
+            &mut next_id,
+        );
+        assert_eq!(blocks.len(), 1);
+        let EditorBlock::Rich { edit, .. } = &blocks[0] else {
+            panic!("expected rich block");
+        };
+        assert_eq!(edit.text, "double single");
+        let urls: Vec<&str> = edit
+            .marks()
+            .iter()
+            .filter_map(|m| match &m.mark {
+                Mark::Link(u) => Some(u.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(urls, vec!["https://example.com", "https://example.org"]);
+
+        // Unquoted stray '<' before a closing tag stays text and does not swallow the closing tag.
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks("<p>a < b</p><p>after</p>", &mut next_id);
+        assert_eq!(blocks.len(), 2);
+        let EditorBlock::Rich { edit: first, .. } = &blocks[0] else {
+            panic!("expected first rich block");
+        };
+        let EditorBlock::Rich { edit: second, .. } = &blocks[1] else {
+            panic!("expected second rich block");
+        };
+        assert_eq!(first.text, "a < b");
+        assert_eq!(second.text, "after");
+
+        // Stray '<' at or after the last '>' emits the remaining text in a single chunk.
+        let tokens = tokenize_html("<p>ok</p><a <b &amp; c");
+        assert!(matches!(tokens.last(), Some(HtmlToken::Text(t)) if t == "<a <b & c"));
+
+        // No '>' at all emits everything as a single text token.
+        let tokens = tokenize_html("<a <b <c");
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], HtmlToken::Text(t) if t == "<a <b <c"));
+
+        // Unclosed comments and doctypes still terminate without leaking into text.
+        let comment_tokens = tokenize_html("hello <!-- unclosed comment");
+        assert_eq!(comment_tokens.len(), 1);
+        assert!(matches!(&comment_tokens[0], HtmlToken::Text(t) if t == "hello "));
+
+        let doctype_tokens = tokenize_html("hello <!DOCTYPE unclosed");
+        assert_eq!(doctype_tokens.len(), 1);
+        assert!(matches!(&doctype_tokens[0], HtmlToken::Text(t) if t == "hello "));
+    }
+
+    #[test]
+    fn normalize_line_endings_borrows_lf_only_and_normalizes_cr() {
+        assert!(matches!(
+            normalize_line_endings("plain\nline two\n"),
+            Cow::Borrowed("plain\nline two\n")
+        ));
+        assert_eq!(
+            normalize_line_endings("a\r\nb\rc\nd\r\r\n").as_ref(),
+            "a\nb\nc\nd\n\n"
+        );
+        assert_eq!(normalize_line_endings("é\r\n😀\r").as_ref(), "é\n😀\n");
+    }
+
+    #[test]
+    fn is_thematic_break_matches_markdown_rules() {
+        for valid in [
+            "---",
+            "***",
+            "___",
+            "- - -",
+            " *  *  * ",
+            "____",
+            "\t-\t-\t-",
+        ] {
+            assert!(is_thematic_break(valid), "expected break for {valid:?}");
+        }
+        for invalid in ["", "--", "**", "__", "-*-", "---a", "a---", "hello world"] {
+            assert!(
+                !is_thematic_break(invalid),
+                "expected non-break for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_inline_markdown_marks_matches_parse_inline_markdown_parity() {
+        let cases = [
+            "plain text without markdown",
+            "multi-line\nplain text\nwith & and ; and numbers 123",
+            "hello **bold** world",
+            "hello __bold__ world",
+            "hello *italic* world",
+            "hello _italic_ world",
+            "hello ~~strike~~ world",
+            "hello `code` world",
+            "hello [link](https://example.com) world",
+            "autolink <https://example.com> here",
+            "email <user@example.com> here",
+            "wikilink [[Target Page]] here",
+            "bare url https://example.com/path?a=1&b=2",
+            "bare email user@example.com",
+            "image ![alt](https://example.com/a.png) only",
+            "image with code alt ![`code`](https://example.com/a.png)",
+            "ref image with code alt ![`code`][img]\n\n[img]: https://example.com/a.png",
+            "linked image [![alt](https://example.com/a.png)](https://example.com)",
+            "empty marks **** and ~~~~ and [](https://example.com)",
+            "math $x + y$ and footnote [^1]",
+            "unmatched * and _ and ~ and ` and [ and <",
+            "escaped \\*not italic\\* and \\`not code\\`",
+            "line one\nline two with `inline` at end",
+            "a < b && c > d",
+            "<span>inline html</span>",
+        ];
+
+        for case in cases {
+            let expected = !crate::rich_md::parse_inline_markdown(case)
+                .marks()
+                .is_empty();
+            let actual = has_inline_markdown_marks(case);
+            assert_eq!(
+                actual, expected,
+                "has_inline_markdown_marks mismatch for {case:?}"
+            );
+        }
+
+        // Verify looks_like_markdown end-to-end on block & inline inputs.
+        assert!(looks_like_markdown("# Heading"));
+        assert!(looks_like_markdown("a\r\n---\r\nb"));
+        assert!(looks_like_markdown("![alt](img.png)"));
+        assert!(looks_like_markdown("see [[WikiPage]]"));
+        assert!(looks_like_markdown("visit <https://example.com>"));
+        assert!(!looks_like_markdown("Just plain text\r\nwith two lines."));
+        assert!(!looks_like_markdown(
+            "ref image ![`code`][img]\n\n[img]: https://example.com/a.png"
+        ));
+    }
+
+    #[test]
+    fn rich_paste_linear_time_regression_large_pathological_inputs() {
+        // 1. Many unescaped '&' characters without ';'
+        let amps = "&".repeat(50_000);
+        let decoded = decode_html_entities(&amps);
+        assert_eq!(decoded.len(), 50_000);
+        assert_eq!(decoded, amps);
+
+        // 2. Many unclosed '<' characters without '>'
+        let lts_no_gt = "<a".repeat(25_000);
+        let tokens = tokenize_html(&lts_no_gt);
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], HtmlToken::Text(t) if t.len() == 50_000));
+
+        // 3. Many unclosed '<' characters followed by a single '>' at EOF
+        let mut lts_with_gt = "<a".repeat(25_000);
+        lts_with_gt.push('>');
+        let tokens = tokenize_html(&lts_with_gt);
+        assert!(!tokens.is_empty());
+
+        // 4. Multi-line plain text + HTML clipboard payload
+        let plain = "Plain line with query?a=1&b=2 and value\r\n".repeat(1_000);
+        let html = format!("<p>{}</p>", "hello &amp; world ".repeat(1_000));
+        let content = ClipboardContent::new(plain).with_html(html);
+        let mut next_id = 1;
+        let blocks = parse_clipboard_blocks(&content, &mut next_id);
+        assert_eq!(blocks.len(), 1);
+        let EditorBlock::Rich { edit, .. } = &blocks[0] else {
+            panic!("expected rich block");
+        };
+        assert!(edit.text.starts_with("hello & world"));
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with -- --ignored --nocapture"]
+    fn benchmark_rich_paste_linear_scaling() {
+        use std::time::Instant;
+
+        let measure = |n: usize| {
+            let amps = "&".repeat(n);
+            let t0 = Instant::now();
+            let d = decode_html_entities(&amps);
+            let dt_amp = t0.elapsed();
+            assert_eq!(d.len(), n);
+
+            let mut lts = "<a".repeat(n / 2);
+            lts.push('>');
+            let t1 = Instant::now();
+            let toks = tokenize_html(&lts);
+            let dt_lt = t1.elapsed();
+            assert!(!toks.is_empty());
+
+            let plain = "Plain clipboard line with a=1&b=2\r\n".repeat(n / 20);
+            let t2 = Instant::now();
+            let is_md = looks_like_markdown(&plain);
+            let dt_md = t2.elapsed();
+            assert!(!is_md);
+
+            (dt_amp, dt_lt, dt_md)
+        };
+
+        let (amp_small, lt_small, md_small) = measure(20_000);
+        let (amp_large, lt_large, md_large) = measure(80_000);
+        eprintln!(
+            "rich_paste scaling (20k -> 80k): entities {:?} -> {:?}, tokenize {:?} -> {:?}, looks_like_markdown {:?} -> {:?}",
+            amp_small, amp_large, lt_small, lt_large, md_small, md_large
+        );
+        // 4x input should stay well under 16x (quadratic) — allow generous headroom for CI jitter.
+        assert!(
+            amp_large.as_secs_f64() < amp_small.as_secs_f64().max(0.001) * 12.0,
+            "decode_html_entities scaled super-linearly: {amp_small:?} -> {amp_large:?}"
+        );
+        assert!(
+            lt_large.as_secs_f64() < lt_small.as_secs_f64().max(0.001) * 12.0,
+            "tokenize_html scaled super-linearly: {lt_small:?} -> {lt_large:?}"
+        );
+        assert!(
+            md_large.as_secs_f64() < md_small.as_secs_f64().max(0.001) * 12.0,
+            "looks_like_markdown scaled super-linearly: {md_small:?} -> {md_large:?}"
         );
     }
 

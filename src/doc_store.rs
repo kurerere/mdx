@@ -1355,6 +1355,10 @@ struct FootnoteIndex {
     block_def_label: HashMap<u64, String>,
     block_ref_labels: HashMap<u64, Vec<String>>,
     rev: u64,
+    #[cfg(test)]
+    rebuilds: Cell<usize>,
+    #[cfg(test)]
+    slot_scans: Cell<usize>,
 }
 
 impl FootnoteIndex {
@@ -1378,26 +1382,18 @@ impl FootnoteIndex {
     }
 
     fn insert_slot(&mut self, slot: &BlockSlot, raw_source: &str) {
+        #[cfg(test)]
+        self.slot_scans.set(self.slot_scans.get() + 1);
         let id = slot.id();
         let (def_label, ref_labels) = extract_slot_footnote_info(slot, raw_source);
         self.set_block_entry(id, def_label, ref_labels);
     }
 
     fn remove_block(&mut self, block_id: u64) {
-        let mut membership_changed = false;
-        if let Some(old_def) = self.block_def_label.remove(&block_id)
-            && decrement_label_count(&mut self.defined_labels, &old_def)
-        {
-            membership_changed = true;
-        }
-        if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
-            for label in old_refs {
-                if decrement_label_count(&mut self.referenced_labels, &label) {
-                    membership_changed = true;
-                }
-            }
-        }
-        if membership_changed {
+        let mut toggled_defs = HashSet::new();
+        let mut toggled_refs = HashSet::new();
+        self.remove_block_tracking(block_id, &mut toggled_defs, &mut toggled_refs);
+        if !toggled_defs.is_empty() || !toggled_refs.is_empty() {
             self.rev = self.rev.wrapping_add(1);
         }
     }
@@ -1408,18 +1404,58 @@ impl FootnoteIndex {
         def_label: Option<String>,
         ref_labels: Vec<String>,
     ) {
-        let mut membership_changed = false;
+        let mut toggled_defs = HashSet::new();
+        let mut toggled_refs = HashSet::new();
+        self.set_block_entry_tracking(
+            block_id,
+            def_label,
+            ref_labels,
+            &mut toggled_defs,
+            &mut toggled_refs,
+        );
+        if !toggled_defs.is_empty() || !toggled_refs.is_empty() {
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
 
+    fn remove_block_tracking(
+        &mut self,
+        block_id: u64,
+        toggled_defs: &mut HashSet<String>,
+        toggled_refs: &mut HashSet<String>,
+    ) {
+        if let Some(old_def) = self.block_def_label.remove(&block_id)
+            && decrement_label_count(&mut self.defined_labels, &old_def)
+        {
+            toggle_label_presence(toggled_defs, &old_def);
+        }
+        if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
+            for label in old_refs {
+                if decrement_label_count(&mut self.referenced_labels, &label) {
+                    toggle_label_presence(toggled_refs, &label);
+                }
+            }
+        }
+    }
+
+    fn set_block_entry_tracking(
+        &mut self,
+        block_id: u64,
+        def_label: Option<String>,
+        ref_labels: Vec<String>,
+        toggled_defs: &mut HashSet<String>,
+        toggled_refs: &mut HashSet<String>,
+    ) {
         let def_unchanged = self.block_def_label.get(&block_id) == def_label.as_ref();
         if !def_unchanged {
             if let Some(old_def) = self.block_def_label.remove(&block_id)
                 && decrement_label_count(&mut self.defined_labels, &old_def)
             {
-                membership_changed = true;
+                toggle_label_presence(toggled_defs, &old_def);
             }
             if let Some(new_def) = def_label {
                 if increment_label_count(&mut self.defined_labels, &new_def) {
-                    membership_changed = true;
+                    toggle_label_presence(toggled_defs, &new_def);
                 }
                 self.block_def_label.insert(block_id, new_def);
             }
@@ -1433,21 +1469,46 @@ impl FootnoteIndex {
             if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
                 for label in old_refs {
                     if decrement_label_count(&mut self.referenced_labels, &label) {
-                        membership_changed = true;
+                        toggle_label_presence(toggled_refs, &label);
                     }
                 }
             }
             if !ref_labels.is_empty() {
                 for label in &ref_labels {
                     if increment_label_count(&mut self.referenced_labels, label) {
-                        membership_changed = true;
+                        toggle_label_presence(toggled_refs, label);
                     }
                 }
                 self.block_ref_labels.insert(block_id, ref_labels);
             }
         }
+    }
 
-        if membership_changed {
+    fn apply_delta<'a>(
+        &mut self,
+        removed_ids: &[u64],
+        updated_slots: impl IntoIterator<Item = &'a BlockSlot>,
+        raw_source: &str,
+    ) {
+        let mut toggled_defs = HashSet::new();
+        let mut toggled_refs = HashSet::new();
+        for &id in removed_ids {
+            self.remove_block_tracking(id, &mut toggled_defs, &mut toggled_refs);
+        }
+        for slot in updated_slots {
+            #[cfg(test)]
+            self.slot_scans.set(self.slot_scans.get() + 1);
+            let id = slot.id();
+            let (def_label, ref_labels) = extract_slot_footnote_info(slot, raw_source);
+            self.set_block_entry_tracking(
+                id,
+                def_label,
+                ref_labels,
+                &mut toggled_defs,
+                &mut toggled_refs,
+            );
+        }
+        if !toggled_defs.is_empty() || !toggled_refs.is_empty() {
             self.rev = self.rev.wrapping_add(1);
         }
     }
@@ -1472,7 +1533,19 @@ impl FootnoteIndex {
         } else {
             self.rev
         };
+        #[cfg(test)]
+        {
+            next.rebuilds.set(self.rebuilds.get() + 1);
+            next.slot_scans
+                .set(self.slot_scans.get() + next.slot_scans.get());
+        }
         *self = next;
+    }
+}
+
+fn toggle_label_presence(toggled: &mut HashSet<String>, label: &str) {
+    if !toggled.remove(label) {
+        toggled.insert(label.to_owned());
     }
 }
 
@@ -1504,6 +1577,8 @@ fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut out: Vec<String> = Vec::new();
+    let mut scanned_to_end = false;
+    let mut last_run_start_by_len: HashMap<usize, usize> = HashMap::new();
     let mut i = 0usize;
     while i < len {
         if bytes[i] == b'`' {
@@ -1512,6 +1587,13 @@ fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
                 i += 1;
             }
             let tick_len = i - tick_start;
+            if scanned_to_end
+                && !last_run_start_by_len
+                    .get(&tick_len)
+                    .is_some_and(|&last_start| last_start > tick_start)
+            {
+                continue;
+            }
             let mut search = i;
             let mut closed = None;
             while search < len {
@@ -1530,6 +1612,20 @@ fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
             }
             if let Some(end) = closed {
                 i = end;
+            } else if !scanned_to_end {
+                scanned_to_end = true;
+                let mut scan = i;
+                while scan < len {
+                    if bytes[scan] == b'`' {
+                        let run_start = scan;
+                        while scan < len && bytes[scan] == b'`' {
+                            scan += 1;
+                        }
+                        last_run_start_by_len.insert(scan - run_start, run_start);
+                    } else {
+                        scan += 1;
+                    }
+                }
             }
             continue;
         }
@@ -2298,6 +2394,36 @@ impl BlockStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn footnote_index_rebuild_count(&self) -> usize {
+        self.footnote_index.rebuilds.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_footnote_index_rebuild_count(&self) {
+        self.footnote_index.rebuilds.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn footnote_index_slot_scan_count(&self) -> usize {
+        self.footnote_index.slot_scans.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_footnote_index_slot_scan_count(&self) {
+        self.footnote_index.slot_scans.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn footnote_index_matches_rebuild(&self) -> bool {
+        let mut rebuilt = FootnoteIndex::default();
+        rebuilt.rebuild(&self.slots, &self.raw_source);
+        self.footnote_index.defined_labels == rebuilt.defined_labels
+            && self.footnote_index.referenced_labels == rebuilt.referenced_labels
+            && self.footnote_index.block_def_label == rebuilt.block_def_label
+            && self.footnote_index.block_ref_labels == rebuilt.block_ref_labels
+    }
+
+    #[cfg(test)]
     pub(crate) fn search_cache_len(&self) -> usize {
         self.search_cache.borrow().len()
     }
@@ -2517,6 +2643,19 @@ impl BlockStore {
         } else {
             self.footnote_index.remove_block(block_id);
         }
+    }
+
+    pub(crate) fn refresh_footnote_index_for_delta(
+        &mut self,
+        removed_ids: &[u64],
+        indices: impl IntoIterator<Item = usize>,
+    ) {
+        let slots = &self.slots;
+        self.footnote_index.apply_delta(
+            removed_ids,
+            indices.into_iter().filter_map(|idx| slots.get(idx)),
+            &self.raw_source,
+        );
     }
 
     pub(crate) fn refresh_footnote_index(&mut self) {
@@ -3336,14 +3475,14 @@ impl BlockStore {
         }
         self.id_to_index.remove(&old_id);
         self.focused_candidates.remove(&old_id);
-        self.footnote_index.remove_block(old_id);
         if block_has_focus(&block) {
             self.focused_candidates.insert(new_id);
         } else {
             self.focused_candidates.remove(&new_id);
         }
         let slot = BlockSlot::Edited(Box::new(block));
-        self.footnote_index.insert_slot(&slot, &self.raw_source);
+        self.footnote_index
+            .apply_delta(&[old_id], std::iter::once(&slot), &self.raw_source);
         self.slots[idx] = slot;
         self.id_to_index.insert(new_id, idx);
         self.touched = true;
@@ -6748,6 +6887,80 @@ let count = 42;
                     .saturating_mul(80)
                     .max(std::time::Duration::from_millis(100)),
             "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn scan_footnote_ref_labels_raw_preserves_commonmark_code_spans() {
+        assert_eq!(
+            scan_footnote_ref_labels_raw(
+                "Alpha `[^ignored]` and [^a] and `` `[^also_ignored]` `` [^b]"
+            ),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        // Unclosed triple backtick followed by valid double-backtick span and trailing unclosed single backtick.
+        assert_eq!(
+            scan_footnote_ref_labels_raw("``` `` ` [^hidden] `` ` [^shown]"),
+            vec!["shown".to_owned()]
+        );
+        // Unclosed single backtick does not swallow subsequent footnote ref or valid double-backtick span.
+        assert_eq!(
+            scan_footnote_ref_labels_raw("stray ` [^first] and ``[^code]`` and [^first]"),
+            vec!["first".to_owned()]
+        );
+    }
+
+    #[test]
+    fn scan_footnote_ref_labels_raw_scales_linearly_with_unclosed_backticks() {
+        fn build_unclosed_backticks_raw(distinct_runs: usize) -> String {
+            let mut s = String::new();
+            for len in 1..=distinct_runs {
+                for _ in 0..len {
+                    s.push('`');
+                }
+                s.push(' ');
+            }
+            // Also include a valid closed code span containing a footnote ref that must be skipped,
+            // followed by a real footnote ref.
+            let closed_len = distinct_runs + 1;
+            for _ in 0..closed_len {
+                s.push('`');
+            }
+            s.push_str(" [^ignored] ");
+            for _ in 0..closed_len {
+                s.push('`');
+            }
+            s.push_str(" [^1]");
+            s
+        }
+
+        let small = build_unclosed_backticks_raw(40);
+        let large = build_unclosed_backticks_raw(300);
+
+        // Warm up.
+        assert_eq!(scan_footnote_ref_labels_raw(&small), vec!["1".to_owned()]);
+
+        let t_small = std::time::Instant::now();
+        let small_labels = scan_footnote_ref_labels_raw(&small);
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        let large_labels = scan_footnote_ref_labels_raw(&large);
+        let large_elapsed = t_large.elapsed();
+
+        assert_eq!(small_labels, vec!["1".to_owned()]);
+        assert_eq!(large_labels, vec!["1".to_owned()]);
+
+        // `large` has ~45,000 bytes (300 distinct unclosed runs). Linear scanning completes in a few ms,
+        // whereas O(M * k) rescanning would take dramatically longer.
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(200)
+                    .max(std::time::Duration::from_millis(50)),
+            "scan_footnote_ref_labels_raw scaled super-linearly: small={small_elapsed:?} ({} B), large={large_elapsed:?} ({} B)",
+            small.len(),
+            large.len()
         );
     }
 
