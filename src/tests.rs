@@ -15692,19 +15692,32 @@ let c = 3;
                 ("layer_02", k.c.layer_02),
             ];
 
-            // Unselected theme_card border (border_base), icon_faint, control_border, control_border_strong.
+            // Unselected theme_card border (border_base), border_muted, icon_faint, control_border, control_border_strong.
             let cb = crate::ui::control_border(&k);
             let cbs = crate::ui::control_border_strong(&k);
             let (thumb, thumb_hover) = crate::ui::scrollbar_thumb_colors(&k);
+            let quote_bar = crate::ui::blockquote_bar_color(&k);
+            let focus_border = crate::ui::active_focus_border(&k);
+            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+            let chip_fill = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.055 } else { 0.032 }),
+                k.c.page,
+            );
             for (token_name, token) in [
                 ("border_base", k.c.border_base),
+                ("border_muted", k.c.border_muted),
                 ("icon_faint", k.c.icon_faint),
                 ("control_border", cb),
                 ("control_border_strong", cbs),
                 ("scrollbar_thumb", thumb),
                 ("scrollbar_thumb_hover", thumb_hover),
+                ("blockquote_bar", quote_bar),
+                ("active_focus_border", focus_border),
             ] {
-                for (surface_name, surface) in surfaces {
+                for (surface_name, surface) in surfaces
+                    .into_iter()
+                    .chain([("outline_surface_bg", outline_bg)])
+                {
                     let ratio = wcag_contrast_ratio(composite_srgb_over(token, surface), surface);
                     assert!(
                         ratio >= 3.0,
@@ -15712,6 +15725,12 @@ let c = 3;
                     );
                 }
             }
+            let chip_border_ratio =
+                wcag_contrast_ratio(composite_srgb_over(k.c.border_muted, chip_fill), chip_fill);
+            assert!(
+                chip_border_ratio >= 3.0,
+                "{preset:?} starter template card border_muted over chip_fill must be >= 3.0:1, got {chip_border_ratio:.2}:1"
+            );
 
             // Block card hairline over page, fill, and header_fill.
             let card = crate::ui::block_card_palette(&k);
@@ -15730,8 +15749,7 @@ let c = 3;
                 );
             }
 
-            // Minimap dashes over page and outline_surface_bg.
-            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+            // Minimap dashes over page and outline_surface_bg (shared by collapsed and expanded views).
             let (h1_dash, sub_dash) = crate::ui::outline::minimap_dash_colors(&k);
             for (surface_name, surface) in [("page", k.c.page), ("outline_surface_bg", outline_bg)]
             {
@@ -15744,7 +15762,7 @@ let c = 3;
                 );
             }
 
-            // Mermaid node_border.
+            // Mermaid node_border and connector lines.
             let node_border = crate::mermaid::mermaid_node_border(&k);
             let node_fill = if k.dark {
                 composite_srgb_over(k.c.layer_02, k.c.bg_base)
@@ -15756,6 +15774,260 @@ let c = 3;
                 assert!(
                     ratio >= 3.0,
                     "{preset:?} mermaid node_border over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+            let mermaid_line = crate::mermaid::mermaid_line_color(&k);
+            let cluster_fill = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.04 } else { 0.03 }),
+                k.c.bg_base,
+            );
+            for (surface_name, surface) in [
+                ("bg_base", k.c.bg_base),
+                ("page", k.c.page),
+                ("cluster_fill", cluster_fill),
+            ] {
+                let ratio =
+                    wcag_contrast_ratio(composite_srgb_over(mermaid_line, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} mermaid connector line over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_semantic_status_highlights_footnotes_and_rich_tokens_meet_wcag_aa() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let outline_bg = crate::ui::outline::outline_surface_bg(&k);
+            let surfaces = [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+                ("layer_02", k.c.layer_02),
+                ("outline_surface_bg", outline_bg),
+            ];
+
+            // Semantic danger & warning foregrounds (>= 4.5:1) and borders (>= 3.0:1).
+            for (surface_name, surface) in surfaces {
+                for (token_name, fg) in
+                    [("danger.fg", k.c.danger.fg), ("warning.fg", k.c.warning.fg)]
+                {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(fg, surface), surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} {token_name} over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                    );
+                }
+                for (token_name, border) in [
+                    ("danger.border", k.c.danger.border),
+                    ("warning.border", k.c.warning.border),
+                ] {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(border, surface), surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{preset:?} {token_name} over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                    );
+                }
+                let mermaid_err_bg = composite_srgb_over(
+                    k.alpha(k.c.danger.bg, if k.dark { 0.55 } else { 0.85 }),
+                    surface,
+                );
+                let math_err_bg = composite_srgb_over(
+                    k.alpha(k.c.danger.bg, if k.dark { 0.45 } else { 0.75 }),
+                    surface,
+                );
+                for (banner_name, banner_bg) in [
+                    ("danger.bg", composite_srgb_over(k.c.danger.bg, surface)),
+                    ("mermaid_err_bg", mermaid_err_bg),
+                    ("math_err_bg", math_err_bg),
+                ] {
+                    let fg_ratio = wcag_contrast_ratio(
+                        composite_srgb_over(k.c.danger.fg, banner_bg),
+                        banner_bg,
+                    );
+                    let border_ratio = wcag_contrast_ratio(
+                        composite_srgb_over(k.c.danger.border, banner_bg),
+                        banner_bg,
+                    );
+                    assert!(
+                        fg_ratio >= 4.5,
+                        "{preset:?} danger.fg over {banner_name}({surface_name}) must be >= 4.5:1, got {fg_ratio:.2}:1"
+                    );
+                    assert!(
+                        border_ratio >= 3.0,
+                        "{preset:?} danger.border over {banner_name}({surface_name}) must be >= 3.0:1, got {border_ratio:.2}:1"
+                    );
+                }
+                let warn_bg = composite_srgb_over(k.c.warning.bg, surface);
+                let warn_fg_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(k.c.warning.fg, warn_bg), warn_bg);
+                let warn_border_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(k.c.warning.border, warn_bg), warn_bg);
+                assert!(
+                    warn_fg_ratio >= 4.5,
+                    "{preset:?} warning.fg over warning.bg({surface_name}) must be >= 4.5:1, got {warn_fg_ratio:.2}:1"
+                );
+                assert!(
+                    warn_border_ratio >= 3.0,
+                    "{preset:?} warning.border over warning.bg({surface_name}) must be >= 3.0:1, got {warn_border_ratio:.2}:1"
+                );
+            }
+
+            // Workspace search highlights (text_muted and text_base over match_bg).
+            let ws_match_bg = crate::ui::workspace_search_match_bg(&k);
+            for (surface_name, surface) in [
+                ("outline_surface_bg", outline_bg),
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+            ] {
+                let eff_bg = composite_srgb_over(ws_match_bg, surface);
+                for (fg_name, fg) in [("text_muted", k.c.text_muted), ("text_base", k.c.text_base)]
+                {
+                    let ratio = wcag_contrast_ratio(composite_srgb_over(fg, eff_bg), eff_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} workspace search {fg_name} over match_bg({surface_name}) must be >= 4.5:1, got {ratio:.2}:1"
+                    );
+                }
+            }
+
+            // Find & Replace highlights, active rings, toggle buttons, math/HTML match borders, and table selection border.
+            let (inactive_bg, active_bg, active_ring) =
+                crate::find_replace::find_highlight_colors(&k);
+            let card = crate::ui::block_card_palette(&k);
+            let card_fill = composite_srgb_over(card.fill, k.c.page);
+            let html_active_fill =
+                composite_srgb_over(rune::oklch(0.76, 0.17, 65.0).alpha(0.14), k.c.page);
+            for (surface_name, surface) in [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+            ] {
+                let eff_inact = composite_srgb_over(inactive_bg, surface);
+                let eff_act = composite_srgb_over(active_bg, surface);
+                let inact_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(k.c.text_base, eff_inact), eff_inact);
+                let act_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(k.c.text_base, eff_act), eff_act);
+                assert!(
+                    inact_ratio >= 4.5,
+                    "{preset:?} find inactive highlight on {surface_name} must be >= 4.5:1, got {inact_ratio:.2}:1"
+                );
+                assert!(
+                    act_ratio >= 4.5,
+                    "{preset:?} find active highlight on {surface_name} must be >= 4.5:1, got {act_ratio:.2}:1"
+                );
+                let ring_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(active_ring, surface), surface);
+                assert!(
+                    ring_ratio >= 3.0,
+                    "{preset:?} find active ring on {surface_name} must be >= 3.0:1, got {ring_ratio:.2}:1"
+                );
+            }
+            for (surface_name, surface) in [
+                ("math_card_fill", card_fill),
+                ("html_active_fill", html_active_fill),
+            ] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(active_ring, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} active match border over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+
+            let toggle_active_bg = k.alpha(k.c.border_focus, if k.dark { 0.24 } else { 0.16 });
+            let focus_border = crate::ui::active_focus_border(&k);
+            let table_sel_fill = composite_srgb_over(
+                k.alpha(k.c.border_focus, if k.dark { 0.10 } else { 0.05 }),
+                k.c.page,
+            );
+            for (surface_name, surface) in [
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+                ("outline_surface_bg", outline_bg),
+            ] {
+                let eff_toggle = composite_srgb_over(toggle_active_bg, surface);
+                let txt_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(k.c.text_base, eff_toggle), eff_toggle);
+                let bdr_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(focus_border, eff_toggle), eff_toggle);
+                assert!(
+                    txt_ratio >= 4.5,
+                    "{preset:?} option toggle text on {surface_name} must be >= 4.5:1, got {txt_ratio:.2}:1"
+                );
+                assert!(
+                    bdr_ratio >= 3.0,
+                    "{preset:?} option toggle border over active_bg({surface_name}) must be >= 3.0:1, got {bdr_ratio:.2}:1"
+                );
+            }
+            let table_border_ratio = wcag_contrast_ratio(
+                composite_srgb_over(focus_border, table_sel_fill),
+                table_sel_fill,
+            );
+            assert!(
+                table_border_ratio >= 3.0,
+                "{preset:?} selected table outer border over outer_fill must be >= 3.0:1, got {table_border_ratio:.2}:1"
+            );
+
+            // Footnote reference chips (defined & missing, rest & hover).
+            for (kind, defined) in [("defined", true), ("missing", false)] {
+                let chip = crate::ui::footnote_chip_palette(&k, defined);
+                for (surface_name, surface) in [("page", k.c.page), ("bg_base", k.c.bg_base)] {
+                    let rest_bg = composite_srgb_over(chip.bg, surface);
+                    let hover_bg = composite_srgb_over(chip.hover, surface);
+                    let rest_ratio =
+                        wcag_contrast_ratio(composite_srgb_over(chip.fg, rest_bg), rest_bg);
+                    let hover_ratio =
+                        wcag_contrast_ratio(composite_srgb_over(chip.fg, hover_bg), hover_bg);
+                    assert!(
+                        rest_ratio >= 4.5,
+                        "{preset:?} footnote({kind}) rest on {surface_name} must be >= 4.5:1, got {rest_ratio:.2}:1"
+                    );
+                    assert!(
+                        hover_ratio >= 4.5,
+                        "{preset:?} footnote({kind}) hover on {surface_name} must be >= 4.5:1, got {hover_ratio:.2}:1"
+                    );
+                    if let Some((_, border)) = chip.border {
+                        let bdr_surface =
+                            wcag_contrast_ratio(composite_srgb_over(border, surface), surface);
+                        let bdr_rest =
+                            wcag_contrast_ratio(composite_srgb_over(border, rest_bg), rest_bg);
+                        assert!(
+                            bdr_surface >= 3.0 && bdr_rest >= 3.0,
+                            "{preset:?} footnote({kind}) border on {surface_name} must be >= 3.0:1, got {bdr_surface:.2}:1 / {bdr_rest:.2}:1"
+                        );
+                    }
+                }
+            }
+
+            // Rich editor links over inline code & blockquote bar.
+            let rich = crate::hit_test::rich_style_for_kit(&k);
+            let inline_code_bg = composite_srgb_over(rich.code_bg, k.c.page);
+            let code_block_bg = composite_srgb_over(rich.code_block_bg, k.c.page);
+            for (surface_name, surface) in [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("inline_code_bg", inline_code_bg),
+                ("code_block_bg", code_block_bg),
+            ] {
+                let ratio = wcag_contrast_ratio(composite_srgb_over(rich.link, surface), surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?} rich_style link over {surface_name} must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+            for (surface_name, surface) in [
+                ("page", k.c.page),
+                ("bg_base", k.c.bg_base),
+                ("layer_01", k.c.layer_01),
+            ] {
+                let ratio =
+                    wcag_contrast_ratio(composite_srgb_over(rich.quote_bar, surface), surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} rich_style quote_bar over {surface_name} must be >= 3.0:1, got {ratio:.2}:1"
                 );
             }
         }
