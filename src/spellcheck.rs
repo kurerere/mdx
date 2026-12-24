@@ -246,6 +246,10 @@ fn collect_url_and_email_ranges(text: &str, out: &mut Vec<Range<usize>>) {
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
+        if !bytes[i].is_ascii() {
+            i += 1;
+            continue;
+        }
         let rest = &text[i..];
         let starts_url = rest.starts_with("https://")
             || rest.starts_with("http://")
@@ -664,7 +668,7 @@ pub(crate) fn extract_prose_words(text: &str, skip_ranges: &[Range<usize>]) -> V
         }
         if skip_idx < skip_ranges.len() && skip_ranges[skip_idx].start <= i {
             let next = text.ceil_char_boundary(skip_ranges[skip_idx].end);
-            i = next.max(i + 1);
+            i = next.max(text.ceil_char_boundary(i + 1));
             continue;
         }
 
@@ -1246,5 +1250,35 @@ Inline `codetypo` and math $x_{typpo}$ and $$\\frac{a}{typpo}$$ and [good link](
         let errs = check_text_ranges_with_dict(&dict, &HashSet::new(), &HashSet::new(), text, &[]);
         let flagged: Vec<&str> = errs.iter().map(|r| &text[r.clone()]).collect();
         assert_eq!(flagged, vec!["speling"]);
+    }
+
+    #[test]
+    fn cjk_and_multibyte_skip_ranges_and_prose_extraction_never_panic() {
+        let dict = load_dictionary(DEFAULT_SPELLCHECK_LANGUAGE, None, &[]).unwrap();
+
+        let pure_cjk = "会议纪要";
+        assert!(collect_rich_skip_ranges(pure_cjk, &[]).is_empty());
+        assert!(collect_source_skip_ranges(pure_cjk).is_empty());
+        assert!(
+            check_text_ranges_with_dict(&dict, &HashSet::new(), &HashSet::new(), pure_cjk, &[])
+                .is_empty()
+        );
+
+        let mixed = "联系alice@example.com或访问https://exampel.com/文档 和www.exampel.org 即可，🚀café 这里有个 speling 错误";
+        let rich_skips = collect_rich_skip_ranges(mixed, &[]);
+        let source_skips = collect_source_skip_ranges(mixed);
+        for skips in [&rich_skips, &source_skips] {
+            let errs =
+                check_text_ranges_with_dict(&dict, &HashSet::new(), &HashSet::new(), mixed, skips);
+            let flagged: Vec<&str> = errs.iter().map(|r| &mixed[r.clone()]).collect();
+            assert_eq!(flagged, vec!["café", "speling"]);
+        }
+
+        let words = extract_prose_words("会议纪要 speling", &[0..0, 3..3]);
+        let extracted: Vec<&str> = words
+            .iter()
+            .map(|r| &"会议纪要 speling"[r.clone()])
+            .collect();
+        assert_eq!(extracted, vec!["speling"]);
     }
 }
