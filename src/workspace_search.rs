@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::Instant;
 use rune::TextEdit;
 
 use crate::app::State;
+use crate::doc_store::FingerprintSnapshot;
 use crate::find_replace::{PreparedQuery, RegexError};
 use crate::folder_tree::{is_hidden_name, is_markdown_file};
 
@@ -251,7 +253,7 @@ pub(crate) struct WorkspaceSearchJob {
     pub(crate) show_all_files: bool,
     pub(crate) generation: u64,
     pub(crate) cancel_token: Arc<AtomicU64>,
-    pub(crate) dirty_buffers: HashMap<PathBuf, String>,
+    pub(crate) dirty_buffers: HashMap<PathBuf, Arc<FingerprintSnapshot>>,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
@@ -741,18 +743,18 @@ fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
         None
     };
 
-    let dirty_text = ctx.job.dirty_buffers.get(path).or_else(|| {
+    let dirty_snapshot = ctx.job.dirty_buffers.get(path).or_else(|| {
         canonical_path
             .as_ref()
             .and_then(|c| ctx.job.dirty_buffers.get(c))
     });
 
-    let owned_text;
-    let text: &str = if let Some(buf) = dirty_text {
-        if buf.len() as u64 > MAX_SEARCH_FILE_BYTES {
+    let buffer: Cow<'_, str> = if let Some(snapshot) = dirty_snapshot {
+        let text = snapshot.markdown_text();
+        if text.len() as u64 > MAX_SEARCH_FILE_BYTES {
             return;
         }
-        buf.as_str()
+        text
     } else {
         let Ok(meta) = std::fs::metadata(path) else {
             return;
@@ -769,9 +771,9 @@ fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
         let Ok(s) = String::from_utf8(bytes) else {
             return;
         };
-        owned_text = s;
-        owned_text.as_str()
+        Cow::Owned(s)
     };
+    let text: &str = buffer.as_ref();
 
     ctx.files_scanned += 1;
 
@@ -946,7 +948,7 @@ mod tests {
         whole_word: bool,
         use_regex: bool,
         show_all_files: bool,
-        dirty_buffers: HashMap<PathBuf, String>,
+        dirty_buffers: HashMap<PathBuf, Arc<FingerprintSnapshot>>,
     ) -> WorkspaceSearchState {
         let mut state = WorkspaceSearchState::default();
         let generation = state.begin_scan(root.to_path_buf());
@@ -1038,39 +1040,92 @@ mod tests {
 
     #[test]
     fn dirty_buffer_overlay_overrides_stale_disk_content() {
+        use crate::doc_store::LineEnding;
+        use crate::document::OpenDocument;
+        use crate::rich_md::EditorBlock;
+
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let file = root.join("draft.md");
-        std::fs::write(&file, "old_disk_token\n").unwrap();
+        let source_file = root.join("draft_source.md");
+        let blocks_file = root.join("draft_blocks.md");
+        std::fs::write(&source_file, "old_disk_source_token\n").unwrap();
+        std::fs::write(&blocks_file, "# Title\n\nold_disk_blocks_token\n").unwrap();
+
+        let source_snapshot = Arc::new(FingerprintSnapshot::Source {
+            text: Arc::from("fresh_unsaved_source_token\n"),
+            line_ending: LineEnding::Lf,
+        });
+
+        let mut preview_doc = OpenDocument::file(
+            "# Title\n\nold_disk_blocks_token\n".to_owned(),
+            blocks_file.clone(),
+        );
+        if let Some(EditorBlock::Rich { edit, .. }) = preview_doc.blocks.materialize_mut(1) {
+            edit.text = "fresh_unsaved_blocks_token".to_owned();
+        }
+        preview_doc.mark_blocks_modified();
+        let blocks_snapshot = preview_doc.fingerprint_snapshot();
+        assert!(matches!(
+            blocks_snapshot.as_ref(),
+            FingerprintSnapshot::Blocks { .. }
+        ));
 
         let mut dirty = HashMap::new();
-        dirty.insert(file.clone(), "fresh_unsaved_token\n".to_owned());
+        dirty.insert(source_file, source_snapshot);
+        dirty.insert(blocks_file, blocks_snapshot);
 
-        let old_state = run_sync_job(
+        let old_source_state = run_sync_job(
             root,
-            "old_disk_token",
+            "old_disk_source_token",
             false,
             false,
             false,
             false,
             dirty.clone(),
         );
-        assert_eq!(old_state.total_matches, 0);
+        assert_eq!(old_source_state.total_matches, 0);
 
-        let new_state = run_sync_job(
+        let old_blocks_state = run_sync_job(
             root,
-            "fresh_unsaved_token",
+            "old_disk_blocks_token",
+            false,
+            false,
+            false,
+            false,
+            dirty.clone(),
+        );
+        assert_eq!(old_blocks_state.total_matches, 0);
+
+        let new_source_state = run_sync_job(
+            root,
+            "fresh_unsaved_source_token",
+            false,
+            false,
+            false,
+            false,
+            dirty.clone(),
+        );
+        assert_eq!(new_source_state.total_files_matched, 1);
+        assert_eq!(new_source_state.total_matches, 1);
+        assert_eq!(
+            new_source_state.groups[0].matches[0].snippet,
+            "fresh_unsaved_source_token"
+        );
+
+        let new_blocks_state = run_sync_job(
+            root,
+            "fresh_unsaved_blocks_token",
             false,
             false,
             false,
             false,
             dirty,
         );
-        assert_eq!(new_state.total_files_matched, 1);
-        assert_eq!(new_state.total_matches, 1);
+        assert_eq!(new_blocks_state.total_files_matched, 1);
+        assert_eq!(new_blocks_state.total_matches, 1);
         assert_eq!(
-            new_state.groups[0].matches[0].snippet,
-            "fresh_unsaved_token"
+            new_blocks_state.groups[0].matches[0].snippet,
+            "fresh_unsaved_blocks_token"
         );
     }
 

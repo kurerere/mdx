@@ -3281,6 +3281,7 @@ impl OpenDocument {
         self.cached_dirty
     }
 
+    #[cfg(test)]
     pub(crate) fn markdown_text(&self) -> String {
         match self.mode {
             DocumentMode::Source | DocumentMode::Split => self.edit.text.clone(),
