@@ -438,11 +438,13 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
-        && (!s.errors.is_empty() || s.export_notice.is_some())
+        && (!s.errors.is_empty() || s.export_notice.is_some() || s.link_rewrite_notice.is_some())
         && s.active_document()
             .is_none_or(|d| d.focused_block.is_none() && d.active_code_block.is_none())
     {
-        if s.export_notice.is_some() {
+        if s.link_rewrite_notice.is_some() {
+            s.link_rewrite_notice = None;
+        } else if s.export_notice.is_some() {
             s.export_notice = None;
         } else {
             s.errors.dismiss_latest();

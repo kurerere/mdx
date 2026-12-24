@@ -50799,6 +50799,374 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn rename_note_auto_rewrites_closed_files_updates_index_and_supports_undo() {
+        let dir = make_temp_test_dir("auto-link-rewrite-single");
+        let note_path = dir.join("Note.md");
+        let index_path = dir.join("Index.md");
+        let original_index = "\
+See [[Note]], [[Note|Alias]], [[Note#Heading]], and [rel](Note.md).
+Keep `[[Note]]` and `[code](Note.md)` unchanged.
+
+```markdown
+[[Note]]
+[fenced](Note.md)
+```
+";
+        std::fs::write(&note_path, "# Note\n").unwrap();
+        std::fs::write(&index_path, original_index).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Start inline rename of Note.md -> Renamed.md.
+        rt.update(|s, tx| {
+            s.start_inline_rename(note_path.clone(), false, "tree-file-note".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("Renamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Verify background thread executed the rewrite.
+        assert_ne!(
+            rt.state.link_rewrite_worker.last_worker_thread_id(),
+            Some(std::thread::current().id())
+        );
+
+        // Verify closed file was rewritten while code spans & fenced blocks were untouched.
+        let updated_index = std::fs::read_to_string(&index_path).unwrap();
+        assert!(updated_index.contains("[[Renamed]]"));
+        assert!(updated_index.contains("[[Renamed|Alias]]"));
+        assert!(updated_index.contains("[[Renamed#Heading]]"));
+        assert!(updated_index.contains("[rel](Renamed.md)"));
+        assert!(updated_index.contains("`[[Note]]`"));
+        assert!(updated_index.contains("`[code](Note.md)`"));
+        assert!(updated_index.contains("```markdown\n[[Note]]\n[fenced](Note.md)\n```"));
+
+        // Verify completion notice banner and Undo button are visible.
+        let notice = rt
+            .state
+            .link_rewrite_notice
+            .as_ref()
+            .expect("completion notice");
+        assert!(notice.message.contains("4 links"));
+        assert!(notice.message.contains("1 file"));
+        assert!(rt.find("link-rewrite-notice-bar").is_some());
+        assert!(rt.find("link-rewrite-notice-undo").is_some());
+
+        // Verify WorkspaceLinkIndex refreshed backlinks for Renamed.md.
+        let renamed_path = dir.join("Renamed.md");
+        let renamed_canon = std::fs::canonicalize(&renamed_path).ok();
+        let backlinks = rt
+            .state
+            .folder_tree
+            .link_index
+            .backlinks_for(Some(&renamed_path), renamed_canon.as_deref());
+        assert!(
+            !backlinks.is_empty(),
+            "backlinks should resolve to Renamed.md"
+        );
+
+        // Click Undo button in completion banner and verify file is restored.
+        rt.click("link-rewrite-notice-undo");
+        rt.frame(1.0 / 60.0);
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let restored_index = std::fs::read_to_string(&index_path).unwrap();
+        assert_eq!(restored_index, original_index);
+        assert!(rt.state.link_rewrite_undo.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_folder_auto_rewrites_descendant_links() {
+        let dir = make_temp_test_dir("auto-link-rewrite-folder");
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("intro.md"), "See [API](api.md)\n").unwrap();
+        std::fs::write(docs_dir.join("api.md"), "# API\n").unwrap();
+        let index_path = dir.join("index.md");
+        std::fs::write(
+            &index_path,
+            "Links: [[docs/intro]], [[docs/api|API]], [Intro](./docs/intro.md)\n",
+        )
+        .unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(docs_dir.clone(), true, "tree-dir-docs".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("guides");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let updated_index = std::fs::read_to_string(&index_path).unwrap();
+        assert_eq!(
+            updated_index,
+            "Links: [[guides/intro]], [[guides/api|API]], [Intro](./guides/intro.md)\n"
+        );
+        // Sibling relative link inside the renamed folder stays intact.
+        let updated_intro = std::fs::read_to_string(dir.join("guides/intro.md")).unwrap();
+        assert_eq!(updated_intro, "See [API](api.md)\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_note_updates_open_dirty_and_clean_tabs_without_external_change_notice() {
+        let dir = make_temp_test_dir("auto-link-rewrite-open-tabs");
+        let target_path = dir.join("Target.md");
+        let dirty_path = dir.join("Dirty.md");
+        let clean_path = dir.join("Clean.md");
+        std::fs::write(&target_path, "# Target\n").unwrap();
+        std::fs::write(&dirty_path, "Original [[Target]]\n").unwrap();
+        std::fs::write(&clean_path, "Clean [[Target]]\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &dirty_path);
+            let dirty_doc = s.active_document_mut().expect("dirty doc");
+            dirty_doc.switch_to_source();
+            dirty_doc.apply_rewritten_markdown(
+                "Unsaved edit\nSee [[Target]] and [t](Target.md)\n".to_owned(),
+                None,
+            );
+            assert!(dirty_doc.is_dirty());
+
+            load_file(s, &clean_path);
+            let clean_doc = s.active_document().expect("clean doc");
+            assert!(!clean_doc.is_dirty());
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(
+                target_path.clone(),
+                false,
+                "tree-file-target".to_owned(),
+                tx,
+            );
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("TargetRenamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        // Flush clean-tab background disk write as well.
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            s.apply_completed_link_rewrites(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Verify dirty open tab kept unsaved edits, updated links, stayed dirty, no ExternalChange.
+        let dirty_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&dirty_path)))
+            .expect("dirty tab");
+        assert!(dirty_tab.is_dirty());
+        assert!(dirty_tab.notice.is_none());
+        assert_eq!(
+            dirty_tab.markdown_text(),
+            "Unsaved edit\nSee [[TargetRenamed]] and [t](TargetRenamed.md)\n"
+        );
+        // Dirty tab's disk file was NOT overwritten.
+        assert_eq!(
+            std::fs::read_to_string(&dirty_path).unwrap(),
+            "Original [[Target]]\n"
+        );
+
+        // Verify clean open tab updated in memory AND on disk, stayed clean, no ExternalChange.
+        let clean_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&clean_path)))
+            .expect("clean tab");
+        assert!(!clean_tab.is_dirty());
+        assert!(clean_tab.notice.is_none());
+        assert!(clean_tab.markdown_text().contains("[[TargetRenamed]]"));
+        assert!(
+            std::fs::read_to_string(&clean_path)
+                .unwrap()
+                .contains("[[TargetRenamed]]")
+        );
+
+        // Undo restores both open tabs properly.
+        rt.update(|s, tx| {
+            assert!(s.undo_last_link_rewrite(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            s.apply_completed_link_rewrites(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let dirty_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&dirty_path)))
+            .expect("dirty tab");
+        assert!(dirty_tab.is_dirty());
+        assert_eq!(
+            dirty_tab.markdown_text(),
+            "Unsaved edit\nSee [[Target]] and [t](Target.md)\n"
+        );
+
+        let clean_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&clean_path)))
+            .expect("clean tab");
+        assert!(!clean_tab.is_dirty());
+        assert!(clean_tab.markdown_text().contains("[[Target]]"));
+        assert_eq!(
+            std::fs::read_to_string(&clean_path).unwrap(),
+            "Clean [[Target]]\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_auto_update_links_in_settings_persists_and_skips_rewrite_while_refreshing_index() {
+        let dir = make_temp_test_dir("auto-link-rewrite-disabled");
+        let cfg_path = dir.join("config.json");
+        let vault_dir = dir.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let note_path = vault_dir.join("Note.md");
+        let index_path = vault_dir.join("Index.md");
+        std::fs::write(&note_path, "# Note\n").unwrap();
+        std::fs::write(&index_path, "See [[Note]]\n").unwrap();
+
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(state.auto_update_links_on_rename);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in("settings-content", "auto-update-links-toggle");
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-update-links").is_some());
+        assert!(rt.find("auto-update-links-toggle").is_some());
+
+        rt.click("auto-update-links-toggle");
+        rt.frame(0.1);
+        assert!(!rt.state.auto_update_links_on_rename);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(!persisted.auto_update_links_on_rename);
+
+        // Close settings, open folder, rename Note.md -> Renamed.md.
+        rt.update(|s, tx| {
+            s.close_settings(tx);
+            s.open_folder(&vault_dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(note_path.clone(), false, "tree-file-note".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("Renamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+
+        // File content was NOT modified, no rewrite notice was shown, and link_index refreshed.
+        assert_eq!(
+            std::fs::read_to_string(&index_path).unwrap(),
+            "See [[Note]]\n"
+        );
+        assert!(rt.state.link_rewrite_notice.is_none());
+        assert!(
+            rt.state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.stem == "Renamed"),
+            "link_index should refresh even when auto_update_links_on_rename is false"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn slash_command_toc_inserts_toc_block_and_trailing_paragraph() {
         let mut rt = runtime();
         rt.update(|s, tx| {

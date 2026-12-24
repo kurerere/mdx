@@ -3279,6 +3279,115 @@ impl OpenDocument {
         self.reconcile_dirty_flag();
     }
 
+    pub(crate) fn apply_rewritten_markdown(
+        &mut self,
+        new_markdown: String,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        match self.mode {
+            DocumentMode::Source | DocumentMode::Split => {
+                if self.edit.text == new_markdown {
+                    return false;
+                }
+                let before_rev = self.edit_rev;
+                let before_focus = self.current_focus_anchor();
+                let (start, removed, inserted) =
+                    history::diff_source_text(&self.edit.text, &new_markdown);
+                if removed.is_empty() && inserted.is_empty() {
+                    return false;
+                }
+                let prev_anchor = self.edit.anchor;
+                let prev_focus = self.edit.focus;
+                let prev_focused = self.edit.focused;
+                let mut next_edit = TextEdit::new(new_markdown);
+                let max_len = next_edit.text.len();
+                next_edit.anchor = next_edit.text.floor_char_boundary(prev_anchor.min(max_len));
+                next_edit.focus = next_edit.text.floor_char_boundary(prev_focus.min(max_len));
+                next_edit.focused = prev_focused;
+                self.edit = next_edit;
+                self.pending_source_snapshot = None;
+                self.mark_source_modified();
+                if let Some(tx) = tx {
+                    self.schedule_source_metadata_debounce(tx);
+                    self.schedule_split_preview_sync(Some(tx));
+                } else {
+                    self.schedule_split_preview_sync(None);
+                }
+                self.history.push(history::HistoryEntry {
+                    before_rev,
+                    after_rev: self.edit_rev,
+                    op: history::HistoryOp::SourceText {
+                        start,
+                        removed,
+                        inserted,
+                    },
+                    before_focus,
+                    after_focus: self.current_focus_anchor(),
+                    coalesce_key: None,
+                    timestamp_ms: now_ms(),
+                });
+                true
+            }
+            DocumentMode::Preview => {
+                let current_md = self.blocks.to_markdown();
+                if current_md == new_markdown {
+                    return false;
+                }
+                let before_rev = self.edit_rev;
+                let before_focus = self.current_focus_anchor();
+                let before: Vec<BlockSlotSnapshot> = (0..self.blocks.len())
+                    .filter_map(|i| self.blocks.snapshot_block(i).map(BlockSlotSnapshot::Edited))
+                    .collect();
+                let new_blocks = BlockStore::from_markdown(new_markdown, &mut self.next_block_id);
+                let after: Vec<BlockSlotSnapshot> = (0..new_blocks.len())
+                    .filter_map(|i| new_blocks.snapshot_block(i).map(BlockSlotSnapshot::Edited))
+                    .collect();
+                self.blocks
+                    .splice_slots(0, self.blocks.len(), after.clone());
+                self.pending_edit_snapshot = None;
+                self.clear_layout_caches();
+                self.block_revs.clear();
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.history.push(history::HistoryEntry {
+                    before_rev,
+                    after_rev: self.edit_rev,
+                    op: history::HistoryOp::SpliceBlocks {
+                        index: 0,
+                        before,
+                        after,
+                    },
+                    before_focus,
+                    after_focus: self.current_focus_anchor(),
+                    coalesce_key: None,
+                    timestamp_ms: now_ms(),
+                });
+                true
+            }
+        }
+    }
+
+    pub(crate) fn mark_clean_after_link_rewrite(&mut self) {
+        let fp = match self.mode {
+            DocumentMode::Source | DocumentMode::Split => {
+                fingerprint_str_with_ending(&self.edit.text, self.line_ending)
+            }
+            DocumentMode::Preview => self
+                .blocks
+                .content_fingerprint_with_ending(self.line_ending),
+        };
+        self.saved_fingerprint = fp;
+        self.saved_rev = Some(self.edit_rev);
+        self.cached_dirty = false;
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = None;
+        self.dismissed_external_fingerprint = None;
+        if matches!(self.notice, Some(DocumentNotice::ExternalChange { .. })) {
+            self.notice = None;
+        }
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.cached_dirty
     }
