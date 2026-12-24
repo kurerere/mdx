@@ -1775,10 +1775,7 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 true,
                 k,
                 move |s: &mut State, tx: &mut Tx| {
-                    load_file(s, &source_path);
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.jump_to_backlink_offset(byte_offset, tx);
-                    }
+                    s.open_backlink(&source_path, byte_offset, tx);
                 },
             );
             list = list.child(item);

@@ -40366,12 +40366,12 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, tx| {
             s.open_workspace_search_match(0, 0, tx);
         });
-        assert!(rt.state.workspace_search.pending_navigation.is_some());
+        assert!(rt.state.pending_navigation.is_some());
         rt.state.doc_io_worker.flush();
         rt.update(|s, tx| {
             assert!(s.apply_completed_document_io(tx));
         });
-        assert!(rt.state.workspace_search.pending_navigation.is_none());
+        assert!(rt.state.pending_navigation.is_none());
         let active_doc = rt.state.active_document().unwrap();
         assert_eq!(active_doc.path(), Some(beta_path.as_path()));
         assert_eq!(active_doc.mode, DocumentMode::Preview);
@@ -49545,6 +49545,524 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    fn run_spellcheck_poll_until_done(rt: &mut Runtime<State>, advance_secs: f64) {
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            s.poll_spellcheck(now, tx);
+        });
+        rt.update(|s, tx| {
+            let now =
+                tx.clock() + advance_secs.max(crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05);
+            s.poll_spellcheck(now, tx);
+        });
+        rt.state.spellcheck_worker.flush();
+        rt.update(|s, tx| {
+            let now =
+                tx.clock() + advance_secs.max(crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05);
+            s.poll_spellcheck(now, tx);
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn spellcheck_highlights_preview_and_source_and_skips_code_math_urls() {
+        let md = "\
+This sentnce has `codetypo` and $x_{mathtypo}$ and https://exampel.com/typpo.
+
+```rust
+let badident = wrngfn();
+```
+";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.into(), PathBuf::from("spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        // Advance past debounce and flush worker.
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        let doc = open_document(&rt.state);
+        let first_block_id = doc.blocks.id_at(0).expect("first block");
+        let block_errs = doc.spellcheck.block_ranges(first_block_id);
+        let flagged_preview: Vec<String> = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| {
+                let edit = b.rich_edit().expect("rich block");
+                block_errs
+                    .iter()
+                    .map(|r| edit.text[r.clone()].to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(flagged_preview, vec!["sentnce"]);
+
+        // Code block must not have any spellcheck errors.
+        let code_block_id = doc.blocks.id_at(1).expect("code block");
+        assert!(doc.spellcheck.block_ranges(code_block_id).is_empty());
+
+        // Switch to Source mode and verify source spellcheck highlights only prose typo.
+        rt.update(|s, _| {
+            open_document_mut(s).switch_to_source();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+        let doc = open_document(&rt.state);
+        let flagged_source: Vec<&str> = doc
+            .spellcheck
+            .source_errors
+            .iter()
+            .map(|r| &doc.edit.text[r.clone()])
+            .collect();
+        assert_eq!(flagged_source, vec!["sentnce"]);
+    }
+
+    #[test]
+    fn spellcheck_shift_f10_menu_replaces_word_with_undo_in_preview_and_source() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(
+                "A speling mistake here.\n".into(),
+                PathBuf::from("undo_spell.md"),
+            );
+            doc.switch_to_preview();
+            let bid = doc.blocks.id_at(0).expect("first block");
+            doc.focus_rich_block(bid, Some(4)); // inside "speling"
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        // Open menu via Shift+F10 at cursor.
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert!(
+            handled,
+            "Shift+F10 on misspelled word should open spellcheck menu"
+        );
+        assert!(rt.state.spellcheck_menu.is_some());
+
+        // Flush worker suggestions.
+        rt.state.spellcheck_worker.flush();
+        rt.update(|s, tx| {
+            s.poll_spellcheck(tx.clock() + 0.5, tx);
+        });
+        rt.frame(0.0);
+
+        let suggestions = rt
+            .state
+            .spellcheck_menu
+            .as_ref()
+            .expect("menu open")
+            .suggestions
+            .clone();
+        assert!(!suggestions.is_empty());
+        assert!(suggestions.len() <= crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS);
+        assert!(
+            suggestions.iter().any(|s| s == "spelling"),
+            "expected 'spelling' in suggestions: {suggestions:?}"
+        );
+
+        // Apply suggestion and verify exact replacement + undo.
+        rt.update(|s, tx| {
+            assert!(s.apply_spellcheck_suggestion("spelling", tx));
+        });
+        assert!(rt.state.spellcheck_menu.is_none());
+        let bid = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let text_after = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().unwrap().text.clone()
+            })
+            .unwrap();
+        assert_eq!(text_after, "A spelling mistake here.");
+
+        // Undo restores original typo.
+        rt.update(|s, tx| {
+            assert!(open_document_mut(s).apply_undo(tx));
+        });
+        let text_undone = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(bid, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().unwrap().text.clone()
+            })
+            .unwrap();
+        assert_eq!(text_undone, "A speling mistake here.");
+
+        // Now verify Source mode replacement + undo.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.focused = true;
+            doc.edit.set_caret(4);
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert!(handled);
+        rt.state.spellcheck_worker.flush();
+        rt.update(|s, tx| {
+            s.poll_spellcheck(tx.clock() + 1.0, tx);
+        });
+        rt.update(|s, tx| {
+            assert!(s.apply_spellcheck_suggestion("spelling", tx));
+        });
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "A spelling mistake here.\n"
+        );
+
+        rt.update(|s, tx| {
+            assert!(open_document_mut(s).apply_undo(tx));
+        });
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "A speling mistake here.\n"
+        );
+    }
+
+    #[test]
+    fn spellcheck_custom_dictionary_persists_and_clears_across_open_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut doc1 =
+                OpenDocument::file("Using Quxblarg in tab one.\n".into(), PathBuf::from("a.md"));
+            doc1.switch_to_source();
+            let mut doc2 =
+                OpenDocument::file("Also Quxblarg in tab two.\n".into(), PathBuf::from("b.md"));
+            doc2.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc1), Tab::document(2, doc2)];
+            s.active = 0;
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        assert_eq!(
+            rt.state.tabs[0]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .len(),
+            1
+        );
+        assert_eq!(
+            rt.state.tabs[1]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .len(),
+            1
+        );
+
+        // Add to custom dictionary; both tabs re-check immediately and clear highlights.
+        rt.update(|s, _| {
+            assert!(s.add_custom_dictionary_word("Quxblarg"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.6);
+
+        assert!(
+            rt.state.tabs[0]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .is_empty()
+        );
+        assert!(
+            rt.state.tabs[1]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .is_empty()
+        );
+
+        // Flush config and verify persistence across restart.
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("persisted config");
+        assert_eq!(persisted.custom_dictionary_words, vec!["Quxblarg"]);
+
+        // Simulate restart with persisted config.
+        let mut rt2 = runtime();
+        rt2.update(|s, _| {
+            let loaded = settings::load_config_from(&cfg_path);
+            s.apply_loaded_config(cfg_path.clone(), loaded, None);
+            let mut doc =
+                OpenDocument::file("Quxblarg stays valid.\n".into(), PathBuf::from("c.md"));
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        run_spellcheck_poll_until_done(&mut rt2, 0.5);
+        assert!(
+            open_document(&rt2.state)
+                .spellcheck
+                .source_errors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn spellcheck_toggle_language_switch_and_ignore_in_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let dicts_dir = dir.path().join("dictionaries");
+        std::fs::create_dir_all(&dicts_dir).unwrap();
+        std::fs::write(dicts_dir.join("xx_TEST.aff"), "SET UTF-8\n").unwrap();
+        std::fs::write(dicts_dir.join("xx_TEST.dic"), "2\nzorgblat\nand\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut doc =
+                OpenDocument::file("zorgblat and hello\n".into(), PathBuf::from("lang.md"));
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+        let flagged: Vec<&str> = open_document(&rt.state)
+            .spellcheck
+            .source_errors
+            .iter()
+            .map(|r| &open_document(&rt.state).edit.text[r.clone()])
+            .collect();
+        assert_eq!(flagged, vec!["zorgblat"]);
+
+        // Switch language to xx_TEST: now "hello" is flagged and "zorgblat" is valid.
+        rt.update(|s, _| s.set_spellcheck_language("xx_TEST"));
+        run_spellcheck_poll_until_done(&mut rt, 0.6);
+        let flagged: Vec<&str> = open_document(&rt.state)
+            .spellcheck
+            .source_errors
+            .iter()
+            .map(|r| &open_document(&rt.state).edit.text[r.clone()])
+            .collect();
+        assert_eq!(flagged, vec!["hello"]);
+
+        // Ignore in document clears "hello" without adding to custom dictionary.
+        rt.update(|s, _| {
+            assert!(s.ignore_word_in_active_document("hello"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.7);
+        assert!(open_document(&rt.state).spellcheck.source_errors.is_empty());
+        assert!(rt.state.custom_dictionary_words.is_empty());
+
+        // Toggle spellcheck off clears highlights immediately.
+        rt.update(|s, _| s.set_spellcheck_language("en_US"));
+        run_spellcheck_poll_until_done(&mut rt, 0.8);
+        assert!(!open_document(&rt.state).spellcheck.source_errors.is_empty());
+        rt.update(|s, _| s.set_spellcheck_enabled(false));
+        assert!(open_document(&rt.state).spellcheck.source_errors.is_empty());
+    }
+
+    #[test]
+    fn prose_width_propagates_to_tables_code_editors_mermaid_and_exports() {
+        let mut md = String::from(
+            "| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 | Col 6 |\n\
+             | --- | --- | --- | --- | --- | --- |\n",
+        );
+        for i in 0..(crate::table::TABLE_VIRTUALIZE_MIN_BODY_ROWS + 10) {
+            md.push_str(&format!(
+                "| row-{i}-alpha | row-{i}-beta | row-{i}-gamma | row-{i}-delta | row-{i}-epsilon | row-{i}-zeta |\n"
+            ));
+        }
+        md.push_str(
+            "\n```rust\nfn wide_example_function(alpha: usize, beta: usize) -> usize { alpha + beta }\n```\n\n\
+             ```mermaid\ngraph LR\n  A[Start] --> B[Middle] --> C[End]\n```\n",
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((1400.0, 900.0), 1.0);
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("prose_width_all.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        let (table_id, code_id, mermaid_id) = {
+            let doc = open_document(&rt.state);
+            let mut table_id = None;
+            let mut code_id = None;
+            let mut mermaid_id = None;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).expect("block id");
+                doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                    EditorBlock::Table { .. } => table_id = Some(id),
+                    EditorBlock::Code { language, .. } => {
+                        if crate::mermaid::is_mermaid_language(language.as_deref()) {
+                            mermaid_id = Some(id);
+                        } else {
+                            code_id = Some(id);
+                        }
+                    }
+                    _ => {}
+                });
+            }
+            (
+                table_id.expect("table block"),
+                code_id.expect("code block"),
+                mermaid_id.expect("mermaid block"),
+            )
+        };
+
+        let rect_w = |rt: &rune::Runtime<State>, key: &str| -> f32 {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect[2])
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"))
+        };
+
+        for preset in settings::ProseWidth::ALL {
+            rt.update(|s, _| {
+                s.set_prose_width(*preset);
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                }
+            });
+            rt.frame(0.001);
+
+            let table_w = rect_w(&rt, &format!("rich-table-{table_id}"));
+            match preset {
+                settings::ProseWidth::Narrow => {
+                    assert!(
+                        (table_w - 640.0).abs() <= 2.0,
+                        "Narrow table expected ~640, got {table_w}"
+                    );
+                }
+                settings::ProseWidth::Standard => {
+                    assert!(
+                        (table_w - 760.0).abs() <= 2.0,
+                        "Standard table expected ~760, got {table_w}"
+                    );
+                }
+                settings::ProseWidth::Wide => {
+                    assert!(
+                        (table_w - 960.0).abs() <= 2.0,
+                        "Wide table expected ~960, got {table_w}"
+                    );
+                }
+                settings::ProseWidth::Full => {
+                    assert!(
+                        table_w > 1060.0,
+                        "Full table expected > 1060, got {table_w}"
+                    );
+                }
+            }
+
+            // Code block read-only vs active editor width must match with zero horizontal jump.
+            let code_readonly_w = rect_w(&rt, "code-frame-0");
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(code_id);
+                    doc.focused_block = Some(code_id);
+                }
+            });
+            rt.frame(0.001);
+            let code_editor_w = rect_w(&rt, &format!("code-block-{code_id}"));
+            assert!(
+                (code_readonly_w - code_editor_w).abs() <= 1.0,
+                "preset {preset:?}: code card width jumped on focus ({code_readonly_w} -> {code_editor_w})"
+            );
+
+            // Mermaid block read-only vs active editor width must match with zero horizontal jump.
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                }
+            });
+            rt.frame(0.001);
+            let mermaid_readonly_w = rect_w(&rt, "code-frame-1");
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(mermaid_id);
+                    doc.focused_block = Some(mermaid_id);
+                }
+            });
+            rt.frame(0.001);
+            let mermaid_editor_w = rect_w(&rt, &format!("code-block-{mermaid_id}"));
+            assert!(
+                (mermaid_readonly_w - mermaid_editor_w).abs() <= 1.0,
+                "preset {preset:?}: mermaid card width jumped on focus ({mermaid_readonly_w} -> {mermaid_editor_w})"
+            );
+        }
+
+        // Verify enqueue_export_for_tab and enqueue_print_for_tab propagate ProseWidth.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (preset, expected_css) in [
+            (settings::ProseWidth::Wide, "max-width: 960px;"),
+            (settings::ProseWidth::Full, "max-width: none;"),
+        ] {
+            let export_path = dir.path().join(format!("export_{}.html", preset.id()));
+            let print_path = dir.path().join(format!("print_{}.html", preset.id()));
+            rt.update(|s, _| {
+                s.set_prose_width(preset);
+                assert!(crate::app::enqueue_export_for_tab(
+                    s,
+                    1,
+                    crate::export::ExportFormat::Html,
+                    export_path.clone(),
+                    None,
+                ));
+                assert!(crate::app::enqueue_print_for_tab(
+                    s,
+                    1,
+                    Some(print_path.clone()),
+                ));
+            });
+
+            rt.state.export_worker.flush();
+            rt.update(|s, tx| {
+                s.apply_completed_exports(tx);
+            });
+            let export_html =
+                std::fs::read_to_string(&export_path).expect("exported HTML should be written");
+            let print_html =
+                std::fs::read_to_string(&print_path).expect("print HTML should be written");
+            let expected_block = format!(".mdx-document {{\n      {expected_css}");
+            assert!(
+                export_html.contains(&expected_block),
+                "export HTML for {preset:?} missing `{expected_block}`"
+            );
+            assert!(
+                print_html.contains(&expected_block),
+                "print HTML for {preset:?} missing `{expected_block}`"
+            );
+        }
+    }
+
     #[test]
     fn missing_recent_file_sync_open_prunes_recent_persists_config_and_updates_palette() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -53013,5 +53531,325 @@ Second body.
             .expect("changelog-notes-scroll");
         assert_eq!(notes_scroll["role"], "region");
         assert_eq!(notes_scroll["name"], crate::i18n::EN.release_notes_label);
+    }
+
+    #[test]
+    fn pending_navigation_async_backlink_preserves_previous_tab_and_jumps_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.md");
+        let citing_path = dir.path().join("citing.md");
+
+        let mut origin_body = String::from("# Origin\n\n");
+        for i in 0..40 {
+            origin_body.push_str(&format!("Origin paragraph {i}.\n\n"));
+        }
+        std::fs::write(&origin_path, &origin_body).unwrap();
+
+        let mut citing_body = String::from("# Citing Note\n\n");
+        for i in 0..40 {
+            citing_body.push_str(&format!("Filler paragraph {i} before backlink.\n\n"));
+        }
+        let target_offset = citing_body.len();
+        citing_body.push_str("Reference to [[origin]] lives here.\n");
+        std::fs::write(&citing_path, &citing_body).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(origin_body.clone(), origin_path.clone());
+            doc.switch_to_source();
+            doc.edit.set_caret(12);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.force_async_doc_io = true;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let before_canon = windows::canonicalize_count_on_current_thread();
+        rt.update(|s, tx| {
+            s.open_backlink(&citing_path, target_offset, tx);
+        });
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_canon,
+            "async open_backlink must not canonicalize on UI thread"
+        );
+        assert!(rt.state.pending_navigation.is_some());
+        // Previous tab remains active and undisturbed while async open is in flight.
+        let origin_doc = rt.state.active_document().unwrap();
+        assert_eq!(origin_doc.path(), Some(origin_path.as_path()));
+        assert_eq!(origin_doc.edit.focus, 12);
+
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        let active_doc = rt.state.active_document().unwrap();
+        assert_eq!(active_doc.path(), Some(citing_path.as_path()));
+        assert_eq!(active_doc.mode, DocumentMode::Preview);
+
+        // Switch citing.md to Source mode and click the backlink again: already-open tab jumps immediately.
+        rt.state.active_document_mut().unwrap().switch_to_source();
+        rt.state.active_document_mut().unwrap().edit.set_caret(0);
+        rt.update(|s, tx| {
+            s.open_backlink(&citing_path, target_offset, tx);
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        assert_eq!(
+            rt.state.active_document().unwrap().edit.focus,
+            target_offset
+        );
+    }
+
+    #[test]
+    fn pending_navigation_async_heading_link_preserves_previous_tab_and_jumps_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.md");
+        let target_path = dir.path().join("target.md");
+
+        let origin_body = "# Origin\n\n## Deep Section\n\nOrigin body.\n".to_owned();
+        let mut target_body = String::from("# Target\n\n");
+        for i in 0..35 {
+            target_body.push_str(&format!("Target filler paragraph {i}.\n\n"));
+        }
+        target_body.push_str("## Deep Section\n\nArrived at deep section.\n");
+        std::fs::write(&origin_path, &origin_body).unwrap();
+        std::fs::write(&target_path, &target_body).unwrap();
+        let origin_canon = windows::canonicalize_path(&origin_path).unwrap();
+        let target_canon = windows::canonicalize_path(&target_path).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file_with_canonical_path(
+                origin_body.clone(),
+                origin_path.clone(),
+                Some(origin_canon.clone()),
+                1.0,
+            );
+            doc.active_heading = Some("origin-sentinel".to_owned());
+            s.folder_tree.set_root(dir.path().to_path_buf(), true);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.force_async_doc_io = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let origin_heading_before = rt.state.active_document().unwrap().active_heading.clone();
+
+        let heading_url = crate::rich_md::encode_wikilink_url("target#Deep Section");
+        rt.update(|s, tx| {
+            assert!(open_link(s, &heading_url, tx));
+        });
+        assert!(rt.state.pending_navigation.is_some());
+        // Origin tab must still be active and its active_heading must not have been overwritten.
+        let origin_doc = rt.state.active_document().unwrap();
+        assert_eq!(origin_doc.path(), Some(origin_path.as_path()));
+        assert_eq!(origin_doc.active_heading, origin_heading_before);
+
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        let target_doc = rt.state.active_document().unwrap();
+        assert_eq!(target_doc.canonical_path(), Some(target_canon.as_path()));
+        let expected_heading_key = target_doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Deep Section")
+            .map(|h| h.key.clone())
+            .expect("Deep Section heading");
+        assert_eq!(
+            target_doc.active_heading.as_deref(),
+            Some(expected_heading_key.as_str())
+        );
+    }
+
+    #[test]
+    fn pending_navigation_already_open_in_other_window_jumps_immediately_and_on_async_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.md");
+        let target_path = dir.path().join("target.md");
+
+        let origin_body = "# Origin\n\nOrigin content.\n".to_owned();
+        let mut target_body = String::from("# Target\n\n");
+        for i in 0..20 {
+            target_body.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        let target_offset = target_body.len();
+        target_body.push_str("## Target Section\n\nBody.\n");
+        std::fs::write(&origin_path, &origin_body).unwrap();
+        std::fs::write(&target_path, &target_body).unwrap();
+        let target_canon = windows::canonicalize_path(&target_path).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(origin_body.clone(), origin_path.clone()),
+            )];
+            s.active = 0;
+
+            let mut second_doc = OpenDocument::file_with_canonical_path(
+                target_body.clone(),
+                target_path.clone(),
+                Some(target_canon.clone()),
+                1.0,
+            );
+            second_doc.switch_to_source();
+            second_doc.edit.set_caret(0);
+            let slot = windows::WindowSlot::with_tabs(vec![Tab::document(2, second_doc)], 0);
+            s.other_windows.insert("win-2".to_owned(), slot);
+            s.window_meta.insert(
+                "win-2".to_owned(),
+                windows::WindowMeta {
+                    open: true,
+                    focus_seq: 1,
+                    ..windows::WindowMeta::default()
+                },
+            );
+            s.force_async_doc_io = true;
+        });
+
+        // 1. Direct already-open across-windows match activates tab and jumps immediately.
+        rt.update(|s, tx| {
+            s.open_backlink(&target_path, target_offset, tx);
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        rt.state.with_window_slot("win-2", |s| {
+            let doc = s.active_document().unwrap();
+            assert_eq!(doc.edit.focus, target_offset);
+        });
+
+        // 2. Async AcrossWindows completion matched-tab branch applies pending heading navigation
+        // from the originating window to the matched window.
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let alias_path = sub_dir.join("..").join("target.md");
+        rt.state.with_window_slot("win-2", |s| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(0);
+            doc.active_heading = None;
+        });
+        rt.update(|s, tx| {
+            s.open_document_with_navigation(
+                &alias_path,
+                None,
+                PendingDocumentNavigationTarget::Heading {
+                    heading: "Target Section".to_owned(),
+                },
+                OpenScope::AcrossWindows,
+                OpenPersistPolicy::Immediate,
+                tx,
+            );
+        });
+        assert!(rt.state.pending_navigation.is_some());
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        rt.state.with_window_slot("win-2", |s| {
+            let doc = s.active_document().unwrap();
+            assert_eq!(doc.edit.focus, target_offset);
+            assert!(doc.active_heading.is_some());
+        });
+    }
+
+    #[test]
+    fn jump_to_heading_and_backlink_in_split_mode_scrolls_both_panes() {
+        let mut body = String::from("# Top Heading\n\n");
+        for i in 0..50 {
+            body.push_str(&format!("Split paragraph {i}.\n\n"));
+        }
+        let backlink_offset = body.len();
+        body.push_str("Backlink line here.\n\n");
+        let heading_offset = body.len();
+        body.push_str("## Split Target Heading\n\nTrailing text.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(body.clone(), PathBuf::from("split-nav.md"));
+            doc.switch_to_split();
+            doc.edit.set_caret(0);
+            doc.source_scroll_y = 0.0;
+            // Append a new heading in the source buffer and mark split preview dirty to verify
+            // jump_to_heading_text refreshes dirty split headings before lookup.
+            doc.edit
+                .text
+                .push_str("\n## Fresh Dirty Heading\n\nAfter edit.\n");
+            doc.split_preview_dirty = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.active_document_mut()
+                .unwrap()
+                .jump_to_heading_text("Fresh Dirty Heading", tx);
+        });
+        let doc = rt.state.active_document().unwrap();
+        assert!(!doc.split_preview_dirty);
+        assert!(doc.edit.focus > heading_offset);
+        assert!(doc.source_scroll_y > 0.0);
+        let fresh_key = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Fresh Dirty Heading")
+            .map(|h| h.key.clone())
+            .expect("fresh heading key");
+        assert_eq!(doc.active_heading.as_deref(), Some(fresh_key.as_str()));
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(0);
+            doc.source_scroll_y = 0.0;
+            doc.jump_to_backlink_offset(backlink_offset, tx);
+        });
+        let doc = rt.state.active_document().unwrap();
+        assert_eq!(doc.edit.focus, backlink_offset);
+        assert!(doc.source_scroll_y > 0.0);
+        assert!(doc.split_scroll_lock.is_some());
+    }
+
+    #[test]
+    fn pending_navigation_clears_on_failed_open_and_newer_click_replaces_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("missing.md");
+        let other_path = dir.path().join("other.md");
+        std::fs::write(&other_path, "# Other\n\nLine 1.\n\nLine 2.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.force_async_doc_io = true;
+        });
+
+        // Newer click replaces older unfulfilled pending navigation.
+        rt.update(|s, tx| {
+            s.open_backlink(&other_path, 10, tx);
+            s.open_backlink(&missing_path, 99, tx);
+        });
+        assert_eq!(
+            rt.state
+                .pending_navigation
+                .as_ref()
+                .map(|n| n.path.as_path()),
+            Some(missing_path.as_path())
+        );
+
+        // Failing async open clears pending navigation and pushes read error.
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        assert!(!rt.state.errors.is_empty());
+
+        // Synchronous failed open also clears pending navigation.
+        rt.update(|s, tx| {
+            s.force_async_doc_io = false;
+            s.open_backlink(&missing_path, 42, tx);
+        });
+        assert!(rt.state.pending_navigation.is_none());
     }
 }

@@ -49,20 +49,6 @@ pub(crate) struct FlatSearchRow {
     pub(crate) kind: FlatSearchRowKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingSearchNavigation {
-    pub(crate) path: PathBuf,
-    pub(crate) canonical_path: Option<PathBuf>,
-    pub(crate) byte_offset: usize,
-    pub(crate) byte_end: usize,
-    pub(crate) line_number: usize,
-    pub(crate) match_idx: usize,
-    pub(crate) query: String,
-    pub(crate) case_sensitive: bool,
-    pub(crate) whole_word: bool,
-    pub(crate) use_regex: bool,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceSearchState {
     pub(crate) query: TextEdit,
@@ -83,7 +69,6 @@ pub(crate) struct WorkspaceSearchState {
     pub(crate) scanning: bool,
     pub(crate) results_rev: u64,
     pub(crate) searched_root: Option<PathBuf>,
-    pub(crate) pending_navigation: Option<PendingSearchNavigation>,
 }
 
 impl Default for WorkspaceSearchState {
@@ -107,7 +92,6 @@ impl Default for WorkspaceSearchState {
             scanning: false,
             results_rev: 0,
             searched_root: None,
-            pending_navigation: None,
         }
     }
 }

@@ -8,10 +8,10 @@ use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
     ActivePane, DEFAULT_WINDOW_SIZE, FilesMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
-    OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState,
-    SplitDragState, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction,
-    handle_close_request, handle_window_placement, load_file_with_persist_policy_and_scope,
-    logical_window_size, poll_app,
+    OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, PendingDocumentNavigation,
+    SaveConflictDialogState, SplitDragState, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState,
+    UnsavedConfirmAction, handle_close_request, handle_window_placement,
+    load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
 };
 use crate::document::OpenDocument;
 use crate::error::ErrorQueue;
@@ -42,6 +42,7 @@ pub(crate) struct WindowSlot {
     pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
     pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
     pub(crate) workspace_search: WorkspaceSearchState,
+    pub(crate) pending_navigation: Option<PendingDocumentNavigation>,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
@@ -98,6 +99,7 @@ impl WindowSlot {
             file_tree_inline_edit: None,
             file_delete_confirm: None,
             workspace_search: WorkspaceSearchState::default(),
+            pending_navigation: None,
             outline_drag: None,
             split_drag: None,
             outline_minimap_open: false,
@@ -201,6 +203,7 @@ impl State {
             file_tree_inline_edit: self.file_tree_inline_edit.take(),
             file_delete_confirm: self.file_delete_confirm.take(),
             workspace_search: std::mem::take(&mut self.workspace_search),
+            pending_navigation: self.pending_navigation.take(),
             outline_drag: self.outline_drag.take(),
             split_drag: self.split_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
@@ -237,6 +240,7 @@ impl State {
         self.file_tree_inline_edit = incoming.file_tree_inline_edit;
         self.file_delete_confirm = incoming.file_delete_confirm;
         self.workspace_search = incoming.workspace_search;
+        self.pending_navigation = incoming.pending_navigation;
         self.outline_drag = incoming.outline_drag;
         self.split_drag = incoming.split_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;
@@ -447,7 +451,7 @@ impl State {
         }
     }
 
-    fn has_any_cached_canonical_across_windows(&self) -> bool {
+    pub(crate) fn has_any_cached_canonical_across_windows(&self) -> bool {
         self.open_window_keys_ordered().into_iter().any(|key| {
             self.window_tabs(&key).is_some_and(|tabs| {
                 tabs.iter().any(|t| {

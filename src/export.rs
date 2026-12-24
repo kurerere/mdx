@@ -21,8 +21,8 @@ use crate::math::render_tex_to_mathml;
 use crate::mermaid::{is_mermaid_language, mermaid_diagram_alt, mermaid_style};
 use crate::rich_md::{AlertKind, markdown_options};
 use crate::selection::sanitize_html_link_href;
-use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ThemePreset};
-use crate::ui::{PROSE_MAX_WIDTH, kit_with_preset};
+use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ProseWidth, ThemePreset};
+use crate::ui::kit_with_preset;
 use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -117,6 +117,7 @@ pub(crate) struct HtmlExportOptions {
     pub(crate) dark: bool,
     pub(crate) preset: ThemePreset,
     pub(crate) lang: Language,
+    pub(crate) prose_width: ProseWidth,
     pub(crate) base_font: String,
     pub(crate) code_font: String,
     pub(crate) include_outline: bool,
@@ -157,6 +158,7 @@ impl HtmlExportOptions {
             dark,
             preset,
             lang,
+            prose_width: ProseWidth::Standard,
             base_font: base_font
                 .map(sanitize_css_font_family)
                 .filter(|s| !s.is_empty())
@@ -178,6 +180,11 @@ impl HtmlExportOptions {
     pub(crate) fn with_preset(mut self, preset: ThemePreset) -> Self {
         self.preset = preset;
         self.dark = preset.is_dark();
+        self
+    }
+
+    pub(crate) fn with_prose_width(mut self, prose_width: ProseWidth) -> Self {
+        self.prose_width = prose_width;
         self
     }
 
@@ -395,8 +402,12 @@ pub(crate) fn temp_print_html_path(doc_title: &str) -> PathBuf {
 pub(crate) fn render_markdown_to_html_fragment_with_lang(markdown: &str, lang: Language) -> String {
     let events: Vec<Event<'_>> = Parser::new_ext(markdown, markdown_options()).collect();
     let sanitized_events = sanitize_export_events(events, ImageUrlPolicy::HtmlFragment);
-    let accessible_events =
-        enhance_export_accessibility(sanitized_events, lang, ThemePreset::Light);
+    let accessible_events = enhance_export_accessibility(
+        sanitized_events,
+        lang,
+        ThemePreset::Light,
+        ProseWidth::Standard,
+    );
     let mut out = String::new();
     html::push_html(&mut out, accessible_events.into_iter());
     out
@@ -651,8 +662,12 @@ pub(crate) fn render_markdown_to_html_document(
         match segment {
             ExportSegment::Events(events) => {
                 let sanitized_events = sanitize_export_events(events, image_policy);
-                let accessible_events =
-                    enhance_export_accessibility(sanitized_events, options.lang, options.preset);
+                let accessible_events = enhance_export_accessibility(
+                    sanitized_events,
+                    options.lang,
+                    options.preset,
+                    options.prose_width,
+                );
                 html::push_html(&mut body_html, accessible_events.into_iter());
             }
             ExportSegment::Toc => {
@@ -1423,9 +1438,14 @@ pub(crate) fn sanitize_mermaid_svg(svg: &str) -> Option<String> {
     }
 }
 
-fn render_mermaid_svg_for_export(body: &str, preset: ThemePreset) -> Option<String> {
+fn render_mermaid_svg_for_export(
+    body: &str,
+    preset: ThemePreset,
+    prose_width: ProseWidth,
+) -> Option<String> {
     let kit = kit_with_preset(preset, 1.0);
-    let style = mermaid_style(&kit, (PROSE_MAX_WIDTH - 32.0).max(240.0));
+    let max_width = (prose_width.max_width().unwrap_or(960.0) - 32.0).max(240.0);
+    let style = mermaid_style(&kit, max_width);
     let raw_svg = rune_kit::mermaid::try_svg_bare(body, &style).ok()?;
     sanitize_mermaid_svg(&raw_svg)
 }
@@ -1435,8 +1455,9 @@ fn render_mermaid_code_block_html(
     source: &str,
     lang: Language,
     preset: ThemePreset,
+    prose_width: ProseWidth,
 ) -> String {
-    if let Some(safe_svg) = render_mermaid_svg_for_export(source, preset) {
+    if let Some(safe_svg) = render_mermaid_svg_for_export(source, preset, prose_width) {
         let alt = escape_html(&mermaid_diagram_alt(lang, source));
         format!(
             "<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\"{alt}\">\n{safe_svg}\n</figure>\n"
@@ -1511,6 +1532,7 @@ fn enhance_export_accessibility<'a>(
     events: Vec<Event<'a>>,
     lang: Language,
     preset: ThemePreset,
+    prose_width: ProseWidth,
 ) -> Vec<Event<'a>> {
     let fallback_task_label = strings(lang).task_item;
     let mut labels: Vec<Option<String>> = vec![None; events.len()];
@@ -1543,7 +1565,13 @@ fn enhance_export_accessibility<'a>(
                     active_mermaid = Some((lang_tag, source));
                 }
                 Event::End(TagEnd::CodeBlock) => {
-                    let rendered = render_mermaid_code_block_html(&lang_tag, &source, lang, preset);
+                    let rendered = render_mermaid_code_block_html(
+                        &lang_tag,
+                        &source,
+                        lang,
+                        preset,
+                        prose_width,
+                    );
                     out.push(Event::Html(CowStr::from(rendered)));
                 }
                 other => {
@@ -1668,7 +1696,8 @@ fn enhance_export_accessibility<'a>(
         }
     }
     if let Some((lang_tag, source)) = active_mermaid {
-        let rendered = render_mermaid_code_block_html(&lang_tag, &source, lang, preset);
+        let rendered =
+            render_mermaid_code_block_html(&lang_tag, &source, lang, preset, prose_width);
         out.push(Event::Html(CowStr::from(rendered)));
     }
     out
@@ -1724,7 +1753,10 @@ fn render_inline_toc_nav(headings: &[OutlineHeading], lang: Language) -> String 
 }
 
 fn build_export_css(options: &HtmlExportOptions) -> String {
-    let prose_w = PROSE_MAX_WIDTH as u32;
+    let prose_max_width_css = match options.prose_width.max_width() {
+        Some(w) => format!("{}px", w as u32),
+        None => "none".to_owned(),
+    };
     let tokens = options.preset.export_tokens();
     let (bg, surface, fg, fg_muted, border, soft_fill, code_bg, inline_code_bg, link, quote_border) = (
         tokens.bg,
@@ -1823,7 +1855,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       -webkit-font-smoothing: antialiased;
     }}
     .mdx-document {{
-      max-width: {prose_w}px;
+      max-width: {prose_max_width_css};
       margin: 0 auto;
       padding: 48px 24px 72px;
     }}
@@ -2250,7 +2282,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         alert_caution_bg = alert_caution_bg,
         base_font = options.base_font,
         code_font = options.code_font,
-        prose_w = prose_w,
+        prose_max_width_css = prose_max_width_css,
     );
     if let Some(custom_css) = options.custom_css.as_deref()
         && !custom_css.trim().is_empty()
@@ -3595,6 +3627,7 @@ mod tests {
                     ThemePreset::Light
                 },
                 lang,
+                prose_width: ProseWidth::Standard,
                 base_font: DEFAULT_BASE_FONT.to_owned(),
                 code_font: DEFAULT_CODE_FONT.to_owned(),
                 include_outline: false,
@@ -4177,6 +4210,40 @@ mod tests {
                 }
                 other => panic!("expected BrowserTimeout with fallback HTML, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn build_export_css_honors_all_prose_width_presets() {
+        let default_opts = HtmlExportOptions::new("Default", false, Language::En, None, None);
+        assert_eq!(default_opts.prose_width, ProseWidth::Standard);
+        let default_css = build_export_css(&default_opts);
+        assert!(
+            default_css.contains(".mdx-document {\n      max-width: 760px;"),
+            "default export options must emit 760px max-width"
+        );
+
+        let cases = [
+            (ProseWidth::Narrow, "max-width: 640px;"),
+            (ProseWidth::Standard, "max-width: 760px;"),
+            (ProseWidth::Wide, "max-width: 960px;"),
+            (ProseWidth::Full, "max-width: none;"),
+        ];
+        for (preset, expected_rule) in cases {
+            let opts = HtmlExportOptions::new("Width", false, Language::En, None, None)
+                .with_prose_width(preset);
+            let css = build_export_css(&opts);
+            let expected_block = format!(".mdx-document {{\n      {expected_rule}");
+            assert!(
+                css.contains(&expected_block),
+                "preset {preset:?} expected `{expected_block}` in export CSS"
+            );
+            assert!(
+                css.contains(
+                    "@media print {\n      html, body {\n        -webkit-print-color-adjust: exact;\n        print-color-adjust: exact;\n        background: var(--mdx-bg);\n        color: var(--mdx-fg);\n      }\n      .mdx-document {\n        max-width: none;\n        padding: 0;\n      }"
+                ),
+                "preset {preset:?} must keep @media print max-width: none intact"
+            );
         }
     }
 

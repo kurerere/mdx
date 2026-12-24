@@ -416,16 +416,7 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
             true
         }
         LinkTarget::LocalMarkdownHeading { path, heading } => {
-            let same_doc = s
-                .active_document()
-                .and_then(OpenDocument::canonical_path)
-                .is_some_and(|p| p == path.as_path());
-            if !same_doc {
-                crate::windows::handle_open_files(s, &[path], tx);
-            }
-            if let Some(doc) = s.active_document_mut() {
-                doc.jump_to_heading_text(&heading, tx);
-            }
+            s.open_heading_link(&path, heading, tx);
             true
         }
         LinkTarget::CreateMarkdown { path } => {
@@ -1611,6 +1602,7 @@ pub(crate) struct OpenDocument {
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
     pub(crate) source_unfocused_top_rev: Option<u64>,
     pub(crate) find_replace: FindReplaceState,
+    pub(crate) spellcheck: crate::spellcheck::SpellcheckDocumentState,
     #[cfg(test)]
     full_find_scan_count: usize,
     #[cfg(test)]
@@ -1763,6 +1755,7 @@ impl OpenDocument {
             pending_source_snapshot: None,
             source_unfocused_top_rev: None,
             find_replace: FindReplaceState::default(),
+            spellcheck: crate::spellcheck::SpellcheckDocumentState::default(),
             #[cfg(test)]
             full_find_scan_count: 0,
             #[cfg(test)]
@@ -8313,7 +8306,7 @@ impl OpenDocument {
         if needle.is_empty() {
             return;
         }
-        if self.mode == DocumentMode::Source {
+        if self.mode.uses_source_buffer() {
             self.refresh_source_headings_if_dirty();
         }
         let found = self
@@ -8331,23 +8324,52 @@ impl OpenDocument {
             return;
         };
         self.active_heading = Some(h.key.clone());
-        if self.mode == DocumentMode::Source {
-            self.jump_to_source_offset(h.offset, tx);
-        } else {
-            self.unfold_ancestors_of_block(h.block_index);
-            tx.scroll_key_to(h.key, 24.0);
+        match self.mode {
+            DocumentMode::Source => {
+                self.jump_to_source_offset(h.offset, tx);
+            }
+            DocumentMode::Split => {
+                let now = tx.clock();
+                self.lock_split_scroll(ScrollOrigin::Source, now);
+                self.source_scroll_y = self.source_scroll_y_for_offset(h.offset);
+                self.jump_to_source_offset(h.offset, tx);
+                self.unfold_ancestors_of_block(h.block_index);
+                tx.scroll_key_to(h.key, 24.0);
+            }
+            DocumentMode::Preview => {
+                self.unfold_ancestors_of_block(h.block_index);
+                tx.scroll_key_to(h.key, 24.0);
+            }
         }
     }
 
     pub(crate) fn jump_to_backlink_offset(&mut self, byte_offset: usize, tx: &mut Tx) {
-        if self.mode == DocumentMode::Source {
-            self.jump_to_source_offset(byte_offset, tx);
-            return;
+        if self.mode == DocumentMode::Split {
+            self.refresh_source_headings_if_dirty();
         }
-        if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset) {
-            self.unfold_ancestors_of_block(idx);
-            if let Some(key) = self.cached_row_keys.get(idx).cloned() {
-                tx.scroll_key_to(key, 48.0);
+        match self.mode {
+            DocumentMode::Source => {
+                self.jump_to_source_offset(byte_offset, tx);
+            }
+            DocumentMode::Split => {
+                let now = tx.clock();
+                self.lock_split_scroll(ScrollOrigin::Source, now);
+                self.source_scroll_y = self.source_scroll_y_for_offset(byte_offset);
+                self.jump_to_source_offset(byte_offset, tx);
+                if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset) {
+                    self.unfold_ancestors_of_block(idx);
+                    if let Some(key) = self.cached_row_keys.get(idx).cloned() {
+                        tx.scroll_key_to(key, 48.0);
+                    }
+                }
+            }
+            DocumentMode::Preview => {
+                if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset) {
+                    self.unfold_ancestors_of_block(idx);
+                    if let Some(key) = self.cached_row_keys.get(idx).cloned() {
+                        tx.scroll_key_to(key, 48.0);
+                    }
+                }
             }
         }
     }
@@ -10074,6 +10096,56 @@ pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
     edit.set_caret(first_end);
     edit.sync_invariants();
     true
+}
+
+impl OpenDocument {
+    pub(crate) fn replace_rich_range_with_undo(
+        &mut self,
+        block_id: u64,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        self.ensure_edit_snapshot(block_id, None);
+        let replaced = match self.blocks.materialize_by_id_mut(block_id) {
+            Some(EditorBlock::Rich { edit, .. }) | Some(EditorBlock::FootnoteDef { edit, .. }) => {
+                replace_text_edit_ranges_linear_with(edit, std::slice::from_ref(&range), |_, _| {
+                    std::borrow::Cow::Borrowed(replacement)
+                })
+            }
+            _ => false,
+        };
+        if !replaced {
+            self.pending_edit_snapshot = None;
+            return false;
+        }
+        self.commit_edit_snapshot(block_id, None, false);
+        self.spellcheck.invalidate();
+        true
+    }
+
+    pub(crate) fn replace_source_range_with_undo(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        self.ensure_source_snapshot();
+        let replaced = replace_text_edit_ranges_linear_with(
+            &mut self.edit,
+            std::slice::from_ref(&range),
+            |_, _| std::borrow::Cow::Borrowed(replacement),
+        );
+        if !replaced {
+            self.pending_source_snapshot = None;
+            return false;
+        }
+        match tx {
+            Some(tx) => self.commit_source_snapshot_with_coalesce_and_tx(false, tx),
+            None => self.commit_source_snapshot_with_coalesce(false),
+        }
+        self.spellcheck.invalidate();
+        true
+    }
 }
 
 #[cfg(test)]
