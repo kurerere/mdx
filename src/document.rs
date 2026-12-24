@@ -416,16 +416,7 @@ pub(crate) fn open_link(s: &mut State, raw_url: &str, tx: &mut Tx) -> bool {
             true
         }
         LinkTarget::LocalMarkdownHeading { path, heading } => {
-            let same_doc = s
-                .active_document()
-                .and_then(OpenDocument::canonical_path)
-                .is_some_and(|p| p == path.as_path());
-            if !same_doc {
-                crate::windows::handle_open_files(s, &[path], tx);
-            }
-            if let Some(doc) = s.active_document_mut() {
-                doc.jump_to_heading_text(&heading, tx);
-            }
+            s.open_heading_link(&path, heading, tx);
             true
         }
         LinkTarget::CreateMarkdown { path } => {
@@ -8291,7 +8282,7 @@ impl OpenDocument {
         if needle.is_empty() {
             return;
         }
-        if self.mode == DocumentMode::Source {
+        if self.mode.uses_source_buffer() {
             self.refresh_source_headings_if_dirty();
         }
         let found = self
@@ -8309,23 +8300,52 @@ impl OpenDocument {
             return;
         };
         self.active_heading = Some(h.key.clone());
-        if self.mode == DocumentMode::Source {
-            self.jump_to_source_offset(h.offset, tx);
-        } else {
-            self.unfold_ancestors_of_block(h.block_index);
-            tx.scroll_key_to(h.key, 24.0);
+        match self.mode {
+            DocumentMode::Source => {
+                self.jump_to_source_offset(h.offset, tx);
+            }
+            DocumentMode::Split => {
+                let now = tx.clock();
+                self.lock_split_scroll(ScrollOrigin::Source, now);
+                self.source_scroll_y = self.source_scroll_y_for_offset(h.offset);
+                self.jump_to_source_offset(h.offset, tx);
+                self.unfold_ancestors_of_block(h.block_index);
+                tx.scroll_key_to(h.key, 24.0);
+            }
+            DocumentMode::Preview => {
+                self.unfold_ancestors_of_block(h.block_index);
+                tx.scroll_key_to(h.key, 24.0);
+            }
         }
     }
 
     pub(crate) fn jump_to_backlink_offset(&mut self, byte_offset: usize, tx: &mut Tx) {
-        if self.mode == DocumentMode::Source {
-            self.jump_to_source_offset(byte_offset, tx);
-            return;
+        if self.mode == DocumentMode::Split {
+            self.refresh_source_headings_if_dirty();
         }
-        if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset) {
-            self.unfold_ancestors_of_block(idx);
-            if let Some(key) = self.cached_row_keys.get(idx).cloned() {
-                tx.scroll_key_to(key, 48.0);
+        match self.mode {
+            DocumentMode::Source => {
+                self.jump_to_source_offset(byte_offset, tx);
+            }
+            DocumentMode::Split => {
+                let now = tx.clock();
+                self.lock_split_scroll(ScrollOrigin::Source, now);
+                self.source_scroll_y = self.source_scroll_y_for_offset(byte_offset);
+                self.jump_to_source_offset(byte_offset, tx);
+                if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset) {
+                    self.unfold_ancestors_of_block(idx);
+                    if let Some(key) = self.cached_row_keys.get(idx).cloned() {
+                        tx.scroll_key_to(key, 48.0);
+                    }
+                }
+            }
+            DocumentMode::Preview => {
+                if let Some((idx, _, _)) = self.blocks.map_source_offset_to_block(byte_offset) {
+                    self.unfold_ancestors_of_block(idx);
+                    if let Some(key) = self.cached_row_keys.get(idx).cloned() {
+                        tx.scroll_key_to(key, 48.0);
+                    }
+                }
             }
         }
     }
