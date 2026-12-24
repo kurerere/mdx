@@ -498,7 +498,9 @@ pub(crate) fn estimate_rich_content_height_with_layout(
     };
     let avail_w = (prose_w - indent).max(120.0);
     let lines = estimate_wrapped_lines(text, font_size, avail_w);
-    let extra = if kind.alert_kind().is_some() {
+    let extra = if kind.is_alert_continuation() {
+        14.0
+    } else if kind.alert_kind().is_some() {
         26.0 + 20.0 * scale
     } else if kind.is_quote() {
         2.0
@@ -1801,6 +1803,7 @@ impl MarkdownBlockSink for LazySlotSink<'_> {
         let kind = RichBlockKind::Quote {
             heading: None,
             alert: Some(alert),
+            continuation: false,
         };
         let content_height = estimate_rich_content_height(kind, "", 760.0, 1.0);
         let id = self.alloc_id();
@@ -3659,12 +3662,32 @@ impl BlockStore {
                         } => (
                             RawFingerprintKind::Other {
                                 is_empty_paragraph: meta.source_range.is_empty(),
+                                alert: None,
+                                alert_continuation: false,
+                            },
+                            meta.block_range.clone(),
+                        ),
+                        RawBlockSummary::Rich {
+                            kind:
+                                RichBlockKind::Quote {
+                                    alert: Some(alert),
+                                    continuation,
+                                    ..
+                                },
+                            ..
+                        } => (
+                            RawFingerprintKind::Other {
+                                is_empty_paragraph: false,
+                                alert: Some(*alert),
+                                alert_continuation: *continuation,
                             },
                             meta.block_range.clone(),
                         ),
                         _ => (
                             RawFingerprintKind::Other {
                                 is_empty_paragraph: false,
+                                alert: None,
+                                alert_continuation: false,
                             },
                             meta.block_range.clone(),
                         ),
@@ -3699,10 +3722,20 @@ impl BlockStore {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RawFingerprintKind {
-    Bullet { level: u8 },
-    Task { level: u8 },
-    Numbered { level: u8 },
-    Other { is_empty_paragraph: bool },
+    Bullet {
+        level: u8,
+    },
+    Task {
+        level: u8,
+    },
+    Numbered {
+        level: u8,
+    },
+    Other {
+        is_empty_paragraph: bool,
+        alert: Option<AlertKind>,
+        alert_continuation: bool,
+    },
 }
 
 pub(crate) enum FingerprintSlot {
@@ -3813,6 +3846,7 @@ impl FingerprintSnapshot {
 
 trait MarkdownSlotSource {
     fn is_list(&self) -> bool;
+    fn alert_group_info(&self) -> (Option<AlertKind>, bool);
     fn is_empty_paragraph(&self) -> bool;
     fn write_markdown<W: fmt::Write>(
         &self,
@@ -3825,6 +3859,21 @@ trait MarkdownSlotSource {
 impl MarkdownSlotSource for BlockSlot {
     fn is_list(&self) -> bool {
         BlockSlot::is_list(self)
+    }
+
+    fn alert_group_info(&self) -> (Option<AlertKind>, bool) {
+        match self {
+            Self::Edited(block) => match block.as_ref() {
+                EditorBlock::Rich { kind, .. } => (kind.alert_kind(), kind.is_alert_continuation()),
+                _ => (None, false),
+            },
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich { kind, .. } => {
+                    (kind.alert_kind(), kind.is_alert_continuation())
+                }
+                _ => (None, false),
+            },
+        }
     }
 
     fn is_empty_paragraph(&self) -> bool {
@@ -3909,6 +3958,22 @@ impl MarkdownSlotSource for FingerprintSlot {
         }
     }
 
+    fn alert_group_info(&self) -> (Option<AlertKind>, bool) {
+        match self {
+            Self::Raw {
+                kind:
+                    RawFingerprintKind::Other {
+                        alert,
+                        alert_continuation,
+                        ..
+                    },
+                ..
+            } => (*alert, *alert_continuation),
+            Self::Raw { .. } => (None, false),
+            Self::Edited(block) => block.alert_group_info(),
+        }
+    }
+
     fn is_empty_paragraph(&self) -> bool {
         match self {
             Self::Edited(block) => block.is_empty_paragraph(),
@@ -3916,6 +3981,7 @@ impl MarkdownSlotSource for FingerprintSlot {
                 kind:
                     RawFingerprintKind::Other {
                         is_empty_paragraph: true,
+                        ..
                     },
                 ..
             } => true,
@@ -3988,13 +4054,18 @@ fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
 
     let mut ordered_counters = [0usize; 4];
     let mut prev_list = false;
+    let mut prev_alert: Option<AlertKind> = None;
     let mut tail_tracker = TailNewlineWriter::new(out);
     let mut tracked_range = None;
 
     for (idx, slot) in slots.iter().enumerate() {
         let cur_list = slot.is_list();
+        let (cur_alert, cur_continuation) = slot.alert_group_info();
+        let joins_alert = cur_continuation && cur_alert.is_some() && prev_alert == cur_alert;
         if idx > 0 {
-            if cur_list && prev_list {
+            if joins_alert {
+                tail_tracker.write_str("\n>\n")?;
+            } else if cur_list && prev_list {
                 tail_tracker.write_char('\n')?;
             } else {
                 tail_tracker.write_str("\n\n")?;
@@ -4002,11 +4073,18 @@ fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
         }
 
         let slot_start = tail_tracker.bytes_written;
+        if cur_continuation
+            && !joins_alert
+            && let Some(alert_kind) = cur_alert
+        {
+            writeln!(&mut tail_tracker, "> [!{}]", alert_kind.marker())?;
+        }
         slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
         if track_idx == Some(idx) {
             tracked_range = Some(slot_start..tail_tracker.bytes_written);
         }
         prev_list = cur_list;
+        prev_alert = cur_alert;
     }
 
     if !ref_defs.trim().is_empty() {
@@ -4443,9 +4521,10 @@ fn materialize_raw_block(
             } else if let RichBlockKind::Quote {
                 heading: None,
                 alert,
+                continuation,
             } = *kind
             {
-                let without_header = if alert.is_some() {
+                let without_header = if alert.is_some() && !continuation {
                     strip_alert_header_line(raw_slice)
                 } else {
                     raw_slice
@@ -6378,6 +6457,7 @@ let count = 42;
             RichBlockKind::Quote {
                 heading: None,
                 alert: None,
+                continuation: false,
             },
             "Same body text",
             760.0,
@@ -6387,6 +6467,7 @@ let count = 42;
             RichBlockKind::Quote {
                 heading: None,
                 alert: Some(AlertKind::Note),
+                continuation: false,
             },
             "Same body text",
             760.0,
@@ -6422,6 +6503,7 @@ let count = 42;
                         RichBlockKind::Quote {
                             heading: None,
                             alert: expected_alert,
+                            continuation: false,
                         }
                     );
                     assert_eq!(edit.text, expected_text);
@@ -6586,6 +6668,69 @@ let count = 42;
                     .saturating_mul(80)
                     .max(std::time::Duration::from_millis(100)),
             "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn lazy_store_multi_paragraph_alert_partial_edit_preserves_single_header() {
+        let md = concat!(
+            "> [!NOTE]\n",
+            "> First paragraph.\n",
+            ">\n",
+            "> Second paragraph.\n",
+            ">\n",
+            "> Third paragraph.\n",
+        );
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.to_markdown(), md);
+
+        // Edit only the middle paragraph while the first and third remain raw.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(1) {
+            edit.text = "Second paragraph edited.".to_owned();
+        }
+        store.touched = true;
+        assert!(matches!(store.slots[0], BlockSlot::Raw(_)));
+        assert!(matches!(store.slots[1], BlockSlot::Edited(_)));
+        assert!(matches!(store.slots[2], BlockSlot::Raw(_)));
+
+        let expected_after_mid = concat!(
+            "> [!NOTE]\n",
+            "> First paragraph.\n",
+            ">\n",
+            "> Second paragraph edited.\n",
+            ">\n",
+            "> Third paragraph.\n",
+        );
+        assert_eq!(store.to_markdown(), expected_after_mid);
+        assert_eq!(
+            store.to_markdown().matches("[!NOTE]").count(),
+            1,
+            "must not duplicate alert marker"
+        );
+        assert_eq!(
+            store.fingerprint_snapshot(LineEnding::Lf).compute(),
+            store.content_fingerprint_with_ending(LineEnding::Lf)
+        );
+
+        // Now edit the first paragraph while the third stays raw.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(0) {
+            edit.text = "First paragraph edited.".to_owned();
+        }
+        let expected_after_first = concat!(
+            "> [!NOTE]\n",
+            "> First paragraph edited.\n",
+            ">\n",
+            "> Second paragraph edited.\n",
+            ">\n",
+            "> Third paragraph.\n",
+        );
+        assert_eq!(store.to_markdown(), expected_after_first);
+        assert_eq!(
+            store.fingerprint_snapshot(LineEnding::Lf).compute(),
+            store.content_fingerprint_with_ending(LineEnding::Lf)
         );
     }
 }

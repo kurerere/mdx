@@ -1,7 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{Event, LinkType, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, MetadataBlockKind, Parser, Tag, TagEnd};
 use rune::{Align, El, ScrollSpec, Side, Tx, col, row, text};
 use rune_kit::{Kit, ScrollBar};
 
@@ -44,6 +44,46 @@ pub(crate) struct BacklinkEntry {
     pub(crate) snippet: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TagOccurrence {
+    /// Normalized lowercase tag path without leading `#`, e.g. `"inbox/to-read"`.
+    pub(crate) normalized: String,
+    /// Display tag path without leading `#`, preserving original casing, e.g. `"Inbox/To-Read"`.
+    pub(crate) display: String,
+    pub(crate) line_number: usize,
+    pub(crate) byte_offset: usize,
+    pub(crate) byte_end: usize,
+    pub(crate) snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TagNoteEntry {
+    pub(crate) note_path: PathBuf,
+    pub(crate) note_canonical: PathBuf,
+    pub(crate) note_name: String,
+    pub(crate) note_relative: String,
+    pub(crate) line_number: usize,
+    pub(crate) byte_offset: usize,
+    pub(crate) snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TagTreeNode {
+    pub(crate) full_normalized: String,
+    pub(crate) segment: String,
+    pub(crate) full_display: String,
+    pub(crate) direct_notes: Vec<TagNoteEntry>,
+    pub(crate) total_note_count: usize,
+    pub(crate) children: Vec<TagTreeNode>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TagSortOrder {
+    #[default]
+    NameAsc,
+    CountDesc,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkspaceLinkIndex {
     pub(crate) root: Option<PathBuf>,
@@ -56,6 +96,9 @@ pub(crate) struct WorkspaceLinkIndex {
     pub(crate) notes: Vec<WorkspaceNote>,
     pub(crate) outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
     pub(crate) backlinks: HashMap<PathBuf, Vec<BacklinkEntry>>,
+    pub(crate) file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
+    pub(crate) tag_tree: Vec<TagTreeNode>,
+    pub(crate) total_unique_tags: usize,
 }
 
 impl WorkspaceLinkIndex {
@@ -69,6 +112,9 @@ impl WorkspaceLinkIndex {
         self.notes.clear();
         self.outgoing.clear();
         self.backlinks.clear();
+        self.file_tags.clear();
+        self.tag_tree.clear();
+        self.total_unique_tags = 0;
         self.rev = self.rev.wrapping_add(1);
     }
 
@@ -87,6 +133,7 @@ impl WorkspaceLinkIndex {
         self.index_gen
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_full_scan(
         &mut self,
         root: PathBuf,
@@ -94,6 +141,7 @@ impl WorkspaceLinkIndex {
         index_gen: u64,
         notes: Vec<WorkspaceNote>,
         outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
+        file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
         truncated: bool,
     ) -> bool {
         if self.root.as_deref() != Some(root.as_path()) || self.index_gen != index_gen {
@@ -105,11 +153,14 @@ impl WorkspaceLinkIndex {
         self.truncated = truncated;
         self.notes = notes;
         self.outgoing = outgoing;
+        self.file_tags = file_tags;
         self.rebuild_backlinks();
+        self.rebuild_tags();
         self.rev = self.rev.wrapping_add(1);
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_file_refresh(
         &mut self,
         root: &Path,
@@ -118,6 +169,7 @@ impl WorkspaceLinkIndex {
         removed_path: Option<PathBuf>,
         removed_canonical: Option<PathBuf>,
         links: Vec<OutgoingLink>,
+        tags: Vec<TagOccurrence>,
     ) -> bool {
         if self.root.as_deref() != Some(root) || self.index_gen != index_gen {
             return false;
@@ -141,17 +193,20 @@ impl WorkspaceLinkIndex {
             for canon in removed_canons {
                 if !self.notes.iter().any(|n| n.canonical_path == canon) {
                     self.outgoing.remove(&canon);
+                    self.file_tags.remove(&canon);
                 }
             }
             if let Some(rc) = removed_canonical
                 && !self.notes.iter().any(|n| n.canonical_path == rc)
             {
                 self.outgoing.remove(&rc);
+                self.file_tags.remove(&rc);
             }
             if let Some(rp) = removed_path
                 && !self.notes.iter().any(|n| n.canonical_path == rp)
             {
                 self.outgoing.remove(&rp);
+                self.file_tags.remove(&rp);
             }
         }
         if let Some(note) = note {
@@ -162,9 +217,15 @@ impl WorkspaceLinkIndex {
                 self.notes.push(note);
                 sort_workspace_notes(&mut self.notes);
             }
-            self.outgoing.insert(canon, links);
+            self.outgoing.insert(canon.clone(), links);
+            if tags.is_empty() {
+                self.file_tags.remove(&canon);
+            } else {
+                self.file_tags.insert(canon, tags);
+            }
         }
         self.rebuild_backlinks();
+        self.rebuild_tags();
         self.rev = self.rev.wrapping_add(1);
         true
     }
@@ -191,9 +252,11 @@ impl WorkspaceLinkIndex {
             }
         });
         let outgoing_before = self.outgoing.len();
+        let tags_before = self.file_tags.len();
         for canon in removed_canons {
             if !self.notes.iter().any(|n| n.canonical_path == canon) {
                 self.outgoing.remove(&canon);
+                self.file_tags.remove(&canon);
             }
         }
         self.outgoing.retain(|k, _| {
@@ -202,8 +265,18 @@ impl WorkspaceLinkIndex {
                 .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc));
             !(matches_raw || matches_canon) || self.notes.iter().any(|n| &n.canonical_path == k)
         });
-        if self.notes.len() != before || self.outgoing.len() != outgoing_before {
+        self.file_tags.retain(|k, _| {
+            let matches_raw = crate::folder_tree::path_matches_or_descends(k, deleted_path);
+            let matches_canon = deleted_canonical
+                .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc));
+            !(matches_raw || matches_canon) || self.notes.iter().any(|n| &n.canonical_path == k)
+        });
+        if self.notes.len() != before
+            || self.outgoing.len() != outgoing_before
+            || self.file_tags.len() != tags_before
+        {
             self.rebuild_backlinks();
+            self.rebuild_tags();
             self.rev = self.rev.wrapping_add(1);
             true
         } else {
@@ -300,6 +373,162 @@ impl WorkspaceLinkIndex {
             }
         }
         &[]
+    }
+
+    pub(crate) fn rebuild_tags(&mut self) {
+        self.tag_tree.clear();
+        self.total_unique_tags = 0;
+
+        #[derive(Default)]
+        struct BuilderNode {
+            full_normalized: String,
+            segment: String,
+            full_display: String,
+            direct_notes: Vec<TagNoteEntry>,
+            unique_note_canons: HashSet<PathBuf>,
+            children: BTreeMap<String, BuilderNode>,
+        }
+
+        impl BuilderNode {
+            fn into_tree(self) -> TagTreeNode {
+                let mut direct_notes = self.direct_notes;
+                direct_notes.sort_by(|a, b| {
+                    a.note_relative
+                        .to_lowercase()
+                        .cmp(&b.note_relative.to_lowercase())
+                        .then_with(|| a.note_relative.cmp(&b.note_relative))
+                        .then_with(|| a.line_number.cmp(&b.line_number))
+                        .then_with(|| a.byte_offset.cmp(&b.byte_offset))
+                });
+                let children: Vec<TagTreeNode> = self
+                    .children
+                    .into_values()
+                    .map(BuilderNode::into_tree)
+                    .collect();
+                TagTreeNode {
+                    full_normalized: self.full_normalized,
+                    segment: self.segment,
+                    full_display: self.full_display,
+                    direct_notes,
+                    total_note_count: self.unique_note_canons.len(),
+                    children,
+                }
+            }
+        }
+
+        let note_by_canon: HashMap<&Path, &WorkspaceNote> = self
+            .notes
+            .iter()
+            .map(|n| (n.canonical_path.as_path(), n))
+            .collect();
+
+        let mut roots: BTreeMap<String, BuilderNode> = BTreeMap::new();
+        let mut distinct_tags: HashSet<String> = HashSet::new();
+
+        for note in &self.notes {
+            let Some(tags) = self.file_tags.get(&note.canonical_path) else {
+                continue;
+            };
+            let note_name = note
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| note.relative_path.clone());
+            // Track the first occurrence per exact normalized tag in this note so each note
+            // appears at most once in a tag's direct_notes list.
+            let mut seen_exact_in_note: HashSet<&str> = HashSet::new();
+            for occ in tags {
+                if !note_by_canon.contains_key(note.canonical_path.as_path()) {
+                    continue;
+                }
+                let is_first_for_exact = seen_exact_in_note.insert(occ.normalized.as_str());
+                distinct_tags.insert(occ.normalized.clone());
+
+                let norm_segs: Vec<&str> = occ.normalized.split('/').collect();
+                let disp_segs: Vec<&str> = occ.display.split('/').collect();
+                let mut current_map = &mut roots;
+                let mut acc_norm = String::new();
+                let mut acc_disp = String::new();
+
+                for (idx, &seg_norm) in norm_segs.iter().enumerate() {
+                    let seg_disp = disp_segs.get(idx).copied().unwrap_or(seg_norm);
+                    if !acc_norm.is_empty() {
+                        acc_norm.push('/');
+                        acc_disp.push('/');
+                    }
+                    acc_norm.push_str(seg_norm);
+                    acc_disp.push_str(seg_disp);
+
+                    let node =
+                        current_map
+                            .entry(seg_norm.to_owned())
+                            .or_insert_with(|| BuilderNode {
+                                full_normalized: acc_norm.clone(),
+                                segment: seg_disp.to_owned(),
+                                full_display: acc_disp.clone(),
+                                ..BuilderNode::default()
+                            });
+                    node.unique_note_canons.insert(note.canonical_path.clone());
+                    if idx + 1 == norm_segs.len() && is_first_for_exact {
+                        node.direct_notes.push(TagNoteEntry {
+                            note_path: note.path.clone(),
+                            note_canonical: note.canonical_path.clone(),
+                            note_name: note_name.clone(),
+                            note_relative: note.relative_path.clone(),
+                            line_number: occ.line_number,
+                            byte_offset: occ.byte_offset,
+                            snippet: occ.snippet.clone(),
+                        });
+                    }
+                    current_map = &mut node.children;
+                }
+            }
+        }
+
+        self.total_unique_tags = distinct_tags.len();
+        self.tag_tree = roots.into_values().map(BuilderNode::into_tree).collect();
+    }
+
+    pub(crate) fn sorted_tag_tree(&self, sort: TagSortOrder) -> Vec<TagTreeNode> {
+        fn sort_nodes(nodes: &mut [TagTreeNode], sort: TagSortOrder) {
+            for node in nodes.iter_mut() {
+                sort_nodes(&mut node.children, sort);
+            }
+            nodes.sort_by(|a, b| match sort {
+                TagSortOrder::NameAsc => a
+                    .full_normalized
+                    .cmp(&b.full_normalized)
+                    .then_with(|| a.full_display.cmp(&b.full_display)),
+                TagSortOrder::CountDesc => b
+                    .total_note_count
+                    .cmp(&a.total_note_count)
+                    .then_with(|| a.full_normalized.cmp(&b.full_normalized)),
+            });
+        }
+
+        let mut tree = self.tag_tree.clone();
+        sort_nodes(&mut tree, sort);
+        tree
+    }
+
+    pub(crate) fn notes_matching_tag_filters(&self, filters: &[String]) -> HashSet<PathBuf> {
+        let mut matched = HashSet::new();
+        if filters.is_empty() {
+            return matched;
+        }
+        for note in &self.notes {
+            let Some(tags) = self.file_tags.get(&note.canonical_path) else {
+                continue;
+            };
+            if filters.iter().all(|filter| {
+                tags.iter()
+                    .any(|occ| tag_matches_filter(&occ.normalized, filter))
+            }) {
+                matched.insert(note.canonical_path.clone());
+                matched.insert(note.path.clone());
+            }
+        }
+        matched
     }
 }
 
@@ -488,36 +717,347 @@ pub(crate) fn resolve_relative_md_to_canonical(
     }
 }
 
-pub(crate) fn extract_links_from_markdown(source: &str) -> Vec<OutgoingLink> {
-    if source.is_empty() || !source.contains('[') {
-        return Vec::new();
+pub(crate) fn normalize_tag_name(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return None;
     }
-    let mut links = Vec::new();
-    let parser = Parser::new_ext(source, markdown_options()).into_offset_iter();
-    for (event, range) in parser {
-        if let Event::Start(Tag::Link {
-            link_type,
-            dest_url,
-            ..
-        }) = event
-        {
-            let is_wikilink = matches!(link_type, LinkType::WikiLink { .. });
-            let raw_target = dest_url.into_string();
-            if !is_wikilink && has_uri_scheme(&raw_target) {
+    let mut has_non_numeric = false;
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            return None;
+        }
+        for ch in seg.chars() {
+            if ch.is_alphabetic() || ch == '_' {
+                has_non_numeric = true;
+            } else if ch.is_numeric() || ch == '-' {
+                // Allowed, but does not by itself satisfy non-numeric requirement.
+            } else {
+                return None;
+            }
+        }
+    }
+    if !has_non_numeric {
+        return None;
+    }
+    Some((trimmed.to_lowercase(), trimmed.to_owned()))
+}
+
+pub(crate) fn tag_matches_filter(tag_normalized: &str, filter_normalized: &str) -> bool {
+    if filter_normalized.is_empty() {
+        return false;
+    }
+    tag_normalized == filter_normalized
+        || (tag_normalized.starts_with(filter_normalized)
+            && tag_normalized.as_bytes().get(filter_normalized.len()) == Some(&b'/'))
+}
+
+fn is_valid_tag_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/')
+}
+
+fn is_valid_tag_left_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '（' | '【' | '「' | '《' | ',')
+        }
+    }
+}
+
+fn extract_frontmatter_tags(
+    source: &str,
+    yaml_start: usize,
+    yaml_text: &str,
+    out: &mut Vec<TagOccurrence>,
+) {
+    let mut cursor = 0usize;
+    let mut in_tags_block = false;
+
+    while cursor < yaml_text.len() {
+        let line_rel_start = cursor;
+        let line_rel_end = yaml_text[cursor..]
+            .find('\n')
+            .map_or(yaml_text.len(), |i| cursor + i);
+        cursor = if line_rel_end < yaml_text.len() {
+            line_rel_end + 1
+        } else {
+            yaml_text.len()
+        };
+
+        let raw_line = yaml_text[line_rel_start..line_rel_end].trim_end_matches('\r');
+        let trimmed_start_len = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line[trimmed_start_len..].trim_end();
+
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if in_tags_block {
+            if let Some(after_dash) = trimmed.strip_prefix('-')
+                && (after_dash.is_empty() || after_dash.starts_with([' ', '\t']))
+            {
+                let item_leading = after_dash.len() - after_dash.trim_start().len();
+                let item_raw = strip_yaml_inline_comment(after_dash.trim());
+                let item_offset =
+                    yaml_start + line_rel_start + trimmed_start_len + 1 + item_leading;
+                push_yaml_tag_value(source, item_raw, item_offset, out);
                 continue;
             }
-            let offset = range.start.min(source.len());
-            let (line_number, snippet) = line_and_snippet_at(source, offset);
-            links.push(OutgoingLink {
-                raw_target,
-                is_wikilink,
+            // Non-list line ends the block sequence.
+            in_tags_block = false;
+        }
+
+        // Only top-level keys (indent 0) can start `tags:` / `tag:`.
+        if trimmed_start_len != 0 {
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if !key.eq_ignore_ascii_case("tags") && !key.eq_ignore_ascii_case("tag") {
+            continue;
+        }
+
+        let rest_leading = rest.len() - rest.trim_start().len();
+        let val_start_abs = yaml_start + line_rel_start + key.len() + 1 + rest_leading;
+        let value = strip_yaml_inline_comment(rest.trim());
+        if value.is_empty() {
+            in_tags_block = true;
+            continue;
+        }
+
+        if let Some(inner) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let inner_start_abs = val_start_abs + 1;
+            let mut item_cursor = 0usize;
+            for part in inner.split(',') {
+                let part_leading = part.len() - part.trim_start().len();
+                let part_abs = inner_start_abs + item_cursor + part_leading;
+                push_yaml_tag_value(source, part.trim(), part_abs, out);
+                item_cursor += part.len() + 1;
+            }
+        } else if value.contains(',') {
+            let mut item_cursor = 0usize;
+            for part in value.split(',') {
+                let part_leading = part.len() - part.trim_start().len();
+                let part_abs = val_start_abs + item_cursor + part_leading;
+                push_yaml_tag_value(source, part.trim(), part_abs, out);
+                item_cursor += part.len() + 1;
+            }
+        } else {
+            push_yaml_tag_value(source, value, val_start_abs, out);
+        }
+    }
+}
+
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && i > 0 && bytes[i - 1].is_ascii_whitespace() => {
+                return raw[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
+fn push_yaml_tag_value(
+    source: &str,
+    raw_value: &str,
+    raw_offset: usize,
+    out: &mut Vec<TagOccurrence>,
+) {
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (unquoted, quote_shift) = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    {
+        if trimmed.len() >= 2 {
+            (&trimmed[1..trimmed.len() - 1], 1usize)
+        } else {
+            return;
+        }
+    } else {
+        (trimmed, 0usize)
+    };
+    let Some((normalized, display)) = normalize_tag_name(unquoted) else {
+        return;
+    };
+    let offset = (raw_offset + quote_shift).min(source.len());
+    let byte_end = (offset + unquoted.len()).min(source.len());
+    let (line_number, snippet) = line_and_snippet_at(source, offset);
+    out.push(TagOccurrence {
+        normalized,
+        display,
+        line_number,
+        byte_offset: offset,
+        byte_end,
+        snippet,
+    });
+}
+
+fn extract_inline_tags_from_text_event(
+    source: &str,
+    text: &str,
+    range: std::ops::Range<usize>,
+    out: &mut Vec<TagOccurrence>,
+) {
+    if !text.contains('#') {
+        return;
+    }
+    let safe_start = source.floor_char_boundary(range.start.min(source.len()));
+    let safe_end = source.floor_char_boundary(range.end.min(source.len()));
+    let exact_slice = source.get(safe_start..safe_end) == Some(text);
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'#' {
+            i += 1;
+            continue;
+        }
+        let prev_char = if i > 0 {
+            text[..i].chars().next_back()
+        } else if safe_start > 0 {
+            source[..safe_start].chars().next_back()
+        } else {
+            None
+        };
+        if !is_valid_tag_left_boundary(prev_char) {
+            i += 1;
+            continue;
+        }
+        let tag_start = i + 1;
+        let mut tag_end = tag_start;
+        for (rel_idx, ch) in text[tag_start..].char_indices() {
+            if is_valid_tag_char(ch) {
+                tag_end = tag_start + rel_idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let raw_tag = &text[tag_start..tag_end];
+        let trimmed_tag = raw_tag.trim_end_matches('/');
+        let effective_end = tag_start + trimmed_tag.len();
+        if let Some((normalized, display)) = normalize_tag_name(trimmed_tag) {
+            let (byte_offset, byte_end) = if exact_slice {
+                (
+                    safe_start + i,
+                    (safe_start + effective_end).min(source.len()),
+                )
+            } else {
+                let needle = format!("#{trimmed_tag}");
+                if let Some(rel) = source[safe_start..safe_end].find(&needle) {
+                    (safe_start + rel, safe_start + rel + needle.len())
+                } else {
+                    (safe_start, safe_end)
+                }
+            };
+            let (line_number, snippet) = line_and_snippet_at(source, byte_offset);
+            out.push(TagOccurrence {
+                normalized,
+                display,
                 line_number,
-                byte_offset: offset,
+                byte_offset,
+                byte_end,
                 snippet,
             });
         }
+        i = effective_end.max(i + 1);
     }
-    links
+}
+
+pub(crate) fn extract_links_and_tags_from_markdown(
+    source: &str,
+) -> (Vec<OutgoingLink>, Vec<TagOccurrence>) {
+    if source.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let may_have_links = source.contains('[');
+    let may_have_tags = source.contains('#') || source.starts_with("---");
+    if !may_have_links && !may_have_tags {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut links = Vec::new();
+    let mut tags = Vec::new();
+    let mut in_metadata_block = false;
+    let mut in_code_block = false;
+    let mut in_heading = false;
+    let mut autolink_depth = 0usize;
+
+    let parser = Parser::new_ext(source, markdown_options()).into_offset_iter();
+    for (event, range) in parser {
+        match event {
+            Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)) => {
+                in_metadata_block = true;
+            }
+            Event::End(TagEnd::MetadataBlock(MetadataBlockKind::YamlStyle)) => {
+                in_metadata_block = false;
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                in_code_block = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+            }
+            Event::Start(Tag::Heading { .. }) => {
+                in_heading = true;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                in_heading = false;
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                if matches!(link_type, LinkType::Autolink | LinkType::Email) {
+                    autolink_depth += 1;
+                }
+                if may_have_links {
+                    let is_wikilink = matches!(link_type, LinkType::WikiLink { .. });
+                    let raw_target = dest_url.into_string();
+                    if is_wikilink || !has_uri_scheme(&raw_target) {
+                        let offset = range.start.min(source.len());
+                        let (line_number, snippet) = line_and_snippet_at(source, offset);
+                        links.push(OutgoingLink {
+                            raw_target,
+                            is_wikilink,
+                            line_number,
+                            byte_offset: offset,
+                            snippet,
+                        });
+                    }
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                autolink_depth = autolink_depth.saturating_sub(1);
+            }
+            Event::Text(text) => {
+                if in_metadata_block {
+                    extract_frontmatter_tags(source, range.start, &text, &mut tags);
+                } else if !in_code_block && !in_heading && autolink_depth == 0 {
+                    extract_inline_tags_from_text_event(source, &text, range, &mut tags);
+                }
+            }
+            _ => {}
+        }
+    }
+    (links, tags)
+}
+
+pub(crate) fn extract_tags_from_markdown(source: &str) -> Vec<TagOccurrence> {
+    extract_links_and_tags_from_markdown(source).1
 }
 
 fn line_and_snippet_at(source: &str, byte_offset: usize) -> (usize, String) {
@@ -615,6 +1155,7 @@ pub(crate) enum LinkIndexResult {
         index_gen: u64,
         notes: Vec<WorkspaceNote>,
         outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
+        file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
         truncated: bool,
     },
     FileRefresh {
@@ -625,6 +1166,7 @@ pub(crate) enum LinkIndexResult {
         removed_path: Option<PathBuf>,
         removed_canonical: Option<PathBuf>,
         links: Vec<OutgoingLink>,
+        tags: Vec<TagOccurrence>,
     },
 }
 
@@ -732,6 +1274,7 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
             let root_canonical = crate::windows::canonicalize_path(&scan.root);
             let mut notes = Vec::new();
             let mut outgoing = HashMap::new();
+            let mut file_tags = HashMap::new();
             let mut truncated = false;
 
             if let Ok(outcome) = scan_recursive_files(&scan.root, false, scan.max_files) {
@@ -753,12 +1296,15 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                     if !is_within_root(&canon, root_canonical.as_deref()) {
                         continue;
                     }
-                    let links = read_markdown_capped(&file.path, scan.max_file_bytes)
-                        .map(|content| extract_links_from_markdown(&content))
+                    let (links, tags) = read_markdown_capped(&file.path, scan.max_file_bytes)
+                        .map(|content| extract_links_and_tags_from_markdown(&content))
                         .unwrap_or_default();
                     let note = build_workspace_note(&scan.root, file.path, canon.clone());
                     notes.push(note);
-                    outgoing.insert(canon, links);
+                    outgoing.insert(canon.clone(), links);
+                    if !tags.is_empty() {
+                        file_tags.insert(canon, tags);
+                    }
                 }
                 sort_workspace_notes(&mut notes);
             }
@@ -771,6 +1317,7 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                     index_gen: scan.index_gen,
                     notes,
                     outgoing,
+                    file_tags,
                     truncated,
                 },
                 scan.wake_handle,
@@ -791,6 +1338,7 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                         removed_path: Some(rf.file_path),
                         removed_canonical,
                         links: Vec::new(),
+                        tags: Vec::new(),
                     },
                     rf.wake_handle,
                 );
@@ -808,6 +1356,7 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                         removed_path: None,
                         removed_canonical: None,
                         links: Vec::new(),
+                        tags: Vec::new(),
                     },
                     rf.wake_handle,
                 );
@@ -822,12 +1371,13 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                         removed_path: None,
                         removed_canonical: None,
                         links: Vec::new(),
+                        tags: Vec::new(),
                     },
                     rf.wake_handle,
                 );
             }
-            let links = read_markdown_capped(&rf.file_path, rf.max_file_bytes)
-                .map(|content| extract_links_from_markdown(&content))
+            let (links, tags) = read_markdown_capped(&rf.file_path, rf.max_file_bytes)
+                .map(|content| extract_links_and_tags_from_markdown(&content))
                 .unwrap_or_default();
             let note_path = if rf.file_path.starts_with(&rf.root) {
                 rf.file_path
@@ -849,6 +1399,7 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                     removed_path: None,
                     removed_canonical: None,
                     links,
+                    tags,
                 },
                 rf.wake_handle,
             )
@@ -1519,6 +2070,7 @@ mod tests {
                 index_gen,
                 notes,
                 outgoing,
+                file_tags,
                 truncated,
                 ..
             } => {
@@ -1528,6 +2080,7 @@ mod tests {
                     index_gen,
                     notes,
                     outgoing,
+                    file_tags,
                     truncated,
                 ));
             }
@@ -1570,6 +2123,7 @@ mod tests {
                 removed_path,
                 removed_canonical,
                 links,
+                tags,
                 ..
             } = res
             {
@@ -1580,6 +2134,7 @@ mod tests {
                     removed_path,
                     removed_canonical,
                     links,
+                    tags,
                 ));
             }
         }
@@ -1597,6 +2152,7 @@ mod tests {
             None,
             gen1,
             Vec::new(),
+            HashMap::new(),
             HashMap::new(),
             false,
         ));
@@ -1648,6 +2204,189 @@ mod tests {
         assert_eq!(dups.len(), 2);
         assert_eq!(dups[0].insert_target, "a/Dup");
         assert_eq!(dups[1].insert_target, "b/Dup");
+    }
+
+    #[test]
+    fn extract_tags_handles_yaml_inline_block_single_and_inline_tokens() {
+        let inline_list = "---\ntitle: Note\ntags: [Inbox/To-Read, \"Project/Alpha\", '#review']\n---\n\nBody with #Work/Urgent and (#Solo) and #中文/标签.\n";
+        let tags = extract_tags_from_markdown(inline_list);
+        let pairs: Vec<(&str, &str, usize)> = tags
+            .iter()
+            .map(|t| (t.normalized.as_str(), t.display.as_str(), t.line_number))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("inbox/to-read", "Inbox/To-Read", 3),
+                ("project/alpha", "Project/Alpha", 3),
+                ("review", "review", 3),
+                ("work/urgent", "Work/Urgent", 6),
+                ("solo", "Solo", 6),
+                ("中文/标签", "中文/标签", 6),
+            ]
+        );
+
+        let block_list = "---\ntags:\n  - Inbox/To-Read\n  - \"#review\" # trailing comment\nauthor: Alice\n---\n";
+        let block_tags = extract_tags_from_markdown(block_list);
+        let block_norm: Vec<(&str, usize)> = block_tags
+            .iter()
+            .map(|t| (t.normalized.as_str(), t.line_number))
+            .collect();
+        assert_eq!(block_norm, vec![("inbox/to-read", 3), ("review", 4)]);
+
+        let single_str = "---\ntags: SoloTag\n---\nPlain paragraph.\n";
+        let single_tags = extract_tags_from_markdown(single_str);
+        assert_eq!(single_tags.len(), 1);
+        assert_eq!(single_tags[0].normalized, "solotag");
+        assert_eq!(single_tags[0].display, "SoloTag");
+        assert_eq!(single_tags[0].line_number, 2);
+    }
+
+    #[test]
+    fn extract_tags_ignores_code_links_urls_headings_and_numeric_fragments() {
+        let md = "\
+# Heading #heading-tag
+## Subheading
+
+Real #valid-tag and #nested/child here.
+
+Inline code `#inline-code-tag` and numeric #123 and #2024/01 and mid#word and C#.
+
+[link label](https://example.com#link-dest-tag)
+[local](other.md#local-anchor)
+<https://example.com/page#autolink-tag>
+Bare URL https://example.com/path#bare-url-tag should be ignored.
+
+```rust
+let x = \"#fenced-code-tag\";
+// #another-code-tag
+```
+";
+        let tags = extract_tags_from_markdown(md);
+        let norms: Vec<&str> = tags.iter().map(|t| t.normalized.as_str()).collect();
+        assert_eq!(norms, vec!["valid-tag", "nested/child"]);
+    }
+
+    #[test]
+    fn workspace_tag_index_builds_hierarchy_dedupes_counts_sorts_and_refreshes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let a = root.join("a.md");
+        let b = root.join("sub/b.md");
+        let c = root.join("c.md");
+        std::fs::write(&a, "---\ntags: [Inbox, Inbox/To-Read]\n---\nBody #inbox\n").unwrap();
+        std::fs::write(&b, "Read later #inbox/to-read and #project/alpha\n").unwrap();
+        std::fs::write(&c, "Other #inbox2 and #zebra\n").unwrap();
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        let mut worker = LinkIndexWorker::new();
+        worker.enqueue_full_scan(LinkIndexFullScanJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            index_gen: gen1,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        for res in worker.drain_completed() {
+            if let LinkIndexResult::FullScan {
+                root: r,
+                root_canonical,
+                index_gen,
+                notes,
+                outgoing,
+                file_tags,
+                truncated,
+                ..
+            } = res
+            {
+                assert!(index.apply_full_scan(
+                    r,
+                    root_canonical,
+                    index_gen,
+                    notes,
+                    outgoing,
+                    file_tags,
+                    truncated,
+                ));
+            }
+        }
+
+        // `#inbox` has 2 unique notes (a.md has both #inbox and #inbox/to-read, counted once; b.md has #inbox/to-read).
+        let by_name = index.sorted_tag_tree(TagSortOrder::NameAsc);
+        let root_names: Vec<(&str, usize)> = by_name
+            .iter()
+            .map(|n| (n.full_normalized.as_str(), n.total_note_count))
+            .collect();
+        assert_eq!(
+            root_names,
+            vec![("inbox", 2), ("inbox2", 1), ("project", 1), ("zebra", 1)]
+        );
+        let inbox_node = &by_name[0];
+        assert_eq!(inbox_node.direct_notes.len(), 1);
+        assert_eq!(inbox_node.children.len(), 1);
+        assert_eq!(inbox_node.children[0].full_normalized, "inbox/to-read");
+        assert_eq!(inbox_node.children[0].total_note_count, 2);
+
+        // Sort by count descending puts `inbox` (2) first.
+        let by_count = index.sorted_tag_tree(TagSortOrder::CountDesc);
+        assert_eq!(by_count[0].full_normalized, "inbox");
+        assert_eq!(by_count[0].total_note_count, 2);
+
+        // Filter candidates for `inbox` includes a.md and b.md, NOT c.md (#inbox2).
+        let inbox_candidates = index.notes_matching_tag_filters(&["inbox".to_owned()]);
+        let a_canon = crate::windows::canonicalize_path(&a).unwrap();
+        let b_canon = crate::windows::canonicalize_path(&b).unwrap();
+        let c_canon = crate::windows::canonicalize_path(&c).unwrap();
+        assert!(inbox_candidates.contains(&a_canon));
+        assert!(inbox_candidates.contains(&b_canon));
+        assert!(!inbox_candidates.contains(&c_canon));
+
+        // Saving edits to c.md adding #review and removing #zebra updates tag_tree via apply_file_refresh.
+        std::fs::write(&c, "---\ntags: [review]\n---\nUpdated note\n").unwrap();
+        worker.enqueue_file_refresh(LinkIndexFileRefreshJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            file_path: c.clone(),
+            canonical_path: None,
+            index_gen: gen1,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        for res in worker.drain_completed() {
+            if let LinkIndexResult::FileRefresh {
+                root: r,
+                index_gen,
+                note,
+                removed_path,
+                removed_canonical,
+                links,
+                tags,
+                ..
+            } = res
+            {
+                assert!(index.apply_file_refresh(
+                    &r,
+                    index_gen,
+                    note,
+                    removed_path,
+                    removed_canonical,
+                    links,
+                    tags,
+                ));
+            }
+        }
+
+        let updated_tree = index.sorted_tag_tree(TagSortOrder::NameAsc);
+        let updated_names: Vec<&str> = updated_tree
+            .iter()
+            .map(|n| n.full_normalized.as_str())
+            .collect();
+        assert_eq!(updated_names, vec!["inbox", "project", "review"]);
     }
 
     #[test]
@@ -1807,6 +2546,7 @@ mod tests {
                 index_gen,
                 notes,
                 outgoing,
+                file_tags,
                 truncated,
                 ..
             } = res
@@ -1817,6 +2557,7 @@ mod tests {
                     index_gen,
                     notes,
                     outgoing,
+                    file_tags,
                     truncated,
                 ));
             }
@@ -1854,6 +2595,7 @@ mod tests {
                 removed_path,
                 removed_canonical,
                 links,
+                tags,
                 ..
             } = res
             {
@@ -1864,6 +2606,7 @@ mod tests {
                     removed_path,
                     removed_canonical,
                     links,
+                    tags,
                 ));
             }
         }
@@ -1897,12 +2640,17 @@ mod tests {
 
         let mut index = WorkspaceLinkIndex::default();
         let gen1 = index.mark_loading(root.clone());
+        let (src_links, src_tags) =
+            extract_links_and_tags_from_markdown("See [[Target]] #source-only\n");
         let mut outgoing = HashMap::new();
-        outgoing.insert(
-            src_canon.clone(),
-            extract_links_from_markdown("See [[Target]]\n"),
-        );
+        outgoing.insert(src_canon.clone(), src_links);
         outgoing.insert(target_canon.clone(), Vec::new());
+        let mut file_tags = HashMap::new();
+        file_tags.insert(src_canon.clone(), src_tags);
+        file_tags.insert(
+            target_canon.clone(),
+            extract_tags_from_markdown("Target note #target-tag\n"),
+        );
         assert!(index.apply_full_scan(
             root.clone(),
             Some(PathBuf::from("/real/ws")),
@@ -1912,6 +2660,7 @@ mod tests {
                 build_workspace_note(&root, target_raw.clone(), target_canon.clone()),
             ],
             outgoing,
+            file_tags,
             false,
         ));
         assert_eq!(
@@ -1920,6 +2669,7 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(index.total_unique_tags, 2);
 
         // Remove by raw path alone (simulating a deleted parent where canonicalize failed).
         assert!(index.apply_file_refresh(
@@ -1929,9 +2679,12 @@ mod tests {
             Some(src_raw.clone()),
             None,
             Vec::new(),
+            Vec::new(),
         ));
         assert_eq!(index.notes.len(), 1);
         assert!(!index.outgoing.contains_key(&src_canon));
+        assert!(!index.file_tags.contains_key(&src_canon));
+        assert_eq!(index.total_unique_tags, 1);
         assert!(
             index
                 .backlinks_for(Some(&target_raw), Some(&target_canon))
@@ -1943,5 +2696,8 @@ mod tests {
         assert!(index.notes.is_empty());
         assert!(index.outgoing.is_empty());
         assert!(index.backlinks.is_empty());
+        assert!(index.file_tags.is_empty());
+        assert!(index.tag_tree.is_empty());
+        assert_eq!(index.total_unique_tags, 0);
     }
 }

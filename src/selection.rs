@@ -472,7 +472,7 @@ fn editor_block_to_html(block: &EditorBlock) -> String {
                     let h = lvl.clamp(1, 6);
                     format!("<h{h}>{inner}</h{h}>")
                 }
-                RichBlockKind::Quote { heading, alert } => {
+                RichBlockKind::Quote { heading, alert, .. } => {
                     let body = match heading {
                         Some(lvl) => {
                             let h = lvl.clamp(1, 6);
@@ -610,11 +610,18 @@ pub(crate) fn extract_selected_markdown(
     let mut out = String::new();
     let mut ordered_counters = [0usize; 4];
     let mut prev_is_list = false;
+    let mut prev_alert: Option<crate::rich_md::AlertKind> = None;
     let mut wrote_any = false;
 
-    let push_md_sep = |out: &mut String, wrote_any: bool, prev_is_list: bool, cur_is_list: bool| {
+    let push_md_sep = |out: &mut String,
+                       wrote_any: bool,
+                       prev_is_list: bool,
+                       cur_is_list: bool,
+                       joins_alert: bool| {
         if wrote_any {
-            if prev_is_list && cur_is_list {
+            if joins_alert {
+                out.push_str("\n>\n");
+            } else if prev_is_list && cur_is_list {
                 out.push('\n');
             } else {
                 out.push_str("\n\n");
@@ -642,7 +649,10 @@ pub(crate) fn extract_selected_markdown(
                     return;
                 }
                 let cur_is_list = kind.is_list();
-                push_md_sep(&mut out, wrote_any, prev_is_list, cur_is_list);
+                let cur_alert = kind.alert_kind();
+                let joins_alert =
+                    kind.is_alert_continuation() && cur_alert.is_some() && prev_alert == cur_alert;
+                push_md_sep(&mut out, wrote_any, prev_is_list, cur_is_list, joins_alert);
                 if sa == 0 && sb == len {
                     let _ = write_editor_block_markdown(&mut out, block, &mut ordered_counters);
                 } else {
@@ -662,15 +672,17 @@ pub(crate) fn extract_selected_markdown(
                     }
                 }
                 prev_is_list = cur_is_list;
+                prev_alert = cur_alert;
                 wrote_any = true;
             }
             _ => {
                 if !covered_non_rich {
                     return;
                 }
-                push_md_sep(&mut out, wrote_any, prev_is_list, false);
+                push_md_sep(&mut out, wrote_any, prev_is_list, false, false);
                 let _ = write_editor_block_markdown(&mut out, block, &mut ordered_counters);
                 prev_is_list = false;
+                prev_alert = None;
                 wrote_any = true;
             }
         });
@@ -715,21 +727,27 @@ pub(crate) fn extract_preview_selection_clipboard(
             let mut md = String::new();
             let mut ordered_counters = [0usize; 4];
             let mut prev_is_list = false;
+            let mut prev_alert: Option<crate::rich_md::AlertKind> = None;
             let mut wrote_any = false;
 
             let mut html = String::new();
             let mut open_list: Option<HtmlListKind> = None;
 
-            let push_md_sep =
-                |out: &mut String, wrote_any: bool, prev_is_list: bool, cur_is_list: bool| {
-                    if wrote_any {
-                        if prev_is_list && cur_is_list {
-                            out.push('\n');
-                        } else {
-                            out.push_str("\n\n");
-                        }
+            let push_md_sep = |out: &mut String,
+                               wrote_any: bool,
+                               prev_is_list: bool,
+                               cur_is_list: bool,
+                               joins_alert: bool| {
+                if wrote_any {
+                    if joins_alert {
+                        out.push_str("\n>\n");
+                    } else if prev_is_list && cur_is_list {
+                        out.push('\n');
+                    } else {
+                        out.push_str("\n\n");
                     }
-                };
+                }
+            };
 
             let close_list = |open: &mut Option<HtmlListKind>, out: &mut String| match open.take() {
                 Some(HtmlListKind::Ordered) => out.push_str("</ol>"),
@@ -783,7 +801,11 @@ pub(crate) fn extract_preview_selection_clipboard(
                             return;
                         }
                         let cur_is_list = kind.is_list();
-                        push_md_sep(&mut md, wrote_any, prev_is_list, cur_is_list);
+                        let cur_alert = kind.alert_kind();
+                        let joins_alert = kind.is_alert_continuation()
+                            && cur_alert.is_some()
+                            && prev_alert == cur_alert;
+                        push_md_sep(&mut md, wrote_any, prev_is_list, cur_is_list, joins_alert);
 
                         if sa == 0 && sb == len {
                             let _ =
@@ -831,17 +853,19 @@ pub(crate) fn extract_preview_selection_clipboard(
                         }
 
                         prev_is_list = cur_is_list;
+                        prev_alert = cur_alert;
                         wrote_any = true;
                     }
                     _ => {
                         if !covered_non_rich {
                             return;
                         }
-                        push_md_sep(&mut md, wrote_any, prev_is_list, false);
+                        push_md_sep(&mut md, wrote_any, prev_is_list, false, false);
                         let _ = write_editor_block_markdown(&mut md, block, &mut ordered_counters);
                         let piece = editor_block_to_html(block);
                         push_html_piece(&mut open_list, &mut html, None, &piece);
                         prev_is_list = false;
+                        prev_alert = None;
                         wrote_any = true;
                     }
                 });
@@ -2108,6 +2132,7 @@ mod tests {
             kind: RichBlockKind::Quote {
                 heading: None,
                 alert: Some(crate::rich_md::AlertKind::Warning),
+                continuation: false,
             },
             edit: new_rich_edit("Be careful here.", Vec::new()),
         };
@@ -2122,6 +2147,7 @@ mod tests {
             kind: RichBlockKind::Quote {
                 heading: None,
                 alert: None,
+                continuation: false,
             },
             edit: new_rich_edit("Just a quote.", Vec::new()),
         };
