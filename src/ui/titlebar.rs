@@ -23,7 +23,8 @@ use rune_kit::{
 };
 
 pub(crate) fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
-    crate::ui::scaled_width(k, base_w).min((viewport[0] - 40.0).max(320.0))
+    let max_w = (viewport[0] - 32.0).max(280.0).min(viewport[0]);
+    crate::ui::scaled_width(k, base_w).min(max_w)
 }
 
 pub(crate) fn unsaved_confirm_dialog(

@@ -6,6 +6,7 @@ pub(crate) mod preview;
 pub(crate) mod titlebar;
 
 pub(crate) use a11y::*;
+pub(crate) use titlebar::scaled_dialog_width;
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
