@@ -120,13 +120,6 @@ impl LinkPopoverState {
         });
         error
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn can_open(&self, active_doc_path: Option<&Path>) -> bool {
-        self.link_error_in_workspace(active_doc_path, None, None, &[], 0)
-            .is_none()
-    }
 }
 
 static BOLD_ICON: Icon = Icon {
