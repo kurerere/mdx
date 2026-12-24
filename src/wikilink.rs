@@ -116,15 +116,44 @@ impl WorkspaceLinkIndex {
         root: &Path,
         index_gen: u64,
         note: Option<WorkspaceNote>,
+        removed_path: Option<PathBuf>,
         removed_canonical: Option<PathBuf>,
         links: Vec<OutgoingLink>,
     ) -> bool {
         if self.root.as_deref() != Some(root) || self.index_gen != index_gen {
             return false;
         }
-        if let Some(removed) = removed_canonical {
-            self.notes.retain(|n| n.canonical_path != removed);
-            self.outgoing.remove(&removed);
+        if removed_path.is_some() || removed_canonical.is_some() {
+            let mut removed_canons = Vec::new();
+            self.notes.retain(|n| {
+                let matches_canon = removed_canonical
+                    .as_deref()
+                    .is_some_and(|rc| n.canonical_path == rc || n.path == rc);
+                let matches_raw = removed_path
+                    .as_deref()
+                    .is_some_and(|rp| n.path == rp || n.canonical_path == rp);
+                if matches_canon || matches_raw {
+                    removed_canons.push(n.canonical_path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for canon in removed_canons {
+                if !self.notes.iter().any(|n| n.canonical_path == canon) {
+                    self.outgoing.remove(&canon);
+                }
+            }
+            if let Some(rc) = removed_canonical
+                && !self.notes.iter().any(|n| n.canonical_path == rc)
+            {
+                self.outgoing.remove(&rc);
+            }
+            if let Some(rp) = removed_path
+                && !self.notes.iter().any(|n| n.canonical_path == rp)
+            {
+                self.outgoing.remove(&rp);
+            }
         }
         if let Some(note) = note {
             let canon = note.canonical_path.clone();
@@ -139,6 +168,48 @@ impl WorkspaceLinkIndex {
         self.rebuild_backlinks();
         self.rev = self.rev.wrapping_add(1);
         true
+    }
+
+    pub(crate) fn prune_deleted_path(
+        &mut self,
+        deleted_path: &Path,
+        deleted_canonical: Option<&Path>,
+    ) -> bool {
+        let mut removed_canons = Vec::new();
+        let before = self.notes.len();
+        self.notes.retain(|n| {
+            let matches_raw = crate::folder_tree::path_matches_or_descends(&n.path, deleted_path)
+                || crate::folder_tree::path_matches_or_descends(&n.canonical_path, deleted_path);
+            let matches_canon = deleted_canonical.is_some_and(|dc| {
+                crate::folder_tree::path_matches_or_descends(&n.canonical_path, dc)
+                    || crate::folder_tree::path_matches_or_descends(&n.path, dc)
+            });
+            if matches_raw || matches_canon {
+                removed_canons.push(n.canonical_path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let outgoing_before = self.outgoing.len();
+        for canon in removed_canons {
+            if !self.notes.iter().any(|n| n.canonical_path == canon) {
+                self.outgoing.remove(&canon);
+            }
+        }
+        self.outgoing.retain(|k, _| {
+            let matches_raw = crate::folder_tree::path_matches_or_descends(k, deleted_path);
+            let matches_canon = deleted_canonical
+                .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc));
+            !(matches_raw || matches_canon) || self.notes.iter().any(|n| &n.canonical_path == k)
+        });
+        if self.notes.len() != before || self.outgoing.len() != outgoing_before {
+            self.rebuild_backlinks();
+            self.rev = self.rev.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn rebuild_backlinks(&mut self) {
@@ -532,6 +603,7 @@ pub(crate) struct LinkIndexFileRefreshJob {
     pub(crate) window_key: String,
     pub(crate) root: PathBuf,
     pub(crate) file_path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) index_gen: u64,
     pub(crate) max_file_bytes: u64,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
@@ -552,6 +624,7 @@ pub(crate) enum LinkIndexResult {
         root: PathBuf,
         index_gen: u64,
         note: Option<WorkspaceNote>,
+        removed_path: Option<PathBuf>,
         removed_canonical: Option<PathBuf>,
         links: Vec<OutgoingLink>,
     },
@@ -612,12 +685,12 @@ impl LinkIndexWorker {
         self.enqueue(LinkWorkerJob::RefreshFile(job));
     }
 
-    fn enqueue(&mut self, job: LinkWorkerJob) {
+    fn enqueue(&mut self, mut job: LinkWorkerJob) {
         let mut fallback = None;
         {
             let (lock, cvar) = &*self.shared;
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            match &job {
+            match &mut job {
                 LinkWorkerJob::FullScan(scan) => {
                     // Drop any older pending jobs for this window.
                     inner.pending.retain(|existing| match existing {
@@ -626,15 +699,23 @@ impl LinkIndexWorker {
                     });
                 }
                 LinkWorkerJob::RefreshFile(rf) => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            LinkWorkerJob::RefreshFile(other)
-                                if other.window_key == rf.window_key
-                                    && other.file_path == rf.file_path
-                                    && other.index_gen == rf.index_gen
-                        )
+                    let mut preserved_canon = None;
+                    inner.pending.retain(|existing| match existing {
+                        LinkWorkerJob::RefreshFile(other)
+                            if other.window_key == rf.window_key
+                                && other.file_path == rf.file_path
+                                && other.index_gen == rf.index_gen =>
+                        {
+                            if preserved_canon.is_none() {
+                                preserved_canon = other.canonical_path.clone();
+                            }
+                            false
+                        }
+                        _ => true,
                     });
+                    if rf.canonical_path.is_none() {
+                        rf.canonical_path = preserved_canon;
+                    }
                 }
             }
             inner.pending.push_back(job);
@@ -774,28 +855,33 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
         LinkWorkerJob::RefreshFile(rf) => {
             let root_canonical = crate::windows::canonicalize_path(&rf.root);
             if !rf.file_path.is_file() || !is_markdown_file(&rf.file_path) {
-                let removed = crate::windows::canonicalize_path(&rf.file_path)
-                    .unwrap_or_else(|| rf.file_path.clone());
+                let removed_canonical = rf
+                    .canonical_path
+                    .or_else(|| canonicalize_or_parent_path(&rf.file_path));
                 return (
                     LinkIndexResult::FileRefresh {
                         window_key: rf.window_key,
                         root: rf.root,
                         index_gen: rf.index_gen,
                         note: None,
-                        removed_canonical: Some(removed),
+                        removed_path: Some(rf.file_path),
+                        removed_canonical,
                         links: Vec::new(),
                     },
                     rf.wake_handle,
                 );
             }
 
-            let Some(canon) = crate::windows::canonicalize_path(&rf.file_path) else {
+            let Some(canon) =
+                crate::windows::canonicalize_path(&rf.file_path).or(rf.canonical_path)
+            else {
                 return (
                     LinkIndexResult::FileRefresh {
                         window_key: rf.window_key,
                         root: rf.root,
                         index_gen: rf.index_gen,
                         note: None,
+                        removed_path: None,
                         removed_canonical: None,
                         links: Vec::new(),
                     },
@@ -809,6 +895,7 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                         root: rf.root,
                         index_gen: rf.index_gen,
                         note: None,
+                        removed_path: None,
                         removed_canonical: None,
                         links: Vec::new(),
                     },
@@ -818,13 +905,24 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
             let links = read_markdown_capped(&rf.file_path, rf.max_file_bytes)
                 .map(|content| extract_links_from_markdown(&content))
                 .unwrap_or_default();
-            let note = build_workspace_note(&rf.root, rf.file_path, canon);
+            let note_path = if rf.file_path.starts_with(&rf.root) {
+                rf.file_path
+            } else if let Some(rel) = root_canonical
+                .as_deref()
+                .and_then(|rc| canon.strip_prefix(rc).ok())
+            {
+                rf.root.join(rel)
+            } else {
+                rf.file_path
+            };
+            let note = build_workspace_note(&rf.root, note_path, canon);
             (
                 LinkIndexResult::FileRefresh {
                     window_key: rf.window_key,
                     root: rf.root,
                     index_gen: rf.index_gen,
                     note: Some(note),
+                    removed_path: None,
                     removed_canonical: None,
                     links,
                 },
@@ -832,6 +930,16 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
             )
         }
     }
+}
+
+fn canonicalize_or_parent_path(path: &Path) -> Option<PathBuf> {
+    if let Some(canon) = crate::windows::canonicalize_path(path) {
+        return Some(canon);
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let name = path.file_name()?;
+    let parent_canon = crate::windows::canonicalize_path(parent)?;
+    Some(parent_canon.join(name))
 }
 
 fn link_index_worker_loop(shared: Arc<(Mutex<LinkIndexWorkerInner>, Condvar)>) {
@@ -1560,6 +1668,7 @@ mod tests {
             window_key: "primary".to_owned(),
             root: root.to_path_buf(),
             file_path: source_md.clone(),
+            canonical_path: None,
             index_gen: gen1,
             max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
             wake_handle: None,
@@ -1570,12 +1679,20 @@ mod tests {
                 root: r,
                 index_gen,
                 note,
+                removed_path,
                 removed_canonical,
                 links,
                 ..
             } = res
             {
-                assert!(index.apply_file_refresh(&r, index_gen, note, removed_canonical, links));
+                assert!(index.apply_file_refresh(
+                    &r,
+                    index_gen,
+                    note,
+                    removed_path,
+                    removed_canonical,
+                    links,
+                ));
             }
         }
         assert_eq!(
@@ -1643,5 +1760,178 @@ mod tests {
         assert_eq!(dups.len(), 2);
         assert_eq!(dups[0].insert_target, "a/Dup");
         assert_eq!(dups[1].insert_target, "b/Dup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_file_through_symlinked_workspace_removes_notes_outgoing_and_backlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_ws = tmp.path().join("real_ws");
+        let link_ws = tmp.path().join("link_ws");
+        std::fs::create_dir_all(real_ws.join("sub")).unwrap();
+        symlink(&real_ws, &link_ws).unwrap();
+
+        let target = link_ws.join("Target.md");
+        let source = link_ws.join("sub/Source.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&source, "See [[Target]] here.\n").unwrap();
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(link_ws.clone());
+        let mut worker = LinkIndexWorker::new();
+        worker.enqueue_full_scan(LinkIndexFullScanJob {
+            window_key: "primary".to_owned(),
+            root: link_ws.clone(),
+            index_gen: gen1,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        for res in worker.drain_completed() {
+            if let LinkIndexResult::FullScan {
+                root,
+                root_canonical,
+                index_gen,
+                notes,
+                outgoing,
+                truncated,
+                ..
+            } = res
+            {
+                assert!(index.apply_full_scan(
+                    root,
+                    root_canonical,
+                    index_gen,
+                    notes,
+                    outgoing,
+                    truncated,
+                ));
+            }
+        }
+
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let source_canon = crate::windows::canonicalize_path(&source).unwrap();
+        assert_eq!(index.notes.len(), 2);
+        assert!(index.outgoing.contains_key(&source_canon));
+        assert_eq!(
+            index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            1
+        );
+
+        // Delete the file through the symlinked workspace path and refresh without a
+        // pre-resolved canonical path (matching a watcher deletion event).
+        std::fs::remove_file(&source).unwrap();
+        worker.enqueue_file_refresh(LinkIndexFileRefreshJob {
+            window_key: "primary".to_owned(),
+            root: link_ws.clone(),
+            file_path: source.clone(),
+            canonical_path: None,
+            index_gen: gen1,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        for res in worker.drain_completed() {
+            if let LinkIndexResult::FileRefresh {
+                root,
+                index_gen,
+                note,
+                removed_path,
+                removed_canonical,
+                links,
+                ..
+            } = res
+            {
+                assert!(index.apply_file_refresh(
+                    &root,
+                    index_gen,
+                    note,
+                    removed_path,
+                    removed_canonical,
+                    links,
+                ));
+            }
+        }
+
+        assert!(
+            !index
+                .notes
+                .iter()
+                .any(|n| n.path == source || n.canonical_path == source_canon),
+            "deleted symlinked note must be removed from notes"
+        );
+        assert!(
+            !index.outgoing.contains_key(&source_canon) && !index.outgoing.contains_key(&source),
+            "deleted symlinked note must be removed from outgoing"
+        );
+        assert!(
+            index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .is_empty(),
+            "backlinks from deleted symlinked note must be removed"
+        );
+    }
+
+    #[test]
+    fn apply_file_refresh_and_prune_match_both_raw_and_canonical_paths() {
+        let root = PathBuf::from("/link/ws");
+        let target_raw = root.join("Target.md");
+        let target_canon = PathBuf::from("/real/ws/Target.md");
+        let src_raw = root.join("sub/Source.md");
+        let src_canon = PathBuf::from("/real/ws/sub/Source.md");
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.clone());
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            src_canon.clone(),
+            extract_links_from_markdown("See [[Target]]\n"),
+        );
+        outgoing.insert(target_canon.clone(), Vec::new());
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(PathBuf::from("/real/ws")),
+            gen1,
+            vec![
+                build_workspace_note(&root, src_raw.clone(), src_canon.clone()),
+                build_workspace_note(&root, target_raw.clone(), target_canon.clone()),
+            ],
+            outgoing,
+            false,
+        ));
+        assert_eq!(
+            index
+                .backlinks_for(Some(&target_raw), Some(&target_canon))
+                .len(),
+            1
+        );
+
+        // Remove by raw path alone (simulating a deleted parent where canonicalize failed).
+        assert!(index.apply_file_refresh(
+            &root,
+            gen1,
+            None,
+            Some(src_raw.clone()),
+            None,
+            Vec::new(),
+        ));
+        assert_eq!(index.notes.len(), 1);
+        assert!(!index.outgoing.contains_key(&src_canon));
+        assert!(
+            index
+                .backlinks_for(Some(&target_raw), Some(&target_canon))
+                .is_empty()
+        );
+
+        // Prune directory subtree by canonical path.
+        assert!(index.prune_deleted_path(Path::new("/link/ws"), Some(Path::new("/real/ws")),));
+        assert!(index.notes.is_empty());
+        assert!(index.outgoing.is_empty());
+        assert!(index.backlinks.is_empty());
     }
 }
