@@ -2333,7 +2333,7 @@ pub(crate) fn render_table_block(
     let sel_bg = k.alpha(c.border_focus, if k.dark { 0.26 } else { 0.17 });
     let whole_selected = table_sel == crate::selection::TableVisualSelection::WholeBlock;
     let outer_border = if whole_selected {
-        k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 })
+        crate::ui::active_focus_border(k)
     } else {
         hairline
     };

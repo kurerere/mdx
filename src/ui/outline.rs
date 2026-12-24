@@ -1324,7 +1324,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
 
     if let Some(err) = ws.regex_error.as_ref() {
         let err_msg = find_regex_error(lang, err);
-        let err_border = k.alpha(c.danger.icon, if dark { 0.35 } else { 0.25 });
+        let err_border = c.danger.border;
         header = header.child(crate::ui::alert_banner(
             row()
                 .key("workspace-search-regex-error")
@@ -1530,8 +1530,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                             let Some(m) = group.matches.get(match_idx) else {
                                 return el().key("empty-search-row");
                             };
-                            let match_bg =
-                                rune::oklch(0.84, 0.14, 85.0).alpha(if dark { 0.34 } else { 0.40 });
+                            let match_bg = crate::ui::workspace_search_match_bg(&panel_kit);
                             let mut snippet_el = text(m.snippet.clone())
                                 .font(panel_kit.ty.small)
                                 .color(c.text_muted)
@@ -2314,6 +2313,7 @@ pub(crate) fn outline_minimap(
                     let doc_tab_id = s.active_tab().id;
                     let is_active = doc.active_heading_key() == Some(h.key.as_str());
                     let row_key = format!("minimap-row-{}", h.key);
+                    let preset = crate::settings::ThemePreset::from_kit(&minimap_kit);
                     memo(
                         row_key,
                         (
@@ -2321,17 +2321,14 @@ pub(crate) fn outline_minimap(
                             doc.structure_rev,
                             is_active,
                             lang,
-                            dark,
+                            preset,
                             text_scale_bits,
                         ),
                         || {
                             #[cfg(test)]
                             MINIMAP_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
                             let c = &minimap_kit.c;
-                            let h1_dash =
-                                minimap_kit.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
-                            let row_sub_dash =
-                                minimap_kit.alpha(c.text_base, if dark { 0.24 } else { 0.20 });
+                            let (h1_dash, row_sub_dash) = minimap_dash_colors(&minimap_kit);
                             let key_for_state = h.key.clone();
                             let key_for_scroll = h.key.clone();
                             let label = jump_to_heading(lang, &h.text);
