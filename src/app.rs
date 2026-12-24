@@ -7197,7 +7197,9 @@ impl State {
             {
                 self.dispatch_workspace_search_now();
             }
-        } else if self.sidebar_mode == SidebarMode::Backlinks {
+        } else if self.sidebar_mode == SidebarMode::Backlinks
+            || self.sidebar_mode == SidebarMode::Tags
+        {
             self.sync_auto_folder_root();
             self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
@@ -7226,7 +7228,7 @@ impl State {
             {
                 self.dispatch_workspace_search_now();
             }
-        } else if mode == SidebarMode::Backlinks {
+        } else if mode == SidebarMode::Backlinks || mode == SidebarMode::Tags {
             self.sync_auto_folder_root();
             self.ensure_link_index();
         } else if let Some(document) = self.active_document_mut()
@@ -7475,6 +7477,39 @@ impl State {
         self.link_index_worker.enqueue_file_refresh(job);
     }
 
+    pub(crate) fn toggle_tag_expanded(&mut self, normalized_tag: &str) {
+        if !self.folder_tree.expanded_tags.remove(normalized_tag) {
+            self.folder_tree
+                .expanded_tags
+                .insert(normalized_tag.to_owned());
+        }
+    }
+
+    pub(crate) fn toggle_tag_sort_order(&mut self) {
+        self.folder_tree.tag_sort = match self.folder_tree.tag_sort {
+            crate::wikilink::TagSortOrder::NameAsc => crate::wikilink::TagSortOrder::CountDesc,
+            crate::wikilink::TagSortOrder::CountDesc => crate::wikilink::TagSortOrder::NameAsc,
+        };
+    }
+
+    pub(crate) fn search_by_tag(&mut self, display_tag: &str, tx: &mut Tx) {
+        let query = format!("tag:#{display_tag}");
+        self.outline_drag = None;
+        self.reset_outline_minimap_state();
+        self.sidebar_open = true;
+        if self.sidebar_mode != SidebarMode::Search {
+            self.sidebar_mode = SidebarMode::Search;
+            self.persist_config();
+        }
+        self.sync_auto_folder_root();
+        let len = query.len();
+        self.workspace_search.query = rune::TextEdit::new(query);
+        self.workspace_search.query.focused = true;
+        self.workspace_search.query.set_selection(len, len);
+        tx.focus("workspace-search-input", false);
+        self.dispatch_workspace_search_now();
+    }
+
     pub(crate) fn apply_completed_link_index(&mut self) -> bool {
         let results = self.link_index_worker.drain_completed();
         if results.is_empty() {
@@ -7490,6 +7525,7 @@ impl State {
                     index_gen,
                     notes,
                     outgoing,
+                    file_tags,
                     truncated,
                 } => {
                     if !self.is_window_open(&window_key) {
@@ -7502,6 +7538,7 @@ impl State {
                             index_gen,
                             notes,
                             outgoing,
+                            file_tags,
                             truncated,
                         )
                     });
@@ -7516,6 +7553,7 @@ impl State {
                     note,
                     removed_canonical,
                     links,
+                    tags,
                 } => {
                     if !self.is_window_open(&window_key) {
                         continue;
@@ -7527,6 +7565,7 @@ impl State {
                             note,
                             removed_canonical,
                             links,
+                            tags,
                         )
                     });
                     if applied {
@@ -8484,6 +8523,24 @@ impl State {
         };
         let generation = self.workspace_search.begin_scan(root.clone());
         let dirty_buffers = self.snapshot_dirty_buffers();
+        let parsed = crate::workspace_search::parse_workspace_search_query(
+            &self.workspace_search.query.text,
+        );
+        let indexed_tag_candidates = if !parsed.tag_filters.is_empty()
+            && !parsed.has_invalid_tag
+            && self.folder_tree.link_index.loaded
+            && !self.folder_tree.link_index.truncated
+            && !self.folder_tree.show_all_files
+            && self.folder_tree.link_index.root.as_deref() == Some(root.as_path())
+        {
+            Some(
+                self.folder_tree
+                    .link_index
+                    .notes_matching_tag_filters(&parsed.tag_filters),
+            )
+        } else {
+            None
+        };
         let job = WorkspaceSearchJob {
             window_key: self.loaded_window.clone(),
             root,
@@ -8495,6 +8552,7 @@ impl State {
             generation,
             cancel_token: Arc::clone(&self.workspace_search.cancel_token),
             dirty_buffers,
+            indexed_tag_candidates,
             wake_handle: self.primary_handle.clone(),
         };
         self.workspace_search_worker.enqueue(job);
@@ -8568,6 +8626,9 @@ impl State {
         };
         let path = group.path.clone();
         let canonical_path = group.canonical_path.clone();
+        let parsed_nav = crate::workspace_search::parse_workspace_search_query(
+            &self.workspace_search.query.text,
+        );
         let nav = PendingSearchNavigation {
             path: path.clone(),
             canonical_path: canonical_path.clone(),
@@ -8575,7 +8636,7 @@ impl State {
             byte_end: m.byte_end,
             line_number: m.line_number,
             match_idx,
-            query: self.workspace_search.query.text.clone(),
+            query: parsed_nav.text_query,
             case_sensitive: self.workspace_search.case_sensitive,
             whole_word: self.workspace_search.whole_word,
             use_regex: self.workspace_search.use_regex,
@@ -8637,6 +8698,11 @@ impl State {
         let Some(doc) = self.active_document_mut() else {
             return;
         };
+
+        if nav.query.is_empty() {
+            doc.jump_to_backlink_offset(nav.byte_offset, tx);
+            return;
+        }
 
         doc.find_replace.open = true;
         doc.find_replace.query = rune::TextEdit::new(nav.query);

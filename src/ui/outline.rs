@@ -13,6 +13,7 @@ use crate::i18n::{
     strings, workspace_search_summary, workspace_search_truncated_notice,
 };
 use crate::templates::StarterTemplate;
+use crate::wikilink::{TagSortOrder, TagTreeNode};
 use crate::workspace_search::{FlatSearchRowKind, MAX_TOTAL_MATCHES};
 use rune::{
     Color, Current, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
@@ -77,9 +78,14 @@ pub(crate) fn minimap_dash_colors(k: &Kit) -> (Color, Color) {
     )
 }
 
+const SIDEBAR_COMPACT_TABS_THRESHOLD: f32 = 280.0;
+
+#[allow(clippy::too_many_arguments)]
 fn sidebar_mode_tab(
     key: &'static str,
     label: &'static str,
+    tab_icon: &'static rune::Icon,
+    compact: bool,
     selected: bool,
     controls: Option<&str>,
     mode: SidebarMode,
@@ -91,30 +97,36 @@ fn sidebar_mode_tab(
     } else {
         Color::TRANSPARENT
     };
+    let content = if compact {
+        icon(tab_icon, 14.0)
+            .color(if selected { c.text_base } else { c.icon_muted })
+            .a11y_hidden()
+    } else {
+        text(label)
+            .font(if selected {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if selected { c.text_base } else { c.text_muted })
+            .truncate()
+            .a11y_hidden()
+    };
     crate::ui::accessible_tab(
         row()
             .key(key)
             .grow(1.0)
             .min_w(0.0)
             .min_h(k.text_size(26.0).round())
-            .px(4.0)
+            .px(if compact { 2.0 } else { 4.0 })
             .py(3.0)
             .center()
             .radius(5.0)
             .fill(fill)
             .hover(c.hover)
             .press(c.pressed)
-            .child(
-                text(label)
-                    .font(if selected {
-                        k.ty.small_medium
-                    } else {
-                        k.ty.small
-                    })
-                    .color(if selected { c.text_base } else { c.text_muted })
-                    .truncate()
-                    .a11y_hidden(),
-            ),
+            .help(label)
+            .child(content),
         label,
         selected,
         controls,
@@ -1798,12 +1810,343 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
     )
 }
 
+fn tag_key_slug(normalized: &str) -> String {
+    normalized.replace('/', "--")
+}
+
+fn append_tag_tree_rows(
+    mut list: El,
+    nodes: &[TagTreeNode],
+    depth: usize,
+    s: &State,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let dark = k.dark;
+    let row_height = k.text_size(28.0).round();
+    let badge_bg = k.alpha(c.text_base, if dark { 0.12 } else { 0.08 });
+
+    for node in nodes {
+        let key_slug = tag_key_slug(&node.full_normalized);
+        let is_expanded = s.folder_tree.expanded_tags.contains(&node.full_normalized);
+        let chevron = if is_expanded {
+            &glyphs::CHEVRON_DOWN
+        } else {
+            &glyphs::CHEVRON_RIGHT
+        };
+        let indent = 6.0 + (depth as f32) * 12.0;
+        let display_label = if depth == 0 {
+            format!("#{}", node.segment)
+        } else {
+            node.segment.clone()
+        };
+        let count_text = node.total_note_count.to_string();
+        let a11y_label = format!("#{} ({})", node.full_display, count_text);
+        let norm_for_toggle = node.full_normalized.clone();
+        let display_for_search = node.full_display.clone();
+        let search_label = format!("{}: #{}", t.filter_tag_in_search, node.full_display);
+
+        let tag_row_btn = crate::ui::accessible_tree_row(
+            row()
+                .key(format!("tag-row-{key_slug}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(row_height)
+                .pl(indent)
+                .pr(6.0)
+                .py(2.0)
+                .gap(5.0)
+                .center_y()
+                .radius(5.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .child(icon(chevron, 12.0).color(c.icon_muted).a11y_hidden())
+                .child(
+                    text(display_label)
+                        .font(if depth == 0 {
+                            k.ty.ui_medium
+                        } else {
+                            k.ty.ui_compact
+                        })
+                        .color(c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .child(
+                    row()
+                        .px(6.0)
+                        .py(1.0)
+                        .radius(10.0)
+                        .fill(badge_bg)
+                        .center()
+                        .child(
+                            text(count_text)
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .a11y_hidden(),
+                        ),
+                ),
+            a11y_label,
+            crate::ui::TreeRowA11y {
+                depth,
+                expanded: Some(is_expanded),
+                loading: false,
+                selected: false,
+                enabled: true,
+                focusable_when_disabled: false,
+            },
+            k,
+            move |s: &mut State| s.toggle_tag_expanded(&norm_for_toggle),
+        );
+
+        let search_btn = IconButton::new(&glyphs::SEARCH)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label(search_label.clone())
+            .help(search_label)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.search_by_tag(&display_for_search, tx);
+            })
+            .build(k)
+            .key(format!("tag-search-{key_slug}"));
+
+        let row_wrap = row()
+            .key(format!("tag-row-wrap-{key_slug}"))
+            .w_full()
+            .gap(2.0)
+            .center_y()
+            .child(tag_row_btn)
+            .child(search_btn);
+        list = list.child(row_wrap);
+
+        if is_expanded {
+            if !node.children.is_empty() {
+                list = append_tag_tree_rows(list, &node.children, depth + 1, s, lang, k);
+            }
+            let note_indent = 6.0 + ((depth + 1) as f32) * 12.0 + 14.0;
+            for (idx, entry) in node.direct_notes.iter().enumerate() {
+                let note_path = entry.note_path.clone();
+                let byte_offset = entry.byte_offset;
+                let line_meta = format!("L{}", entry.line_number);
+                let note_a11y =
+                    format!("{} ({}): {}", entry.note_relative, line_meta, entry.snippet);
+                let note_row = crate::ui::accessible_tree_row(
+                    row()
+                        .key(format!("tag-note-{key_slug}-{idx}"))
+                        .w_full()
+                        .min_h(row_height)
+                        .pl(note_indent)
+                        .pr(8.0)
+                        .py(2.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover(c.hover)
+                        .press(c.pressed)
+                        .child(
+                            icon(&glyphs::FILE_TEXT, 12.0)
+                                .color(c.icon_muted)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(entry.note_name.clone())
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(line_meta)
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .a11y_hidden(),
+                        ),
+                    note_a11y,
+                    crate::ui::TreeRowA11y {
+                        depth: depth + 1,
+                        expanded: None,
+                        loading: false,
+                        selected: false,
+                        enabled: true,
+                        focusable_when_disabled: false,
+                    },
+                    k,
+                    move |s: &mut State, tx: &mut Tx| {
+                        load_file(s, &note_path);
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.jump_to_backlink_offset(byte_offset, tx);
+                        }
+                    },
+                );
+                list = list.child(note_row);
+            }
+        }
+    }
+
+    list
+}
+
+fn tags_panel_body(s: &State, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let index = &s.folder_tree.link_index;
+    let has_root = s.folder_tree.root.is_some();
+    let sort_order = s.folder_tree.tag_sort;
+    let sorted_tree = if has_root && !index.tag_tree.is_empty() {
+        index.sorted_tag_tree(sort_order)
+    } else {
+        Vec::new()
+    };
+
+    let sort_label = match sort_order {
+        TagSortOrder::NameAsc => t.tags_sort_by_count,
+        TagSortOrder::CountDesc => t.tags_sort_by_name,
+    };
+
+    let mut toolbar = row()
+        .key("tags-toolbar")
+        .w_full()
+        .min_h(k.text_size(34.0).round())
+        .px(10.0)
+        .py(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(t.tags)
+                .font(k.ty.small_medium)
+                .color(if has_root { c.text_base } else { c.text_faint })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    if has_root && index.total_unique_tags > 0 {
+        toolbar = toolbar.child(
+            text(index.total_unique_tags.to_string())
+                .key("tags-count")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+
+    if has_root {
+        toolbar = toolbar
+            .child(
+                IconButton::new(&crate::ui::SORT_ICON)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .label(sort_label)
+                    .help(sort_label)
+                    .on_press(State::toggle_tag_sort_order)
+                    .build(k)
+                    .key("tags-sort-toggle"),
+            )
+            .child(
+                IconButton::new(&crate::ui::REFRESH_ICON)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .label(t.refresh_tags)
+                    .help(t.refresh_tags)
+                    .on_press(State::enqueue_link_index_full_scan)
+                    .build(k)
+                    .key("tags-refresh"),
+            );
+    }
+
+    let list = if !has_root {
+        col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(crate::ui::status_region(
+                row()
+                    .key("tags-empty-folder")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        text(t.tags_open_folder_hint)
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    ),
+            ))
+    } else if index.loading && !index.loaded {
+        col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(crate::ui::status_region(
+                row()
+                    .key("tags-loading")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(text(t.tags_loading).font(k.ty.small).color(c.text_faint)),
+            ))
+    } else if sorted_tree.is_empty() {
+        col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(crate::ui::status_region(
+                row()
+                    .key("tags-empty")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(text(t.no_tags).font(k.ty.small).color(c.text_faint)),
+            ))
+    } else {
+        let tree_col = col()
+            .key("tags-tree")
+            .role("tree")
+            .w_full()
+            .gap(2.0)
+            .padding(6.0)
+            .pb(48.0);
+        append_tag_tree_rows(tree_col, &sorted_tree, 0, s, lang, k)
+    };
+
+    crate::ui::accessible_tabpanel(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(toolbar)
+            .child(crate::ui::horizontal_rule(k))
+            .child(
+                col()
+                    .key("tags-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .scroll_bar(k),
+            ),
+        "tags-panel",
+        t.tags,
+    )
+}
+
 pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
     let dark = k.dark;
     let text_scale_bits = k.text_scale().to_bits();
     let mode = s.sidebar_mode;
+    let compact_tabs = width < SIDEBAR_COMPACT_TABS_THRESHOLD;
 
     let mode_switcher = row()
         .key("sidebar-mode-switcher")
@@ -1818,6 +2161,8 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
         .child(sidebar_mode_tab(
             "sidebar-tab-files",
             t.files,
+            &glyphs::FOLDER,
+            compact_tabs,
             mode == SidebarMode::Files,
             Some("files-panel"),
             SidebarMode::Files,
@@ -1826,6 +2171,8 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
         .child(sidebar_mode_tab(
             "sidebar-tab-outline",
             t.outline,
+            &crate::ui::OUTLINE_ICON,
+            compact_tabs,
             mode == SidebarMode::Outline,
             Some("outline-tabpanel"),
             SidebarMode::Outline,
@@ -1834,6 +2181,8 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
         .child(sidebar_mode_tab(
             "sidebar-tab-search",
             t.search,
+            &glyphs::SEARCH,
+            compact_tabs,
             mode == SidebarMode::Search,
             Some("search-panel"),
             SidebarMode::Search,
@@ -1842,9 +2191,21 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
         .child(sidebar_mode_tab(
             "sidebar-tab-backlinks",
             t.backlinks,
+            &crate::ui::BACKLINKS_ICON,
+            compact_tabs,
             mode == SidebarMode::Backlinks,
             Some("backlinks-panel"),
             SidebarMode::Backlinks,
+            k,
+        ))
+        .child(sidebar_mode_tab(
+            "sidebar-tab-tags",
+            t.tags,
+            &crate::ui::TAG_ICON,
+            compact_tabs,
+            mode == SidebarMode::Tags,
+            Some("tags-panel"),
+            SidebarMode::Tags,
             k,
         ));
 
@@ -1852,6 +2213,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
         SidebarMode::Files => files_panel_body(s, lang, k),
         SidebarMode::Search => search_panel_body(s, lang, k),
         SidebarMode::Backlinks => backlinks_panel_body(s, lang, k),
+        SidebarMode::Tags => tags_panel_body(s, lang, k),
         SidebarMode::Outline => {
             let tab_id = s.active_tab().id;
             let list = match s.active_document() {
@@ -2731,6 +3093,7 @@ mod tests {
                 "sidebar-tab-backlinks",
                 "backlinks-panel",
             ),
+            (SidebarMode::Tags, "sidebar-tab-tags", "tags-panel"),
         ];
 
         for (mode, tab_key, panel_key) in cases {
@@ -3128,5 +3491,115 @@ mod tests {
         focus_key(&mut rt, "workspace-search-input");
         assert_eq!(focused_key(&rt).as_deref(), Some("workspace-search-input"));
         assert!(rt.find("workspace-search-regex-error").is_some());
+    }
+
+    #[test]
+    fn tags_sidebar_tab_renders_nested_tree_sorts_expands_and_filters_in_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("alpha.md"),
+            "---\ntags: [Inbox/To-Read]\n---\nAlpha note #zebra\n",
+        )
+        .expect("write alpha");
+        std::fs::write(root.join("beta.md"), "Beta note #inbox/to-read\n").expect("write beta");
+
+        let mut rt = test_runtime();
+        rt.update(|s, _| {
+            s.sidebar_open = true;
+            s.open_folder(root);
+            s.set_sidebar_mode(SidebarMode::Tags);
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let a11y = rt.accessibility_json();
+        let tags_panel = find_a11y(&a11y, "tags-panel").expect("tags-panel mounted");
+        assert_eq!(tags_panel["role"], "tab-panel");
+        let inbox_row = find_a11y(tags_panel, "tag-row-inbox").expect("tag-row-inbox");
+        assert_eq!(inbox_row["role"], "tree-item");
+        assert!(!a11y_states(inbox_row).contains(&"expanded"));
+
+        // Expand `#inbox` -> nested `to-read` child appears.
+        rt.click("tag-row-inbox");
+        assert!(rt.state.folder_tree.expanded_tags.contains("inbox"));
+        assert!(rt.find("tag-row-inbox--to-read").is_some());
+        let a11y_expanded = rt.accessibility_json();
+        let inbox_row_expanded =
+            find_a11y(&a11y_expanded, "tag-row-inbox").expect("tag-row-inbox expanded");
+        assert!(a11y_states(inbox_row_expanded).contains(&"expanded"));
+
+        // Expand `to-read` -> matching note rows appear.
+        rt.click("tag-row-inbox--to-read");
+        assert!(rt.state.folder_tree.expanded_tags.contains("inbox/to-read"));
+        assert!(rt.find("tag-note-inbox--to-read-0").is_some());
+        assert!(rt.find("tag-note-inbox--to-read-1").is_some());
+
+        // Toggle sort order between NameAsc and CountDesc.
+        assert_eq!(rt.state.folder_tree.tag_sort, TagSortOrder::NameAsc);
+        rt.click("tags-sort-toggle");
+        assert_eq!(rt.state.folder_tree.tag_sort, TagSortOrder::CountDesc);
+
+        // Clicking tag search filter button switches to Search with `tag:#Inbox/To-Read`.
+        rt.click("tag-search-inbox--to-read");
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert_eq!(rt.state.workspace_search.query.text, "tag:#Inbox/To-Read");
+    }
+
+    #[test]
+    fn five_sidebar_tabs_fit_without_overflow_at_min_width() {
+        let mut rt = test_runtime();
+        rt.update(|s, _| {
+            s.sidebar_open = true;
+            s.outline_width = OUTLINE_MIN_WIDTH;
+            s.sidebar_mode = SidebarMode::Tags;
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let panel = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("outline-panel"))
+            .expect("outline-panel");
+        let tab_keys = [
+            "sidebar-tab-files",
+            "sidebar-tab-outline",
+            "sidebar-tab-search",
+            "sidebar-tab-backlinks",
+            "sidebar-tab-tags",
+        ];
+        let a11y = rt.accessibility_json();
+        let mut prev_right = panel.rect[0];
+        for key in tab_keys {
+            let tab = find_a11y(&a11y, key).unwrap_or_else(|| panic!("missing a11y for {key}"));
+            assert_eq!(tab["role"], "tab");
+            let info = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"));
+            assert!(
+                info.rect[2] >= 20.0 && info.rect[3] >= 24.0,
+                "{key} too small at OUTLINE_MIN_WIDTH: {:?}",
+                info.rect
+            );
+            assert!(
+                info.rect[0] >= prev_right - 0.5,
+                "{key} overlaps previous tab: prev_right={prev_right}, rect={:?}",
+                info.rect
+            );
+            assert!(
+                info.rect[0] + info.rect[2] <= panel.rect[0] + panel.rect[2] + 0.5,
+                "{key} overflows outline-panel: tab={:?}, panel={:?}",
+                info.rect,
+                panel.rect
+            );
+            prev_right = info.rect[0] + info.rect[2];
+        }
     }
 }

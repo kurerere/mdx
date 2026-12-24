@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app::State;
-use crate::wikilink::WorkspaceLinkIndex;
+use crate::wikilink::{TagSortOrder, WorkspaceLinkIndex};
 use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19,6 +19,7 @@ pub enum SidebarMode {
     Files,
     Search,
     Backlinks,
+    Tags,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +400,8 @@ pub(crate) struct FolderTreeState {
     pub(crate) entries: BTreeMap<PathBuf, DirScanState>,
     pub(crate) file_index: Option<RecursiveFileIndex>,
     pub(crate) link_index: WorkspaceLinkIndex,
+    pub(crate) expanded_tags: BTreeSet<String>,
+    pub(crate) tag_sort: TagSortOrder,
     pub(crate) scan_gen: u64,
     pub(crate) file_index_rev: u64,
     pub(crate) tree_rev: u64,
@@ -414,6 +417,7 @@ impl FolderTreeState {
         self.root = Some(root.clone());
         self.pinned = pinned;
         self.expanded.clear();
+        self.expanded_tags.clear();
         self.entries.clear();
         self.file_index = None;
         self.link_index.reset_for_root(Some(root.clone()));
@@ -431,6 +435,7 @@ impl FolderTreeState {
         self.canonical_paths.clear();
         self.pinned = false;
         self.expanded.clear();
+        self.expanded_tags.clear();
         self.entries.clear();
         self.file_index = None;
         self.link_index.reset_for_root(None);

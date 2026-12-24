@@ -447,6 +447,27 @@ pub(crate) static OUTLINE_ICON: Icon = Icon {
     body: r#"<path d="M4 6.5H20M4 12H15M4 17.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub(crate) static BACKLINKS_ICON: Icon = Icon {
+    name: "mdx-backlinks",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.23" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07l1.42-1.42" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
+pub(crate) static TAG_ICON: Icon = Icon {
+    name: "mdx-tag",
+    view: 24.0,
+    body: r#"<path d="M4.5 9h15M4.5 15h15M10 4.5 8 19.5M16 4.5l-2 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static SORT_ICON: Icon = Icon {
+    name: "mdx-sort",
+    view: 24.0,
+    body: r#"<path d="M8 5v14M5 16l3 3 3-3M14 7h6M14 12h4M14 17h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub(crate) static TEMPLATE_ICON: Icon = Icon {
     name: "mdx-template",
     view: 24.0,
