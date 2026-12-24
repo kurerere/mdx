@@ -1526,6 +1526,7 @@ pub(crate) struct OpenDocument {
     pub(crate) wikilink_selected: usize,
     pub(crate) link_popover: Option<LinkPopoverState>,
     pub(crate) format_block_picker: bool,
+    pub(crate) alert_picker: Option<u64>,
     pub(crate) code_lang_picker: Option<CodeLangPickerState>,
     pub(crate) image_editor: Option<ImageBlockEditorState>,
     pub(crate) staged_assets_dirs: Vec<std::sync::Arc<tempfile::TempDir>>,
@@ -1565,6 +1566,7 @@ pub(crate) struct OpenDocument {
     pub(crate) source_scroll_y: f32,
     pub(crate) source_scroll_origin_y: Option<f32>,
     pub(crate) split_scroll_lock: Option<SplitScrollLock>,
+    pub(crate) ui_pane_scope: Option<(crate::app::ActivePane, u64)>,
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_prose_width: crate::settings::ProseWidth,
     pub(crate) cached_line_height: f32,
@@ -1669,6 +1671,7 @@ impl OpenDocument {
             wikilink_selected: 0,
             link_popover: None,
             format_block_picker: false,
+            alert_picker: None,
             code_lang_picker: None,
             image_editor: None,
             staged_assets_dirs: Vec::new(),
@@ -1708,6 +1711,7 @@ impl OpenDocument {
             source_scroll_y: 0.0,
             source_scroll_origin_y: None,
             split_scroll_lock: None,
+            ui_pane_scope: None,
             cached_text_scale,
             cached_prose_width: crate::settings::ProseWidth::Standard,
             cached_line_height: crate::settings::LINE_HEIGHT_DEFAULT,
@@ -3266,6 +3270,115 @@ impl OpenDocument {
 
     pub(crate) fn update_dirty_flag(&mut self) {
         self.reconcile_dirty_flag();
+    }
+
+    pub(crate) fn apply_rewritten_markdown(
+        &mut self,
+        new_markdown: String,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        match self.mode {
+            DocumentMode::Source | DocumentMode::Split => {
+                if self.edit.text == new_markdown {
+                    return false;
+                }
+                let before_rev = self.edit_rev;
+                let before_focus = self.current_focus_anchor();
+                let (start, removed, inserted) =
+                    history::diff_source_text(&self.edit.text, &new_markdown);
+                if removed.is_empty() && inserted.is_empty() {
+                    return false;
+                }
+                let prev_anchor = self.edit.anchor;
+                let prev_focus = self.edit.focus;
+                let prev_focused = self.edit.focused;
+                let mut next_edit = TextEdit::new(new_markdown);
+                let max_len = next_edit.text.len();
+                next_edit.anchor = next_edit.text.floor_char_boundary(prev_anchor.min(max_len));
+                next_edit.focus = next_edit.text.floor_char_boundary(prev_focus.min(max_len));
+                next_edit.focused = prev_focused;
+                self.edit = next_edit;
+                self.pending_source_snapshot = None;
+                self.mark_source_modified();
+                if let Some(tx) = tx {
+                    self.schedule_source_metadata_debounce(tx);
+                    self.schedule_split_preview_sync(Some(tx));
+                } else {
+                    self.schedule_split_preview_sync(None);
+                }
+                self.history.push(history::HistoryEntry {
+                    before_rev,
+                    after_rev: self.edit_rev,
+                    op: history::HistoryOp::SourceText {
+                        start,
+                        removed,
+                        inserted,
+                    },
+                    before_focus,
+                    after_focus: self.current_focus_anchor(),
+                    coalesce_key: None,
+                    timestamp_ms: now_ms(),
+                });
+                true
+            }
+            DocumentMode::Preview => {
+                let current_md = self.blocks.to_markdown();
+                if current_md == new_markdown {
+                    return false;
+                }
+                let before_rev = self.edit_rev;
+                let before_focus = self.current_focus_anchor();
+                let before: Vec<BlockSlotSnapshot> = (0..self.blocks.len())
+                    .filter_map(|i| self.blocks.snapshot_block(i).map(BlockSlotSnapshot::Edited))
+                    .collect();
+                let new_blocks = BlockStore::from_markdown(new_markdown, &mut self.next_block_id);
+                let after: Vec<BlockSlotSnapshot> = (0..new_blocks.len())
+                    .filter_map(|i| new_blocks.snapshot_block(i).map(BlockSlotSnapshot::Edited))
+                    .collect();
+                self.blocks
+                    .splice_slots(0, self.blocks.len(), after.clone());
+                self.pending_edit_snapshot = None;
+                self.clear_layout_caches();
+                self.block_revs.clear();
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.history.push(history::HistoryEntry {
+                    before_rev,
+                    after_rev: self.edit_rev,
+                    op: history::HistoryOp::SpliceBlocks {
+                        index: 0,
+                        before,
+                        after,
+                    },
+                    before_focus,
+                    after_focus: self.current_focus_anchor(),
+                    coalesce_key: None,
+                    timestamp_ms: now_ms(),
+                });
+                true
+            }
+        }
+    }
+
+    pub(crate) fn mark_clean_after_link_rewrite(&mut self) {
+        let fp = match self.mode {
+            DocumentMode::Source | DocumentMode::Split => {
+                fingerprint_str_with_ending(&self.edit.text, self.line_ending)
+            }
+            DocumentMode::Preview => self
+                .blocks
+                .content_fingerprint_with_ending(self.line_ending),
+        };
+        self.saved_fingerprint = fp;
+        self.saved_rev = Some(self.edit_rev);
+        self.cached_dirty = false;
+        self.dirty_reconcile_pending = false;
+        self.dirty_reconcile_at = None;
+        self.dirty_reconcile_in_flight = None;
+        self.dismissed_external_fingerprint = None;
+        if matches!(self.notice, Some(DocumentNotice::ExternalChange { .. })) {
+            self.notice = None;
+        }
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -4903,7 +5016,8 @@ impl OpenDocument {
         self.update_dirty_flag();
         self.sync_find_matches();
         if let Some(tx) = tx {
-            tx.focus("source-editor", false);
+            let source_editor_key = self.source_editor_key();
+            tx.focus(source_editor_key, false);
             let now = tx.clock();
             if let Some(offset) = mapped_offset {
                 self.source_scroll_y = self.source_scroll_y_for_offset(offset);
@@ -4915,7 +5029,8 @@ impl OpenDocument {
             {
                 let target_y = self.preview_scroll_y_for_block(block_idx);
                 self.lock_split_scroll(ScrollOrigin::Source, now);
-                tx.scroll_to_y("document-scroll", target_y);
+                let doc_scroll_key = self.document_scroll_key();
+                tx.scroll_to_y(doc_scroll_key, target_y);
             }
         }
     }
@@ -5090,6 +5205,7 @@ impl OpenDocument {
     pub(crate) fn close_floating_overlays(&mut self) {
         self.link_popover = None;
         self.format_block_picker = false;
+        self.alert_picker = None;
         self.code_lang_picker = None;
         self.block_menu = None;
     }
@@ -5114,6 +5230,7 @@ impl OpenDocument {
     pub(crate) fn open_block_menu(&mut self, pos: usize) -> Option<&'static str> {
         let first_item = self.block_menu_first_item_key(pos)?;
         self.code_lang_picker = None;
+        self.alert_picker = None;
         self.link_popover = None;
         self.format_block_picker = false;
         self.block_menu = Some(pos);
@@ -5135,14 +5252,146 @@ impl OpenDocument {
     pub(crate) fn open_format_block_picker(&mut self, block_id: u64) -> Option<String> {
         let target = self.format_block_picker_initial_key(block_id)?;
         self.link_popover = None;
+        self.alert_picker = None;
         self.format_block_picker = true;
         Some(target)
+    }
+
+    pub(crate) fn open_alert_picker(&mut self, block_id: u64) -> Option<String> {
+        let alert = self
+            .blocks
+            .with_block_by_id(block_id, self.focused_block, |b| match b {
+                EditorBlock::Rich { kind, .. } => kind.alert_kind(),
+                _ => None,
+            })
+            .flatten()?;
+        self.block_menu = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.alert_picker = Some(block_id);
+        Some(format!("alert-picker-{}", alert.css_slug()))
+    }
+
+    pub(crate) fn alert_group_range(&self, idx: usize) -> Option<std::ops::Range<usize>> {
+        let crate::rich_md::BlockKindTag::Rich(kind) = self.blocks.kind_tag_at(idx)? else {
+            return None;
+        };
+        let alert = kind.alert_kind()?;
+        let mut start = idx;
+        while start > 0 {
+            let Some(crate::rich_md::BlockKindTag::Rich(cur_kind)) = self.blocks.kind_tag_at(start)
+            else {
+                break;
+            };
+            if !cur_kind.is_alert_continuation() {
+                break;
+            }
+            let Some(crate::rich_md::BlockKindTag::Rich(prev_kind)) =
+                self.blocks.kind_tag_at(start - 1)
+            else {
+                break;
+            };
+            if prev_kind.alert_kind() != Some(alert) {
+                break;
+            }
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < self.blocks.len() {
+            let Some(crate::rich_md::BlockKindTag::Rich(next_kind)) = self.blocks.kind_tag_at(end)
+            else {
+                break;
+            };
+            if !next_kind.is_alert_continuation() || next_kind.alert_kind() != Some(alert) {
+                break;
+            }
+            end += 1;
+        }
+        Some(start..end)
+    }
+
+    pub(crate) fn convert_rich_block_or_alert_group(
+        &mut self,
+        block_id: u64,
+        target_kind: RichBlockKind,
+    ) -> bool {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return false;
+        };
+        if let Some(range) = self.alert_group_range(idx) {
+            if matches!(target_kind, RichBlockKind::Quote { .. }) {
+                let tok = self.begin_splice_history(range.start, range.end);
+                let target_alert = target_kind.alert_kind();
+                for i in range.clone() {
+                    if let Some(EditorBlock::Rich { id, kind, edit }) =
+                        self.blocks.materialize_mut(i)
+                    {
+                        let id = *id;
+                        *kind = RichBlockKind::Quote {
+                            heading: kind.heading_level(),
+                            alert: target_alert,
+                            continuation: target_alert.is_some() && i > range.start,
+                        };
+                        if id == block_id {
+                            edit.focused = true;
+                        }
+                        self.bump_block_rev(id);
+                    }
+                }
+                self.focused_block = Some(block_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, range.end);
+                return true;
+            }
+            let end = if idx + 1 < range.end {
+                idx + 2
+            } else {
+                idx + 1
+            };
+            let tok = self.begin_splice_history(idx, end);
+            if let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx) {
+                *kind = kind.convert_preserving(target_kind);
+                edit.focused = true;
+            }
+            self.bump_block_rev(block_id);
+            if end == idx + 2
+                && let Some(EditorBlock::Rich { id, kind, .. }) =
+                    self.blocks.materialize_mut(idx + 1)
+            {
+                let next_id = *id;
+                if let RichBlockKind::Quote { continuation, .. } = kind {
+                    *continuation = false;
+                }
+                self.bump_block_rev(next_id);
+            }
+            self.focused_block = Some(block_id);
+            self.refresh_block_metadata();
+            self.mark_blocks_modified();
+            self.finish_splice_history(tok, end);
+            return true;
+        }
+
+        let snap = self.snapshot_block_for_history(block_id);
+        let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx) else {
+            return false;
+        };
+        *kind = kind.convert_preserving(target_kind);
+        edit.focused = true;
+        self.focused_block = Some(block_id);
+        self.bump_block_rev(block_id);
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        true
     }
 
     pub(crate) fn open_code_lang_picker(&mut self, block_id: u64) -> &'static str {
         self.block_menu = None;
         self.link_popover = None;
         self.format_block_picker = false;
+        self.alert_picker = None;
         self.code_lang_picker = Some(CodeLangPickerState::new(block_id));
         "code-lang-search"
     }
@@ -5233,7 +5482,9 @@ impl OpenDocument {
         if let Some(idx) = self.blocks.position_by_id(block_id)
             && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
         {
-            tx.scroll_center_in("document-scroll", row_key);
+            let scroll_key = self.document_scroll_key();
+            let scoped_row = self.scoped_row_key(&row_key);
+            tx.scroll_center_in(scroll_key, scoped_row);
         }
         self.bump_block_rev(block_id);
         true
@@ -5250,7 +5501,9 @@ impl OpenDocument {
         if let Some(idx) = self.blocks.position_by_id(block_id)
             && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
         {
-            tx.scroll_center_in("document-scroll", row_key);
+            let scroll_key = self.document_scroll_key();
+            let scoped_row = self.scoped_row_key(&row_key);
+            tx.scroll_center_in(scroll_key, scoped_row);
         }
         self.bump_block_rev(block_id);
         true
@@ -5629,6 +5882,7 @@ impl OpenDocument {
         self.active_math_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
+        self.alert_picker = None;
         self.code_lang_picker = None;
         self.block_menu = None;
     }
@@ -7588,26 +7842,32 @@ impl OpenDocument {
                     SlashCommand::Quote => RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                     SlashCommand::AlertNote => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Note),
+                        continuation: false,
                     },
                     SlashCommand::AlertTip => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Tip),
+                        continuation: false,
                     },
                     SlashCommand::AlertImportant => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Important),
+                        continuation: false,
                     },
                     SlashCommand::AlertWarning => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Warning),
+                        continuation: false,
                     },
                     SlashCommand::AlertCaution => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Caution),
+                        continuation: false,
                     },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid
@@ -8277,9 +8537,12 @@ impl OpenDocument {
         let Some(loc) = self.find_replace.current_match().cloned() else {
             return;
         };
+        let doc_scroll_key = self.document_scroll_key();
         match loc {
             MatchLocation::Source { .. } => {
-                tx.scroll_center_highlight_in("source-editor", "input", "find-active-match");
+                let editor_key = self.source_editor_key();
+                let input_key = self.source_input_key();
+                tx.scroll_center_highlight_in(editor_key, input_key, "find-active-match");
             }
             MatchLocation::Code {
                 block_id,
@@ -8290,7 +8553,8 @@ impl OpenDocument {
                     self.expanded_code.push(block_id);
                 }
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_highlight_in("document-scroll", row_key, "find-active-match");
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_highlight_in(doc_scroll_key, scoped, "find-active-match");
                 }
             }
             MatchLocation::Frontmatter {
@@ -8300,27 +8564,58 @@ impl OpenDocument {
             } => {
                 self.collapsed_frontmatter.retain(|id| *id != block_id);
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_in(doc_scroll_key, scoped);
                 }
             }
             MatchLocation::MathBlock { block_index, .. }
             | MatchLocation::FootnoteDef { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_in(doc_scroll_key, scoped);
                 }
             }
             MatchLocation::Rich { block_index, .. }
             | MatchLocation::TableCell { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_highlight_in("document-scroll", row_key, "find-active-match");
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_highlight_in(doc_scroll_key, scoped, "find-active-match");
                 }
             }
             MatchLocation::Html { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_in(doc_scroll_key, scoped);
                 }
             }
         }
+    }
+
+    pub(crate) fn scoped_key(&self, base: &str) -> String {
+        match self.ui_pane_scope {
+            Some((pane, tab_id)) => format!("{}-{tab_id}-{base}", pane.key_tag()),
+            None => base.to_owned(),
+        }
+    }
+
+    pub(crate) fn document_scroll_key(&self) -> String {
+        self.scoped_key("document-scroll")
+    }
+
+    pub(crate) fn source_scroll_key(&self) -> String {
+        self.scoped_key("source-scroll")
+    }
+
+    pub(crate) fn source_editor_key(&self) -> String {
+        self.scoped_key("source-editor")
+    }
+
+    pub(crate) fn source_input_key(&self) -> String {
+        self.scoped_key("input")
+    }
+
+    pub(crate) fn scoped_row_key(&self, row_key: &str) -> String {
+        self.scoped_key(row_key)
     }
 
     pub(crate) fn find_next(&mut self, tx: &mut Tx) {
