@@ -179,15 +179,16 @@ impl WorkspaceSearchState {
             } => {
                 self.files_scanned = self.files_scanned.max(files_scanned);
                 if !groups.is_empty() {
+                    let start_group_idx = self.groups.len();
+                    self.groups.reserve(groups.len());
                     for group in groups {
                         self.total_matches += group.matches.len();
                         self.total_files_matched += 1;
                         self.groups.push(group);
                     }
-                    self.rebuild_flat_rows();
-                } else {
-                    self.results_rev = self.results_rev.wrapping_add(1);
+                    self.append_flat_rows_for_groups(start_group_idx..self.groups.len());
                 }
+                self.results_rev = self.results_rev.wrapping_add(1);
             }
             WorkspaceSearchUpdateKind::Finished {
                 groups,
@@ -200,30 +201,52 @@ impl WorkspaceSearchState {
                 self.regex_error = regex_error;
                 self.scanning = false;
                 if !groups.is_empty() {
+                    let start_group_idx = self.groups.len();
+                    self.groups.reserve(groups.len());
                     for group in groups {
                         self.total_matches += group.matches.len();
                         self.total_files_matched += 1;
                         self.groups.push(group);
                     }
+                    self.append_flat_rows_for_groups(start_group_idx..self.groups.len());
                 }
-                self.rebuild_flat_rows();
+                self.results_rev = self.results_rev.wrapping_add(1);
             }
         }
         true
     }
 
     pub(crate) fn rebuild_flat_rows(&mut self) {
-        let mut rows = std::mem::take(&mut self.flat_rows);
-        rows.clear();
-        for (group_idx, group) in self.groups.iter().enumerate() {
+        self.flat_rows.clear();
+        self.append_flat_rows_for_groups(0..self.groups.len());
+        self.results_rev = self.results_rev.wrapping_add(1);
+    }
+
+    fn append_flat_rows_for_groups(&mut self, group_range: Range<usize>) {
+        if group_range.is_empty() {
+            return;
+        }
+        let incoming_rows: usize = self.groups[group_range.clone()]
+            .iter()
+            .map(|group| {
+                if self.collapsed_files.contains(&group.path) {
+                    1
+                } else {
+                    1 + group.matches.len()
+                }
+            })
+            .sum();
+        self.flat_rows.reserve(incoming_rows);
+        for group_idx in group_range {
+            let group = &self.groups[group_idx];
             let path_key = group.path.to_string_lossy();
-            rows.push(FlatSearchRow {
+            self.flat_rows.push(FlatSearchRow {
                 key: format!("search-file-{group_idx}-{path_key}"),
                 kind: FlatSearchRowKind::FileHeader { group_idx },
             });
             if !self.collapsed_files.contains(&group.path) {
                 for (match_idx, m) in group.matches.iter().enumerate() {
-                    rows.push(FlatSearchRow {
+                    self.flat_rows.push(FlatSearchRow {
                         key: format!(
                             "search-match-{group_idx}-{match_idx}-{}-{}",
                             m.line_number, m.byte_offset
@@ -236,8 +259,6 @@ impl WorkspaceSearchState {
                 }
             }
         }
-        self.flat_rows = rows;
-        self.results_rev = self.results_rev.wrapping_add(1);
     }
 }
 
@@ -1162,5 +1183,302 @@ mod tests {
         assert!(snippet.starts_with('…'));
         assert!(snippet.ends_with('…'));
         assert_eq!(&snippet[hl], "中文目标");
+    }
+
+    fn make_test_group(name: &str, match_count: usize) -> WorkspaceSearchFileGroup {
+        let path = PathBuf::from(format!("/workspace/{name}"));
+        let matches = (0..match_count)
+            .map(|i| WorkspaceSearchMatch {
+                line_number: i + 1,
+                byte_offset: i * 16,
+                byte_end: i * 16 + 6,
+                snippet: format!("needle line {}", i + 1),
+                snippet_match_range: 0..6,
+            })
+            .collect();
+        WorkspaceSearchFileGroup {
+            path,
+            canonical_path: None,
+            display_path: name.to_owned(),
+            matches,
+        }
+    }
+
+    fn assert_flat_rows_match_full_rebuild(state: &WorkspaceSearchState) {
+        let mut rebuilt = state.clone();
+        rebuilt.rebuild_flat_rows();
+        assert_eq!(state.flat_rows, rebuilt.flat_rows);
+    }
+
+    #[test]
+    fn streaming_batch_and_finished_append_rows_matching_full_rebuild() {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+        let rev_after_begin = state.results_rev;
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("a.md", 2), make_test_group("b.md", 1)],
+                files_scanned: 5,
+            },
+        }));
+        assert_eq!(state.results_rev, rev_after_begin.wrapping_add(1));
+        assert_eq!(state.total_files_matched, 2);
+        assert_eq!(state.total_matches, 3);
+        assert_eq!(state.files_scanned, 5);
+        assert!(state.scanning);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("sub/c.md", 3)],
+                files_scanned: 12,
+            },
+        }));
+        assert_eq!(state.results_rev, rev_after_begin.wrapping_add(2));
+        assert_eq!(state.total_files_matched, 3);
+        assert_eq!(state.total_matches, 6);
+        assert_eq!(state.files_scanned, 12);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: vec![make_test_group("sub/d.md", 2)],
+                files_scanned: 20,
+                truncated: true,
+                regex_error: None,
+            },
+        }));
+        assert_eq!(state.results_rev, rev_after_begin.wrapping_add(3));
+        assert_eq!(state.total_files_matched, 4);
+        assert_eq!(state.total_matches, 8);
+        assert_eq!(state.files_scanned, 20);
+        assert!(state.truncated);
+        assert!(!state.scanning);
+        assert_eq!(state.flat_rows.len(), 4 + 8);
+        assert_flat_rows_match_full_rebuild(&state);
+    }
+
+    #[test]
+    fn incremental_append_respects_pre_collapsed_files_across_begin_scan() {
+        let mut state = WorkspaceSearchState::default();
+        let collapsed_path = PathBuf::from("/workspace/collapsed.md");
+        state.toggle_file_collapsed(&collapsed_path);
+        assert!(state.is_file_collapsed(&collapsed_path));
+
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+        assert!(state.is_file_collapsed(&collapsed_path));
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![
+                    make_test_group("collapsed.md", 4),
+                    make_test_group("expanded.md", 2),
+                ],
+                files_scanned: 2,
+            },
+        }));
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: vec![make_test_group("tail.md", 1)],
+                files_scanned: 3,
+                truncated: false,
+                regex_error: None,
+            },
+        }));
+
+        // collapsed.md contributes only its header; expanded.md contributes 1 + 2; tail.md contributes 1 + 1.
+        assert_eq!(state.flat_rows.len(), 1 + 3 + 2);
+        assert_flat_rows_match_full_rebuild(&state);
+    }
+
+    #[test]
+    fn mid_scan_toggle_file_collapsed_stays_consistent_with_subsequent_batches() {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![
+                    make_test_group("first.md", 3),
+                    make_test_group("second.md", 2)
+                ],
+                files_scanned: 2,
+            },
+        }));
+        assert_eq!(state.flat_rows.len(), 7);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        // Collapse first.md mid-scan.
+        state.toggle_file_collapsed(Path::new("/workspace/first.md"));
+        assert_eq!(state.flat_rows.len(), 4);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        // Subsequent batch and finish append after the collapsed prefix.
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("third.md", 2)],
+                files_scanned: 3,
+            },
+        }));
+        assert_eq!(state.flat_rows.len(), 7);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: vec![make_test_group("fourth.md", 1)],
+                files_scanned: 4,
+                truncated: false,
+                regex_error: None,
+            },
+        }));
+        assert_eq!(state.flat_rows.len(), 9);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        // Expanding first.md restores all match rows in exact order.
+        state.toggle_file_collapsed(Path::new("/workspace/first.md"));
+        assert_eq!(state.flat_rows.len(), 12);
+        assert_flat_rows_match_full_rebuild(&state);
+    }
+
+    #[test]
+    fn empty_updates_bump_results_rev_and_stale_generations_are_ignored() {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+        let rev0 = state.results_rev;
+
+        // Stale generation is ignored without bumping results_rev.
+        assert!(!state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation: generation + 99,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("stale.md", 1)],
+                files_scanned: 100,
+            },
+        }));
+        assert_eq!(state.results_rev, rev0);
+        assert!(state.groups.is_empty());
+        assert!(state.flat_rows.is_empty());
+
+        // Empty Batch still bumps results_rev and updates files_scanned.
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: Vec::new(),
+                files_scanned: 10,
+            },
+        }));
+        assert_eq!(state.results_rev, rev0.wrapping_add(1));
+        assert_eq!(state.files_scanned, 10);
+        assert!(state.scanning);
+
+        // Empty Finished still bumps results_rev and clears scanning.
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: Vec::new(),
+                files_scanned: 25,
+                truncated: false,
+                regex_error: None,
+            },
+        }));
+        assert_eq!(state.results_rev, rev0.wrapping_add(2));
+        assert_eq!(state.files_scanned, 25);
+        assert!(!state.scanning);
+        assert!(state.flat_rows.is_empty());
+    }
+
+    #[ignore]
+    #[test]
+    fn benchmark_incremental_streaming_62_batches_10000_matches() {
+        // 62 batches of 16 files = 992 files totaling 10,000 matches (992 * 10 + 80 = 10,000).
+        let mut batches: Vec<Vec<WorkspaceSearchFileGroup>> = Vec::with_capacity(62);
+        let mut remaining_matches = MAX_TOTAL_MATCHES;
+        let total_files = 62 * RESULT_BATCH_FILES;
+        for batch_idx in 0..62 {
+            let mut batch = Vec::with_capacity(RESULT_BATCH_FILES);
+            for file_in_batch in 0..RESULT_BATCH_FILES {
+                let global_idx = batch_idx * RESULT_BATCH_FILES + file_in_batch;
+                let files_left = total_files - global_idx;
+                let count = remaining_matches / files_left;
+                remaining_matches -= count;
+                batch.push(make_test_group(
+                    &format!("dir/file_{global_idx:04}.md"),
+                    count,
+                ));
+            }
+            batches.push(batch);
+        }
+        assert_eq!(remaining_matches, 0);
+
+        // Measure simulated baseline (calling rebuild_flat_rows on every batch + finish).
+        let mut baseline = WorkspaceSearchState::default();
+        let _ = baseline.begin_scan(PathBuf::from("/workspace"));
+        let t_base = Instant::now();
+        for batch in batches.clone() {
+            for group in batch {
+                baseline.total_matches += group.matches.len();
+                baseline.total_files_matched += 1;
+                baseline.groups.push(group);
+            }
+            baseline.rebuild_flat_rows();
+        }
+        baseline.scanning = false;
+        baseline.rebuild_flat_rows();
+        let baseline_elapsed = t_base.elapsed();
+
+        // Measure post-fix incremental apply_update across 61 Batch updates + 1 Finished update.
+        let mut incremental = WorkspaceSearchState::default();
+        let generation = incremental.begin_scan(PathBuf::from("/workspace"));
+        let last_idx = batches.len() - 1;
+        let t_inc = Instant::now();
+        for (i, batch) in batches.into_iter().enumerate() {
+            let kind = if i == last_idx {
+                WorkspaceSearchUpdateKind::Finished {
+                    groups: batch,
+                    files_scanned: (i + 1) * RESULT_BATCH_FILES,
+                    truncated: true,
+                    regex_error: None,
+                }
+            } else {
+                WorkspaceSearchUpdateKind::Batch {
+                    groups: batch,
+                    files_scanned: (i + 1) * RESULT_BATCH_FILES,
+                }
+            };
+            assert!(incremental.apply_update(WorkspaceSearchUpdate {
+                window_key: "main".to_owned(),
+                generation,
+                kind,
+            }));
+        }
+        let incremental_elapsed = t_inc.elapsed();
+
+        assert_eq!(incremental.total_matches, MAX_TOTAL_MATCHES);
+        assert_eq!(incremental.flat_rows, baseline.flat_rows);
+        eprintln!(
+            "workspace_search 62 batches / 10,000 matches: baseline={:?}, incremental={:?}, speedup={:.2}x",
+            baseline_elapsed,
+            incremental_elapsed,
+            baseline_elapsed.as_secs_f64() / incremental_elapsed.as_secs_f64().max(1e-9),
+        );
     }
 }
