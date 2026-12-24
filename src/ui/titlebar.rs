@@ -1485,6 +1485,101 @@ pub(crate) fn split_ratio_presets(s: &State, lang: Language, k: &Kit) -> El {
     group
 }
 
+struct ModeChipSpec {
+    key: &'static str,
+    chip_label: &'static str,
+    accessible_label: &'static str,
+    tooltip: &'static str,
+    action: ShortcutAction,
+}
+
+fn active_mode_chip(
+    s: &State,
+    spec: ModeChipSpec,
+    k: &Kit,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    let badge = accent_badge_palette(k);
+    let border = control_border(k);
+    let mut chip = row()
+        .key(spec.key)
+        .help(spec.tooltip)
+        .help_side(Side::Top)
+        .min_h(k.text_size(26.0).round().max(26.0))
+        .px(10.0)
+        .py(4.0)
+        .gap(5.0)
+        .center()
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(badge.fg).a11y_hidden())
+        .child(
+            text(spec.chip_label)
+                .font(k.ty.small)
+                .color(c.text_base)
+                .a11y_hidden(),
+        );
+    let help_keys = s.shortcuts.help_keys(spec.action);
+    if !help_keys.is_empty() {
+        chip = chip.help_keys(help_keys);
+    }
+    accessible_toggle_button(chip, spec.accessible_label, true, true, k, on_press)
+}
+
+pub(crate) fn document_status_cluster(
+    s: &State,
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let mut cluster = row()
+        .key("document-status-cluster")
+        .pin(Some(14.0), None, Some(14.0), Some(10.0))
+        .justify_end()
+        .center_y()
+        .gap(6.0);
+    if s.focus_mode {
+        cluster = cluster.child(active_mode_chip(
+            s,
+            ModeChipSpec {
+                key: "focus-mode-chip",
+                chip_label: t.focus_mode_chip,
+                accessible_label: t.focus_mode,
+                tooltip: t.focus_mode_exit_tooltip,
+                action: ShortcutAction::ToggleFocusMode,
+            },
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                s.set_focus_mode(false);
+                tx.instant();
+            },
+        ));
+    }
+    if s.typewriter_mode {
+        cluster = cluster.child(active_mode_chip(
+            s,
+            ModeChipSpec {
+                key: "typewriter-mode-chip",
+                chip_label: t.typewriter_mode_chip,
+                accessible_label: t.typewriter_mode,
+                tooltip: t.typewriter_mode_exit_tooltip,
+                action: ShortcutAction::ToggleTypewriterMode,
+            },
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                s.set_typewriter_mode(false, tx);
+                tx.instant();
+            },
+        ));
+    }
+    status_region(cluster.child(word_count_pill(document, lang, k)))
+}
+
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let c = &k.c;
     let stats = document.text_stats();
@@ -1498,7 +1593,6 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
         .label(details.clone())
         .help(details)
         .help_side(Side::Left)
-        .pin(None, None, Some(14.0), Some(10.0))
         .min_h(k.text_size(26.0).round().max(26.0))
         .px(10.0)
         .py(4.0)

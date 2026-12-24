@@ -41284,6 +41284,270 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn active_mode_chips_show_on_toggle_and_restart_and_exit_on_click() {
+        let md = "First paragraph.\n\nSecond paragraph.\n";
+        let dir = std::env::temp_dir().join(format!(
+            "mdx-mode-chips-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("modes.md")),
+            )];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        // Both modes off by default: chips must be hidden while word-count-pill is shown.
+        assert!(rt.find("word-count-pill").is_some());
+        assert!(rt.find("focus-mode-chip").is_none());
+        assert!(rt.find("typewriter-mode-chip").is_none());
+
+        // Enable Focus Mode (F8) and Typewriter Mode (F9).
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(9),
+                mods: Mods::default(),
+            },
+        ));
+        assert!(rt.state.focus_mode);
+        assert!(rt.state.typewriter_mode);
+        rt.state.flush_config_sync();
+
+        // Verify chips appear beside word-count-pill in Preview, Source, and Split views.
+        for mode in [
+            DocumentMode::Preview,
+            DocumentMode::Source,
+            DocumentMode::Split,
+        ] {
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                match mode {
+                    DocumentMode::Preview => doc.switch_to_preview_with_tx(tx),
+                    DocumentMode::Source => doc.switch_to_source_with_tx(tx),
+                    DocumentMode::Split => {
+                        doc.mode = DocumentMode::Split;
+                    }
+                }
+            });
+            rt.frame(0.001);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+
+            let status = element_info(&rt, "document-status-cluster");
+            assert_eq!(status.role, "status");
+            let focus_chip = element_info(&rt, "focus-mode-chip");
+            let typewriter_chip = element_info(&rt, "typewriter-mode-chip");
+            let word_pill = element_info(&rt, "word-count-pill");
+            assert_eq!(focus_chip.role, "button");
+            assert_eq!(typewriter_chip.role, "button");
+            let tree = rt.accessibility_json();
+            let focus_node =
+                find_a11y_node(&tree, "focus-mode-chip").expect("focus-mode-chip a11y node");
+            assert!(a11y_states(focus_node).contains(&"checked"));
+            let typewriter_node = find_a11y_node(&tree, "typewriter-mode-chip")
+                .expect("typewriter-mode-chip a11y node");
+            assert!(a11y_states(typewriter_node).contains(&"checked"));
+            assert_in_viewport(&focus_chip, (1280.0, 800.0));
+            assert_in_viewport(&typewriter_chip, (1280.0, 800.0));
+            assert!(
+                focus_chip.rect[0] + focus_chip.rect[2] <= typewriter_chip.rect[0] + 0.5
+                    && typewriter_chip.rect[0] + typewriter_chip.rect[2] <= word_pill.rect[0] + 0.5,
+                "chips must sit cleanly left of word-count-pill without overlap in {mode:?}: focus={:?}, typewriter={:?}, word={:?}",
+                focus_chip.rect,
+                typewriter_chip.rect,
+                word_pill.rect
+            );
+        }
+
+        // Simulate app restart with persisted config: active chips must appear on launch.
+        let mut restarted = runtime();
+        restarted.set_viewport((1280.0, 800.0), 1.0);
+        restarted.update(|s, tx| {
+            s.load_config(cfg_path.clone(), Some(tx));
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(md.to_owned(), PathBuf::from("modes.md")),
+            )];
+            s.active = 0;
+        });
+        restarted.frame(0.001);
+        assert!(restarted.state.focus_mode);
+        assert!(restarted.state.typewriter_mode);
+        assert!(restarted.find("focus-mode-chip").is_some());
+        assert!(restarted.find("typewriter-mode-chip").is_some());
+
+        // Click Focus Mode chip to disable Focus Mode and persist updated config.
+        click(&mut restarted, "focus-mode-chip");
+        restarted.frame(0.001);
+        restarted.state.flush_config_sync();
+        assert!(!restarted.state.focus_mode);
+        assert!(restarted.state.typewriter_mode);
+        assert!(restarted.find("focus-mode-chip").is_none());
+        assert!(restarted.find("typewriter-mode-chip").is_some());
+        let saved_mid = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after disabling focus mode");
+        assert!(!saved_mid.focus_mode);
+        assert!(saved_mid.typewriter_mode);
+
+        // Click Typewriter Mode chip to disable Typewriter Mode and remove the status cluster chips.
+        click(&mut restarted, "typewriter-mode-chip");
+        restarted.frame(0.001);
+        restarted.state.flush_config_sync();
+        assert!(!restarted.state.focus_mode);
+        assert!(!restarted.state.typewriter_mode);
+        assert!(restarted.find("focus-mode-chip").is_none());
+        assert!(restarted.find("typewriter-mode-chip").is_none());
+        assert!(restarted.find("word-count-pill").is_some());
+        let saved_end = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after disabling typewriter mode");
+        assert!(!saved_end.focus_mode);
+        assert!(!saved_end.typewriter_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_focus_paragraph_range_handles_multiline_blank_crlf_and_utf8() {
+        use crate::ui::preview::source_focus_paragraph_range;
+
+        assert_eq!(source_focus_paragraph_range("", 0), None);
+
+        let text = "Line one\nLine two\n\nSecond paragraph.\n   \t \n第三段内容\n";
+        // Cursor in first line of multi-line paragraph.
+        let r1 = source_focus_paragraph_range(text, 2).expect("first paragraph");
+        assert_eq!(&text[r1.clone()], "Line one\nLine two");
+        // Cursor in second line of same paragraph returns same range.
+        let r1b = source_focus_paragraph_range(text, 12).expect("first paragraph line 2");
+        assert_eq!(r1, r1b);
+
+        // Cursor on blank line returns None.
+        let blank_idx = text.find("\n\n").unwrap() + 1;
+        assert_eq!(source_focus_paragraph_range(text, blank_idx), None);
+
+        // Cursor in second paragraph.
+        let p2_idx = text.find("Second").unwrap() + 3;
+        let r2 = source_focus_paragraph_range(text, p2_idx).expect("second paragraph");
+        assert_eq!(&text[r2], "Second paragraph.");
+
+        // Cursor on whitespace-only blank line returns None.
+        let ws_blank = text.find("   \t ").unwrap() + 2;
+        assert_eq!(source_focus_paragraph_range(text, ws_blank), None);
+
+        // Cursor inside multi-byte UTF-8 paragraph (including non-char-boundary offset).
+        let zh_idx = text.find("第三段").unwrap() + 1;
+        let r3 = source_focus_paragraph_range(text, zh_idx).expect("chinese paragraph");
+        assert_eq!(&text[r3], "第三段内容");
+
+        // CRLF line endings.
+        let crlf = "Alpha\r\nBeta\r\n\r\nGamma\r\n";
+        let rc1 = source_focus_paragraph_range(crlf, 1).expect("crlf first paragraph");
+        assert_eq!(&crlf[rc1], "Alpha\r\nBeta");
+        let crlf_blank = crlf.find("\r\n\r\n").unwrap() + 2;
+        assert_eq!(source_focus_paragraph_range(crlf, crlf_blank), None);
+        let rc2 = source_focus_paragraph_range(crlf, crlf.find("Gamma").unwrap())
+            .expect("crlf second paragraph");
+        assert_eq!(&crlf[rc2], "Gamma");
+    }
+
+    #[test]
+    fn source_focus_mode_highlights_active_paragraph_and_layers_find_matches() {
+        let md = "First target paragraph.\n\nSecond target paragraph.\n\nThird paragraph.\n";
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("source-focus.md"));
+            doc.switch_to_source_with_tx(tx);
+            doc.edit.set_caret(0);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        // Focus mode off: no source-focus-highlight.
+        assert!(rt.find("source-focus-highlight").is_none());
+
+        // Enable Focus Mode via F8 in Source view.
+        assert!(dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(8),
+                mods: Mods::default(),
+            },
+        ));
+        let hl_p1 = element_info(&rt, "source-focus-highlight");
+
+        // Move cursor to second paragraph: highlight must move down and update range.
+        let p2_offset = md.find("Second").unwrap() + 2;
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret(p2_offset);
+        });
+        rt.frame(0.001);
+        let hl_p2 = element_info(&rt, "source-focus-highlight");
+        assert!(
+            hl_p2.rect[1] > hl_p1.rect[1] + 10.0,
+            "source focus highlight must move down with cursor (p1={:?}, p2={:?})",
+            hl_p1.rect,
+            hl_p2.rect
+        );
+
+        // Open Find & Replace matching "target" inside the active paragraph and verify layering:
+        // focus highlight is first (underneath), Find & Replace matches follow on top.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query.text = "target".to_owned();
+            doc.refresh_find_matches();
+        });
+        rt.frame(0.001);
+        let kit = rune_kit::Kit::neutral(false);
+        let hls = crate::ui::preview::source_text_highlights(open_document(&rt.state), true, &kit);
+        assert!(
+            hls.len() >= 3,
+            "expected 1 focus highlight + 2 find highlights, got {}",
+            hls.len()
+        );
+        let p2_range = crate::ui::preview::source_focus_paragraph_range(md, p2_offset)
+            .expect("second paragraph range");
+        assert_eq!(hls[0].range(), p2_range);
+        assert!(
+            hls[1..].iter().all(|h| &md[h.range()] == "target"),
+            "find highlights must layer after the focus highlight"
+        );
+        assert!(rt.find("source-focus-highlight").is_some());
+        assert!(rt.find("find-active-match").is_some());
+
+        // Split View also highlights the active paragraph in the source pane.
+        rt.update(|s, _| {
+            open_document_mut(s).mode = DocumentMode::Split;
+        });
+        rt.frame(0.001);
+        assert!(rt.find("split-source-pane").is_some());
+        assert!(rt.find("source-focus-highlight").is_some());
+    }
+
+    #[test]
     fn prose_width_and_line_height_update_layout_caches_and_code_wrap() {
         let md = "A long paragraph with enough words to wrap across multiple lines when the prose column width changes from narrow to standard to wide to full width.\n\n```rust\nlet value = 1234567890;\n```\n";
         let mut rt = runtime();
