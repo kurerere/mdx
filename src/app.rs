@@ -8893,6 +8893,11 @@ impl State {
                     s.folder_tree
                         .link_index
                         .prune_deleted_path(path, path_canonical);
+                    s.link_index_worker.prune_deleted_path(
+                        &win_key,
+                        path.to_path_buf(),
+                        path_canonical.map(Path::to_path_buf),
+                    );
                 }
             });
         }
@@ -9310,23 +9315,29 @@ impl State {
                     index_gen,
                     notes,
                     outgoing,
+                    backlinks,
                     file_tags,
                     truncated,
                 } => {
                     if !self.is_window_open(&window_key) {
+                        self.link_index_worker.clear_window(&window_key);
                         continue;
                     }
-                    let applied = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_full_scan(
+                    let (applied, retired) = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_full_scan_retiring(
                             root,
                             root_canonical,
                             index_gen,
                             notes,
                             outgoing,
+                            backlinks,
                             file_tags,
                             truncated,
                         )
                     });
+                    if let Some(retired) = retired {
+                        self.link_index_worker.retire_data(retired);
+                    }
                     if applied {
                         any_applied = true;
                     }
@@ -9339,22 +9350,28 @@ impl State {
                     removed_path,
                     removed_canonical,
                     links,
+                    backlinks,
                     tags,
                 } => {
                     if !self.is_window_open(&window_key) {
+                        self.link_index_worker.clear_window(&window_key);
                         continue;
                     }
-                    let applied = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_file_refresh(
+                    let (applied, retired) = self.with_window_slot(&window_key, |s| {
+                        s.folder_tree.link_index.apply_file_refresh_retiring(
                             &root,
                             index_gen,
                             note,
                             removed_path,
                             removed_canonical,
                             links,
+                            backlinks,
                             tags,
                         )
                     });
+                    if let Some(retired) = retired {
+                        self.link_index_worker.retire_data(retired);
+                    }
                     if applied {
                         any_applied = true;
                     }
