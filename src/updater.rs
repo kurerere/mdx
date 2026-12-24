@@ -2353,7 +2353,7 @@ fn apply_update_and_relaunch(
         swap_macos_app_bundle(&bundle_dir, staged_binary)?;
         let _ = fs::remove_dir_all(staging_dir);
         let _ = std::process::Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
+            .args(["--force", "--sign", "-"])
             .arg(&bundle_dir)
             .status();
         return spawn_updated_executable(target_exe);
@@ -2365,7 +2365,7 @@ fn apply_update_and_relaunch(
     #[cfg(target_os = "macos")]
     if let Some(bundle_dir) = crate::default_editor::macos_app_bundle_dir(target_exe) {
         let _ = std::process::Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
+            .args(["--force", "--sign", "-"])
             .arg(&bundle_dir)
             .status();
     }
@@ -2932,6 +2932,7 @@ pub(crate) fn changelog_markdown_style(k: &Kit, width: f32) -> MarkdownStyle {
 fn render_release_notes(
     notes: &str,
     key: &'static str,
+    label: &'static str,
     k: &Kit,
     content_width: f32,
     max_height: f32,
@@ -2946,7 +2947,7 @@ fn render_release_notes(
         })
         .build(k);
 
-    let scroller = k.focus_ring(
+    let scroller = crate::ui::accessible_scroll_region(
         col()
             .key(format!("{key}-scroll"))
             .w_full()
@@ -2955,13 +2956,12 @@ fn render_release_notes(
             .radius(8.0)
             .fill(k.c.layer_02)
             .border(0.5, k.c.border_muted)
-            .focusable(true)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
             .child(md),
-        2.0,
-        2.0,
+        label,
+        k,
     );
 
     col()
@@ -2981,7 +2981,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
     let Some(dialog_kind) = s.updater.dialog else {
         if let Some(changelog) = &s.updater.changelog {
-            let dialog_w = 480.0_f32.min((viewport[0] - 40.0).max(320.0));
+            let dialog_w = crate::ui::scaled_dialog_width(k, 480.0, viewport);
             let notes_max_h = 320.0_f32.min((viewport[1] - 200.0).max(140.0));
             let mut dialog = Dialog::new(
                 "changelog",
@@ -3011,6 +3011,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 render_release_notes(
                     &changelog.notes,
                     "changelog-notes",
+                    t.release_notes_label,
                     k,
                     dialog_w - 32.0,
                     notes_max_h,
@@ -3029,7 +3030,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     )
             };
 
-            let mut footer = row().gap(8.0).center_y();
+            let mut footer = row().w_full().flex_wrap().justify_end().gap(8.0).center_y();
             let release_url = changelog.html_url.trim().to_owned();
             if !release_url.is_empty() {
                 footer = footer.child(
@@ -3071,9 +3072,10 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
     match dialog_kind {
         UpdateDialogKind::ConfirmUpdate => {
+            let dialog_w = crate::ui::scaled_dialog_width(k, 420.0, viewport);
             let mut dialog = Dialog::new("update", t.update_available_title)
                 .open(true)
-                .width(420.0)
+                .width(dialog_w)
                 .fit()
                 .description(format!("v{current} → v{}", release.version))
                 .close_label(t.update_later)
@@ -3083,13 +3085,17 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 dialog = dialog.child(render_release_notes(
                     &release.notes,
                     "update-notes",
+                    t.release_notes_label,
                     k,
-                    420.0 - 32.0,
+                    (dialog_w - 32.0).max(120.0),
                     180.0,
                 ));
             }
 
             let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -3112,6 +3118,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             dialog.footer(footer).build(k, overlays);
         }
         UpdateDialogKind::Downloading => {
+            let dialog_w = crate::ui::scaled_dialog_width(k, 412.0, viewport);
             let (downloaded, total) = match &s.updater.phase {
                 UpdatePhase::Downloading {
                     downloaded, total, ..
@@ -3121,8 +3128,10 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             let pct = (s.updater.display_progress * 100.0)
                 .round()
                 .clamp(0.0, 100.0) as u32;
-            let track_width = 380.0;
-            let fill_width = (track_width * s.updater.display_progress.clamp(0.0, 1.0)).max(6.0);
+            let track_width = (dialog_w - 32.0).max(120.0);
+            let fill_width = (track_width * s.updater.display_progress.clamp(0.0, 1.0))
+                .max(6.0)
+                .min(track_width);
             let size_label = match total {
                 Some(total_bytes) => {
                     format!(
@@ -3176,6 +3185,9 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 ));
 
             let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -3197,7 +3209,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
             Dialog::new("update", t.update_downloading_title)
                 .open(true)
-                .width(412.0)
+                .width(dialog_w)
                 .fit()
                 .description(format!("v{}", release.version))
                 .close_label(t.update_hide)
@@ -3207,6 +3219,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .build(k, overlays);
         }
         UpdateDialogKind::ConfirmRestart => {
+            let dialog_w = crate::ui::scaled_dialog_width(k, 412.0, viewport);
             let restarting = matches!(s.updater.phase, UpdatePhase::Restarting { .. });
             let description = if restarting {
                 update_restarting_prompt(lang, &release.version)
@@ -3215,7 +3228,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             };
             let mut dialog = Dialog::new("update", t.update_ready_title)
                 .open(true)
-                .width(412.0)
+                .width(dialog_w)
                 .fit()
                 .description(description)
                 .close_label(t.update_later)
@@ -3249,6 +3262,9 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             }
 
             let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -3362,7 +3378,11 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .pb(14.0)
                 .child(crate::ui::alert_banner(alert_col));
 
+            let dialog_w = crate::ui::scaled_dialog_width(k, 440.0, viewport);
             let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -3394,7 +3414,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
 
             Dialog::new("update", t.update_failed_title)
                 .open(true)
-                .width(440.0)
+                .width(dialog_w)
                 .fit()
                 .description(format!("v{}", release.version))
                 .close_label(t.update_later)

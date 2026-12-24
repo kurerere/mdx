@@ -322,6 +322,8 @@ fn rich_focused_field(
     find_ranges: &[(usize, usize, bool)],
     wikilink_open: bool,
     wikilink_active_option: Option<usize>,
+    slash_open: bool,
+    slash_active_option: Option<&'static str>,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -346,6 +348,15 @@ fn rich_focused_field(
             label,
             true,
             Some("wikilink-menu"),
+            active_key.as_deref(),
+        );
+    } else if slash_open {
+        let active_key = slash_active_option.map(|id| format!("slash-item-{id}"));
+        field = crate::ui::accessible_combobox_input(
+            field,
+            label,
+            true,
+            Some("slash-menu"),
             active_key.as_deref(),
         );
     } else {
@@ -455,71 +466,113 @@ fn rich_focused_field(
         .on_submit(move |s: &mut State, tx| handle_rich_submit(s, block_id, tx))
 }
 
+fn active_wikilink_candidates_for_target(
+    s: &State,
+    expected_block_id: Option<u64>,
+) -> Option<(
+    crate::wikilink::WikiLinkQuery,
+    Vec<crate::wikilink::WikiLinkCandidate>,
+)> {
+    s.folder_tree.root.as_ref()?;
+    let (query_block_id, wiki_q) = crate::wikilink::active_doc_wikilink_query(s)?;
+    if query_block_id != expected_block_id {
+        return None;
+    }
+    let active_canon = s
+        .active_document()
+        .and_then(OpenDocument::canonical_path)
+        .map(Path::to_path_buf);
+    let cands = crate::wikilink::filter_wikilink_candidates(
+        &s.folder_tree.link_index.notes,
+        &wiki_q.query,
+        active_canon.as_deref(),
+    );
+    Some((wiki_q, cands))
+}
+
+fn apply_selected_wikilink_completion(
+    s: &mut State,
+    block_id: Option<u64>,
+    wiki_q: &crate::wikilink::WikiLinkQuery,
+    cands: &[crate::wikilink::WikiLinkCandidate],
+    tx: &mut Tx,
+) -> bool {
+    if cands.is_empty() {
+        return false;
+    }
+    let selected = s
+        .active_document()
+        .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
+    let target = cands[selected].insert_target.clone();
+    s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+    if let Some(doc) = s.active_document_mut() {
+        doc.apply_wikilink_completion(block_id, wiki_q.trigger_start, wiki_q.caret, &target, tx);
+    }
+    true
+}
+
+fn handle_wikilink_autocomplete_key(
+    s: &mut State,
+    expected_block_id: Option<u64>,
+    ev: &KeyEvent,
+    complete_on_enter: bool,
+    require_unmodified_escape: bool,
+    tx: &mut Tx,
+) -> bool {
+    let Some((wiki_q, cands)) = active_wikilink_candidates_for_target(s, expected_block_id) else {
+        return false;
+    };
+
+    let unmodified_escape =
+        !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.logo;
+    if ev.key == Key::Escape && (!require_unmodified_escape || unmodified_escape) {
+        s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
+        if let Some(doc) = s.active_document_mut() {
+            doc.wikilink_dismissed = Some((expected_block_id, wiki_q.trigger_start));
+        }
+        return true;
+    }
+
+    if cands.is_empty() {
+        return false;
+    }
+
+    if ev.key == Key::Down {
+        if let Some(doc) = s.active_document_mut() {
+            doc.wikilink_selected = (doc.wikilink_selected + 1) % cands.len();
+            tx.scroll_into_view_in(
+                "wikilink-menu-scroll",
+                format!("wikilink-item-{}", doc.wikilink_selected),
+            );
+        }
+        return true;
+    }
+    if ev.key == Key::Up {
+        if let Some(doc) = s.active_document_mut() {
+            doc.wikilink_selected = if doc.wikilink_selected == 0 {
+                cands.len() - 1
+            } else {
+                doc.wikilink_selected - 1
+            };
+            tx.scroll_into_view_in(
+                "wikilink-menu-scroll",
+                format!("wikilink-item-{}", doc.wikilink_selected),
+            );
+        }
+        return true;
+    }
+
+    let complete_key = ev.key == Key::Tab || (complete_on_enter && ev.key == Key::Enter);
+    if complete_key && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
+        return apply_selected_wikilink_completion(s, expected_block_id, &wiki_q, &cands, tx);
+    }
+
+    false
+}
+
 fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.folder_tree.root.is_some()
-        && let Some((Some(wiki_bid), wiki_q)) = crate::wikilink::active_doc_wikilink_query(s)
-        && wiki_bid == block_id
-    {
-        let active_canon = s
-            .active_document()
-            .and_then(OpenDocument::canonical_path)
-            .map(Path::to_path_buf);
-        let cands = crate::wikilink::filter_wikilink_candidates(
-            &s.folder_tree.link_index.notes,
-            &wiki_q.query,
-            active_canon.as_deref(),
-        );
-        if ev.key == Key::Escape {
-            s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
-            if let Some(doc) = s.active_document_mut() {
-                doc.wikilink_dismissed = Some((Some(block_id), wiki_q.trigger_start));
-            }
-            return true;
-        }
-        if !cands.is_empty() {
-            if ev.key == Key::Down {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.wikilink_selected = (doc.wikilink_selected + 1) % cands.len();
-                    tx.scroll_into_view_in(
-                        "wikilink-menu-scroll",
-                        format!("wikilink-item-{}", doc.wikilink_selected),
-                    );
-                }
-                return true;
-            }
-            if ev.key == Key::Up {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.wikilink_selected = if doc.wikilink_selected == 0 {
-                        cands.len() - 1
-                    } else {
-                        doc.wikilink_selected - 1
-                    };
-                    tx.scroll_into_view_in(
-                        "wikilink-menu-scroll",
-                        format!("wikilink-item-{}", doc.wikilink_selected),
-                    );
-                }
-                return true;
-            }
-            if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo
-            {
-                let selected = s
-                    .active_document()
-                    .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
-                let target = cands[selected].insert_target.clone();
-                s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
-                if let Some(doc) = s.active_document_mut() {
-                    doc.apply_wikilink_completion(
-                        Some(block_id),
-                        wiki_q.trigger_start,
-                        wiki_q.caret,
-                        &target,
-                        tx,
-                    );
-                }
-                return true;
-            }
-        }
+    if handle_wikilink_autocomplete_key(s, Some(block_id), ev, false, false, tx) {
+        return true;
     }
 
     let lang = s.appearance.language;
@@ -831,36 +884,10 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
 }
 
 fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
-    if s.folder_tree.root.is_some()
-        && let Some((Some(wiki_bid), wiki_q)) = crate::wikilink::active_doc_wikilink_query(s)
-        && wiki_bid == block_id
+    if let Some((wiki_q, cands)) = active_wikilink_candidates_for_target(s, Some(block_id))
+        && apply_selected_wikilink_completion(s, Some(block_id), &wiki_q, &cands, tx)
     {
-        let active_canon = s
-            .active_document()
-            .and_then(OpenDocument::canonical_path)
-            .map(Path::to_path_buf);
-        let cands = crate::wikilink::filter_wikilink_candidates(
-            &s.folder_tree.link_index.notes,
-            &wiki_q.query,
-            active_canon.as_deref(),
-        );
-        if !cands.is_empty() {
-            let selected = s
-                .active_document()
-                .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
-            let target = cands[selected].insert_target.clone();
-            s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
-            if let Some(doc) = s.active_document_mut() {
-                doc.apply_wikilink_completion(
-                    Some(block_id),
-                    wiki_q.trigger_start,
-                    wiki_q.caret,
-                    &target,
-                    tx,
-                );
-            }
-            return;
-        }
+        return;
     }
 
     let lang = s.appearance.language;
@@ -1089,10 +1116,7 @@ fn wrap_rich_container(
             .key(format!("rich-quote-{block_id}"))
             .role("blockquote")
             .w_full()
-            .border_sides(
-                [0.0, 0.0, 0.0, 3.0],
-                k.alpha(c.text_base, if k.dark { 0.28 } else { 0.18 }),
-            )
+            .border_sides([0.0, 0.0, 0.0, 3.0], crate::ui::blockquote_bar_color(k))
             .pl(14.0)
             .py(1.0)
             .child(field),
@@ -1236,6 +1260,8 @@ pub(crate) fn rich_block_widget(
     focused_here: bool,
     wikilink_open: bool,
     wikilink_active_option: Option<usize>,
+    slash_open: bool,
+    slash_active_option: Option<&'static str>,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
     line_height: f32,
@@ -1276,6 +1302,8 @@ pub(crate) fn rich_block_widget(
             find_ranges,
             wikilink_open,
             wikilink_active_option,
+            slash_open,
+            slash_active_option,
             lang,
             k,
         )
@@ -1615,7 +1643,6 @@ fn render_inline_rich_flow(
     k: &Kit,
 ) -> El {
     let t = strings(lang);
-    let c = &k.c;
     let (inactive_bg, active_bg, active_ring) = find_highlight_colors(k);
     let mut flow = row().w_full().flex_wrap().center_y();
     let mut mark_cursor = InlineMarkCursor::new(edit.marks());
@@ -1741,27 +1768,22 @@ fn render_inline_rich_flow(
                 let jump_label = label.clone();
                 let is_defined = blocks.has_footnote_def(label);
                 let chip_hl = chip_highlight_for_range(*start, *end, selection, find_ranges);
-                let (base_bg, badge_hover, fg_color, base_border, tooltip, a11y_label) =
-                    if is_defined {
-                        (
-                            k.alpha(c.border_focus, if k.dark { 0.18 } else { 0.10 }),
-                            k.alpha(c.border_focus, if k.dark { 0.30 } else { 0.18 }),
-                            c.border_focus,
-                            None,
-                            t.footnote_jump_def.to_owned(),
-                            crate::i18n::footnote_ref_label(lang, label),
-                        )
-                    } else {
-                        let missing_msg = crate::i18n::footnote_missing_def_tooltip(lang, label);
-                        (
-                            c.warning.bg,
-                            k.alpha(c.warning.fg, if k.dark { 0.24 } else { 0.16 }),
-                            c.warning.fg,
-                            Some((0.75, c.warning.border)),
-                            missing_msg.clone(),
-                            missing_msg,
-                        )
-                    };
+                let chip_palette = crate::ui::footnote_chip_palette(k, is_defined);
+                let (tooltip, a11y_label) = if is_defined {
+                    (
+                        t.footnote_jump_def.to_owned(),
+                        crate::i18n::footnote_ref_label(lang, label),
+                    )
+                } else {
+                    let missing_msg = crate::i18n::footnote_missing_def_tooltip(lang, label);
+                    (missing_msg.clone(), missing_msg)
+                };
+                let (base_bg, badge_hover, fg_color, base_border) = (
+                    chip_palette.bg,
+                    chip_palette.hover,
+                    chip_palette.fg,
+                    chip_palette.border,
+                );
                 let (badge_bg, badge_border, attach_active_key) = match chip_hl {
                     ChipHighlight::None => (base_bg, base_border, false),
                     ChipHighlight::Selection => (k.selection(), base_border, false),
@@ -1995,7 +2017,11 @@ fn raw_block_text_input(
                     doc.blocks.clear_focus();
                     doc.bump_block_rev(block_id);
                 }
-                tx.blur();
+                let target_key = match kind {
+                    RawBlockEditorKind::Frontmatter => format!("frontmatter-edit-{block_id}"),
+                    RawBlockEditorKind::MathBlock => format!("math-card-{block_id}"),
+                };
+                exit_block_editor_focus(tx, target_key);
                 return true;
             }
             false
@@ -2067,7 +2093,7 @@ fn render_frontmatter_card(
                         doc.focused_block = None;
                         doc.blocks.clear_focus();
                         doc.bump_block_rev(block_id);
-                        tx.blur();
+                        exit_block_editor_focus(tx, format!("frontmatter-edit-{block_id}"));
                     } else {
                         doc.collapsed_frontmatter.retain(|id| *id != block_id);
                         doc.clear_editor_focus();
@@ -2089,28 +2115,33 @@ fn render_frontmatter_card(
     );
 
     let copy_label = if copied { t.copied } else { t.copy };
-    let copy_btn = ensure_min_target(
-        Button::new(copy_label)
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let copied_text = doc
-                        .blocks
-                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                            EditorBlock::Frontmatter { edit, .. } => Some(edit.text.clone()),
-                            _ => None,
-                        })
-                        .flatten();
-                    if let Some(text) = copied_text {
-                        tx.copy(&text);
-                        doc.copied_block = Some(block_id);
+    let copy_btn = block_copy_with_status(
+        ensure_min_target(
+            Button::new(copy_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let copied_text = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Frontmatter { edit, .. } => Some(edit.text.clone()),
+                                _ => None,
+                            })
+                            .flatten();
+                        if let Some(text) = copied_text {
+                            tx.copy(&text);
+                            doc.copied_block = Some(block_id);
+                        }
                     }
-                }
-            })
-            .build(k)
-            .press_on_return()
-            .key(format!("frontmatter-copy-{block_id}")),
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("frontmatter-copy-{block_id}")),
+        ),
+        format!("frontmatter-copy-status-{block_id}"),
+        copied,
+        t.copied,
     );
 
     let mut left = row()
@@ -2404,28 +2435,33 @@ fn render_math_block_card(
         .color(c.text_muted);
 
     let copy_label = if copied { t.copied } else { t.copy };
-    let copy_btn = ensure_min_target(
-        Button::new(copy_label)
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let copied_text = doc
-                        .blocks
-                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                            EditorBlock::MathBlock { edit, .. } => Some(edit.text.clone()),
-                            _ => None,
-                        })
-                        .flatten();
-                    if let Some(text) = copied_text {
-                        tx.copy(&text);
-                        doc.copied_block = Some(block_id);
+    let copy_btn = block_copy_with_status(
+        ensure_min_target(
+            Button::new(copy_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let copied_text = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::MathBlock { edit, .. } => Some(edit.text.clone()),
+                                _ => None,
+                            })
+                            .flatten();
+                        if let Some(text) = copied_text {
+                            tx.copy(&text);
+                            doc.copied_block = Some(block_id);
+                        }
                     }
-                }
-            })
-            .build(k)
-            .press_on_return()
-            .key(format!("math-copy-{block_id}")),
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("math-copy-{block_id}")),
+        ),
+        format!("math-copy-status-{block_id}"),
+        copied,
+        t.copied,
     );
 
     if active {
@@ -2446,7 +2482,7 @@ fn render_math_block_card(
                         doc.blocks.clear_focus();
                         doc.bump_block_rev(block_id);
                     }
-                    tx.blur();
+                    exit_block_editor_focus(tx, format!("math-card-{block_id}"));
                 })
                 .build(k)
                 .press_on_return()
@@ -2595,7 +2631,7 @@ fn render_math_block_card(
                     .child(header)
                     .child(k.focus_ring(body, 2.0, -2.0));
                 if has_find {
-                    let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+                    let (_, _, active_border) = crate::find_replace::find_highlight_colors(k);
                     frame = frame.border(1.25, active_border);
                 }
                 frame
@@ -2669,7 +2705,7 @@ fn render_footnote_def_block(
                     if let Some(doc) = s.active_document_mut() {
                         doc.clear_editor_focus();
                     }
-                    tx.blur();
+                    exit_block_editor_focus(tx, format!("footnote-block-{block_id}"));
                     return true;
                 }
                 if let Some(doc) = s.active_document_mut()
@@ -2735,29 +2771,31 @@ fn render_footnote_def_block(
                 .color(c.text_faint)
         };
         k.focus_ring(
-            col()
-                .key(format!("footnote-block-{block_id}"))
-                .role("button")
-                .label(crate::i18n::footnote_ref_label(lang, label))
-                .w_full()
-                .min_h(font_style.line_height)
-                .cursor(Cursor::Text)
-                .focusable(true)
-                .press_on_return()
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.clear_editor_focus();
-                        if let Some(EditorBlock::FootnoteDef { edit, .. }) =
-                            doc.blocks.materialize_by_id_mut(block_id)
-                        {
-                            edit.focused = true;
+            ensure_min_target(
+                col()
+                    .key(format!("footnote-block-{block_id}"))
+                    .role("button")
+                    .label(crate::i18n::footnote_ref_label(lang, label))
+                    .w_full()
+                    .cursor(Cursor::Text)
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.clear_editor_focus();
+                            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                                doc.blocks.materialize_by_id_mut(block_id)
+                            {
+                                edit.focused = true;
+                            }
+                            doc.focused_block = Some(block_id);
+                            doc.bump_block_rev(block_id);
+                            tx.focus(format!("footnote-block-{block_id}"), false);
                         }
-                        doc.focused_block = Some(block_id);
-                        doc.bump_block_rev(block_id);
-                        tx.focus(format!("footnote-block-{block_id}"), false);
-                    }
-                })
-                .child(content),
+                    })
+                    .child(content),
+            )
+            .min_h(font_style.line_height.max(MIN_TARGET_SIZE)),
             2.0,
             2.0,
         )
@@ -2855,9 +2893,104 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
         EditorBlock::FootnoteDef { .. } => 2.0,
         EditorBlock::Table { .. } => 7.0,
         EditorBlock::Rule { .. } => 0.0,
+        EditorBlock::Toc { .. } => 6.0,
         EditorBlock::Html { .. } => 2.0,
         EditorBlock::Image { .. } => 6.0,
     }
+}
+
+fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let surface = k.alpha(c.text_base, if k.dark { 0.045 } else { 0.025 });
+    let border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
+    let row_height = k.text_size(26.0).round();
+
+    let mut card = col()
+        .key(format!("rich-toc-{block_id}"))
+        .role("navigation")
+        .label(t.slash_toc)
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(surface)
+        .border(1.0, border)
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.atomic_drag_start(block_id, d, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .child(
+            text(t.slash_toc)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .pb(2.0),
+        );
+
+    if headings.is_empty() {
+        card = card.child(text(t.no_headings).font(k.ty.small).color(c.text_faint));
+    } else {
+        let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+        for h in headings {
+            let indent = 6.0 + (h.level.saturating_sub(min_level) as f32) * 14.0;
+            let key_for_state = h.key.clone();
+            let key = h.key.clone();
+            let label = crate::i18n::jump_to_heading(lang, &h.text);
+            let is_top = h.level == min_level;
+            card = card.child(crate::ui::accessible_option_button(
+                row()
+                    .w_full()
+                    .min_h(row_height)
+                    .pl(indent)
+                    .pr(8.0)
+                    .py(3.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .child(
+                        text(h.text.clone())
+                            .font(if is_top {
+                                k.ty.ui_medium
+                            } else {
+                                k.ty.ui_compact
+                            })
+                            .color(if is_top { c.text_base } else { c.text_muted })
+                            .truncate()
+                            .a11y_hidden(),
+                    ),
+                label,
+                false,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.active_heading = Some(key_for_state.clone());
+                        if doc.mode == DocumentMode::Split {
+                            let now = tx.clock();
+                            doc.lock_split_scroll(ScrollOrigin::Source, now);
+                            if let Some(offset) = doc
+                                .cached_headings
+                                .iter()
+                                .find(|h| h.key == key_for_state)
+                                .map(|h| h.offset)
+                            {
+                                doc.source_scroll_y = doc.source_scroll_y_for_offset(offset);
+                                doc.jump_to_source_offset(offset, tx);
+                            }
+                        }
+                    }
+                    tx.scroll_key_to(key.clone(), 24.0);
+                },
+            ));
+        }
+    }
+
+    card
 }
 
 fn commit_active_image_editor(s: &mut State) {
@@ -2959,7 +3092,7 @@ fn image_editor_field(
         .on_input_key(move |s: &mut State, ev, tx| match ev.key {
             Key::Escape => {
                 commit_active_image_editor(s);
-                tx.blur();
+                exit_block_editor_focus(tx, format!("rich-image-{block_id}"));
                 true
             }
             Key::Tab => match (field, ev.mods.shift) {
@@ -2983,7 +3116,7 @@ fn image_editor_field(
         })
         .on_submit(move |s: &mut State, tx| {
             commit_active_image_editor(s);
-            tx.blur();
+            exit_block_editor_focus(tx, format!("rich-image-{block_id}"));
         })
 }
 
@@ -3000,7 +3133,7 @@ fn render_image_block(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.11 });
+    let hairline = crate::ui::control_border(k);
     let avail_w = (prose_w - 2.0).max(200.0);
     let accessible_alt = if !alt.trim().is_empty() {
         alt.to_owned()
@@ -3108,7 +3241,7 @@ fn render_image_block(
             )
         }
         crate::image_loader::ImageLoadState::Failed(err) => {
-            let err_border = k.alpha(c.danger.icon, if k.dark { 0.40 } else { 0.30 });
+            let err_border = c.danger.border;
             let err_reason = crate::i18n::image_load_error_message(lang, err);
             let err_label = if !alt.trim().is_empty() {
                 format!(
@@ -3273,7 +3406,7 @@ fn render_image_block(
             k,
             move |s: &mut State, tx: &mut Tx| {
                 commit_active_image_editor(s);
-                tx.blur();
+                exit_block_editor_focus(tx, format!("rich-image-{block_id}"));
             },
         );
 
@@ -3946,7 +4079,9 @@ pub(crate) fn markdown_document_with_options(
                                     )),
                                 )
                             }
-                            EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
+                            EditorBlock::Rule { .. }
+                            | EditorBlock::Toc { .. }
+                            | EditorBlock::Html { .. } => (None, None),
                             EditorBlock::Image { .. } => {
                                 let ed_sig = doc
                                     .image_editor
@@ -4054,7 +4189,9 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev: u64,
                             image_editing_here: bool,
                             footnote_rev: u64,
+                            toc_structure_rev: u64,
                             wikilink_active_option: Option<usize>,
+                            slash_active_option: Option<&'static str>,
                         }
                         let is_heading = matches!(
                             block,
@@ -4068,9 +4205,25 @@ pub(crate) fn markdown_document_with_options(
                         } else {
                             (false, None)
                         };
+                        let (slash_open_here, slash_active_option) = if focused_here
+                            && !wikilink_open_here
+                            && let Some(query) =
+                                crate::slash::active_slash_query(block, doc.slash_dismissed_block)
+                        {
+                            let cmds = crate::slash::filter_commands(query);
+                            let active_id = if cmds.is_empty() {
+                                None
+                            } else {
+                                Some(cmds[doc.slash_selected.min(cmds.len() - 1)].id())
+                            };
+                            (true, active_id)
+                        } else {
+                            (false, None)
+                        };
                         let row_prose_key = match block {
                             EditorBlock::Rich { .. }
                             | EditorBlock::Rule { .. }
+                            | EditorBlock::Toc { .. }
                             | EditorBlock::Frontmatter { .. }
                             | EditorBlock::FootnoteDef { .. }
                             | EditorBlock::MathBlock { .. }
@@ -4104,11 +4257,16 @@ pub(crate) fn markdown_document_with_options(
                             | (u32::from(active_math_here) << 14)
                             | (u32::from(focus_dimmed) << 15)
                             | (u32::from(read_only) << 16)
-                            | (u32::from(wikilink_open_here) << 17);
+                            | (u32::from(wikilink_open_here) << 17)
+                            | (u32::from(slash_open_here) << 18);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
                             }
+                            _ => 0,
+                        };
+                        let toc_structure_rev = match block {
+                            EditorBlock::Toc { .. } => doc.structure_rev,
                             _ => 0,
                         };
                         let version = RowVersion {
@@ -4132,7 +4290,9 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev,
                             image_editing_here,
                             footnote_rev,
+                            toc_structure_rev,
                             wikilink_active_option,
+                            slash_active_option,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -4156,6 +4316,8 @@ pub(crate) fn markdown_document_with_options(
                                         focused_here,
                                         wikilink_open_here,
                                         wikilink_active_option,
+                                        slash_open_here,
+                                        slash_active_option,
                                         sel_range,
                                         &find_linear,
                                         line_height,
@@ -4301,6 +4463,9 @@ pub(crate) fn markdown_document_with_options(
                                         }
                                     })
                                     .child(horizontal_rule(&row_kit)),
+                                EditorBlock::Toc { .. } => {
+                                    render_toc_block(block_id, &doc.cached_headings, lang, &row_kit)
+                                }
                                 EditorBlock::Html { raw, .. } => {
                                     let html_view = memo(
                                         format!("html-view-{doc_tab_id}-{block_id}"),
@@ -4341,8 +4506,8 @@ pub(crate) fn markdown_document_with_options(
                                         .child(html_view);
                                     if doc.find_replace.html_is_active_match(block_id) {
                                         let active_fill = rune::oklch(0.76, 0.17, 65.0).alpha(0.14);
-                                        let active_border =
-                                            rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+                                        let (_, _, active_border) =
+                                            crate::find_replace::find_highlight_colors(&row_kit);
                                         html_box = html_box
                                             .fill(active_fill)
                                             .border(1.0, active_border)
@@ -5087,12 +5252,109 @@ pub(crate) fn preview_content_with_options(
         )
 }
 
+fn is_blank_source_line(line: &[u8]) -> bool {
+    line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+pub(crate) fn source_focus_paragraph_range(
+    text: &str,
+    cursor: usize,
+) -> Option<std::ops::Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let pos = text.floor_char_boundary(cursor.min(bytes.len()));
+
+    // Find current line [line_start..line_end] around `pos` in O(line length).
+    let line_start = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |idx| idx + 1);
+    let line_end = bytes[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |rel| pos + rel);
+
+    if is_blank_source_line(&bytes[line_start..line_end]) {
+        return None;
+    }
+
+    // Expand backward through contiguous non-blank lines.
+    let mut para_start = line_start;
+    while para_start > 0 {
+        let prev_end = para_start - 1; // index of preceding '\n'
+        let prev_start = bytes[..prev_end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |idx| idx + 1);
+        if is_blank_source_line(&bytes[prev_start..prev_end]) {
+            break;
+        }
+        para_start = prev_start;
+    }
+
+    // Expand forward through contiguous non-blank lines.
+    let mut para_end = line_end;
+    let mut next_start = line_end;
+    while next_start < bytes.len() {
+        // Advance past '\n'.
+        next_start += 1;
+        if next_start > bytes.len() {
+            break;
+        }
+        let next_end = bytes[next_start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| next_start + rel);
+        if is_blank_source_line(&bytes[next_start..next_end]) {
+            break;
+        }
+        para_end = next_end;
+        next_start = next_end;
+    }
+
+    // Strip a trailing '\r' on CRLF lines so the highlight stays on visible text.
+    if para_end > para_start && bytes[para_end - 1] == b'\r' {
+        para_end -= 1;
+    }
+
+    (para_start < para_end).then_some(para_start..para_end)
+}
+
+pub(crate) fn source_text_highlights(
+    document: &OpenDocument,
+    focus_mode: bool,
+    k: &Kit,
+) -> Vec<TextHighlight> {
+    let find_hls = document
+        .find_replace
+        .source_highlights(&document.edit.text, k);
+    if !focus_mode {
+        return find_hls;
+    }
+    let Some(range) = source_focus_paragraph_range(&document.edit.text, document.edit.focus) else {
+        return find_hls;
+    };
+    let focus_bg = k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.055 });
+    let mut out = Vec::with_capacity(1 + find_hls.len());
+    out.push(
+        TextHighlight::new(range, focus_bg)
+            .pad(1.5)
+            .radius(4.0)
+            .key("source-focus-highlight"),
+    );
+    out.extend(find_hls);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn source_content(
     document: &OpenDocument,
     lang: Language,
     k: &Kit,
     height: f32,
+    focus_mode: bool,
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
@@ -5103,6 +5365,7 @@ pub(crate) fn source_content(
         lang,
         k,
         height,
+        focus_mode,
         typewriter_mode,
         drawer_spring,
         reduced_motion,
@@ -5117,6 +5380,7 @@ pub(crate) fn source_content_with_notice(
     lang: Language,
     k: &Kit,
     height: f32,
+    focus_mode: bool,
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
@@ -5128,6 +5392,7 @@ pub(crate) fn source_content_with_notice(
         lang,
         k,
         height,
+        focus_mode,
         typewriter_mode,
         drawer_spring,
         reduced_motion,
@@ -5143,6 +5408,7 @@ pub(crate) fn source_content_with_key(
     lang: Language,
     k: &Kit,
     height: f32,
+    focus_mode: bool,
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
@@ -5154,6 +5420,7 @@ pub(crate) fn source_content_with_key(
         lang,
         k,
         height,
+        focus_mode,
         typewriter_mode,
         drawer_spring,
         reduced_motion,
@@ -5169,6 +5436,7 @@ fn source_content_inner(
     lang: Language,
     k: &Kit,
     height: f32,
+    focus_mode: bool,
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
@@ -5242,9 +5510,7 @@ fn source_content_inner(
             active_key.as_deref(),
         );
     }
-    let hls = document
-        .find_replace
-        .source_highlights(&document.edit.text, k);
+    let hls = source_text_highlights(document, focus_mode, k);
     if !hls.is_empty() {
         field = field.text_highlights(hls);
     }
@@ -5360,79 +5626,8 @@ fn source_content_inner(
 }
 
 fn handle_source_input_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.folder_tree.root.is_some()
-        && let Some((None, wiki_q)) = crate::wikilink::active_doc_wikilink_query(s)
-    {
-        let active_canon = s
-            .active_document()
-            .and_then(OpenDocument::canonical_path)
-            .map(Path::to_path_buf);
-        let cands = crate::wikilink::filter_wikilink_candidates(
-            &s.folder_tree.link_index.notes,
-            &wiki_q.query,
-            active_canon.as_deref(),
-        );
-        if ev.key == Key::Escape
-            && !ev.mods.ctrl
-            && !ev.mods.cmd
-            && !ev.mods.alt
-            && !ev.mods.shift
-            && !ev.mods.logo
-        {
-            s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
-            if let Some(doc) = s.active_document_mut() {
-                doc.wikilink_dismissed = Some((None, wiki_q.trigger_start));
-            }
-            return true;
-        }
-        if !cands.is_empty() {
-            if ev.key == Key::Down {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.wikilink_selected = (doc.wikilink_selected + 1) % cands.len();
-                    tx.scroll_into_view_in(
-                        "wikilink-menu-scroll",
-                        format!("wikilink-item-{}", doc.wikilink_selected),
-                    );
-                }
-                return true;
-            }
-            if ev.key == Key::Up {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.wikilink_selected = if doc.wikilink_selected == 0 {
-                        cands.len() - 1
-                    } else {
-                        doc.wikilink_selected - 1
-                    };
-                    tx.scroll_into_view_in(
-                        "wikilink-menu-scroll",
-                        format!("wikilink-item-{}", doc.wikilink_selected),
-                    );
-                }
-                return true;
-            }
-            if matches!(ev.key, Key::Enter | Key::Tab)
-                && !ev.mods.ctrl
-                && !ev.mods.cmd
-                && !ev.mods.alt
-                && !ev.mods.logo
-            {
-                let selected = s
-                    .active_document()
-                    .map_or(0, |d| d.wikilink_selected.min(cands.len() - 1));
-                let target = cands[selected].insert_target.clone();
-                s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
-                if let Some(doc) = s.active_document_mut() {
-                    doc.apply_wikilink_completion(
-                        None,
-                        wiki_q.trigger_start,
-                        wiki_q.caret,
-                        &target,
-                        tx,
-                    );
-                }
-                return true;
-            }
-        }
+    if handle_wikilink_autocomplete_key(s, None, ev, true, true, tx) {
+        return true;
     }
 
     let auto_pair_enabled = s.auto_pair_enabled;
@@ -5658,5 +5853,257 @@ mod inline_flow_tests {
             assert_eq!(actual_strikes, expected_strikes, "strikes {start}..{end}");
         }
         assert!(cursor.next_pos <= marks.len());
+    }
+}
+
+#[cfg(test)]
+mod wikilink_autocomplete_key_tests {
+    use super::*;
+    use crate::wikilink::WorkspaceNote;
+    use rune::Mods;
+    use std::path::PathBuf;
+
+    fn make_note(stem: &str) -> WorkspaceNote {
+        let rel = format!("{stem}.md");
+        let path = PathBuf::from("/virtual/ws").join(&rel);
+        WorkspaceNote {
+            path: path.clone(),
+            canonical_path: path,
+            relative_path: rel,
+            stem: stem.to_owned(),
+            relative_stem: stem.to_owned(),
+        }
+    }
+
+    fn key_event(key: Key, mods: Mods) -> KeyEvent {
+        KeyEvent { key, mods }
+    }
+
+    fn setup_rich_state(block_text: &str, notes: &[&str]) -> (State, u64) {
+        let mut state = State::default();
+        let doc_path = PathBuf::from("/virtual/ws/Index.md");
+        let mut doc = OpenDocument::file_with_canonical_path(
+            "Seed\n".to_owned(),
+            doc_path.clone(),
+            Some(doc_path),
+            1.0,
+        );
+        doc.mode = DocumentMode::Preview;
+        let block_id = doc.blocks.id_at(0).expect("first block");
+        doc.focus_rich_block(block_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(block_id) {
+            edit.text = block_text.to_owned();
+            let len = edit.text.len();
+            edit.set_caret(len);
+            edit.focused = true;
+        }
+        state.tabs = vec![Tab::document(1, doc)];
+        state.active = 0;
+        state.folder_tree.root = Some(PathBuf::from("/virtual/ws"));
+        state.folder_tree.link_index.notes = notes.iter().map(|s| make_note(s)).collect();
+        (state, block_id)
+    }
+
+    fn setup_source_state(source_text: &str, notes: &[&str]) -> State {
+        let mut state = State::default();
+        let doc_path = PathBuf::from("/virtual/ws/Index.md");
+        let mut doc = OpenDocument::file_with_canonical_path(
+            source_text.to_owned(),
+            doc_path.clone(),
+            Some(doc_path),
+            1.0,
+        );
+        doc.mode = DocumentMode::Source;
+        doc.edit.text = source_text.to_owned();
+        let len = doc.edit.text.len();
+        doc.edit.set_caret(len);
+        doc.edit.focused = true;
+        state.tabs = vec![Tab::document(1, doc)];
+        state.active = 0;
+        state.folder_tree.root = Some(PathBuf::from("/virtual/ws"));
+        state.folder_tree.link_index.notes = notes.iter().map(|s| make_note(s)).collect();
+        state
+    }
+
+    #[test]
+    fn escape_modifier_rules_differ_between_rich_and_source_modes() {
+        let shift_escape = key_event(
+            Key::Escape,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        let plain_escape = key_event(Key::Escape, Mods::default());
+
+        // Rich mode: modified Escape still dismisses wikilink autocomplete.
+        let (mut rich_state, block_id) = setup_rich_state("See [[Al", &["Alpha"]);
+        let mut tx = Tx::default();
+        assert!(handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &shift_escape,
+            &mut tx
+        ));
+        assert_eq!(
+            rich_state.active_document().unwrap().wikilink_dismissed,
+            Some((Some(block_id), 4))
+        );
+
+        // Source mode: modified Escape falls through without dismissing or blurring source editor.
+        let mut source_state = setup_source_state("Ref [[Al", &["Alpha"]);
+        assert!(!handle_source_input_key(
+            &mut source_state,
+            &shift_escape,
+            &mut tx
+        ));
+        assert_eq!(
+            source_state.active_document().unwrap().wikilink_dismissed,
+            None
+        );
+        assert!(source_state.active_document().unwrap().edit.focused);
+
+        // Source mode: unmodified Escape dismisses wikilink autocomplete even with zero candidates.
+        let mut empty_source_state = setup_source_state("Ref [[NoMatch", &["Alpha"]);
+        assert!(handle_source_input_key(
+            &mut empty_source_state,
+            &plain_escape,
+            &mut tx
+        ));
+        assert_eq!(
+            empty_source_state
+                .active_document()
+                .unwrap()
+                .wikilink_dismissed,
+            Some((None, 4))
+        );
+        assert!(empty_source_state.active_document().unwrap().edit.focused);
+    }
+
+    #[test]
+    fn up_and_down_wrap_around_in_rich_and_source_modes() {
+        let down = key_event(Key::Down, Mods::default());
+        let up = key_event(Key::Up, Mods::default());
+        let mut tx = Tx::default();
+
+        // Rich mode wraparound across 3 candidates.
+        let (mut rich_state, block_id) = setup_rich_state("See [[", &["Alpha", "Beta", "Gamma"]);
+        assert!(handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &up,
+            &mut tx
+        ));
+        assert_eq!(rich_state.active_document().unwrap().wikilink_selected, 2);
+        assert!(handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &down,
+            &mut tx
+        ));
+        assert_eq!(rich_state.active_document().unwrap().wikilink_selected, 0);
+        assert!(handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &down,
+            &mut tx
+        ));
+        assert_eq!(rich_state.active_document().unwrap().wikilink_selected, 1);
+
+        // Source mode wraparound across 2 candidates.
+        let mut source_state = setup_source_state("Ref [[", &["Alpha", "Beta"]);
+        assert!(handle_source_input_key(&mut source_state, &up, &mut tx));
+        assert_eq!(source_state.active_document().unwrap().wikilink_selected, 1);
+        assert!(handle_source_input_key(&mut source_state, &down, &mut tx));
+        assert_eq!(source_state.active_document().unwrap().wikilink_selected, 0);
+    }
+
+    #[test]
+    fn tab_and_enter_completion_respect_mode_modifiers_and_clamping() {
+        let tab = key_event(Key::Tab, Mods::default());
+        let enter = key_event(Key::Enter, Mods::default());
+        let ctrl_tab = key_event(
+            Key::Tab,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        let mut tx = Tx::default();
+
+        // Rich mode: Enter is not handled by handle_rich_input_key; Tab completes with clamped index.
+        let (mut rich_state, block_id) = setup_rich_state("See [[", &["Alpha", "Beta"]);
+        rich_state.active_document_mut().unwrap().wikilink_selected = 99;
+        assert!(!handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &enter,
+            &mut tx
+        ));
+        assert!(!handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &ctrl_tab,
+            &mut tx
+        ));
+        assert!(handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &tab,
+            &mut tx
+        ));
+        assert_eq!(
+            rich_state.active_document().unwrap().markdown_text().trim(),
+            "See [[Beta]]"
+        );
+
+        // Source mode: Enter completes selected candidate.
+        let mut source_enter = setup_source_state("Ref [[", &["Alpha", "Beta"]);
+        source_enter
+            .active_document_mut()
+            .unwrap()
+            .wikilink_selected = 1;
+        assert!(handle_source_input_key(&mut source_enter, &enter, &mut tx));
+        assert_eq!(
+            source_enter.active_document().unwrap().edit.text,
+            "Ref [[Beta]]"
+        );
+
+        // Source mode: Tab completes selected candidate; Ctrl+Tab does not complete.
+        let mut source_tab = setup_source_state("Ref [[", &["Alpha", "Beta"]);
+        assert!(!handle_source_input_key(
+            &mut source_tab,
+            &ctrl_tab,
+            &mut tx
+        ));
+        assert_eq!(source_tab.active_document().unwrap().edit.text, "Ref [[");
+        assert!(handle_source_input_key(&mut source_tab, &tab, &mut tx));
+        assert_eq!(
+            source_tab.active_document().unwrap().edit.text,
+            "Ref [[Alpha]]"
+        );
+    }
+
+    #[test]
+    fn rich_submit_completes_or_falls_back_when_candidates_are_empty() {
+        let mut tx = Tx::default();
+
+        // Non-empty candidates: rich submit completes wikilink and keeps a single block.
+        let (mut rich_complete, block_id) = setup_rich_state("See [[", &["Alpha", "Beta"]);
+        rich_complete
+            .active_document_mut()
+            .unwrap()
+            .wikilink_selected = 5;
+        handle_rich_submit(&mut rich_complete, block_id, &mut tx);
+        let doc = rich_complete.active_document().unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.markdown_text().trim(), "See [[Beta]]");
+
+        // Empty candidates: rich submit falls through to normal paragraph split.
+        let (mut rich_fallback, fallback_block_id) = setup_rich_state("See [[NoMatch", &["Alpha"]);
+        handle_rich_submit(&mut rich_fallback, fallback_block_id, &mut tx);
+        let fallback_doc = rich_fallback.active_document().unwrap();
+        assert_eq!(fallback_doc.blocks.len(), 2);
+        assert!(fallback_doc.markdown_text().contains("See [[NoMatch"));
     }
 }

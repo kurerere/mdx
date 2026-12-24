@@ -6,12 +6,16 @@ pub(crate) mod preview;
 pub(crate) mod titlebar;
 
 pub(crate) use a11y::*;
+pub(crate) use titlebar::scaled_dialog_width;
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
 use crate::document::*;
 use crate::error::ErrorBannerItem;
-use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
+use crate::format::{
+    copy_image_into_dir, format_toolbar_overlay, is_image_path, markdown_image_for_path,
+    resolve_attachment_dir,
+};
 use crate::i18n::{
     Language, app_error_message, error_save_config, strings, warning_corrupt_config,
     warning_unreadable_config,
@@ -85,6 +89,71 @@ pub(crate) fn control_border_strong(k: &Kit) -> Color {
         ThemePreset::SolarizedDark => 0.70,
     };
     k.alpha(k.c.text_base, alpha)
+}
+
+pub(crate) fn active_focus_border(k: &Kit) -> Color {
+    k.alpha(k.c.border_focus, 0.88)
+}
+
+pub(crate) fn blockquote_bar_color(k: &Kit) -> Color {
+    control_border(k)
+}
+
+pub(crate) fn workspace_search_match_bg(k: &Kit) -> Color {
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light | ThemePreset::Sepia | ThemePreset::SolarizedLight => 0.40,
+        ThemePreset::Dark => 0.18,
+        ThemePreset::Nord => 0.24,
+        ThemePreset::SolarizedDark => 0.22,
+    };
+    rune::oklch(0.84, 0.14, 85.0).alpha(alpha)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FootnoteChipPalette {
+    pub(crate) bg: Color,
+    pub(crate) hover: Color,
+    pub(crate) fg: Color,
+    pub(crate) border: Option<(f32, Color)>,
+}
+
+pub(crate) fn footnote_chip_palette(k: &Kit, defined: bool) -> FootnoteChipPalette {
+    use crate::settings::ThemePreset;
+    let c = &k.c;
+    let preset = ThemePreset::from_kit(k);
+    if defined {
+        let rest_alpha = if k.dark { 0.14 } else { 0.10 };
+        let hover_alpha = match preset {
+            ThemePreset::Light => 0.18,
+            ThemePreset::Dark => 0.24,
+            ThemePreset::Sepia => 0.15,
+            ThemePreset::Nord => 0.18,
+            ThemePreset::SolarizedLight => 0.13,
+            ThemePreset::SolarizedDark => 0.20,
+        };
+        FootnoteChipPalette {
+            bg: k.alpha(c.border_focus, rest_alpha),
+            hover: k.alpha(c.border_focus, hover_alpha),
+            fg: c.border_focus,
+            border: None,
+        }
+    } else {
+        let hover_alpha = match preset {
+            ThemePreset::Light => 0.16,
+            ThemePreset::Dark => 0.20,
+            ThemePreset::Sepia => 0.14,
+            ThemePreset::Nord => 0.16,
+            ThemePreset::SolarizedLight => 0.14,
+            ThemePreset::SolarizedDark => 0.18,
+        };
+        FootnoteChipPalette {
+            bg: c.warning.bg,
+            hover: k.alpha(c.warning.fg, hover_alpha),
+            fg: c.warning.fg,
+            border: Some((0.75, c.warning.border)),
+        }
+    }
 }
 
 pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
@@ -288,9 +357,9 @@ pub(crate) fn split_fallback_notice(
             Button::new(t.split_paused_close_sidebar)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, _: &mut Tx| {
                     if s.sidebar_open {
-                        s.toggle_sidebar(tx);
+                        s.toggle_sidebar();
                     }
                 })
                 .build(k)
@@ -530,6 +599,15 @@ pub(crate) static MORE_HORIZONTAL_ICON: Icon = Icon {
     ),
 };
 
+pub(crate) static COMMAND_PALETTE_ICON: Icon = Icon {
+    name: "mdx-command-palette",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M8 9.5L11 12L8 14.5M12.5 14.5H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
 pub(crate) static SAVE_ICON: Icon = Icon {
     name: "mdx-save",
     view: 24.0,
@@ -612,6 +690,26 @@ pub(crate) fn horizontal_rule(k: &Kit) -> El {
 
 pub(crate) fn focusable_button_ring(el: El, k: &Kit) -> El {
     k.focus_ring(el, 2.0, 2.0)
+}
+
+pub(crate) fn danger_button(label: &'static str, k: &Kit) -> Button {
+    let danger_fg = k.c.danger.fg;
+    let danger_bg = k.c.danger.bg;
+    let danger_border = k.c.danger.border;
+    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
+    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
+    Button::new(label)
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular)
+        .skin_with(move |skin| {
+            skin.fill(danger_bg)
+                .ring(Some((1.0, danger_border)))
+                .ink(danger_fg)
+                .icon(danger_fg)
+                .hover(danger_hover)
+                .pressed(danger_pressed)
+                .shadows(Vec::new())
+        })
 }
 
 pub(crate) fn focus_border_color(focused: bool, hairline: Color, k: &Kit) -> Color {
@@ -770,6 +868,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 lang,
                 k,
                 height,
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -791,6 +890,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             lang,
                             k,
                             height,
+                            s.focus_mode,
                             s.typewriter_mode,
                             drawer_spring,
                             cx.is_reduced_motion(),
@@ -830,6 +930,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 lang,
                 k,
                 (height - 56.0).max(120.0),
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -889,7 +990,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 k,
                 cx.is_reduced_motion(),
             ))
-            .child(word_count_pill(document, lang, k));
+            .child(document_status_cluster(s, document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(
                 document, pane_w, lang, k,
@@ -1158,11 +1259,21 @@ pub(crate) fn document_notice_bar(
                 .gap(6.0)
                 .center_y()
                 .child(
+                    Button::new(t.external_change_review_action)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            request_conflict_diff_for_tab(s, tab_id, tx);
+                        })
+                        .build(k)
+                        .key("notice-review-changes"),
+                )
+                .child(
                     Button::new(t.reload_confirm_action)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            reload_tab_from_disk_force(s, tab_id, tx);
+                            request_reload_tab(s, tab_id, tx);
                         })
                         .build(k)
                         .key("notice-reload"),
@@ -1560,10 +1671,17 @@ pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: 
     k.c.text_faint = palette.text_faint;
     k.c.text_accent = palette.text_accent;
     k.c.border_base = palette.border_base;
+    k.c.border_muted = palette.border_muted;
     k.c.border_focus = palette.border_focus;
     k.c.icon_accent = palette.text_accent;
     k.c.icon_muted = palette.text_muted;
     k.c.icon_faint = palette.icon_faint;
+    k.c.danger.fg = palette.danger_fg;
+    k.c.danger.border = palette.danger_border;
+    k.c.danger.icon = palette.danger_fg;
+    k.c.warning.fg = palette.warning_fg;
+    k.c.warning.border = palette.warning_border;
+    k.c.warning.icon = palette.warning_fg;
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
         ..DialogMetrics::kit(&k)
@@ -1613,7 +1731,41 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
     let doc_path = s
         .active_document()
         .and_then(|d| d.path().map(ToOwned::to_owned));
-    let md = images
+    let resolved_paths: Vec<PathBuf> = if s.attachments.copy_dropped_images {
+        if let Some(doc_path) = doc_path.as_deref() {
+            let target_dir =
+                resolve_attachment_dir(doc_path, s.folder_tree.root.as_deref(), &s.attachments);
+            images
+                .iter()
+                .map(|p| copy_image_into_dir(p, &target_dir).unwrap_or_else(|_| p.clone()))
+                .collect()
+        } else {
+            let staged_dir = s
+                .active_document()
+                .and_then(|d| d.staged_assets_dirs.first().cloned())
+                .or_else(|| {
+                    tempfile::Builder::new()
+                        .prefix("mdx-staged-")
+                        .tempdir()
+                        .ok()
+                        .map(std::sync::Arc::new)
+                });
+            if let Some(dir) = staged_dir {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.record_staged_assets_dir(dir.clone());
+                }
+                images
+                    .iter()
+                    .map(|p| copy_image_into_dir(p, dir.path()).unwrap_or_else(|_| p.clone()))
+                    .collect()
+            } else {
+                images.to_vec()
+            }
+        }
+    } else {
+        images.to_vec()
+    };
+    let md = resolved_paths
         .iter()
         .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
         .collect::<Vec<_>>()
@@ -1652,6 +1804,7 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
                     }
                     EditorBlock::Code { .. }
                     | EditorBlock::Rule { .. }
+                    | EditorBlock::Toc { .. }
                     | EditorBlock::Html { .. }
                     | EditorBlock::Frontmatter { .. }
                     | EditorBlock::MathBlock { .. }
@@ -1815,6 +1968,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
     let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
+    cx.help_look(rune::HelpLook::system(k.dark).on_focus(true));
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
     let mut root = col()

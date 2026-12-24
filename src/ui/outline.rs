@@ -271,7 +271,9 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         .label(t.new_file_in_folder)
                         .help(t.new_file_in_folder)
                         .disabled(!has_root)
-                        .on_press(State::create_file_in_root)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.start_inline_create_file_in_root("files-new-file", tx);
+                        })
                         .build(k)
                         .key("files-new-file"),
                 )
@@ -419,7 +421,9 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                         Button::new(t.new_file_in_folder)
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press(State::create_file_in_root)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                s.start_inline_create_file_in_root("files-empty-new-file", tx);
+                            })
                             .build(k)
                             .key("files-empty-new-file"),
                     ),
@@ -429,7 +433,9 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                 Button::new(t.new_file_in_folder)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press(State::create_file_in_root)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.start_inline_create_file_in_root("files-empty-new-file", tx);
+                    })
                     .build(k)
                     .key("files-empty-new-file"),
             );
@@ -450,9 +456,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
             )
         });
         let ctx_menu_path = s.file_tree_context_menu.as_ref().map(|m| m.path.clone());
-        col()
-            .key("files-tree-list")
-            .role("tree")
+        crate::ui::accessible_tree(col().key("files-tree-list"), t.files)
             .w_full()
             .gap(1.0)
             .padding(6.0)
@@ -1137,9 +1141,7 @@ pub(crate) fn file_delete_confirm_dialog(
                 .key("file-delete-confirm-cancel"),
         )
         .child(
-            Button::new(accept_label)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
+            crate::ui::danger_button(accept_label, k)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.confirm_delete_entry(tx);
                 })
@@ -1324,7 +1326,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
 
     if let Some(err) = ws.regex_error.as_ref() {
         let err_msg = find_regex_error(lang, err);
-        let err_border = k.alpha(c.danger.icon, if dark { 0.35 } else { 0.25 });
+        let err_border = c.danger.border;
         header = header.child(crate::ui::alert_banner(
             row()
                 .key("workspace-search-regex-error")
@@ -1424,9 +1426,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         let row_height = k.text_size(28.0).round();
         let results_rev = ws.results_rev;
         let scanning = ws.scanning;
-        col()
-            .key("search-results-list")
-            .role("tree")
+        crate::ui::accessible_tree(col().key("search-results-list"), t.search_results_label)
             .w_full()
             .gap(1.0)
             .padding(6.0)
@@ -1530,8 +1530,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
                             let Some(m) = group.matches.get(match_idx) else {
                                 return el().key("empty-search-row");
                             };
-                            let match_bg =
-                                rune::oklch(0.84, 0.14, 85.0).alpha(if dark { 0.34 } else { 0.40 });
+                            let match_bg = crate::ui::workspace_search_match_bg(&panel_kit);
                             let mut snippet_el = text(m.snippet.clone())
                                 .font(panel_kit.ty.small)
                                 .color(c.text_muted)
@@ -2129,96 +2128,100 @@ pub(crate) fn outline_resize_handle(
         }
     }
 
-    let handle = el()
-        .key("outline-resize-handle")
-        .role("separator")
-        .orientation(Orientation::Vertical)
-        .label(strings(lang).resize_outline)
-        .focusable(true)
-        .cursor(Cursor::ResizeColumn)
-        .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
-        .w(OUTLINE_HANDLE_WIDTH)
-        .fill(Color::TRANSPARENT)
-        .hover_group_pointer()
-        .motion(drawer_spring)
-        .transition(Transition::none())
-        .on_key(move |s: &mut State, ev, tx| {
-            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-                return false;
-            }
-            let next = match &ev.key {
-                Key::Left => {
-                    let step = if ev.mods.shift {
-                        OUTLINE_KEY_STEP_LARGE
-                    } else {
-                        OUTLINE_KEY_STEP
-                    };
-                    Some(clamp_outline_width(s.outline_width - step, body_w))
-                }
-                Key::Right => {
-                    let step = if ev.mods.shift {
-                        OUTLINE_KEY_STEP_LARGE
-                    } else {
-                        OUTLINE_KEY_STEP
-                    };
-                    Some(clamp_outline_width(s.outline_width + step, body_w))
-                }
-                Key::Home if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_MIN_WIDTH, body_w)),
-                Key::End if !ev.mods.shift => Some(outline_max_width(body_w)),
-                Key::Enter if !ev.mods.shift => {
-                    Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
-                }
-                Key::Text(t) if !ev.mods.shift && t == " " => {
-                    Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
-                }
-                _ => None,
-            };
-            let Some(next) = next else {
-                return false;
-            };
-            s.outline_drag = None;
-            s.outline_width = next;
-            s.persist_config();
-            tx.instant();
-            true
-        })
-        .on_drag(move |s: &mut State, d, tx| match d.phase {
-            Phase::Down => {
-                let start_width = clamp_outline_width(s.outline_width, body_w);
-                s.outline_width = start_width;
-                s.outline_drag = Some(OutlineDragState { start_width });
-            }
-            Phase::Move => {
-                let Some(drag) = s.outline_drag else {
-                    tx.live_only();
-                    return;
-                };
-                let next = clamp_outline_width(drag.start_width + d.dx, body_w);
-                if (next - s.outline_width).abs() > 0.01 {
-                    s.outline_width = next;
-                    tx.instant();
+    let cur_px = outline_w.round();
+    let min_px = OUTLINE_MIN_WIDTH.round();
+    let max_px = outline_max_width(body_w).round();
+    let handle = crate::ui::accessible_separator(
+        el().key("outline-resize-handle"),
+        strings(lang).resize_outline,
+        Orientation::Vertical,
+        f64::from(cur_px),
+        f64::from(min_px),
+        f64::from(max_px),
+        crate::i18n::outline_width_value_text(lang, cur_px as u32),
+    )
+    .cursor(Cursor::ResizeColumn)
+    .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
+    .w(OUTLINE_HANDLE_WIDTH)
+    .fill(Color::TRANSPARENT)
+    .hover_group_pointer()
+    .motion(drawer_spring)
+    .transition(Transition::none())
+    .on_key(move |s: &mut State, ev, tx| {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        let next = match &ev.key {
+            Key::Left => {
+                let step = if ev.mods.shift {
+                    OUTLINE_KEY_STEP_LARGE
                 } else {
-                    tx.live_only();
-                }
-            }
-            Phase::Up => {
-                let Some(drag) = s.outline_drag.take() else {
-                    return;
+                    OUTLINE_KEY_STEP
                 };
-                if d.cancelled() {
-                    s.outline_width = drag.start_width;
-                    tx.instant();
-                } else {
-                    s.persist_config();
-                }
+                Some(clamp_outline_width(s.outline_width - step, body_w))
             }
-        })
-        .on_double_press(|s: &mut State| {
-            s.outline_drag = None;
-            s.outline_width = OUTLINE_PANEL_WIDTH;
-            s.persist_config();
-        })
-        .child(indicator);
+            Key::Right => {
+                let step = if ev.mods.shift {
+                    OUTLINE_KEY_STEP_LARGE
+                } else {
+                    OUTLINE_KEY_STEP
+                };
+                Some(clamp_outline_width(s.outline_width + step, body_w))
+            }
+            Key::Home if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_MIN_WIDTH, body_w)),
+            Key::End if !ev.mods.shift => Some(outline_max_width(body_w)),
+            Key::Enter if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w)),
+            Key::Text(t) if !ev.mods.shift && t == " " => {
+                Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
+            }
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        s.outline_drag = None;
+        s.outline_width = next;
+        s.persist_config();
+        tx.instant();
+        true
+    })
+    .on_drag(move |s: &mut State, d, tx| match d.phase {
+        Phase::Down => {
+            let start_width = clamp_outline_width(s.outline_width, body_w);
+            s.outline_width = start_width;
+            s.outline_drag = Some(OutlineDragState { start_width });
+        }
+        Phase::Move => {
+            let Some(drag) = s.outline_drag else {
+                tx.live_only();
+                return;
+            };
+            let next = clamp_outline_width(drag.start_width + d.dx, body_w);
+            if (next - s.outline_width).abs() > 0.01 {
+                s.outline_width = next;
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        }
+        Phase::Up => {
+            let Some(drag) = s.outline_drag.take() else {
+                return;
+            };
+            if d.cancelled() {
+                s.outline_width = drag.start_width;
+                tx.instant();
+            } else {
+                s.persist_config();
+            }
+        }
+    })
+    .on_double_press(|s: &mut State| {
+        s.outline_drag = None;
+        s.outline_width = OUTLINE_PANEL_WIDTH;
+        s.persist_config();
+    })
+    .child(indicator);
     k.focus_ring(handle, 2.0, 2.0)
 }
 
@@ -2314,6 +2317,7 @@ pub(crate) fn outline_minimap(
                     let doc_tab_id = s.active_tab().id;
                     let is_active = doc.active_heading_key() == Some(h.key.as_str());
                     let row_key = format!("minimap-row-{}", h.key);
+                    let preset = crate::settings::ThemePreset::from_kit(&minimap_kit);
                     memo(
                         row_key,
                         (
@@ -2321,17 +2325,14 @@ pub(crate) fn outline_minimap(
                             doc.structure_rev,
                             is_active,
                             lang,
-                            dark,
+                            preset,
                             text_scale_bits,
                         ),
                         || {
                             #[cfg(test)]
                             MINIMAP_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
                             let c = &minimap_kit.c;
-                            let h1_dash =
-                                minimap_kit.alpha(c.text_base, if dark { 0.36 } else { 0.30 });
-                            let row_sub_dash =
-                                minimap_kit.alpha(c.text_base, if dark { 0.24 } else { 0.20 });
+                            let (h1_dash, row_sub_dash) = minimap_dash_colors(&minimap_kit);
                             let key_for_state = h.key.clone();
                             let key_for_scroll = h.key.clone();
                             let label = jump_to_heading(lang, &h.text);
