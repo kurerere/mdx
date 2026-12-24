@@ -1600,6 +1600,7 @@ pub(crate) struct OpenDocument {
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
     pub(crate) source_unfocused_top_rev: Option<u64>,
     pub(crate) find_replace: FindReplaceState,
+    pub(crate) spellcheck: crate::spellcheck::SpellcheckDocumentState,
     #[cfg(test)]
     full_find_scan_count: usize,
     #[cfg(test)]
@@ -1743,6 +1744,7 @@ impl OpenDocument {
             pending_source_snapshot: None,
             source_unfocused_top_rev: None,
             find_replace: FindReplaceState::default(),
+            spellcheck: crate::spellcheck::SpellcheckDocumentState::default(),
             #[cfg(test)]
             full_find_scan_count: 0,
             #[cfg(test)]
@@ -9434,6 +9436,56 @@ pub(crate) fn replace_text_edit_ranges_linear_with<'a>(
     edit.set_caret(first_end);
     edit.sync_invariants();
     true
+}
+
+impl OpenDocument {
+    pub(crate) fn replace_rich_range_with_undo(
+        &mut self,
+        block_id: u64,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        self.ensure_edit_snapshot(block_id, None);
+        let replaced = match self.blocks.materialize_by_id_mut(block_id) {
+            Some(EditorBlock::Rich { edit, .. }) | Some(EditorBlock::FootnoteDef { edit, .. }) => {
+                replace_text_edit_ranges_linear_with(edit, std::slice::from_ref(&range), |_, _| {
+                    std::borrow::Cow::Borrowed(replacement)
+                })
+            }
+            _ => false,
+        };
+        if !replaced {
+            self.pending_edit_snapshot = None;
+            return false;
+        }
+        self.commit_edit_snapshot(block_id, None, false);
+        self.spellcheck.invalidate();
+        true
+    }
+
+    pub(crate) fn replace_source_range_with_undo(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        self.ensure_source_snapshot();
+        let replaced = replace_text_edit_ranges_linear_with(
+            &mut self.edit,
+            std::slice::from_ref(&range),
+            |_, _| std::borrow::Cow::Borrowed(replacement),
+        );
+        if !replaced {
+            self.pending_source_snapshot = None;
+            return false;
+        }
+        match tx {
+            Some(tx) => self.commit_source_snapshot_with_coalesce_and_tx(false, tx),
+            None => self.commit_source_snapshot_with_coalesce(false),
+        }
+        self.spellcheck.invalidate();
+        true
+    }
 }
 
 #[cfg(test)]

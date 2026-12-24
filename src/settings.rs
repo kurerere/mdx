@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
 use rune::{
-    Chord, Color, El, Family, Icon, Orientation, ScrollSpec, TextStyle, Tx, col, el, icon, rich,
-    row, text,
+    Chord, Color, El, Family, Icon, Key, Orientation, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    icon, rich, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
@@ -837,6 +837,9 @@ pub struct PersistedConfig {
     pub auto_save_interval_secs: u64,
     pub restore_session_on_startup: bool,
     pub auto_pair_enabled: bool,
+    pub spellcheck_enabled: bool,
+    pub spellcheck_language: String,
+    pub custom_dictionary_words: Vec<String>,
 }
 
 impl Default for PersistedConfig {
@@ -869,6 +872,9 @@ impl Default for PersistedConfig {
             auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
+            spellcheck_enabled: true,
+            spellcheck_language: crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE.to_owned(),
+            custom_dictionary_words: Vec::new(),
         }
     }
 }
@@ -1198,6 +1204,7 @@ pub struct SettingsDialogState {
     pub default_editor: DefaultEditorUiState,
     pub recording_shortcut: Option<ShortcutAction>,
     pub shortcut_error: Option<ShortcutRecordingError>,
+    pub custom_dict_input: TextEdit,
 }
 
 struct BundledFamilyEntry {
@@ -2698,6 +2705,204 @@ pub fn settings_dialog(
                 auto_pair,
             );
 
+            let spellcheck_enabled = s.spellcheck_enabled;
+            let spellcheck_toggle = crate::ui::with_pressed_state(
+                Button::new(if spellcheck_enabled {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if spellcheck_enabled {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_spellcheck_enabled(!s.spellcheck_enabled);
+                })
+                .build(k)
+                .key("spellcheck-toggle")
+                .label(t.spellcheck),
+                spellcheck_enabled,
+            );
+
+            let available_langs =
+                crate::spellcheck::discover_available_languages(s.config_path.as_deref());
+            let mut lang_buttons = row().w_full().flex_wrap().gap(6.0);
+            for dict_lang in available_langs {
+                let selected = s.spellcheck_language == dict_lang;
+                let lang_for_press = dict_lang.clone();
+                let btn_key = format!("spellcheck-lang-{dict_lang}");
+                let btn = crate::ui::with_pressed_state(
+                    Button::new(dict_lang)
+                        .variant(if selected {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(!spellcheck_enabled)
+                        .on_press(move |s: &mut State| {
+                            s.set_spellcheck_language(&lang_for_press);
+                        })
+                        .build(k)
+                        .key(btn_key),
+                    selected,
+                );
+                lang_buttons = lang_buttons.child(btn);
+            }
+
+            let custom_input_field = text_input(&dialog.custom_dict_input, k.ty.ui)
+                .key("custom-dict-input")
+                .label(t.spellcheck_custom_dictionary)
+                .placeholder(t.spellcheck_custom_word_placeholder, k.c.text_faint)
+                .color(k.c.text_base)
+                .caret(k.c.text_base, k.selection())
+                .w_full()
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .settings
+                        .as_mut()
+                        .expect("settings dialog open")
+                        .custom_dict_input
+                })
+                .on_focus_change(|s: &mut State, focused, _| {
+                    if let Some(d) = &mut s.settings {
+                        d.custom_dict_input.focused = focused;
+                    }
+                })
+                .on_input_key(|s: &mut State, ev, _| {
+                    if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                        s.submit_settings_custom_dictionary_word();
+                        return true;
+                    }
+                    false
+                });
+            let custom_input_box = el()
+                .grow(1.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(
+                    1.0,
+                    if dialog.custom_dict_input.focused {
+                        k.c.border_focus
+                    } else {
+                        k.c.border_base
+                    },
+                )
+                .child(custom_input_field);
+            let can_add_custom =
+                crate::spellcheck::normalize_custom_word(&dialog.custom_dict_input.text).is_some();
+            let add_custom_btn = Button::new(t.spellcheck_add_word)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .disabled(!can_add_custom)
+                .on_press(|s: &mut State| {
+                    s.submit_settings_custom_dictionary_word();
+                })
+                .build(k)
+                .key("custom-dict-add");
+
+            let custom_words_view = if s.custom_dictionary_words.is_empty() {
+                text(t.spellcheck_custom_empty)
+                    .key("custom-dict-empty")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+            } else {
+                let mut chips = row().key("custom-dict-list").w_full().flex_wrap().gap(6.0);
+                for (idx, word) in s.custom_dictionary_words.iter().enumerate() {
+                    let word_for_remove = word.clone();
+                    let remove_btn = IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(format!("{}: {word}", t.spellcheck_remove_word))
+                        .on_press(move |s: &mut State| {
+                            s.remove_custom_dictionary_word(&word_for_remove);
+                        })
+                        .build(k)
+                        .key(format!("custom-dict-remove-{idx}"));
+                    chips = chips.child(
+                        row()
+                            .key(format!("custom-dict-word-{idx}"))
+                            .center_y()
+                            .gap(4.0)
+                            .pl(8.0)
+                            .pr(2.0)
+                            .py(2.0)
+                            .radius(6.0)
+                            .fill(k.c.layer_02)
+                            .border(0.5, k.c.border_base)
+                            .child(text(word.clone()).font(k.ty.small).color(k.c.text_base))
+                            .child(remove_btn),
+                    );
+                }
+                chips
+            };
+
+            let spellcheck_group = col()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .key("setting-spellcheck")
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(16.0)
+                                .child(text(t.spellcheck).font(k.ty.ui_medium).color(k.c.text_base))
+                                .child(spellcheck_toggle),
+                        )
+                        .child(
+                            text(t.spellcheck_description)
+                                .key("spellcheck-description")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("setting-spellcheck-language")
+                        .w_full()
+                        .gap(6.0)
+                        .child(text(t.spellcheck_language).font(k.ty.ui_medium).color(
+                            if spellcheck_enabled {
+                                k.c.text_base
+                            } else {
+                                k.c.text_faint
+                            },
+                        ))
+                        .child(lang_buttons),
+                )
+                .child(
+                    col()
+                        .key("setting-custom-dictionary")
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            text(t.spellcheck_custom_dictionary)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(8.0)
+                                .child(custom_input_box)
+                                .child(add_custom_btn),
+                        )
+                        .child(custom_words_view),
+                );
+
             col()
                 .w_full()
                 .px(28.0)
@@ -2795,6 +3000,8 @@ pub fn settings_dialog(
                         .child(text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base))
                         .child(auto_pair_toggle),
                 )
+                .child(horizontal_rule(k))
+                .child(spellcheck_group)
         }
         SettingsSection::Shortcuts => {
             let is_all_default = s.shortcuts.is_all_default();
@@ -3436,6 +3643,9 @@ mod tests {
             auto_save_interval_secs: 120,
             restore_session_on_startup: false,
             auto_pair_enabled: false,
+            spellcheck_enabled: false,
+            spellcheck_language: "en_GB".to_owned(),
+            custom_dictionary_words: vec!["MdxWord".to_owned()],
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path).into_loaded().expect("load config");
@@ -3471,6 +3681,12 @@ mod tests {
         );
         assert!(parsed.restore_session_on_startup);
         assert!(parsed.auto_pair_enabled);
+        assert!(parsed.spellcheck_enabled);
+        assert_eq!(
+            parsed.spellcheck_language,
+            crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE
+        );
+        assert!(parsed.custom_dictionary_words.is_empty());
         assert_eq!(
             parsed.shortcuts.spec(ShortcutAction::ZoomIn),
             ShortcutAction::ZoomIn.default_spec()

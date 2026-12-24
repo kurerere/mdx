@@ -1763,6 +1763,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
+    spellcheck_context_menu_overlay(s, &k, &mut overlays);
     file_tree_context_menu_overlay(s, &k, &mut overlays);
     files_menu_overlay(s, &k, &mut overlays);
     let viewport = cx
@@ -1796,4 +1797,72 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(base, overlays).on_paste_content(|s: &mut State, content, tx| {
         s.paste_into_preview_selection(content, tx);
     })
+}
+
+fn spellcheck_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(menu_state) = &s.spellcheck_menu else {
+        return;
+    };
+    let t = strings(s.appearance.language);
+    let mut menu = rune_kit::Menu::new("spellcheck-context")
+        .label(t.spellcheck_context_menu)
+        .at(menu_state.x, menu_state.y)
+        .min_width(196.0)
+        .open(true)
+        .modal_secondary_repost(true)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.dismiss_spellcheck_menu(tx);
+        });
+
+    if menu_state.loading_suggestions {
+        menu = menu.item(
+            rune_kit::MenuItem::new(t.spellcheck_loading_suggestions)
+                .key("spell-ctx-loading")
+                .disabled(true),
+        );
+    } else if menu_state.suggestions.is_empty() {
+        menu = menu.item(
+            rune_kit::MenuItem::new(t.spellcheck_no_suggestions)
+                .key("spell-ctx-empty")
+                .disabled(true),
+        );
+    } else {
+        for (idx, suggestion) in menu_state
+            .suggestions
+            .iter()
+            .take(crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS)
+            .enumerate()
+        {
+            let replacement = suggestion.clone();
+            menu = menu.item(
+                rune_kit::MenuItem::new(suggestion.clone())
+                    .key(format!("spell-ctx-suggestion-{idx}"))
+                    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.apply_spellcheck_suggestion(&replacement, tx);
+                    }),
+            );
+        }
+    }
+
+    let word_for_dict = menu_state.word.clone();
+    let word_for_ignore = menu_state.word.clone();
+    let _ = menu
+        .separator()
+        .item(
+            rune_kit::MenuItem::new(t.spellcheck_add_to_dictionary)
+                .key("spell-ctx-add-dict")
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.add_custom_dictionary_word(&word_for_dict);
+                    s.dismiss_spellcheck_menu(tx);
+                }),
+        )
+        .item(
+            rune_kit::MenuItem::new(t.spellcheck_ignore_in_document)
+                .key("spell-ctx-ignore-doc")
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.ignore_word_in_active_document(&word_for_ignore);
+                    s.dismiss_spellcheck_menu(tx);
+                }),
+        )
+        .build(k, overlays);
 }

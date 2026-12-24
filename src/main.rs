@@ -31,6 +31,7 @@ mod session;
 mod settings;
 mod shortcuts;
 mod slash;
+mod spellcheck;
 mod table;
 mod templates;
 #[cfg(test)]

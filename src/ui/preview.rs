@@ -105,6 +105,107 @@ fn record_rich_field_layout(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_rich_secondary_press(
+    s: &mut State,
+    doc_tab_id: u64,
+    block_id: u64,
+    font_style: TextStyle,
+    rich_style: RichStyle,
+    ev: rune::PointerEvent,
+    tx: &mut Tx,
+) {
+    if !s.spellcheck_enabled {
+        return;
+    }
+    let (sans, mono) = s.appearance.font_families();
+    let found = s.active_document().and_then(|doc| {
+        doc.blocks
+            .with_block_by_id(block_id, doc.focused_block, |b| {
+                let edit = b.rich_edit()?;
+                let offset = hit_test_rich_edit(
+                    edit,
+                    font_style,
+                    rich_style,
+                    Align::Start,
+                    false,
+                    &sans,
+                    &mono,
+                    ev.w,
+                    ev.h,
+                    ev.x,
+                    ev.y,
+                );
+                let range = doc.spellcheck.misspelled_range_at_block(block_id, offset)?;
+                let word = edit.text.get(range.clone())?.to_owned();
+                Some((range, word))
+            })
+            .flatten()
+    });
+    if let Some((range, word)) = found {
+        s.open_spellcheck_menu(
+            doc_tab_id,
+            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, range },
+            word,
+            ev.window_x,
+            ev.window_y,
+            format!("rich-block-{block_id}"),
+            false,
+            tx,
+        );
+    }
+}
+
+fn handle_source_secondary_press(
+    s: &mut State,
+    style: TextStyle,
+    rich_style: RichStyle,
+    ev: rune::PointerEvent,
+    tx: &mut Tx,
+) {
+    if !s.spellcheck_enabled {
+        return;
+    }
+    let tab_id = s.active_tab().id;
+    let (sans, mono) = s.appearance.font_families();
+    let found = s.active_document().and_then(|doc| {
+        let offset = hit_test_rich_edit(
+            &doc.edit,
+            style,
+            rich_style,
+            Align::Start,
+            false,
+            &sans,
+            &mono,
+            ev.w,
+            ev.h,
+            ev.x,
+            ev.y,
+        );
+        let range = doc
+            .spellcheck
+            .misspelled_range_at_source(offset)
+            .or_else(|| {
+                doc.spellcheck
+                    .misspelled_range_at_source(doc.edit.focus.min(doc.edit.text.len()))
+            })?;
+        let word = doc.edit.text.get(range.clone())?.to_owned();
+        Some((range, word))
+    });
+    if let Some((range, word)) = found {
+        s.open_spellcheck_menu(
+            tab_id,
+            crate::spellcheck::SpellcheckTarget::Source { range },
+            word,
+            ev.window_x,
+            ev.window_y,
+            "input".to_owned(),
+            false,
+            tx,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rich_unfocused_field(
     doc_tab_id: u64,
     block_id: u64,
@@ -116,6 +217,7 @@ fn rich_unfocused_field(
     rich_style: RichStyle,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -240,6 +342,9 @@ fn rich_unfocused_field(
             });
             doc.bump_block_rev(block_id);
             tx.focus(format!("rich-block-{block_id}"), false);
+        })
+        .on_secondary_press_local(move |s: &mut State, ev, tx| {
+            handle_rich_secondary_press(s, doc_tab_id, block_id, font_style, rich_style, ev, tx);
         });
     let valid_highlight = selection.and_then(|(sa, sb)| {
         let a = edit.text.floor_char_boundary(sa);
@@ -250,6 +355,11 @@ fn rich_unfocused_field(
     if let Some(hl) = valid_highlight {
         hls.push(hl);
     }
+    hls.extend(crate::spellcheck::spellcheck_highlights_for_ranges(
+        spell_ranges,
+        &edit.text,
+        k,
+    ));
     hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !edit.text.is_empty() {
         let inline_tokens = math::scan_rich_inline_tokens(&edit.text, edit.marks());
@@ -264,6 +374,7 @@ fn rich_unfocused_field(
                 rich_style,
                 selection,
                 find_ranges,
+                spell_ranges,
                 lang,
                 k,
             ));
@@ -320,6 +431,7 @@ fn rich_focused_field(
     text_color: Color,
     rich_style: RichStyle,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     wikilink_open: bool,
     wikilink_active_option: Option<usize>,
     lang: Language,
@@ -351,7 +463,8 @@ fn rich_focused_field(
     } else {
         field = field.label(label);
     }
-    let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+    let mut hls = crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
+    hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
     if !hls.is_empty() {
         field = field.text_highlights(hls);
     }
@@ -361,6 +474,9 @@ fn rich_focused_field(
     }
 
     field
+        .on_secondary_press_local(move |s: &mut State, ev, tx| {
+            handle_rich_secondary_press(s, doc_tab_id, block_id, font_style, rich_style, ev, tx);
+        })
         .on_edit(move |s: &mut State| {
             let doc = s
                 .active_document_mut()
@@ -1238,6 +1354,7 @@ pub(crate) fn rich_block_widget(
     wikilink_active_option: Option<usize>,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     line_height: f32,
     lang: Language,
     k: &Kit,
@@ -1261,6 +1378,7 @@ pub(crate) fn rich_block_widget(
             rich_style,
             selection,
             find_ranges,
+            spell_ranges,
             lang,
             k,
         )
@@ -1274,6 +1392,7 @@ pub(crate) fn rich_block_widget(
             text_color,
             rich_style,
             find_ranges,
+            spell_ranges,
             wikilink_open,
             wikilink_active_option,
             lang,
@@ -1601,6 +1720,40 @@ pub(crate) fn slice_segment_highlights(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn slice_segment_spell_highlights(
+    seg: &str,
+    abs_start: usize,
+    spell_ranges: &[std::ops::Range<usize>],
+    k: &Kit,
+    out: &mut Vec<TextHighlight>,
+) {
+    if seg.is_empty() || spell_ranges.is_empty() {
+        return;
+    }
+    let abs_end = abs_start + seg.len();
+    let (bg, ring) = crate::spellcheck::spellcheck_highlight_colors(k);
+    for r in spell_ranges {
+        if r.start >= r.end {
+            continue;
+        }
+        let ov_start = r.start.max(abs_start);
+        let ov_end = r.end.min(abs_end);
+        if ov_start < ov_end {
+            let lo = seg.floor_char_boundary(ov_start - abs_start);
+            let hi = seg.ceil_char_boundary(ov_end - abs_start);
+            if lo < hi {
+                out.push(
+                    TextHighlight::new(lo..hi, bg)
+                        .ring(ring, 1.0)
+                        .pad(1.0)
+                        .radius(3.0),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_inline_rich_flow(
     block_id: u64,
     edit: &TextEdit,
@@ -1611,6 +1764,7 @@ fn render_inline_rich_flow(
     rich_style: RichStyle,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -1652,14 +1806,22 @@ fn render_inline_rich_flow(
                                 i += 1;
                             }
                             let seg = &slice[chunk_start..i];
-                            let seg_hls = slice_segment_highlights(
+                            let mut seg_hls = Vec::new();
+                            slice_segment_spell_highlights(
+                                seg,
+                                run_start + chunk_start,
+                                spell_ranges,
+                                k,
+                                &mut seg_hls,
+                            );
+                            seg_hls.extend(slice_segment_highlights(
                                 seg,
                                 run_start + chunk_start,
                                 selection,
                                 find_ranges,
                                 &mut active_key_emitted,
                                 k,
-                            );
+                            ));
                             flow = flow.child(render_inline_text_segment(
                                 seg,
                                 run_start + chunk_start,
@@ -1676,14 +1838,22 @@ fn render_inline_rich_flow(
                     }
                     if chunk_start < slice.len() {
                         let seg = &slice[chunk_start..];
-                        let seg_hls = slice_segment_highlights(
+                        let mut seg_hls = Vec::new();
+                        slice_segment_spell_highlights(
+                            seg,
+                            run_start + chunk_start,
+                            spell_ranges,
+                            k,
+                            &mut seg_hls,
+                        );
+                        seg_hls.extend(slice_segment_highlights(
                             seg,
                             run_start + chunk_start,
                             selection,
                             find_ranges,
                             &mut active_key_emitted,
                             k,
-                        );
+                        ));
                         flow = flow.child(render_inline_text_segment(
                             seg,
                             run_start + chunk_start,
@@ -2613,6 +2783,7 @@ fn render_footnote_def_block(
     rich_style: RichStyle,
     focused_here: bool,
     find_ranges: &[(usize, usize, bool)],
+    spell_ranges: &[std::ops::Range<usize>],
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -2679,9 +2850,18 @@ fn render_footnote_def_block(
                 }
                 false
             });
-        apply_find_highlights(input, find_ranges, &edit.text, k)
+        let mut hls =
+            crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
+        hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
+        if !hls.is_empty() {
+            input.text_highlights(hls)
+        } else {
+            input
+        }
     } else {
-        let hls = highlights_for_ranges(find_ranges, &edit.text, k);
+        let mut hls =
+            crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
+        hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
         let content = if !edit.text.is_empty() {
             if let Some(tokens) = math::scan_rich_inline_tokens(&edit.text, edit.marks()) {
                 render_inline_rich_flow(
@@ -2694,6 +2874,7 @@ fn render_footnote_def_block(
                     rich_style,
                     None,
                     find_ranges,
+                    spell_ranges,
                     lang,
                     k,
                 )
@@ -3998,6 +4179,7 @@ pub(crate) fn markdown_document_with_options(
                                     .and_then(|sel| sel.blocks_sel())
                                     .is_some_and(|sel| sel.covers_non_rich(&doc.blocks, idx));
                         let find_sig = doc.find_replace.block_find_sig(block_id);
+                        let spell_sig = doc.spellcheck.block_spell_sig(block_id);
                         let (table_viewport, table_window) = match block {
                             EditorBlock::Table { table, .. }
                                 if table.rows.len() > table::TABLE_VIRTUALIZE_MIN_BODY_ROWS =>
@@ -4045,6 +4227,7 @@ pub(crate) fn markdown_document_with_options(
                             table_window: Option<(usize, usize)>,
                             block_selected: bool,
                             find_sig: u64,
+                            spell_sig: u64,
                             prose_key: u32,
                             prose_width: crate::settings::ProseWidth,
                             line_height_bits: u32,
@@ -4123,6 +4306,7 @@ pub(crate) fn markdown_document_with_options(
                             table_window,
                             block_selected,
                             find_sig,
+                            spell_sig,
                             prose_key: row_prose_key,
                             prose_width,
                             line_height_bits,
@@ -4145,6 +4329,7 @@ pub(crate) fn markdown_document_with_options(
                                 EditorBlock::Rich { kind, edit, .. } => {
                                     let find_linear =
                                         doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    let spell_ranges = doc.spellcheck.block_ranges(block_id);
                                     rich_block_widget(
                                         doc_tab_id,
                                         block_id,
@@ -4158,6 +4343,7 @@ pub(crate) fn markdown_document_with_options(
                                         wikilink_active_option,
                                         sel_range,
                                         &find_linear,
+                                        spell_ranges,
                                         line_height,
                                         lang,
                                         &row_kit,
@@ -4251,6 +4437,7 @@ pub(crate) fn markdown_document_with_options(
                                 EditorBlock::FootnoteDef { label, edit, .. } => {
                                     let find_linear =
                                         doc.find_replace.rich_or_code_ranges_for(block_id);
+                                    let spell_ranges = doc.spellcheck.block_ranges(block_id);
                                     render_footnote_def_block(
                                         block_id,
                                         label,
@@ -4259,6 +4446,7 @@ pub(crate) fn markdown_document_with_options(
                                         rich_style,
                                         focused_here,
                                         &find_linear,
+                                        spell_ranges,
                                         lang,
                                         &row_kit,
                                     )
@@ -5135,15 +5323,19 @@ pub(crate) fn source_content_with_key(
     let line = style.line_px();
     let max_inner = (height - 2.0 * padding).max(line);
     let min_inner = (28.0 * line).max(min_height - 2.0 * padding).min(max_inner);
+    let source_rich_style = rich_style_for_kit(k);
     let mut field = text_input(&document.edit, style)
         .key("input")
         .color(c.text_base)
-        .rich_style(rich_style_for_kit(k))
+        .rich_style(source_rich_style)
         .placeholder(t.markdown_placeholder, c.text_faint)
         .caret(c.text_base, k.selection())
         .label(t.markdown_source)
         .description_static(t.source_editor_a11y_description)
         .w_full()
+        .on_secondary_press_local(move |s: &mut State, ev, tx| {
+            handle_source_secondary_press(s, style, source_rich_style, ev, tx);
+        })
         .on_edit(|s: &mut State| {
             let doc = s
                 .active_document_mut()
@@ -5189,9 +5381,16 @@ pub(crate) fn source_content_with_key(
             active_key.as_deref(),
         );
     }
-    let hls = document
-        .find_replace
-        .source_highlights(&document.edit.text, k);
+    let mut hls = crate::spellcheck::spellcheck_highlights_for_ranges(
+        &document.spellcheck.source_errors,
+        &document.edit.text,
+        k,
+    );
+    hls.extend(
+        document
+            .find_replace
+            .source_highlights(&document.edit.text, k),
+    );
     if !hls.is_empty() {
         field = field.text_highlights(hls);
     }
