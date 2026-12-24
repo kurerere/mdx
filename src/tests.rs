@@ -38426,6 +38426,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path: recent_path.clone(),
                 snapshot: local_doc.fingerprint_snapshot(),
                 staged_dirs: Vec::new(),
+                workspace_root: None,
+                attachments: settings::AttachmentSettings::default(),
                 expected_disk_fingerprint: Some(initial_fp),
                 expected_disk_metadata: Some(recent_meta),
                 force_overwrite: false,
@@ -38509,6 +38511,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path: aged_path.clone(),
                 snapshot: local_doc2.fingerprint_snapshot(),
                 staged_dirs: Vec::new(),
+                workspace_root: None,
+                attachments: settings::AttachmentSettings::default(),
                 expected_disk_fingerprint: Some(initial_fp),
                 expected_disk_metadata: Some(aged_meta),
                 force_overwrite: false,
@@ -38558,6 +38562,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path: path.clone(),
                 snapshot: doc1.fingerprint_snapshot(),
                 staged_dirs: Vec::new(),
+                workspace_root: None,
+                attachments: settings::AttachmentSettings::default(),
                 expected_disk_fingerprint: Some(fp0),
                 expected_disk_metadata: Some(meta0),
                 force_overwrite: false,
@@ -38588,6 +38594,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path: path.clone(),
                 snapshot: doc2.fingerprint_snapshot(),
                 staged_dirs: Vec::new(),
+                workspace_root: None,
+                attachments: settings::AttachmentSettings::default(),
                 expected_disk_fingerprint: Some(fp0),
                 expected_disk_metadata: Some(meta0),
                 force_overwrite: false,
@@ -38619,6 +38627,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path: path.clone(),
                 snapshot: doc3.fingerprint_snapshot(),
                 staged_dirs: Vec::new(),
+                workspace_root: None,
+                attachments: settings::AttachmentSettings::default(),
                 expected_disk_fingerprint: Some(fp0),
                 expected_disk_metadata: Some(meta0),
                 force_overwrite: false,
@@ -39713,6 +39723,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     path: save_path.clone(),
                     snapshot: doc.fingerprint_snapshot(),
                     staged_dirs: Vec::new(),
+                    workspace_root: None,
+                    attachments: settings::AttachmentSettings::default(),
                     expected_disk_fingerprint: Some(fp),
                     expected_disk_metadata: None,
                     force_overwrite: false,
@@ -39740,6 +39752,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     path: save_path.clone(),
                     snapshot: doc.fingerprint_snapshot(),
                     staged_dirs: Vec::new(),
+                    workspace_root: None,
+                    attachments: settings::AttachmentSettings::default(),
                     expected_disk_fingerprint: Some(fp),
                     expected_disk_metadata: Some(meta),
                     force_overwrite: false,
@@ -42660,6 +42674,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path,
                 snapshot: doc.fingerprint_snapshot(),
                 staged_dirs: Vec::new(),
+                workspace_root: None,
+                attachments: settings::AttachmentSettings::default(),
                 expected_disk_fingerprint: Some(initial_fp),
                 expected_disk_metadata: initial_meta,
                 force_overwrite: false,
@@ -42722,6 +42738,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 path: path.clone(),
                 snapshot,
                 staged_dirs: Vec::new(),
+                workspace_root: s.folder_tree.root.clone(),
+                attachments: s.attachments.clone(),
                 expected_disk_fingerprint: expected_fp,
                 expected_disk_metadata: expected_meta,
                 force_overwrite: false,
@@ -49152,6 +49170,198 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             fn_node["name"],
             crate::i18n::footnote_ref_label(Language::Zh, "note")
         );
+    }
+
+    #[test]
+    fn general_settings_attachment_controls_update_state_and_persist() {
+        let dir = make_temp_test_dir("attachment-settings");
+        let cfg_path = dir.join("config.json");
+        let custom_dir = dir.join("media");
+        std::fs::create_dir_all(&custom_dir).expect("create media dir");
+
+        let mut state = State::default();
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert_eq!(
+            state.attachments.folder_mode,
+            settings::AttachmentFolderMode::Subfolder
+        );
+        assert_eq!(state.attachments.subfolder, "assets");
+        assert_eq!(state.attachments.custom_folder, None);
+        assert!(!state.attachments.copy_dropped_images);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in("settings-content", "setting-attachment-folder-mode")
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("attachment-mode-same-folder").is_some());
+        assert!(rt.find("attachment-mode-subfolder").is_some());
+        assert!(rt.find("attachment-mode-custom-folder").is_some());
+        assert!(rt.find("attachment-subfolder-input").is_some());
+        assert!(rt.find("copy-dropped-images-toggle").is_some());
+
+        // Switch to SameFolder: subfolder input hides.
+        rt.click("attachment-mode-same-folder");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.attachments.folder_mode,
+            settings::AttachmentFolderMode::SameFolder
+        );
+        assert!(rt.find("attachment-subfolder-input").is_none());
+
+        // Switch to CustomFolder and pick a folder via dialog.
+        rt.click("attachment-mode-custom-folder");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.attachments.folder_mode,
+            settings::AttachmentFolderMode::CustomFolder
+        );
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in("settings-content", "setting-attachment-custom-folder")
+        });
+        rt.frame(0.0);
+        rt.click("attachment-custom-folder-choose");
+        assert!(rt.file_dialog().is_some());
+        rt.resolve_file_dialog(Some(custom_dir.clone())).unwrap();
+        rt.frame(0.1);
+        assert_eq!(rt.state.attachments.custom_folder, Some(custom_dir.clone()));
+
+        // Toggle copy_dropped_images on.
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in("settings-content", "setting-copy-dropped-images")
+        });
+        rt.frame(0.0);
+        rt.click("copy-dropped-images-toggle");
+        rt.frame(0.1);
+        assert!(rt.state.attachments.copy_dropped_images);
+
+        // Update subfolder pattern and verify persistence.
+        rt.state.set_attachment_subfolder("${filename}.assets");
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert_eq!(
+            persisted.attachment_folder_mode,
+            settings::AttachmentFolderMode::CustomFolder
+        );
+        assert_eq!(persisted.attachment_subfolder, "${filename}.assets");
+        assert_eq!(persisted.attachment_custom_folder, Some(custom_dir));
+        assert!(persisted.copy_dropped_images);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_images_copy_into_resolved_folder_and_skip_same_dir() {
+        let dir = make_temp_test_dir("drop-copy-saved");
+        let doc_path = dir.join("my note.md");
+        std::fs::write(&doc_path, "# Title\n").expect("write note");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let img_path = external_dir.join("diagram.png");
+        std::fs::write(&img_path, b"fake-png-bytes").expect("write img");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("${filename}.assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::file("# Title\n".to_owned(), doc_path.clone());
+            doc.switch_to_source();
+            doc.edit.set_caret(doc.edit.text.len());
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![img_path.clone()], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        let target_dir = dir.join("my note.assets");
+        let copied_img = target_dir.join("diagram.png");
+        assert!(copied_img.is_file(), "dropped image should be copied");
+        assert_eq!(
+            std::fs::read(&copied_img).expect("read copied"),
+            b"fake-png-bytes"
+        );
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("![diagram](<my note.assets/diagram.png>)"),
+            "source text should contain angle-bracketed relative link, got: {}",
+            open_document(&rt.state).edit.text
+        );
+
+        // Dropping an image already in target_dir must not create a duplicate file.
+        rt.drop_files(vec![copied_img], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        let count = std::fs::read_dir(&target_dir).expect("read dir").count();
+        assert_eq!(count, 1, "must not duplicate image already in target dir");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_images_on_unsaved_doc_stage_and_migrate_on_save_with_angle_brackets() {
+        let dir = make_temp_test_dir("drop-copy-unsaved");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let img_path = external_dir.join("shot.png");
+        std::fs::write(&img_path, b"staged-png").expect("write img");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("${filename}.assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::blank();
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        assert!(
+            !open_document(&rt.state).staged_assets_dirs.is_empty(),
+            "unsaved doc drop-copy should stage image in staged_assets_dirs"
+        );
+
+        let save_path = dir.join("draft (1).md");
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(0.0);
+
+        let migrated_img = dir.join("draft (1).assets").join("shot.png");
+        assert!(
+            migrated_img.is_file(),
+            "staged dropped image should migrate on save"
+        );
+        let expected_link = "![shot](<draft (1).assets/shot.png>)";
+        assert_eq!(
+            std::fs::read_to_string(&save_path).expect("read saved"),
+            expected_link
+        );
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            expected_link,
+            "in-memory source buffer must wrap migrated path containing spaces/parens in angle brackets"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
