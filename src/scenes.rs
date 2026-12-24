@@ -4,7 +4,7 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n::Language;
 use crate::rich_md::{EditorBlock, RichBlockKind, new_rich_edit};
-use crate::settings::{self, SettingsDialogState, Theme};
+use crate::settings::{self, SettingsDialogState, Theme, ThemePreset};
 use crate::updater;
 
 pub(crate) fn scene_release_info() -> updater::ReleaseInfo {
@@ -294,6 +294,48 @@ fn setup_save_conflict_scene(
         dialog.view_mode = view_mode;
     }
     s.open_save_conflict(dialog);
+}
+
+fn mark_scene_doc_dirty(doc: &mut OpenDocument) {
+    doc.saved_rev = None;
+    doc.cached_dirty = true;
+}
+
+fn setup_unsaved_confirm_scene(s: &mut State, preset: ThemePreset, language: Language) {
+    load_scene_doc(s);
+    s.appearance.select_preset(preset);
+    s.appearance.language = language;
+    if let Some(doc) = s.active_document_mut() {
+        mark_scene_doc_dirty(doc);
+    }
+    let tab_id = s.active_tab().id;
+    s.open_unsaved_confirm(UnsavedConfirmAction::CloseTab(tab_id));
+}
+
+fn setup_unsaved_confirm_multi_scene(s: &mut State, preset: ThemePreset, language: Language) {
+    load_scene_doc(s);
+    s.appearance.select_preset(preset);
+    s.appearance.language = language;
+    if let Some(doc) = s.active_document_mut() {
+        mark_scene_doc_dirty(doc);
+    }
+    let mut second = OpenDocument::file(
+        "# Project Roadmap\n\nPending milestone edits.\n".to_owned(),
+        PathBuf::from("ROADMAP.md"),
+    );
+    mark_scene_doc_dirty(&mut second);
+    let second_id = s.alloc_tab_id();
+    s.tabs.push(Tab::document(second_id, second));
+
+    let mut third = OpenDocument::file(
+        "# Architecture Notes\n\nDraft notes for native dialogs.\n".to_owned(),
+        PathBuf::from("architecture-notes.md"),
+    );
+    mark_scene_doc_dirty(&mut third);
+    let third_id = s.alloc_tab_id();
+    s.tabs.push(Tab::document(third_id, third));
+
+    s.open_unsaved_confirm(UnsavedConfirmAction::CloseWindow);
 }
 
 pub(crate) type SceneEntry = (&'static str, fn(&mut State));
@@ -684,6 +726,21 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
         ("save-conflict-dark", |s| {
             setup_save_conflict_scene(s, Some(Theme::Dark), None);
         }),
+        ("unsaved-confirm", |s| {
+            setup_unsaved_confirm_scene(s, ThemePreset::Light, Language::Zh);
+        }),
+        ("unsaved-confirm-multi", |s| {
+            setup_unsaved_confirm_multi_scene(s, ThemePreset::Light, Language::Zh);
+        }),
+        ("unsaved-confirm-en", |s| {
+            setup_unsaved_confirm_scene(s, ThemePreset::Light, Language::En);
+        }),
+        ("unsaved-confirm-dark", |s| {
+            setup_unsaved_confirm_scene(s, ThemePreset::Dark, Language::Zh);
+        }),
+        ("unsaved-confirm-sepia", |s| {
+            setup_unsaved_confirm_scene(s, ThemePreset::Sepia, Language::Zh);
+        }),
     ]
 }
 
@@ -761,9 +818,14 @@ mod tests {
                 "save-conflict",
                 "save-conflict-side-by-side",
                 "save-conflict-dark",
+                "unsaved-confirm",
+                "unsaved-confirm-multi",
+                "unsaved-confirm-en",
+                "unsaved-confirm-dark",
+                "unsaved-confirm-sepia",
             ]
         );
-        assert_eq!(names.len(), 54);
+        assert_eq!(names.len(), 59);
     }
 
     #[test]
@@ -1048,5 +1110,43 @@ mod tests {
             assert_eq!(dialog.view_mode, expected_view_mode);
             assert_eq!(dialog.diff, expected_diff);
         }
+    }
+
+    #[test]
+    fn unsaved_confirm_scenes_match_expected_state() {
+        for (name, expected_preset, expected_lang) in [
+            ("unsaved-confirm", ThemePreset::Light, Language::Zh),
+            ("unsaved-confirm-en", ThemePreset::Light, Language::En),
+            ("unsaved-confirm-dark", ThemePreset::Dark, Language::Zh),
+            ("unsaved-confirm-sepia", ThemePreset::Sepia, Language::Zh),
+        ] {
+            let state = run_scene(name);
+            assert_eq!(state.active_theme_preset(), expected_preset);
+            assert_eq!(state.appearance.language, expected_lang);
+            let tab_id = state.active_tab().id;
+            assert_eq!(
+                state.unsaved_confirm,
+                Some(UnsavedConfirmAction::CloseTab(tab_id))
+            );
+            assert_eq!(
+                state.dirty_tabs_for(UnsavedConfirmAction::CloseTab(tab_id)),
+                vec![tab_id]
+            );
+        }
+
+        let multi = run_scene("unsaved-confirm-multi");
+        assert_eq!(multi.active_theme_preset(), ThemePreset::Light);
+        assert_eq!(multi.appearance.language, Language::Zh);
+        assert_eq!(multi.tabs.len(), 3);
+        assert_eq!(
+            multi.unsaved_confirm,
+            Some(UnsavedConfirmAction::CloseWindow)
+        );
+        assert_eq!(
+            multi
+                .dirty_tabs_for(UnsavedConfirmAction::CloseWindow)
+                .len(),
+            3
+        );
     }
 }

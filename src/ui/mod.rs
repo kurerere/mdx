@@ -1,5 +1,6 @@
 pub(crate) mod a11y;
 pub(crate) mod code_block;
+pub(crate) mod confirm_dialog;
 pub(crate) mod empty;
 pub(crate) mod outline;
 pub(crate) mod preview;

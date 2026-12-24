@@ -19054,8 +19054,8 @@ let c = 3;
         for b in [&u_cancel, &u_discard, &u_save] {
             assert_in_viewport(b, DEFAULT_WINDOW_SIZE);
         }
-        assert!(u_cancel.rect[0] + u_cancel.rect[2] <= u_discard.rect[0] + 0.5);
-        assert!(u_discard.rect[0] + u_discard.rect[2] <= u_save.rect[0] + 0.5);
+        assert!(u_discard.rect[0] + u_discard.rect[2] <= u_cancel.rect[0] + 0.5);
+        assert!(u_cancel.rect[0] + u_cancel.rect[2] <= u_save.rect[0] + 0.5);
 
         rt.update(|s, _| {
             s.unsaved_confirm = None;
@@ -30855,18 +30855,26 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         };
 
         let k = kit(false);
+        let surface = crate::ui::confirm_dialog::confirm_surface_tokens(&k);
         let cancel_fill = button_fill("unsaved-confirm-cancel");
         let reload_fill = button_fill("unsaved-confirm-reload");
         assert_eq!(
             cancel_fill,
-            Some(k.c.bg_contrast),
-            "Cancel in ReloadTab confirm dialog must use ButtonVariant::Contrast"
+            Some(crate::ui::confirm_dialog::confirm_secondary_fill(
+                &k,
+                surface.card
+            )),
+            "Cancel in ReloadTab confirm dialog must use borderless secondary fill"
         );
-        assert_ne!(
+        assert_eq!(
             reload_fill,
-            Some(k.c.bg_contrast),
-            "Reload in ReloadTab confirm dialog must use ButtonVariant::Outline, not Contrast"
+            Some(crate::ui::confirm_dialog::confirm_danger_soft_fill(
+                &k,
+                surface.card
+            )),
+            "Reload in ReloadTab confirm dialog must use borderless soft danger fill"
         );
+        assert_ne!(reload_fill, Some(surface.primary_bg));
     }
 
     #[test]
@@ -52411,9 +52419,12 @@ let badident = wrngfn();
 
         for preset in crate::settings::ThemePreset::ALL {
             let k = crate::ui::kit_for_preset(preset);
+            let surface = crate::ui::confirm_dialog::confirm_surface_tokens(&k);
+            let expected_confirm_danger_bg = Some(
+                crate::ui::confirm_dialog::confirm_danger_soft_fill(&k, surface.card),
+            );
             let expected_danger_bg = Some(k.c.danger.bg);
 
-            // 1. file_delete_confirm_dialog: Move to Trash.
             rt.update(|s, _| {
                 s.appearance.select_preset(preset);
                 s.save_conflict = None;
@@ -52429,16 +52440,15 @@ let badident = wrngfn();
             });
             let trash_fill = button_fill(&mut rt, "file-delete-confirm-accept");
             assert_eq!(
-                trash_fill, expected_danger_bg,
-                "Move to Trash must use danger_button fill in {preset:?}"
+                trash_fill, expected_confirm_danger_bg,
+                "Move to Trash must use borderless soft danger fill in {preset:?}"
             );
             assert_ne!(
                 trash_fill,
-                Some(k.c.bg_contrast),
-                "Move to Trash must not use ButtonVariant::Contrast in {preset:?}"
+                Some(surface.primary_bg),
+                "Move to Trash must not use primary contrast fill in {preset:?}"
             );
 
-            // 2. file_delete_confirm_dialog: Delete Permanently.
             rt.update(|s, _| {
                 if let Some(c) = &mut s.file_delete_confirm {
                     c.permanent_fallback = true;
@@ -52446,11 +52456,10 @@ let badident = wrngfn();
             });
             let perm_fill = button_fill(&mut rt, "file-delete-confirm-accept");
             assert_eq!(
-                perm_fill, expected_danger_bg,
-                "Delete Permanently must use danger_button fill in {preset:?}"
+                perm_fill, expected_confirm_danger_bg,
+                "Delete Permanently must use borderless soft danger fill in {preset:?}"
             );
 
-            // 3. save_conflict_dialog: Overwrite.
             rt.update(|s, _| {
                 s.file_delete_confirm = None;
                 let tab_id = s.active_tab().id;
@@ -52476,7 +52485,6 @@ let badident = wrngfn();
                 "Overwrite must not use ButtonVariant::Contrast in {preset:?}"
             );
 
-            // 4. Matches recovery_prompt_dialog discard button styling.
             rt.update(|s, _| {
                 s.save_conflict = None;
                 s.recovery_prompt = Some(RecoveryPromptState {
@@ -52496,10 +52504,6 @@ let badident = wrngfn();
             assert_eq!(
                 overwrite_fill, recovery_fill,
                 "save-conflict-overwrite must match recovery-prompt-discard fill in {preset:?}"
-            );
-            assert_eq!(
-                trash_fill, recovery_fill,
-                "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
     }
@@ -55616,5 +55620,145 @@ Second body.
             s.open_backlink(&missing_path, 42, tx);
         });
         assert!(rt.state.pending_navigation.is_none());
+    }
+
+    #[test]
+    fn borderless_confirm_dialogs_enforce_alertdialog_focus_and_scrim_guards() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file("# Draft\n".to_owned(), PathBuf::from("draft.md"));
+            doc.saved_rev = None;
+            doc.cached_dirty = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            tx.focus("settings-button", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            s.push_overlay_focus(
+                crate::app::OverlayKind::UnsavedConfirm,
+                "settings-button",
+                true,
+            );
+            s.open_unsaved_confirm(UnsavedConfirmAction::CloseTab(1));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let a11y = rt.accessibility_json();
+        let dialog_node =
+            find_a11y_node(&a11y, "unsaved-confirm-dialog").expect("unsaved-confirm-dialog");
+        assert_eq!(dialog_node["role"], "alert-dialog");
+        assert!(find_a11y_node(&a11y, "unsaved-confirm-title").is_some());
+        assert!(find_a11y_node(&a11y, "unsaved-confirm-desc").is_some());
+        assert!(find_a11y_node(dialog_node, "close").is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("unsaved-confirm-cancel"));
+
+        let panel = element_info(&rt, "unsaved-confirm-dialog");
+        let discard = element_info(&rt, "unsaved-confirm-discard");
+        let cancel = element_info(&rt, "unsaved-confirm-cancel");
+        let save = element_info(&rt, "unsaved-confirm-save");
+        assert!((panel.rect[2] - 432.0).abs() < 1.0);
+        assert!((discard.rect[3] - 32.0).abs() < 1.0);
+        assert!((cancel.rect[3] - 32.0).abs() < 1.0);
+        assert!((save.rect[3] - 32.0).abs() < 1.0);
+        assert!(((discard.rect[0] + 10.0) - (panel.rect[0] + 24.0)).abs() < 1.0);
+
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.unsaved_confirm.is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+
+        rt.update(|s, _| {
+            s.file_delete_confirm = Some(crate::folder_tree::FileDeleteConfirmState {
+                path: PathBuf::from("README.md"),
+                is_dir: false,
+                dirty_tab_names: vec!["README.md".to_owned()],
+                permanent_fallback: false,
+                fallback_reason: None,
+                trigger_key: "settings-button".to_owned(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        let del_a11y = rt.accessibility_json();
+        let del_node = find_a11y_node(&del_a11y, "file-delete-confirm-dialog")
+            .expect("file-delete-confirm-dialog");
+        assert_eq!(del_node["role"], "alert-dialog");
+        assert!(find_a11y_node(&del_a11y, "file-delete-confirm-title").is_some());
+        assert!(find_a11y_node(&del_a11y, "file-delete-confirm-desc").is_some());
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("file-delete-confirm-cancel")
+        );
+
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_delete_confirm.is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file_delete_confirm.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+    }
+
+    #[test]
+    fn borderless_confirm_tokens_meet_wcag_aa_across_all_six_presets() {
+        let luminance = |c: Color| -> f64 {
+            0.2126 * f64::from(c.r.clamp(0.0, 1.0))
+                + 0.7152 * f64::from(c.g.clamp(0.0, 1.0))
+                + 0.0722 * f64::from(c.b.clamp(0.0, 1.0))
+        };
+        let contrast = |a: Color, b: Color| -> f64 {
+            let l1 = luminance(a);
+            let l2 = luminance(b);
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        };
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let surface = crate::ui::confirm_dialog::confirm_surface_tokens(&k);
+            let sec_skin = crate::ui::confirm_dialog::confirm_secondary_skin(&k, surface.card);
+            let d_soft = crate::ui::confirm_dialog::confirm_danger_soft_skin(&k, surface.card);
+            let d_ghost = crate::ui::confirm_dialog::confirm_danger_ghost_skin(&k);
+
+            assert!(contrast(k.c.text_base, surface.card) >= 4.5);
+            assert!(contrast(k.c.text_muted, surface.card) >= 4.5);
+            assert!(contrast(k.c.warning.fg, surface.card) >= 4.5);
+            assert!(contrast(surface.primary_fg, surface.primary_bg) >= 4.5);
+
+            assert!(sec_skin.ring.is_none());
+            assert!(contrast(sec_skin.ink, sec_skin.fill) >= 4.5);
+            assert!(contrast(sec_skin.ink, rune_kit::over(sec_skin.hover, sec_skin.fill)) >= 4.5);
+            assert!(
+                contrast(
+                    sec_skin.ink,
+                    rune_kit::over(sec_skin.pressed, sec_skin.fill)
+                ) >= 4.5
+            );
+
+            assert!(d_soft.ring.is_none());
+            assert!(contrast(d_soft.ink, d_soft.fill) >= 4.5);
+            assert!(contrast(d_soft.ink, rune_kit::over(d_soft.hover, d_soft.fill)) >= 4.5);
+            assert!(contrast(d_soft.ink, rune_kit::over(d_soft.pressed, d_soft.fill)) >= 4.5);
+
+            assert!(d_ghost.ring.is_none());
+            assert!(contrast(d_ghost.ink, surface.card) >= 4.5);
+            assert!(contrast(d_ghost.ink, rune_kit::over(d_ghost.hover, surface.card)) >= 4.5);
+
+            let scrim_page = rune_kit::over(surface.scrim, k.c.page);
+            assert!(contrast(surface.card, scrim_page) > 1.15);
+        }
     }
 }

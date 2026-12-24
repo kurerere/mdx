@@ -21,7 +21,7 @@ use rune::{
     text, text_input,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     ScrollBar, glyphs,
 };
 
@@ -1131,7 +1131,7 @@ pub(crate) fn file_delete_confirm_dialog(
     } else {
         t.file_delete_move_to_trash
     };
-    let desc = file_delete_confirm_description(
+    let a11y_desc = file_delete_confirm_description(
         lang,
         &name,
         confirm.is_dir,
@@ -1139,39 +1139,180 @@ pub(crate) fn file_delete_confirm_dialog(
         &confirm.dirty_tab_names,
         confirm.fallback_reason.as_deref(),
     );
-    let footer = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new(t.unsaved_cancel)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.dismiss_file_delete_confirm(tx);
-                })
-                .build(k)
-                .key("file-delete-confirm-cancel"),
-        )
-        .child(
-            crate::ui::danger_button(accept_label, k)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.confirm_delete_entry(tx);
-                })
-                .build(k)
-                .key("file-delete-confirm-accept"),
-        );
 
-    Dialog::new("file-delete-confirm", title)
-        .open(true)
-        .width(crate::ui::scaled_dialog_width(k, 420.0, viewport))
-        .fit()
-        .description(desc)
-        .close_label(t.unsaved_cancel)
-        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+    let primary_line = match (lang, confirm.is_dir, confirm.permanent_fallback) {
+        (Language::Zh, true, false) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "确定要将文件夹 ",
+            &name,
+            " 及其所有内容移至回收站吗？",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::En, true, false) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "Move folder ",
+            &name,
+            " and all of its contents to Trash?",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::Zh, false, false) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "确定要将文件 ",
+            &name,
+            " 移至回收站吗？",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::En, false, false) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "Move file ",
+            &name,
+            " to Trash?",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::Zh, true, true) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "系统回收站不可用。确定要永久删除文件夹 ",
+            &name,
+            " 及其所有内容吗？此操作无法撤销。",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::En, true, true) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "System Trash is unavailable. Permanently delete folder ",
+            &name,
+            " and all of its contents? This cannot be undone.",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::Zh, false, true) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "系统回收站不可用。确定要永久删除文件 ",
+            &name,
+            " 吗？此操作无法撤销。",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        (Language::En, false, true) => crate::ui::confirm_dialog::inline_emphasis_text(
+            "System Trash is unavailable. Permanently delete file ",
+            &name,
+            "? This cannot be undone.",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+    };
+
+    let mut body = col().w_full().gap(8.0).child(primary_line);
+
+    if let Some(reason) = confirm
+        .fallback_reason
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+    {
+        let reason_line = match lang {
+            Language::Zh => format!("原因：{reason}"),
+            Language::En => format!("Reason: {reason}"),
+        };
+        body = body.child(
+            text(reason_line)
+                .font(crate::ui::confirm_dialog::confirm_meta_style(k))
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    if confirm.dirty_tab_names.len() == 1 {
+        let dirty_name = &confirm.dirty_tab_names[0];
+        let note = match lang {
+            Language::Zh => crate::ui::confirm_dialog::inline_emphasis_text(
+                "未保存文档 ",
+                dirty_name,
+                " 删除后将保留为未命名副本。",
+                k.c.warning.fg,
+                k.c.warning.fg,
+                k,
+            ),
+            Language::En => crate::ui::confirm_dialog::inline_emphasis_text(
+                "Unsaved open tab ",
+                dirty_name,
+                " will be kept as an untitled copy after deletion.",
+                k.c.warning.fg,
+                k.c.warning.fg,
+                k,
+            ),
+        };
+        body = body.child(note);
+    } else if confirm.dirty_tab_names.len() > 1 {
+        let lead = match lang {
+            Language::Zh => format!(
+                "以下 {} 个已打开标签页包含未保存更改，删除后将保留为未命名副本：",
+                confirm.dirty_tab_names.len()
+            ),
+            Language::En => format!(
+                "{} unsaved open tabs will be kept as untitled copies after deletion:",
+                confirm.dirty_tab_names.len()
+            ),
+        };
+        body = body.child(
+            col()
+                .w_full()
+                .child(
+                    text(lead)
+                        .font(crate::ui::confirm_dialog::confirm_body_style(k))
+                        .color(k.c.warning.fg)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(crate::ui::confirm_dialog::compact_file_list(
+                    "file-delete-dirty",
+                    &confirm.dirty_tab_names,
+                    lang,
+                    k,
+                )),
+        );
+    }
+
+    let surface = crate::ui::confirm_dialog::confirm_surface_tokens(k);
+    let btn_kit = crate::ui::confirm_dialog::confirm_button_kit(
+        k,
+        crate::ui::confirm_dialog::CONFIRM_BUTTON_PAD_X,
+    );
+    let cancel_btn =
+        crate::ui::confirm_dialog::confirm_secondary_button(t.unsaved_cancel, &btn_kit, surface)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.dismiss_file_delete_confirm(tx);
+            })
+            .build(&btn_kit)
+            .key("file-delete-confirm-cancel")
+            .autofocus();
+    let accept_btn =
+        crate::ui::confirm_dialog::confirm_danger_soft_button(accept_label, &btn_kit, surface)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.confirm_delete_entry(tx);
+            })
+            .build(&btn_kit)
+            .key("file-delete-confirm-accept");
+
+    crate::ui::confirm_dialog::build_confirm_dialog(
+        "file-delete-confirm",
+        title,
+        a11y_desc,
+        body,
+        None,
+        vec![cancel_btn, accept_btn],
+        k,
+        viewport,
+        overlays,
+        |s: &mut State, tx: &mut Tx| {
             s.dismiss_file_delete_confirm(tx);
-        })
-        .footer(footer)
-        .build(k, overlays);
+        },
+    );
 }
 
 fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {

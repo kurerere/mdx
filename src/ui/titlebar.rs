@@ -38,6 +38,9 @@ pub(crate) fn unsaved_confirm_dialog(
     };
     let lang = s.appearance.language;
     let t = strings(lang);
+    let surface = confirm_dialog::confirm_surface_tokens(k);
+    let btn_kit = confirm_dialog::confirm_button_kit(k, confirm_dialog::CONFIRM_BUTTON_PAD_X);
+
     if let UnsavedConfirmAction::ReloadTab(tab_id) = action {
         let name = s
             .tabs
@@ -45,45 +48,60 @@ pub(crate) fn unsaved_confirm_dialog(
             .find(|tab| tab.id == tab_id)
             .map(|tab| tab.title(lang))
             .unwrap_or_else(|| t.untitled_doc.to_owned());
-        let desc = i18n::reload_confirm_description(lang, &name);
-        let footer = row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new(t.reload_confirm_action)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        s.unsaved_confirm = None;
-                        s.pending_after_save = None;
-                        reload_tab_from_disk_force(s, tab_id, tx);
-                    })
-                    .build(k)
-                    .key("unsaved-confirm-reload"),
-            )
-            .child(
-                Button::new(t.unsaved_cancel)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.close_unsaved_confirm(tx);
-                    })
-                    .build(k)
-                    .key("unsaved-confirm-cancel"),
-            );
-        Dialog::new("unsaved-confirm", t.reload_confirm_title)
-            .open(true)
-            .width(scaled_dialog_width(k, 420.0, viewport))
-            .fit()
-            .description(desc)
-            .close_label(t.unsaved_cancel)
-            .on_close_tx(|s: &mut State, tx: &mut Tx| {
+        let a11y_desc = i18n::reload_confirm_description(lang, &name);
+        let body = match lang {
+            Language::Zh => confirm_dialog::inline_emphasis_text(
+                "",
+                &name,
+                " 有未保存的更改。从磁盘重新加载将会丢失这些更改。",
+                k.c.text_muted,
+                k.c.text_base,
+                k,
+            ),
+            Language::En => confirm_dialog::inline_emphasis_text(
+                "",
+                &name,
+                " has unsaved changes. Reloading from disk will discard them.",
+                k.c.text_muted,
+                k.c.text_base,
+                k,
+            ),
+        };
+        let cancel_btn =
+            confirm_dialog::confirm_secondary_button(t.unsaved_cancel, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.close_unsaved_confirm(tx);
+                })
+                .build(&btn_kit)
+                .key("unsaved-confirm-cancel")
+                .autofocus();
+        let reload_btn =
+            confirm_dialog::confirm_danger_soft_button(t.reload_confirm_action, &btn_kit, surface)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.unsaved_confirm = None;
+                    s.pending_after_save = None;
+                    reload_tab_from_disk_force(s, tab_id, tx);
+                })
+                .build(&btn_kit)
+                .key("unsaved-confirm-reload");
+
+        confirm_dialog::build_confirm_dialog(
+            "unsaved-confirm",
+            t.reload_confirm_title,
+            a11y_desc,
+            body,
+            None,
+            vec![cancel_btn, reload_btn],
+            k,
+            viewport,
+            overlays,
+            |s: &mut State, tx: &mut Tx| {
                 s.close_unsaved_confirm(tx);
-            })
-            .footer(footer)
-            .build(k, overlays);
+            },
+        );
         return;
     }
+
     let dirty_ids = s.dirty_tabs_for(action);
     let names: Vec<String> = if matches!(
         action,
@@ -100,58 +118,99 @@ pub(crate) fn unsaved_confirm_dialog(
             .map(|tab| tab.title(lang))
             .collect()
     };
-    let desc = i18n::unsaved_confirm_description(lang, &names);
+    let a11y_desc = i18n::unsaved_confirm_description(lang, &names);
+    let body = if names.len() == 1 {
+        let single = &names[0];
+        match lang {
+            Language::Zh => confirm_dialog::inline_emphasis_text(
+                "",
+                single,
+                " 有未保存的更改。如果关闭，更改将会丢失。",
+                k.c.text_muted,
+                k.c.text_base,
+                k,
+            ),
+            Language::En => confirm_dialog::inline_emphasis_text(
+                "Do you want to save the changes made to ",
+                single,
+                "? Your changes will be lost if you don't save them.",
+                k.c.text_muted,
+                k.c.text_base,
+                k,
+            ),
+        }
+    } else {
+        let lead = match lang {
+            Language::Zh => format!(
+                "以下 {} 个文档有未保存的更改，关闭后更改将会丢失：",
+                names.len()
+            ),
+            Language::En => format!(
+                "{} documents have unsaved changes. Your changes will be lost if you don't save them:",
+                names.len()
+            ),
+        };
+        col()
+            .w_full()
+            .child(
+                text(lead)
+                    .font(confirm_dialog::confirm_body_style(k))
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(confirm_dialog::compact_file_list(
+                "unsaved-confirm-file",
+                &names,
+                lang,
+                k,
+            ))
+    };
 
-    let footer = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new(t.unsaved_cancel)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.close_unsaved_confirm(tx);
-                })
-                .build(k)
-                .key("unsaved-confirm-cancel"),
-        )
-        .child(
-            Button::new(t.unsaved_discard)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    if let Some(action) = s.unsaved_confirm.take() {
-                        s.pending_after_save = None;
-                        execute_close_action_force(s, action, tx);
-                    }
-                })
-                .build(k)
-                .key("unsaved-confirm-discard"),
-        )
-        .child(
-            Button::new(t.unsaved_save)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    if let Some(action) = s.unsaved_confirm.take() {
-                        continue_pending_save_and_close(s, action, tx);
-                    }
-                })
-                .build(k)
-                .key("unsaved-confirm-save"),
-        );
+    let ghost_kit =
+        confirm_dialog::confirm_button_kit(k, confirm_dialog::CONFIRM_GHOST_BUTTON_PAD_X);
+    let discard_btn = confirm_dialog::confirm_danger_ghost_button(t.unsaved_discard, &ghost_kit)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if let Some(action) = s.unsaved_confirm.take() {
+                s.pending_after_save = None;
+                execute_close_action_force(s, action, tx);
+            }
+        })
+        .build(&ghost_kit)
+        .ml(-confirm_dialog::CONFIRM_GHOST_BUTTON_PAD_X)
+        .key("unsaved-confirm-discard");
 
-    Dialog::new("unsaved-confirm", t.unsaved_confirm_title)
-        .open(true)
-        .width(scaled_dialog_width(k, 420.0, viewport))
-        .fit()
-        .description(desc)
-        .close_label(t.unsaved_cancel)
-        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+    let cancel_btn = confirm_dialog::confirm_secondary_button(t.unsaved_cancel, &btn_kit, surface)
+        .on_press(|s: &mut State, tx: &mut Tx| {
             s.close_unsaved_confirm(tx);
         })
-        .footer(footer)
-        .build(k, overlays);
+        .build(&btn_kit)
+        .key("unsaved-confirm-cancel")
+        .autofocus();
+
+    let save_btn = confirm_dialog::confirm_primary_button(t.unsaved_save, &btn_kit, surface)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if let Some(action) = s.unsaved_confirm.take() {
+                continue_pending_save_and_close(s, action, tx);
+            }
+        })
+        .build(&btn_kit)
+        .key("unsaved-confirm-save");
+
+    confirm_dialog::build_confirm_dialog(
+        "unsaved-confirm",
+        t.unsaved_confirm_title,
+        a11y_desc,
+        body,
+        Some(discard_btn),
+        vec![cancel_btn, save_btn],
+        k,
+        viewport,
+        overlays,
+        |s: &mut State, tx: &mut Tx| {
+            s.close_unsaved_confirm(tx);
+        },
+    );
 }
 
 pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<El>) {
