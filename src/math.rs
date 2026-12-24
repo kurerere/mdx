@@ -2066,6 +2066,326 @@ pub(crate) fn scan_rich_inline_tokens(
     Some(tokens)
 }
 
+fn mathml_font_attrs(font: MathFont) -> &'static str {
+    match font {
+        MathFont::Default => "",
+        MathFont::Roman => " mathvariant=\"normal\" class=\"mdx-math-rm\"",
+        MathFont::Bold => " mathvariant=\"bold\" class=\"mdx-math-bold\"",
+        MathFont::Italic => " mathvariant=\"italic\" class=\"mdx-math-italic\"",
+        MathFont::Mono => " mathvariant=\"monospace\" class=\"mdx-math-mono\"",
+        MathFont::Blackboard => " mathvariant=\"double-struck\"",
+        MathFont::Calligraphic => " mathvariant=\"script\"",
+    }
+}
+
+fn push_mathml_nodes(nodes: &[MathNode], font: MathFont, out: &mut String) {
+    if nodes.iter().any(|n| matches!(n, MathNode::Newline)) {
+        out.push_str("<mtable>");
+        let mut line = Vec::new();
+        for node in nodes {
+            if matches!(node, MathNode::Newline) {
+                out.push_str("<mtr><mtd>");
+                for item in &line {
+                    push_mathml_node(item, font, out);
+                }
+                out.push_str("</mtd></mtr>");
+                line.clear();
+            } else {
+                line.push(node.clone());
+            }
+        }
+        if !line.is_empty() {
+            out.push_str("<mtr><mtd>");
+            for item in &line {
+                push_mathml_node(item, font, out);
+            }
+            out.push_str("</mtd></mtr>");
+        }
+        out.push_str("</mtable>");
+        return;
+    }
+
+    for node in nodes {
+        push_mathml_node(node, font, out);
+    }
+}
+
+fn push_mathml_mrow(nodes: &[MathNode], font: MathFont, out: &mut String) {
+    out.push_str("<mrow>");
+    push_mathml_nodes(nodes, font, out);
+    out.push_str("</mrow>");
+}
+
+fn push_mathml_node(node: &MathNode, font: MathFont, out: &mut String) {
+    let attrs = mathml_font_attrs(font);
+    match node {
+        MathNode::Ident(s) => {
+            let mapped: String = match font {
+                MathFont::Blackboard => s.chars().map(map_blackboard_char).collect(),
+                MathFont::Calligraphic => s.chars().map(map_calligraphic_char).collect(),
+                _ => s.clone(),
+            };
+            out.push_str("<mi");
+            out.push_str(attrs);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(&mapped));
+            out.push_str("</mi>");
+        }
+        MathNode::Number(n) => {
+            out.push_str("<mn");
+            out.push_str(attrs);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(n));
+            out.push_str("</mn>");
+        }
+        MathNode::Operator(op) => {
+            out.push_str("<mo");
+            out.push_str(attrs);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(op));
+            out.push_str("</mo>");
+        }
+        MathNode::Symbol(sym) => {
+            out.push_str("<mi");
+            out.push_str(attrs);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(sym));
+            out.push_str("</mi>");
+        }
+        MathNode::Text {
+            font: text_font,
+            content,
+        } => {
+            let text_attrs = mathml_font_attrs(*text_font);
+            out.push_str("<mtext");
+            out.push_str(text_attrs);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(content));
+            out.push_str("</mtext>");
+        }
+        MathNode::Styled {
+            font: style_font,
+            body,
+        } => {
+            out.push_str("<mrow");
+            out.push_str(mathml_font_attrs(*style_font));
+            out.push('>');
+            push_mathml_nodes(body, *style_font, out);
+            out.push_str("</mrow>");
+        }
+        MathNode::Group(inner) => {
+            push_mathml_mrow(inner, font, out);
+        }
+        MathNode::Frac { num, den } => {
+            out.push_str("<mfrac>");
+            push_mathml_mrow(num, font, out);
+            push_mathml_mrow(den, font, out);
+            out.push_str("</mfrac>");
+        }
+        MathNode::Sqrt { index, radicand } => {
+            if let Some(idx) = index {
+                out.push_str("<mroot>");
+                push_mathml_mrow(radicand, font, out);
+                push_mathml_mrow(idx, font, out);
+                out.push_str("</mroot>");
+            } else {
+                out.push_str("<msqrt>");
+                push_mathml_nodes(radicand, font, out);
+                out.push_str("</msqrt>");
+            }
+        }
+        MathNode::Script { base, sub, sup } => match (sub, sup) {
+            (Some(sub_nodes), Some(sup_nodes)) => {
+                out.push_str("<msubsup>");
+                push_mathml_node(base, font, out);
+                push_mathml_mrow(sub_nodes, font, out);
+                push_mathml_mrow(sup_nodes, font, out);
+                out.push_str("</msubsup>");
+            }
+            (Some(sub_nodes), None) => {
+                out.push_str("<msub>");
+                push_mathml_node(base, font, out);
+                push_mathml_mrow(sub_nodes, font, out);
+                out.push_str("</msub>");
+            }
+            (None, Some(sup_nodes)) => {
+                out.push_str("<msup>");
+                push_mathml_node(base, font, out);
+                push_mathml_mrow(sup_nodes, font, out);
+                out.push_str("</msup>");
+            }
+            (None, None) => {
+                push_mathml_node(base, font, out);
+            }
+        },
+        MathNode::BigOp {
+            symbol,
+            lower,
+            upper,
+        } => {
+            let escaped = crate::export::escape_html(symbol);
+            let is_word = symbol.chars().all(|c| c.is_ascii_alphabetic());
+            let op_html = if is_word {
+                format!("<mo movablelimits=\"true\">{escaped}</mo>")
+            } else {
+                format!("<mo largeop=\"true\" movablelimits=\"true\">{escaped}</mo>")
+            };
+            match (lower, upper) {
+                (Some(lo), Some(up)) => {
+                    out.push_str("<munderover>");
+                    out.push_str(&op_html);
+                    push_mathml_mrow(lo, font, out);
+                    push_mathml_mrow(up, font, out);
+                    out.push_str("</munderover>");
+                }
+                (Some(lo), None) => {
+                    out.push_str("<munder>");
+                    out.push_str(&op_html);
+                    push_mathml_mrow(lo, font, out);
+                    out.push_str("</munder>");
+                }
+                (None, Some(up)) => {
+                    out.push_str("<mover>");
+                    out.push_str(&op_html);
+                    push_mathml_mrow(up, font, out);
+                    out.push_str("</mover>");
+                }
+                (None, None) => {
+                    out.push_str(&op_html);
+                }
+            }
+        }
+        MathNode::Delimited { left, right, body } => {
+            out.push_str("<mrow>");
+            if !left.is_empty() {
+                out.push_str("<mo stretchy=\"true\" fence=\"true\">");
+                out.push_str(&crate::export::escape_html(left));
+                out.push_str("</mo>");
+            }
+            push_mathml_nodes(body, font, out);
+            if !right.is_empty() {
+                out.push_str("<mo stretchy=\"true\" fence=\"true\">");
+                out.push_str(&crate::export::escape_html(right));
+                out.push_str("</mo>");
+            }
+            out.push_str("</mrow>");
+        }
+        MathNode::Accent { kind, body } => match kind {
+            AccentKind::Underline => {
+                out.push_str("<munder accentunder=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo stretchy=\"true\">_</mo></munder>");
+            }
+            AccentKind::Overline => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo stretchy=\"true\">&#x00AF;</mo></mover>");
+            }
+            AccentKind::Hat => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo>^</mo></mover>");
+            }
+            AccentKind::Bar => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo>&#x00AF;</mo></mover>");
+            }
+            AccentKind::Vec => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo>&#x2192;</mo></mover>");
+            }
+            AccentKind::Tilde => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo>~</mo></mover>");
+            }
+            AccentKind::Dot => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo>&#x02D9;</mo></mover>");
+            }
+            AccentKind::Ddot => {
+                out.push_str("<mover accent=\"true\">");
+                push_mathml_mrow(body, font, out);
+                out.push_str("<mo>&#x00A8;</mo></mover>");
+            }
+        },
+        MathNode::Matrix { kind, rows } => {
+            let (open, close) = match kind {
+                MatrixKind::Plain | MatrixKind::Aligned => (None, None),
+                MatrixKind::Paren => (Some("("), Some(")")),
+                MatrixKind::Bracket => (Some("["), Some("]")),
+                MatrixKind::Brace => (Some("{"), Some("}")),
+                MatrixKind::Pipe => (Some("|"), Some("|")),
+                MatrixKind::DoublePipe => (Some("‖"), Some("‖")),
+                MatrixKind::Cases => (Some("{"), None),
+            };
+            let wrapped = open.is_some() || close.is_some();
+            if wrapped {
+                out.push_str("<mrow>");
+            }
+            if let Some(delim) = open {
+                out.push_str("<mo stretchy=\"true\" fence=\"true\">");
+                out.push_str(&crate::export::escape_html(delim));
+                out.push_str("</mo>");
+            }
+            out.push_str("<mtable>");
+            for row_cells in rows {
+                out.push_str("<mtr>");
+                for cell in row_cells {
+                    out.push_str("<mtd>");
+                    push_mathml_nodes(cell, font, out);
+                    out.push_str("</mtd>");
+                }
+                out.push_str("</mtr>");
+            }
+            out.push_str("</mtable>");
+            if let Some(delim) = close {
+                out.push_str("<mo stretchy=\"true\" fence=\"true\">");
+                out.push_str(&crate::export::escape_html(delim));
+                out.push_str("</mo>");
+            }
+            if wrapped {
+                out.push_str("</mrow>");
+            }
+        }
+        MathNode::Space(w) => {
+            let clamped = if w.is_finite() && *w > 0.0 {
+                w.min(200.0)
+            } else {
+                0.0
+            };
+            let formatted = format!("{clamped:.2}");
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            out.push_str("<mspace width=\"");
+            out.push_str(trimmed);
+            out.push_str("px\"></mspace>");
+        }
+        MathNode::Newline => {
+            out.push_str("<mspace linebreak=\"newline\"></mspace>");
+        }
+    }
+}
+
+pub(crate) fn math_nodes_to_mathml(nodes: &[MathNode], display_mode: bool) -> String {
+    let mut out = String::with_capacity(64 + nodes.len() * 16);
+    if display_mode {
+        out.push_str("<math display=\"block\">");
+    } else {
+        out.push_str("<math>");
+    }
+    push_mathml_nodes(nodes, MathFont::Default, &mut out);
+    out.push_str("</math>");
+    out
+}
+
+pub(crate) fn render_tex_to_mathml(tex: &str, display_mode: bool) -> Result<String, MathError> {
+    let nodes = parse_tex(tex)?;
+    Ok(math_nodes_to_mathml(&nodes, display_mode))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2489,5 +2809,189 @@ mod tests {
                 "expected valid multi-level LaTeX `{tex}` to parse, got: {parsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn math_nodes_to_mathml_covers_all_variants_and_modes() {
+        let nodes = vec![
+            MathNode::Ident("x".to_owned()),
+            MathNode::Number("42".to_owned()),
+            MathNode::Operator("+".to_owned()),
+            MathNode::Symbol("α".to_owned()),
+            MathNode::Text {
+                font: MathFont::Roman,
+                content: "for all".to_owned(),
+            },
+            MathNode::Styled {
+                font: MathFont::Blackboard,
+                body: vec![MathNode::Ident("R".to_owned())],
+            },
+            MathNode::Styled {
+                font: MathFont::Calligraphic,
+                body: vec![MathNode::Ident("F".to_owned())],
+            },
+            MathNode::Styled {
+                font: MathFont::Bold,
+                body: vec![MathNode::Ident("v".to_owned())],
+            },
+            MathNode::Styled {
+                font: MathFont::Italic,
+                body: vec![MathNode::Ident("i".to_owned())],
+            },
+            MathNode::Styled {
+                font: MathFont::Mono,
+                body: vec![MathNode::Ident("m".to_owned())],
+            },
+            MathNode::Group(vec![MathNode::Ident("g".to_owned())]),
+            MathNode::Frac {
+                num: vec![MathNode::Ident("a".to_owned())],
+                den: vec![MathNode::Ident("b".to_owned())],
+            },
+            MathNode::Sqrt {
+                index: None,
+                radicand: vec![MathNode::Ident("y".to_owned())],
+            },
+            MathNode::Sqrt {
+                index: Some(vec![MathNode::Number("3".to_owned())]),
+                radicand: vec![MathNode::Ident("z".to_owned())],
+            },
+            MathNode::Script {
+                base: Box::new(MathNode::Ident("x".to_owned())),
+                sub: Some(vec![MathNode::Number("1".to_owned())]),
+                sup: Some(vec![MathNode::Number("2".to_owned())]),
+            },
+            MathNode::Script {
+                base: Box::new(MathNode::Ident("a".to_owned())),
+                sub: Some(vec![MathNode::Ident("i".to_owned())]),
+                sup: None,
+            },
+            MathNode::Script {
+                base: Box::new(MathNode::Ident("e".to_owned())),
+                sub: None,
+                sup: Some(vec![MathNode::Ident("x".to_owned())]),
+            },
+            MathNode::BigOp {
+                symbol: "∑".to_owned(),
+                lower: Some(vec![MathNode::Ident("i".to_owned())]),
+                upper: Some(vec![MathNode::Ident("n".to_owned())]),
+            },
+            MathNode::BigOp {
+                symbol: "lim".to_owned(),
+                lower: Some(vec![MathNode::Ident("x".to_owned())]),
+                upper: None,
+            },
+            MathNode::Delimited {
+                left: "(".to_owned(),
+                right: ")".to_owned(),
+                body: vec![MathNode::Ident("t".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Hat,
+                body: vec![MathNode::Ident("x".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Bar,
+                body: vec![MathNode::Ident("x".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Overline,
+                body: vec![MathNode::Ident("x".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Underline,
+                body: vec![MathNode::Ident("x".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Vec,
+                body: vec![MathNode::Ident("v".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Tilde,
+                body: vec![MathNode::Ident("n".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Dot,
+                body: vec![MathNode::Ident("q".to_owned())],
+            },
+            MathNode::Accent {
+                kind: AccentKind::Ddot,
+                body: vec![MathNode::Ident("q".to_owned())],
+            },
+            MathNode::Matrix {
+                kind: MatrixKind::Paren,
+                rows: vec![
+                    vec![
+                        vec![MathNode::Number("1".to_owned())],
+                        vec![MathNode::Number("2".to_owned())],
+                    ],
+                    vec![
+                        vec![MathNode::Number("3".to_owned())],
+                        vec![MathNode::Number("4".to_owned())],
+                    ],
+                ],
+            },
+            MathNode::Matrix {
+                kind: MatrixKind::Cases,
+                rows: vec![vec![vec![MathNode::Number("0".to_owned())]]],
+            },
+            MathNode::Space(6.5),
+        ];
+
+        let inline = math_nodes_to_mathml(&nodes, false);
+        assert!(inline.starts_with("<math>"));
+        assert!(inline.ends_with("</math>"));
+        assert!(inline.contains("<mi>x</mi>"));
+        assert!(inline.contains("<mn>42</mn>"));
+        assert!(inline.contains("<mo>+</mo>"));
+        assert!(inline.contains("<mi>α</mi>"));
+        assert!(
+            inline.contains("<mtext mathvariant=\"normal\" class=\"mdx-math-rm\">for all</mtext>")
+        );
+        assert!(inline.contains("<mi mathvariant=\"double-struck\">ℝ</mi>"));
+        assert!(inline.contains("<mi mathvariant=\"script\">ℱ</mi>"));
+        assert!(inline.contains("<mi mathvariant=\"bold\" class=\"mdx-math-bold\">v</mi>"));
+        assert!(inline.contains("<mi mathvariant=\"italic\" class=\"mdx-math-italic\">i</mi>"));
+        assert!(inline.contains("<mi mathvariant=\"monospace\" class=\"mdx-math-mono\">m</mi>"));
+        assert!(inline.contains("<mfrac><mrow><mi>a</mi></mrow><mrow><mi>b</mi></mrow></mfrac>"));
+        assert!(inline.contains("<msqrt><mi>y</mi></msqrt>"));
+        assert!(inline.contains("<mroot><mrow><mi>z</mi></mrow><mrow><mn>3</mn></mrow></mroot>"));
+        assert!(inline.contains(
+            "<msubsup><mi>x</mi><mrow><mn>1</mn></mrow><mrow><mn>2</mn></mrow></msubsup>"
+        ));
+        assert!(inline.contains("<msub><mi>a</mi><mrow><mi>i</mi></mrow></msub>"));
+        assert!(inline.contains("<msup><mi>e</mi><mrow><mi>x</mi></mrow></msup>"));
+        assert!(inline.contains("<munderover><mo largeop=\"true\" movablelimits=\"true\">∑</mo>"));
+        assert!(inline.contains("<munder><mo movablelimits=\"true\">lim</mo>"));
+        assert!(inline.contains("<mo stretchy=\"true\" fence=\"true\">(</mo><mi>t</mi><mo stretchy=\"true\" fence=\"true\">)</mo>"));
+        assert!(
+            inline.contains("<mover accent=\"true\"><mrow><mi>x</mi></mrow><mo>^</mo></mover>")
+        );
+        assert!(inline.contains("<munder accentunder=\"true\"><mrow><mi>x</mi></mrow><mo stretchy=\"true\">_</mo></munder>"));
+        assert!(inline.contains("<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr>"));
+        assert!(inline.contains("<mspace width=\"6.5px\"></mspace>"));
+
+        let block = math_nodes_to_mathml(
+            &[
+                MathNode::Ident("a".to_owned()),
+                MathNode::Newline,
+                MathNode::Ident("b".to_owned()),
+            ],
+            true,
+        );
+        assert!(block.starts_with("<math display=\"block\">"));
+        assert!(block.contains(
+            "<mtable><mtr><mtd><mi>a</mi></mtd></mtr><mtr><mtd><mi>b</mi></mtd></mtr></mtable>"
+        ));
+    }
+
+    #[test]
+    fn render_tex_to_mathml_escapes_html_and_propagates_parse_errors() {
+        let safe = render_tex_to_mathml(r"\text{<script>alert('x') & 1 < 2</script>}", false)
+            .expect("valid text math should serialize");
+        assert!(!safe.contains("<script>"));
+        assert!(safe.contains("&lt;script&gt;alert(&#39;x&#39;) &amp; 1 &lt; 2&lt;/script&gt;"));
+
+        let err = render_tex_to_mathml(r"\frac{1}", true);
+        assert!(err.is_err(), "malformed LaTeX must return Err");
     }
 }
