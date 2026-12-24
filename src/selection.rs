@@ -282,6 +282,9 @@ pub(crate) fn sanitize_html_image_src(url: &str) -> Option<&str> {
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
+    if matches!(trimmed.as_bytes(), [b'\\', ..] | [b'/', b'/' | b'\\', ..]) {
+        return None;
+    }
     if crate::export::is_safe_raster_data_image_uri(trimmed) {
         return Some(trimmed);
     }
@@ -1169,6 +1172,130 @@ mod tests {
 
         assert_eq!(sanitize_html_link_href("/docs/guide"), Some("/docs/guide"));
         assert_eq!(sanitize_html_link_href("./page.md"), Some("./page.md"));
+    }
+
+    #[test]
+    fn sanitize_html_image_src_rejects_protocol_relative_and_unc_urls() {
+        let disallowed = [
+            "//example.invalid/mdx-marker.png",
+            r"\\example.invalid\share\mdx-marker.png",
+            r"/\example.invalid/mdx-marker.png",
+            r"\/example.invalid/mdx-marker.png",
+            r"\example.invalid\share\mdx-marker.png",
+            "  //example.invalid/mdx-marker.png  ",
+            r"  \\example.invalid\share\mdx-marker.png  ",
+            r"  /\example.invalid/mdx-marker.png  ",
+            r"  \/example.invalid/mdx-marker.png  ",
+            r"  \example.invalid\share\mdx-marker.png  ",
+        ];
+
+        for url in disallowed {
+            assert_eq!(
+                sanitize_html_image_src(url),
+                None,
+                "disallowed image URL {url:?} should be rejected"
+            );
+
+            let block = EditorBlock::Image {
+                id: 1,
+                alt: "<alt> & \"img\"".to_owned(),
+                url: url.to_owned(),
+                title: Some("ignored".to_owned()),
+            };
+            let clip = extract_block_clipboard(&block);
+            let html = clip.html().expect("image block html");
+            assert!(
+                !html.contains("<img"),
+                "disallowed image URL {url:?} emitted img tag: {html}"
+            );
+            assert_eq!(html, "&lt;alt&gt; &amp; &quot;img&quot;");
+
+            let empty_alt_block = EditorBlock::Image {
+                id: 2,
+                alt: String::new(),
+                url: url.to_owned(),
+                title: None,
+            };
+            assert_eq!(extract_block_clipboard(&empty_alt_block).html(), Some(""));
+        }
+
+        let md = concat!(
+            "![proto-rel](//example.invalid/mdx-marker.png)\n\n",
+            "![slash-backslash](/\\example.invalid/mdx-marker.png)\n\n",
+            "![unc-share](<\\\\\\\\example.invalid\\share\\mdx-marker.png>)\n\n",
+            "![leading-backslash](\\\\example.invalid\\share\\mdx-marker.png)\n",
+        );
+        let mut next_id = 1;
+        let blocks = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        let expected_alts = [
+            "proto-rel",
+            "slash-backslash",
+            "unc-share",
+            "leading-backslash",
+        ];
+        assert_eq!(blocks.len(), expected_alts.len());
+
+        for (idx, expected_alt) in expected_alts.iter().enumerate() {
+            let clip = blocks
+                .with_block(idx, None, extract_block_clipboard)
+                .expect("block clipboard");
+            let html = clip.html().expect("block html");
+            assert!(
+                !html.contains("<img src="),
+                "block {idx} emitted img src: {html}"
+            );
+            assert!(
+                !html.contains("<img"),
+                "block {idx} emitted img tag: {html}"
+            );
+            assert_eq!(html, *expected_alt);
+        }
+
+        let sel = PreviewSelection::Blocks(MultiBlockSelection {
+            anchor: DocPoint {
+                block_id: blocks.id_at(0).unwrap(),
+                offset: 0,
+            },
+            focus: DocPoint {
+                block_id: blocks.id_at(expected_alts.len() - 1).unwrap(),
+                offset: usize::MAX,
+            },
+        });
+        let sel_clip =
+            extract_preview_selection_clipboard(&blocks, sel).expect("preview selection clipboard");
+        let sel_html = sel_clip.html().expect("preview selection html");
+        assert!(
+            !sel_html.contains("<img src="),
+            "preview selection emitted img src: {sel_html}"
+        );
+        assert!(
+            !sel_html.contains("<img"),
+            "preview selection emitted img tag: {sel_html}"
+        );
+        for expected_alt in expected_alts {
+            assert!(
+                sel_html.contains(expected_alt),
+                "preview selection html missing fallback alt {expected_alt:?}: {sel_html}"
+            );
+        }
+
+        assert_eq!(
+            sanitize_html_image_src("https://example.com/pic.png"),
+            Some("https://example.com/pic.png")
+        );
+        assert_eq!(
+            sanitize_html_image_src("http://example.com/pic.png"),
+            Some("http://example.com/pic.png")
+        );
+        assert_eq!(
+            sanitize_html_image_src("data:image/png;base64,iVBORw0KGgo="),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(
+            sanitize_html_image_src("/docs/img.png"),
+            Some("/docs/img.png")
+        );
+        assert_eq!(sanitize_html_image_src("./img.png"), Some("./img.png"));
     }
 
     #[test]

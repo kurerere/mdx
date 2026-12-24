@@ -116,7 +116,7 @@ impl Theme {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
     #[default]
@@ -139,8 +139,13 @@ pub struct ThemePalette {
     pub text_faint: Color,
     pub text_accent: Color,
     pub border_base: Color,
+    pub border_muted: Color,
     pub border_focus: Color,
     pub icon_faint: Color,
+    pub danger_fg: Color,
+    pub danger_border: Color,
+    pub warning_fg: Color,
+    pub warning_border: Color,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,84 +232,132 @@ impl ThemePreset {
 
     pub fn native_palette(self) -> ThemePalette {
         match self {
-            Self::Light => ThemePalette {
-                page: hex_color("#ffffff"),
-                bg_base: hex_color("#ffffff"),
-                layer_01: rune::oklch(0.958, 0.004, 265.0),
-                layer_02: hex_color("#e4e6eb"),
-                text_base: rune::oklch(0.225, 0.006, 265.0),
-                text_muted: hex_color("#52565e"),
-                text_faint: hex_color("#5f646d"),
-                text_accent: hex_color("#175cc0"),
-                border_base: hex_color("#757a82"),
-                border_focus: hex_color("#175cc0"),
-                icon_faint: hex_color("#696e77"),
-            },
-            Self::Dark => ThemePalette {
-                page: rune::oklch(0.185, 0.004, 265.0),
-                bg_base: rune::oklch(0.232, 0.005, 265.0),
-                layer_01: rune::oklch(0.185, 0.004, 265.0),
-                layer_02: hex_color("#28292b"),
-                text_base: rune::oklch(0.955, 0.003, 265.0),
-                text_muted: hex_color("#b2b6bd"),
-                text_faint: hex_color("#9ca1aa"),
-                text_accent: hex_color("#6cb0ff"),
-                border_base: hex_color("#7d818a"),
-                border_focus: hex_color("#6cb0ff"),
-                icon_faint: hex_color("#8c919a"),
-            },
-            Self::Sepia => ThemePalette {
-                page: hex_color("#f6f0e4"),
-                bg_base: hex_color("#f1e9da"),
-                layer_01: hex_color("#ebe1ce"),
-                layer_02: hex_color("#e3d7c0"),
-                text_base: hex_color("#33261a"),
-                text_muted: hex_color("#544230"),
-                text_faint: hex_color("#63503d"),
-                text_accent: hex_color("#8e4312"),
-                border_base: hex_color("#7a6854"),
-                border_focus: hex_color("#8e4312"),
-                icon_faint: hex_color("#73614d"),
-            },
-            Self::Nord => ThemePalette {
-                page: hex_color("#2e3440"),
-                bg_base: hex_color("#272c36"),
-                layer_01: hex_color("#3b4252"),
-                layer_02: hex_color("#434c5e"),
-                text_base: hex_color("#eceff4"),
-                text_muted: hex_color("#cfd7e3"),
-                text_faint: hex_color("#b8c2d2"),
-                text_accent: hex_color("#98cedc"),
-                border_base: hex_color("#9aa5b8"),
-                border_focus: hex_color("#98cedc"),
-                icon_faint: hex_color("#a4afc2"),
-            },
-            Self::SolarizedLight => ThemePalette {
-                page: hex_color("#fdf6e3"),
-                bg_base: hex_color("#f5eedb"),
-                layer_01: hex_color("#eee8d5"),
-                layer_02: hex_color("#e5dec9"),
-                text_base: hex_color("#2f444c"),
-                text_muted: hex_color("#43565d"),
-                text_faint: hex_color("#4f6269"),
-                text_accent: hex_color("#146296"),
-                border_base: hex_color("#6d7b7f"),
-                border_focus: hex_color("#146296"),
-                icon_faint: hex_color("#65757a"),
-            },
-            Self::SolarizedDark => ThemePalette {
-                page: hex_color("#002b36"),
-                bg_base: hex_color("#00252f"),
-                layer_01: hex_color("#073642"),
-                layer_02: hex_color("#0d4452"),
-                text_base: hex_color("#d3dfdf"),
-                text_muted: hex_color("#b2c5c8"),
-                text_faint: hex_color("#9db3b7"),
-                text_accent: hex_color("#67b8f0"),
-                border_base: hex_color("#7f979c"),
-                border_focus: hex_color("#67b8f0"),
-                icon_faint: hex_color("#8aa1a6"),
-            },
+            Self::Light => {
+                let text_base = rune::oklch(0.225, 0.006, 265.0);
+                ThemePalette {
+                    page: hex_color("#ffffff"),
+                    bg_base: hex_color("#ffffff"),
+                    layer_01: rune::oklch(0.958, 0.004, 265.0),
+                    layer_02: hex_color("#e4e6eb"),
+                    text_base,
+                    text_muted: hex_color("#52565e"),
+                    text_faint: hex_color("#5f646d"),
+                    text_accent: hex_color("#175cc0"),
+                    border_base: hex_color("#757a82"),
+                    border_muted: text_base.alpha(0.56),
+                    border_focus: hex_color("#175cc0"),
+                    icon_faint: hex_color("#696e77"),
+                    danger_fg: hex_color("#b42318"),
+                    danger_border: hex_color("#c8372d"),
+                    warning_fg: hex_color("#7a4f00"),
+                    warning_border: hex_color("#8c5e00"),
+                }
+            }
+            Self::Dark => {
+                let text_base = rune::oklch(0.955, 0.003, 265.0);
+                ThemePalette {
+                    page: rune::oklch(0.185, 0.004, 265.0),
+                    bg_base: rune::oklch(0.232, 0.005, 265.0),
+                    layer_01: rune::oklch(0.185, 0.004, 265.0),
+                    layer_02: hex_color("#28292b"),
+                    text_base,
+                    text_muted: hex_color("#b2b6bd"),
+                    text_faint: hex_color("#9ca1aa"),
+                    text_accent: hex_color("#6cb0ff"),
+                    border_base: hex_color("#7d818a"),
+                    border_muted: text_base.alpha(0.52),
+                    border_focus: hex_color("#6cb0ff"),
+                    icon_faint: hex_color("#8c919a"),
+                    danger_fg: hex_color("#ff8b85"),
+                    danger_border: hex_color("#f06b65"),
+                    warning_fg: hex_color("#f5c242"),
+                    warning_border: hex_color("#d9a326"),
+                }
+            }
+            Self::Sepia => {
+                let text_base = hex_color("#33261a");
+                ThemePalette {
+                    page: hex_color("#f6f0e4"),
+                    bg_base: hex_color("#f1e9da"),
+                    layer_01: hex_color("#ebe1ce"),
+                    layer_02: hex_color("#e3d7c0"),
+                    text_base,
+                    text_muted: hex_color("#544230"),
+                    text_faint: hex_color("#63503d"),
+                    text_accent: hex_color("#8e4312"),
+                    border_base: hex_color("#7a6854"),
+                    border_muted: text_base.alpha(0.60),
+                    border_focus: hex_color("#8e4312"),
+                    icon_faint: hex_color("#73614d"),
+                    danger_fg: hex_color("#9e221b"),
+                    danger_border: hex_color("#b5332b"),
+                    warning_fg: hex_color("#6e4700"),
+                    warning_border: hex_color("#805600"),
+                }
+            }
+            Self::Nord => {
+                let text_base = hex_color("#eceff4");
+                ThemePalette {
+                    page: hex_color("#2e3440"),
+                    bg_base: hex_color("#272c36"),
+                    layer_01: hex_color("#3b4252"),
+                    layer_02: hex_color("#434c5e"),
+                    text_base,
+                    text_muted: hex_color("#cfd7e3"),
+                    text_faint: hex_color("#b8c2d2"),
+                    text_accent: hex_color("#98cedc"),
+                    border_base: hex_color("#9aa5b8"),
+                    border_muted: text_base.alpha(0.60),
+                    border_focus: hex_color("#98cedc"),
+                    icon_faint: hex_color("#a4afc2"),
+                    danger_fg: hex_color("#ffa6a8"),
+                    danger_border: hex_color("#f08286"),
+                    warning_fg: hex_color("#f2d080"),
+                    warning_border: hex_color("#ddb55c"),
+                }
+            }
+            Self::SolarizedLight => {
+                let text_base = hex_color("#2f444c");
+                ThemePalette {
+                    page: hex_color("#fdf6e3"),
+                    bg_base: hex_color("#f5eedb"),
+                    layer_01: hex_color("#eee8d5"),
+                    layer_02: hex_color("#e5dec9"),
+                    text_base,
+                    text_muted: hex_color("#43565d"),
+                    text_faint: hex_color("#4f6269"),
+                    text_accent: hex_color("#146296"),
+                    border_base: hex_color("#6d7b7f"),
+                    border_muted: text_base.alpha(0.64),
+                    border_focus: hex_color("#146296"),
+                    icon_faint: hex_color("#65757a"),
+                    danger_fg: hex_color("#a31f24"),
+                    danger_border: hex_color("#b83034"),
+                    warning_fg: hex_color("#6e4c00"),
+                    warning_border: hex_color("#805a00"),
+                }
+            }
+            Self::SolarizedDark => {
+                let text_base = hex_color("#d3dfdf");
+                ThemePalette {
+                    page: hex_color("#002b36"),
+                    bg_base: hex_color("#00252f"),
+                    layer_01: hex_color("#073642"),
+                    layer_02: hex_color("#0d4452"),
+                    text_base,
+                    text_muted: hex_color("#b2c5c8"),
+                    text_faint: hex_color("#9db3b7"),
+                    text_accent: hex_color("#67b8f0"),
+                    border_base: hex_color("#7f979c"),
+                    border_muted: text_base.alpha(0.58),
+                    border_focus: hex_color("#67b8f0"),
+                    icon_faint: hex_color("#8aa1a6"),
+                    danger_fg: hex_color("#ff958e"),
+                    danger_border: hex_color("#f2726b"),
+                    warning_fg: hex_color("#f0c24b"),
+                    warning_border: hex_color("#d6a52e"),
+                }
+            }
         }
     }
 
@@ -1707,6 +1760,23 @@ fn promote_picker_modal(
     }
 }
 
+pub(crate) const SETTINGS_NARROW_BREAKPOINT: f32 = 540.0;
+
+fn settings_row(key: &'static str, narrow: bool, label: El, control: El) -> El {
+    if narrow {
+        col().key(key).w_full().gap(8.0).child(label).child(control)
+    } else {
+        row()
+            .key(key)
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(16.0)
+            .child(label)
+            .child(control)
+    }
+}
+
 pub fn settings_dialog(
     s: &State,
     k: &Kit,
@@ -1724,12 +1794,29 @@ pub fn settings_dialog(
     let mut code_picker_overlays = Vec::new();
     let mut base_picker_overlays = Vec::new();
 
-    let dialog_w = 780.0_f32.min((viewport[0] - 40.0).max(360.0));
+    let dialog_w = crate::ui::scaled_dialog_width(k, 780.0, viewport);
     let dialog_h = k
         .text_size(540.0)
         .round()
         .min((viewport[1] - 40.0).max(320.0));
+    let is_narrow = dialog_w < SETTINGS_NARROW_BREAKPOINT;
     let sidebar_w = k.text_size(196.0).min((dialog_w * 0.34).max(160.0)).round();
+    let content_px = if is_narrow { 16.0 } else { 28.0 };
+    let content_panel_w = if is_narrow {
+        dialog_w
+    } else {
+        dialog_w - sidebar_w - 1.0
+    };
+    let available_content_w = (content_panel_w - content_px * 2.0).max(120.0);
+    let max_font_picker_w = crate::ui::scaled_width(k, 240.0);
+    let font_picker_w = if is_narrow {
+        available_content_w.min(max_font_picker_w)
+    } else {
+        (available_content_w * 0.6)
+            .min(max_font_picker_w)
+            .max(120.0)
+            .min(available_content_w)
+    };
     let nav_icon_size = k.text_size(15.0).min(24.0);
     let heading_style = TextStyle {
         size: k.text_size(15.0),
@@ -1756,145 +1843,134 @@ pub fn settings_dialog(
                 .key("settings-close"),
         );
 
-    let sidebar = col()
-        .key("settings-sidebar")
-        .role("tablist")
-        .orientation(Orientation::Vertical)
-        .w(sidebar_w)
-        .h_full()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .px(10.0)
-        .py(12.0)
-        .gap(4.0)
-        .child(crate::ui::accessible_tab(
-            row()
-                .key("settings-nav-appearance")
-                .w_full()
-                .min_h(k.text_size(32.0).round())
-                .px(10.0)
-                .py(4.0)
-                .center_y()
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if dialog.section == SettingsSection::Appearance {
-                    k.c.layer_02
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .child(
-                    icon(&APPEARANCE_ICON, nav_icon_size)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(t.appearance)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                ),
-            t.appearance,
+    let nav_item = |key: &'static str, active: bool, glyph: &'static Icon, label: &'static str| {
+        let mut item = row()
+            .key(key)
+            .min_h(k.text_size(32.0).round())
+            .px(10.0)
+            .py(4.0)
+            .center_y()
+            .gap(8.0)
+            .radius(8.0)
+            .fill(if active {
+                k.c.layer_02
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .child(
+                icon(glyph, nav_icon_size)
+                    .color(k.c.text_base)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(label)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .a11y_hidden(),
+            );
+        if !is_narrow {
+            item = item.w_full();
+        }
+        item
+    };
+
+    let nav_appearance = crate::ui::accessible_tab(
+        nav_item(
+            "settings-nav-appearance",
             dialog.section == SettingsSection::Appearance,
-            Some("settings-content"),
-            true,
-            k,
-            |s: &mut State| {
-                if let Some(dialog) = &mut s.settings {
-                    dialog.recording_shortcut = None;
-                    dialog.shortcut_error = None;
-                    dialog.section = SettingsSection::Appearance;
-                }
-            },
-        ))
-        .child(crate::ui::accessible_tab(
-            row()
-                .key("settings-nav-general")
-                .w_full()
-                .min_h(k.text_size(32.0).round())
-                .px(10.0)
-                .py(4.0)
-                .center_y()
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if dialog.section == SettingsSection::General {
-                    k.c.layer_02
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .child(
-                    icon(&GENERAL_ICON, nav_icon_size)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(t.general)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                ),
-            t.general,
+            &APPEARANCE_ICON,
+            t.appearance,
+        ),
+        t.appearance,
+        dialog.section == SettingsSection::Appearance,
+        Some("settings-content"),
+        true,
+        k,
+        |s: &mut State| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+                dialog.section = SettingsSection::Appearance;
+            }
+        },
+    );
+    let nav_general = crate::ui::accessible_tab(
+        nav_item(
+            "settings-nav-general",
             dialog.section == SettingsSection::General,
-            Some("settings-content"),
-            true,
-            k,
-            |s: &mut State| {
-                if let Some(dialog) = &mut s.settings {
-                    dialog.code_font_picker.close();
-                    dialog.base_font_picker.close();
-                    dialog.recording_shortcut = None;
-                    dialog.shortcut_error = None;
-                    dialog.section = SettingsSection::General;
-                }
-            },
-        ))
-        .child(crate::ui::accessible_tab(
-            row()
-                .key("settings-nav-shortcuts")
-                .w_full()
-                .min_h(k.text_size(32.0).round())
-                .px(10.0)
-                .py(4.0)
-                .center_y()
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if dialog.section == SettingsSection::Shortcuts {
-                    k.c.layer_02
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .child(
-                    icon(&glyphs::KEYBOARD, nav_icon_size)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(t.shortcuts)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                ),
-            t.shortcuts,
+            &GENERAL_ICON,
+            t.general,
+        ),
+        t.general,
+        dialog.section == SettingsSection::General,
+        Some("settings-content"),
+        true,
+        k,
+        |s: &mut State| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.code_font_picker.close();
+                dialog.base_font_picker.close();
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+                dialog.section = SettingsSection::General;
+            }
+        },
+    );
+    let nav_shortcuts = crate::ui::accessible_tab(
+        nav_item(
+            "settings-nav-shortcuts",
             dialog.section == SettingsSection::Shortcuts,
-            Some("settings-content"),
-            true,
-            k,
-            |s: &mut State| {
-                if let Some(dialog) = &mut s.settings {
-                    dialog.code_font_picker.close();
-                    dialog.base_font_picker.close();
-                    dialog.recording_shortcut = None;
-                    dialog.shortcut_error = None;
-                    dialog.section = SettingsSection::Shortcuts;
-                }
-            },
-        ));
+            &glyphs::KEYBOARD,
+            t.shortcuts,
+        ),
+        t.shortcuts,
+        dialog.section == SettingsSection::Shortcuts,
+        Some("settings-content"),
+        true,
+        k,
+        |s: &mut State| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.code_font_picker.close();
+                dialog.base_font_picker.close();
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+                dialog.section = SettingsSection::Shortcuts;
+            }
+        },
+    );
+
+    let sidebar = if is_narrow {
+        row()
+            .key("settings-sidebar")
+            .role("tablist")
+            .orientation(Orientation::Horizontal)
+            .w_full()
+            .flex_wrap()
+            .px(10.0)
+            .py(8.0)
+            .gap(4.0)
+            .child(nav_appearance)
+            .child(nav_general)
+            .child(nav_shortcuts)
+    } else {
+        col()
+            .key("settings-sidebar")
+            .role("tablist")
+            .orientation(Orientation::Vertical)
+            .w(sidebar_w)
+            .h_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .px(10.0)
+            .py(12.0)
+            .gap(4.0)
+            .child(nav_appearance)
+            .child(nav_general)
+            .child(nav_shortcuts)
+    };
 
     let section_body = match dialog.section {
         SettingsSection::Appearance => {
@@ -2055,7 +2131,7 @@ pub fn settings_dialog(
             ))
             .search_placeholder(t.search_fonts)
             .empty_message(t.no_fonts_found)
-            .width(240.0)
+            .width(font_picker_w)
             .max_height(220.0)
             .placement(Placement::BottomEnd)
             .on_choose(|s, id, tx| {
@@ -2084,7 +2160,7 @@ pub fn settings_dialog(
             ))
             .search_placeholder(t.search_fonts)
             .empty_message(t.no_fonts_found)
-            .width(240.0)
+            .width(font_picker_w)
             .max_height(220.0)
             .placement(Placement::BottomEnd)
             .on_choose(|s, id, tx| {
@@ -2207,29 +2283,21 @@ pub fn settings_dialog(
                 );
             }
             font_section = font_section
-                .child(
-                    row()
-                        .key("setting-code-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(code_font_picker),
-                )
-                .child(
-                    row()
-                        .key("setting-base-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(base_font_picker),
-                );
+                .child(settings_row(
+                    "setting-code-font",
+                    is_narrow,
+                    text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base),
+                    code_font_picker,
+                ))
+                .child(settings_row(
+                    "setting-base-font",
+                    is_narrow,
+                    text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base),
+                    base_font_picker,
+                ));
 
             let current_prose_width = s.appearance.prose_width;
-            let mut prose_width_buttons = row().center_y().gap(6.0);
+            let mut prose_width_buttons = row().flex_wrap().center_y().gap(6.0);
             for &preset in ProseWidth::ALL {
                 let selected = current_prose_width == preset;
                 let btn = crate::ui::with_selected_state(
@@ -2344,7 +2412,7 @@ pub fn settings_dialog(
 
             col()
                 .w_full()
-                .px(28.0)
+                .px(content_px)
                 .py(18.0)
                 .gap(14.0)
                 .child(text(t.appearance).font(heading_style).color(k.c.text_base))
@@ -2355,107 +2423,82 @@ pub fn settings_dialog(
                         .child(
                             row()
                                 .w_full()
+                                .flex_wrap()
                                 .center_y()
                                 .justify_between()
+                                .gap(8.0)
                                 .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
                                 .child(system_toggle),
                         )
                         .child(theme_cards),
                 )
                 .child(horizontal_rule(k))
-                .child(
+                .child(settings_row(
+                    "setting-text-scale",
+                    is_narrow,
+                    text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base),
                     row()
-                        .key("setting-text-scale")
-                        .w_full()
+                        .flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(6.0)
-                                .child(zoom_out_btn)
-                                .child(scale_readout)
-                                .child(zoom_in_btn)
-                                .child(zoom_reset_btn),
-                        ),
-                )
+                        .gap(6.0)
+                        .child(zoom_out_btn)
+                        .child(scale_readout)
+                        .child(zoom_in_btn)
+                        .child(zoom_reset_btn),
+                ))
                 .child(horizontal_rule(k))
-                .child(
+                .child(settings_row(
+                    "setting-language",
+                    is_narrow,
+                    text(t.language).font(k.ty.ui_medium).color(k.c.text_base),
                     row()
-                        .key("setting-language")
-                        .w_full()
+                        .flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
-                )
+                        .gap(8.0)
+                        .child(lang_zh)
+                        .child(lang_en),
+                ))
                 .child(horizontal_rule(k))
                 .child(font_section)
                 .child(horizontal_rule(k))
-                .child(
+                .child(settings_row(
+                    "setting-prose-width",
+                    is_narrow,
+                    text(t.prose_width)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                    prose_width_buttons,
+                ))
+                .child(settings_row(
+                    "setting-line-height",
+                    is_narrow,
+                    text(t.line_height)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
                     row()
-                        .key("setting-prose-width")
-                        .w_full()
+                        .flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(
-                            text(t.prose_width)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(prose_width_buttons),
-                )
-                .child(
-                    row()
-                        .key("setting-line-height")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(
-                            text(t.line_height)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(6.0)
-                                .child(lh_down_btn)
-                                .child(lh_readout)
-                                .child(lh_up_btn)
-                                .child(lh_reset_btn),
-                        ),
-                )
+                        .gap(6.0)
+                        .child(lh_down_btn)
+                        .child(lh_readout)
+                        .child(lh_up_btn)
+                        .child(lh_reset_btn),
+                ))
                 .child(horizontal_rule(k))
-                .child(
-                    row()
-                        .key("setting-focus-mode")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(focus_mode_toggle),
-                )
-                .child(
-                    row()
-                        .key("setting-typewriter-mode")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(
-                            text(t.typewriter_mode)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(typewriter_mode_toggle),
-                )
+                .child(settings_row(
+                    "setting-focus-mode",
+                    is_narrow,
+                    text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base),
+                    focus_mode_toggle,
+                ))
+                .child(settings_row(
+                    "setting-typewriter-mode",
+                    is_narrow,
+                    text(t.typewriter_mode)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                    typewriter_mode_toggle,
+                ))
                 .child(horizontal_rule(k))
                 .child(
                     col()
@@ -2516,20 +2559,14 @@ pub fn settings_dialog(
                         .color(k.c.text_faint),
                 }
             };
-            let mut default_group = col().w_full().gap(8.0).child(
-                row()
-                    .key("setting-default-editor")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(16.0)
-                    .child(
-                        text(t.default_md_editor)
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(default_control),
-            );
+            let mut default_group = col().w_full().gap(8.0).child(settings_row(
+                "setting-default-editor",
+                is_narrow,
+                text(t.default_md_editor)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+                default_control,
+            ));
             if let Some(feedback) = &dialog.default_editor.feedback {
                 let details_open = dialog.default_editor.error_details_open;
                 let feedback_el = match feedback {
@@ -2700,7 +2737,7 @@ pub fn settings_dialog(
 
             col()
                 .w_full()
-                .px(28.0)
+                .px(content_px)
                 .py(22.0)
                 .gap(20.0)
                 .child(text(t.general).font(heading_style).color(k.c.text_base))
@@ -2714,20 +2751,12 @@ pub fn settings_dialog(
                             col()
                                 .w_full()
                                 .gap(4.0)
-                                .child(
-                                    row()
-                                        .key("setting-auto-save")
-                                        .w_full()
-                                        .center_y()
-                                        .justify_between()
-                                        .gap(16.0)
-                                        .child(
-                                            text(t.auto_save)
-                                                .font(k.ty.ui_medium)
-                                                .color(k.c.text_base),
-                                        )
-                                        .child(auto_save_toggle),
-                                )
+                                .child(settings_row(
+                                    "setting-auto-save",
+                                    is_narrow,
+                                    text(t.auto_save).font(k.ty.ui_medium).color(k.c.text_base),
+                                    auto_save_toggle,
+                                ))
                                 .child(
                                     text(t.auto_save_description)
                                         .key("auto-save-description")
@@ -2761,20 +2790,14 @@ pub fn settings_dialog(
                     col()
                         .w_full()
                         .gap(4.0)
-                        .child(
-                            row()
-                                .key("setting-restore-session")
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(16.0)
-                                .child(
-                                    text(t.restore_session)
-                                        .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
-                                )
-                                .child(restore_session_toggle),
-                        )
+                        .child(settings_row(
+                            "setting-restore-session",
+                            is_narrow,
+                            text(t.restore_session)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            restore_session_toggle,
+                        ))
                         .child(
                             text(t.restore_session_description)
                                 .key("restore-session-description")
@@ -2785,16 +2808,12 @@ pub fn settings_dialog(
                         ),
                 )
                 .child(horizontal_rule(k))
-                .child(
-                    row()
-                        .key("setting-auto-pair")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(auto_pair_toggle),
-                )
+                .child(settings_row(
+                    "setting-auto-pair",
+                    is_narrow,
+                    text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
+                    auto_pair_toggle,
+                ))
         }
         SettingsSection::Shortcuts => {
             let is_all_default = s.shortcuts.is_all_default();
@@ -2813,7 +2832,7 @@ pub fn settings_dialog(
                 .build(k)
                 .key("shortcuts-reset-all");
 
-            let mut page = col().w_full().px(28.0).py(22.0).gap(16.0).child(
+            let mut page = col().w_full().px(content_px).py(22.0).gap(16.0).child(
                 col()
                     .w_full()
                     .gap(6.0)
@@ -3075,16 +3094,39 @@ pub fn settings_dialog(
         }
     };
 
-    let content = col()
+    let mut content = col()
         .key("settings-content")
         .role("tabpanel")
         .grow(1.0)
         .min_w(0.0)
-        .h_full()
+        .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .child(section_body);
+    content = if is_narrow {
+        content.w_full()
+    } else {
+        content.h_full()
+    };
+
+    let body = if is_narrow {
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar)
+            .child(horizontal_rule(k))
+            .child(content.scroll_bar(k))
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar)
+            .child(vertical_rule(k))
+            .child(content.scroll_bar(k))
+    };
 
     let panel = col()
         .key("settings-panel")
@@ -3095,15 +3137,7 @@ pub fn settings_dialog(
         .clip_rounded(12.0)
         .child(header)
         .child(horizontal_rule(k))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar)
-                .child(vertical_rule(k))
-                .child(content.scroll_bar(k)),
-        );
+        .child(body);
 
     Dialog::new("settings", t.settings)
         .open(true)
