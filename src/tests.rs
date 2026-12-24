@@ -49545,6 +49545,343 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    fn run_spellcheck_poll_until_done(rt: &mut Runtime<State>, advance_secs: f64) {
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            s.poll_spellcheck(now, tx);
+        });
+        rt.update(|s, tx| {
+            let now =
+                tx.clock() + advance_secs.max(crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05);
+            s.poll_spellcheck(now, tx);
+        });
+        rt.state.spellcheck_worker.flush();
+        rt.update(|s, tx| {
+            let now =
+                tx.clock() + advance_secs.max(crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05);
+            s.poll_spellcheck(now, tx);
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn spellcheck_highlights_preview_and_source_and_skips_code_math_urls() {
+        let md = "\
+This sentnce has `codetypo` and $x_{mathtypo}$ and https://exampel.com/typpo.
+
+```rust
+let badident = wrngfn();
+```
+";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.into(), PathBuf::from("spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        // Advance past debounce and flush worker.
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        let doc = open_document(&rt.state);
+        let first_block_id = doc.blocks.id_at(0).expect("first block");
+        let block_errs = doc.spellcheck.block_ranges(first_block_id);
+        let flagged_preview: Vec<String> = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| {
+                let edit = b.rich_edit().expect("rich block");
+                block_errs
+                    .iter()
+                    .map(|r| edit.text[r.clone()].to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(flagged_preview, vec!["sentnce"]);
+
+        // Code block must not have any spellcheck errors.
+        let code_block_id = doc.blocks.id_at(1).expect("code block");
+        assert!(doc.spellcheck.block_ranges(code_block_id).is_empty());
+
+        // Switch to Source mode and verify source spellcheck highlights only prose typo.
+        rt.update(|s, _| {
+            open_document_mut(s).switch_to_source();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+        let doc = open_document(&rt.state);
+        let flagged_source: Vec<&str> = doc
+            .spellcheck
+            .source_errors
+            .iter()
+            .map(|r| &doc.edit.text[r.clone()])
+            .collect();
+        assert_eq!(flagged_source, vec!["sentnce"]);
+    }
+
+    #[test]
+    fn spellcheck_shift_f10_menu_replaces_word_with_undo_in_preview_and_source() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(
+                "A speling mistake here.\n".into(),
+                PathBuf::from("undo_spell.md"),
+            );
+            doc.switch_to_preview();
+            let bid = doc.blocks.id_at(0).expect("first block");
+            doc.focus_rich_block(bid, Some(4)); // inside "speling"
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        // Open menu via Shift+F10 at cursor.
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert!(
+            handled,
+            "Shift+F10 on misspelled word should open spellcheck menu"
+        );
+        assert!(rt.state.spellcheck_menu.is_some());
+
+        // Flush worker suggestions.
+        rt.state.spellcheck_worker.flush();
+        rt.update(|s, tx| {
+            s.poll_spellcheck(tx.clock() + 0.5, tx);
+        });
+        rt.frame(0.0);
+
+        let suggestions = rt
+            .state
+            .spellcheck_menu
+            .as_ref()
+            .expect("menu open")
+            .suggestions
+            .clone();
+        assert!(!suggestions.is_empty());
+        assert!(suggestions.len() <= crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS);
+        assert!(
+            suggestions.iter().any(|s| s == "spelling"),
+            "expected 'spelling' in suggestions: {suggestions:?}"
+        );
+
+        // Apply suggestion and verify exact replacement + undo.
+        rt.update(|s, tx| {
+            assert!(s.apply_spellcheck_suggestion("spelling", tx));
+        });
+        assert!(rt.state.spellcheck_menu.is_none());
+        let bid = open_document(&rt.state).blocks.id_at(0).unwrap();
+        let text_after = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().unwrap().text.clone()
+            })
+            .unwrap();
+        assert_eq!(text_after, "A spelling mistake here.");
+
+        // Undo restores original typo.
+        rt.update(|s, tx| {
+            assert!(open_document_mut(s).apply_undo(tx));
+        });
+        let text_undone = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(bid, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().unwrap().text.clone()
+            })
+            .unwrap();
+        assert_eq!(text_undone, "A speling mistake here.");
+
+        // Now verify Source mode replacement + undo.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.switch_to_source();
+            doc.edit.focused = true;
+            doc.edit.set_caret(4);
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+        let handled = dispatch_key(
+            &mut rt,
+            KeyEvent {
+                key: Key::Function(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+        );
+        assert!(handled);
+        rt.state.spellcheck_worker.flush();
+        rt.update(|s, tx| {
+            s.poll_spellcheck(tx.clock() + 1.0, tx);
+        });
+        rt.update(|s, tx| {
+            assert!(s.apply_spellcheck_suggestion("spelling", tx));
+        });
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "A spelling mistake here.\n"
+        );
+
+        rt.update(|s, tx| {
+            assert!(open_document_mut(s).apply_undo(tx));
+        });
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "A speling mistake here.\n"
+        );
+    }
+
+    #[test]
+    fn spellcheck_custom_dictionary_persists_and_clears_across_open_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut doc1 =
+                OpenDocument::file("Using Quxblarg in tab one.\n".into(), PathBuf::from("a.md"));
+            doc1.switch_to_source();
+            let mut doc2 =
+                OpenDocument::file("Also Quxblarg in tab two.\n".into(), PathBuf::from("b.md"));
+            doc2.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc1), Tab::document(2, doc2)];
+            s.active = 0;
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        assert_eq!(
+            rt.state.tabs[0]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .len(),
+            1
+        );
+        assert_eq!(
+            rt.state.tabs[1]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .len(),
+            1
+        );
+
+        // Add to custom dictionary; both tabs re-check immediately and clear highlights.
+        rt.update(|s, _| {
+            assert!(s.add_custom_dictionary_word("Quxblarg"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.6);
+
+        assert!(
+            rt.state.tabs[0]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .is_empty()
+        );
+        assert!(
+            rt.state.tabs[1]
+                .as_document()
+                .unwrap()
+                .spellcheck
+                .source_errors
+                .is_empty()
+        );
+
+        // Flush config and verify persistence across restart.
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("persisted config");
+        assert_eq!(persisted.custom_dictionary_words, vec!["Quxblarg"]);
+
+        // Simulate restart with persisted config.
+        let mut rt2 = runtime();
+        rt2.update(|s, _| {
+            let loaded = settings::load_config_from(&cfg_path);
+            s.apply_loaded_config(cfg_path.clone(), loaded, None);
+            let mut doc =
+                OpenDocument::file("Quxblarg stays valid.\n".into(), PathBuf::from("c.md"));
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        run_spellcheck_poll_until_done(&mut rt2, 0.5);
+        assert!(
+            open_document(&rt2.state)
+                .spellcheck
+                .source_errors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn spellcheck_toggle_language_switch_and_ignore_in_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let dicts_dir = dir.path().join("dictionaries");
+        std::fs::create_dir_all(&dicts_dir).unwrap();
+        std::fs::write(dicts_dir.join("xx_TEST.aff"), "SET UTF-8\n").unwrap();
+        std::fs::write(dicts_dir.join("xx_TEST.dic"), "2\nzorgblat\nand\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut doc =
+                OpenDocument::file("zorgblat and hello\n".into(), PathBuf::from("lang.md"));
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+        let flagged: Vec<&str> = open_document(&rt.state)
+            .spellcheck
+            .source_errors
+            .iter()
+            .map(|r| &open_document(&rt.state).edit.text[r.clone()])
+            .collect();
+        assert_eq!(flagged, vec!["zorgblat"]);
+
+        // Switch language to xx_TEST: now "hello" is flagged and "zorgblat" is valid.
+        rt.update(|s, _| s.set_spellcheck_language("xx_TEST"));
+        run_spellcheck_poll_until_done(&mut rt, 0.6);
+        let flagged: Vec<&str> = open_document(&rt.state)
+            .spellcheck
+            .source_errors
+            .iter()
+            .map(|r| &open_document(&rt.state).edit.text[r.clone()])
+            .collect();
+        assert_eq!(flagged, vec!["hello"]);
+
+        // Ignore in document clears "hello" without adding to custom dictionary.
+        rt.update(|s, _| {
+            assert!(s.ignore_word_in_active_document("hello"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.7);
+        assert!(open_document(&rt.state).spellcheck.source_errors.is_empty());
+        assert!(rt.state.custom_dictionary_words.is_empty());
+
+        // Toggle spellcheck off clears highlights immediately.
+        rt.update(|s, _| s.set_spellcheck_language("en_US"));
+        run_spellcheck_poll_until_done(&mut rt, 0.8);
+        assert!(!open_document(&rt.state).spellcheck.source_errors.is_empty());
+        rt.update(|s, _| s.set_spellcheck_enabled(false));
+        assert!(open_document(&rt.state).spellcheck.source_errors.is_empty());
+    }
+
     #[test]
     fn prose_width_propagates_to_tables_code_editors_mermaid_and_exports() {
         let mut md = String::from(

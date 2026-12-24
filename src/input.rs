@@ -64,6 +64,7 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::OpenSettings => {
             s.tab_context_menu = None;
+            s.spellcheck_menu = None;
             s.file_tree_context_menu = None;
             if s.settings.is_some() {
                 s.close_settings(tx);
@@ -696,8 +697,14 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.alt
         && !ev.mods.logo
     {
-        if s.tab_context_menu.is_some() || s.file_tree_context_menu.is_some() {
+        if s.tab_context_menu.is_some()
+            || s.file_tree_context_menu.is_some()
+            || s.spellcheck_menu.is_some()
+        {
             return false;
+        }
+        if s.open_spellcheck_menu_at_cursor(tx) {
+            return true;
         }
         if let Some(focused) = tx.focused()
             && (focused.starts_with("tree-dir-")

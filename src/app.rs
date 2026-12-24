@@ -233,6 +233,7 @@ pub(crate) struct SplitDragState {
 pub(crate) enum OverlayKind {
     CommandPalette,
     TabContextMenu,
+    SpellcheckContextMenu,
     FileTreeContextMenu,
     FileDeleteConfirm,
     FilesMenu,
@@ -913,6 +914,7 @@ pub(crate) struct State {
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
+    pub(crate) spellcheck_menu: Option<crate::spellcheck::SpellcheckContextMenuState>,
     pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
@@ -955,6 +957,11 @@ pub(crate) struct State {
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
     pub(crate) auto_pair_enabled: bool,
+    pub(crate) spellcheck_enabled: bool,
+    pub(crate) spellcheck_language: String,
+    pub(crate) custom_dictionary_words: Vec<String>,
+    pub(crate) spellcheck_settings_epoch: u64,
+    pub(crate) next_spellcheck_suggest_id: u64,
     pub(crate) auto_update_links_on_rename: bool,
     pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) last_system_text_scale: AtomicU32,
@@ -988,6 +995,7 @@ pub(crate) struct State {
     pub(crate) image_save_worker: ImageSaveWorker,
     pub(crate) image_loader: crate::image_loader::ImageLoader,
     pub(crate) mermaid_worker: crate::mermaid::MermaidWorker,
+    pub(crate) spellcheck_worker: crate::spellcheck::SpellcheckWorker,
     pub(crate) session_worker: SessionRecoveryWorker,
     pub(crate) startup_restore_worker: StartupRestoreWorker,
     pub(crate) startup_restore: Option<StartupRestoreState>,
@@ -2403,6 +2411,7 @@ impl Default for State {
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
+            spellcheck_menu: None,
             files_menu: None,
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
@@ -2445,6 +2454,11 @@ impl Default for State {
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
+            spellcheck_enabled: true,
+            spellcheck_language: crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE.to_owned(),
+            custom_dictionary_words: Vec::new(),
+            spellcheck_settings_epoch: 1,
+            next_spellcheck_suggest_id: 1,
             auto_update_links_on_rename: true,
             attachments: settings::AttachmentSettings::default(),
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
@@ -2478,6 +2492,7 @@ impl Default for State {
             image_save_worker: ImageSaveWorker::new(),
             image_loader: crate::image_loader::ImageLoader::new(),
             mermaid_worker: crate::mermaid::MermaidWorker::new(),
+            spellcheck_worker: crate::spellcheck::SpellcheckWorker::default(),
             session_worker: SessionRecoveryWorker::new(),
             startup_restore_worker: StartupRestoreWorker::new(),
             startup_restore: None,
@@ -2831,6 +2846,9 @@ impl State {
             ),
             restore_session_on_startup: self.restore_session_on_startup,
             auto_pair_enabled: self.auto_pair_enabled,
+            spellcheck_enabled: self.spellcheck_enabled,
+            spellcheck_language: self.spellcheck_language.clone(),
+            custom_dictionary_words: self.custom_dictionary_words.clone(),
             auto_update_links_on_rename: self.auto_update_links_on_rename,
             attachment_folder_mode: self.attachments.folder_mode,
             attachment_subfolder: settings::sanitize_attachment_subfolder(
@@ -2876,6 +2894,120 @@ impl State {
         self.persist_config();
     }
 
+    fn invalidate_all_documents_spellcheck(&mut self, clear_results: bool, immediate: bool) {
+        let reset_doc = |doc: &mut OpenDocument| {
+            if clear_results {
+                doc.spellcheck.clear_results();
+            } else {
+                doc.spellcheck.invalidate();
+            }
+            if immediate {
+                doc.spellcheck.debounce_at = Some(0.0);
+            }
+        };
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.as_document_mut() {
+                reset_doc(doc);
+            }
+        }
+        for slot in self.other_windows.values_mut() {
+            for tab in &mut slot.tabs {
+                if let Some(doc) = tab.as_document_mut() {
+                    reset_doc(doc);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_spellcheck_enabled(&mut self, enabled: bool) {
+        if self.spellcheck_enabled == enabled {
+            return;
+        }
+        self.spellcheck_enabled = enabled;
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        if !enabled {
+            self.spellcheck_menu = None;
+            self.clear_overlay_focus(OverlayKind::SpellcheckContextMenu);
+        }
+        self.invalidate_all_documents_spellcheck(!enabled, enabled);
+        self.persist_config();
+    }
+
+    pub(crate) fn set_spellcheck_language(&mut self, language: &str) {
+        let sanitized = crate::spellcheck::sanitize_spellcheck_language(language);
+        if self.spellcheck_language == sanitized {
+            return;
+        }
+        self.spellcheck_language = sanitized;
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.spellcheck_menu = None;
+        self.clear_overlay_focus(OverlayKind::SpellcheckContextMenu);
+        self.invalidate_all_documents_spellcheck(false, true);
+        self.persist_config();
+    }
+
+    pub(crate) fn add_custom_dictionary_word(&mut self, raw_word: &str) -> bool {
+        let Some(clean) = crate::spellcheck::normalize_custom_word(raw_word) else {
+            return false;
+        };
+        let mut next = self.custom_dictionary_words.clone();
+        next.push(clean);
+        let normalized = crate::spellcheck::normalize_custom_words(next);
+        if normalized == self.custom_dictionary_words {
+            return false;
+        }
+        self.custom_dictionary_words = normalized;
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.invalidate_all_documents_spellcheck(false, true);
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn remove_custom_dictionary_word(&mut self, word: &str) -> bool {
+        let needle = word.trim().to_lowercase();
+        let before = self.custom_dictionary_words.len();
+        self.custom_dictionary_words
+            .retain(|w| w.to_lowercase() != needle);
+        if self.custom_dictionary_words.len() == before {
+            return false;
+        }
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.invalidate_all_documents_spellcheck(false, true);
+        self.persist_config();
+        true
+    }
+
+    pub(crate) fn submit_settings_custom_dictionary_word(&mut self) -> bool {
+        let raw = self
+            .settings
+            .as_ref()
+            .map(|d| d.custom_dict_input.text.clone())
+            .unwrap_or_default();
+        let added = self.add_custom_dictionary_word(&raw);
+        if let Some(d) = &mut self.settings {
+            d.custom_dict_input.text.clear();
+            d.custom_dict_input.set_caret(0);
+            d.custom_dict_input.sync_invariants();
+        }
+        added
+    }
+
+    pub(crate) fn ignore_word_in_active_document(&mut self, word: &str) -> bool {
+        let Some(clean) = crate::spellcheck::normalize_custom_word(word) else {
+            return false;
+        };
+        let lower = clean.to_lowercase();
+        let Some(doc) = self.active_document_mut() else {
+            return false;
+        };
+        if !doc.spellcheck.ignored_words.insert(lower) {
+            return false;
+        }
+        doc.spellcheck.invalidate();
+        doc.spellcheck.debounce_at = Some(0.0);
+        true
+    }
+
     pub(crate) fn set_auto_update_links_on_rename(&mut self, enabled: bool) {
         if self.auto_update_links_on_rename == enabled {
             return;
@@ -2883,7 +3015,6 @@ impl State {
         self.auto_update_links_on_rename = enabled;
         self.persist_config();
     }
-
     pub(crate) fn set_attachment_folder_mode(&mut self, mode: settings::AttachmentFolderMode) {
         if self.attachments.folder_mode == mode {
             return;
@@ -3313,6 +3444,13 @@ impl State {
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
         self.restore_session_on_startup = cfg.restore_session_on_startup;
         self.auto_pair_enabled = cfg.auto_pair_enabled;
+        self.spellcheck_enabled = cfg.spellcheck_enabled;
+        self.spellcheck_language =
+            crate::spellcheck::sanitize_spellcheck_language(&cfg.spellcheck_language);
+        self.custom_dictionary_words =
+            crate::spellcheck::normalize_custom_words(cfg.custom_dictionary_words);
+        self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
+        self.invalidate_all_documents_spellcheck(!self.spellcheck_enabled, self.spellcheck_enabled);
         self.auto_update_links_on_rename = cfg.auto_update_links_on_rename;
         self.attachments = settings::AttachmentSettings {
             folder_mode: cfg.attachment_folder_mode,
@@ -3886,6 +4024,335 @@ impl State {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_spellcheck_menu(
+        &mut self,
+        tab_id: u64,
+        target: crate::spellcheck::SpellcheckTarget,
+        word: String,
+        x: f32,
+        y: f32,
+        trigger_key: String,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if !self.spellcheck_enabled || word.is_empty() {
+            return;
+        }
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.file_tree_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::FileTreeContextMenu);
+        let request_id = self.next_spellcheck_suggest_id;
+        self.next_spellcheck_suggest_id = self.next_spellcheck_suggest_id.wrapping_add(1);
+        self.push_overlay_focus(OverlayKind::SpellcheckContextMenu, trigger_key, keyboard);
+        self.spellcheck_menu = Some(crate::spellcheck::SpellcheckContextMenuState {
+            tab_id,
+            target,
+            word: word.clone(),
+            suggestions: Vec::new(),
+            loading_suggestions: true,
+            suggest_request_id: request_id,
+            x,
+            y,
+        });
+        self.spellcheck_worker
+            .enqueue_suggest(crate::spellcheck::SuggestWordJob {
+                request_id,
+                word,
+                language: self.spellcheck_language.clone(),
+                dicts_dir: crate::spellcheck::dictionaries_dir_from_config(
+                    self.config_path.as_deref(),
+                ),
+                custom_words_epoch: self.spellcheck_settings_epoch,
+                custom_words: self.custom_dictionary_words.clone(),
+                handle: self.primary_handle.clone(),
+            });
+        if self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(crate) fn open_spellcheck_menu_at_cursor(&mut self, tx: &mut Tx) -> bool {
+        if !self.spellcheck_enabled {
+            return false;
+        }
+        let tab_id = self.active_tab().id;
+        let Some(doc) = self.active_document() else {
+            return false;
+        };
+        let found: Option<(crate::spellcheck::SpellcheckTarget, String, String)> =
+            if doc.mode.uses_source_buffer()
+                && (doc.edit.focused
+                    || tx.focused() == Some("input")
+                    || doc.mode == DocumentMode::Source)
+            {
+                let cursor = doc.edit.focus.min(doc.edit.text.len());
+                doc.spellcheck
+                    .misspelled_range_at_source(cursor)
+                    .and_then(|range| {
+                        doc.edit.text.get(range.clone()).map(|w| {
+                            (
+                                crate::spellcheck::SpellcheckTarget::Source { range },
+                                w.to_owned(),
+                                "input".to_owned(),
+                            )
+                        })
+                    })
+            } else if let Some(block_id) = doc.focused_block {
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| {
+                        let edit = b.rich_edit()?;
+                        let cursor = edit.focus.min(edit.text.len());
+                        let range = doc.spellcheck.misspelled_range_at_block(block_id, cursor)?;
+                        let word = edit.text.get(range.clone())?.to_owned();
+                        Some((
+                            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, range },
+                            word,
+                            format!("rich-block-{block_id}"),
+                        ))
+                    })
+                    .flatten()
+            } else {
+                None
+            };
+        let Some((target, word, anchor_key)) = found else {
+            return false;
+        };
+        let fallback_x = 120.0;
+        let fallback_y = TITLEBAR_HEIGHT + 96.0;
+        let anchor_for_layout = anchor_key.clone();
+        self.open_spellcheck_menu(
+            tab_id, target, word, fallback_x, fallback_y, anchor_key, true, tx,
+        );
+        let req_id = self.spellcheck_menu.as_ref().map(|m| m.suggest_request_id);
+        tx.read_layout(anchor_for_layout, move |s: &mut State, rect, _| {
+            if let Some([x, y, _, _]) = rect
+                && let Some(menu) = &mut s.spellcheck_menu
+                && Some(menu.suggest_request_id) == req_id
+            {
+                menu.x = x + 16.0;
+                menu.y = y + 24.0;
+            }
+        });
+        true
+    }
+
+    pub(crate) fn dismiss_spellcheck_menu(&mut self, tx: &mut Tx) -> bool {
+        let Some(menu) = self.spellcheck_menu.take() else {
+            return false;
+        };
+        let fallback = match menu.target {
+            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, .. } => {
+                format!("rich-block-{block_id}")
+            }
+            crate::spellcheck::SpellcheckTarget::Source { .. } => "input".to_owned(),
+        };
+        self.restore_overlay_focus(OverlayKind::SpellcheckContextMenu, Some(&fallback), tx);
+        true
+    }
+
+    pub(crate) fn apply_spellcheck_suggestion(&mut self, suggestion: &str, tx: &mut Tx) -> bool {
+        let Some(menu) = self.spellcheck_menu.take() else {
+            return false;
+        };
+        let fallback = match &menu.target {
+            crate::spellcheck::SpellcheckTarget::RichBlock { block_id, .. } => {
+                format!("rich-block-{block_id}")
+            }
+            crate::spellcheck::SpellcheckTarget::Source { .. } => "input".to_owned(),
+        };
+        let applied = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == menu.tab_id)
+            && let Some(doc) = tab.as_document_mut()
+        {
+            match menu.target {
+                crate::spellcheck::SpellcheckTarget::RichBlock { block_id, range } => {
+                    doc.replace_rich_range_with_undo(block_id, range, suggestion)
+                }
+                crate::spellcheck::SpellcheckTarget::Source { range } => {
+                    doc.replace_source_range_with_undo(range, suggestion, Some(tx))
+                }
+            }
+        } else {
+            false
+        };
+        self.restore_overlay_focus(OverlayKind::SpellcheckContextMenu, Some(&fallback), tx);
+        applied
+    }
+
+    pub(crate) fn poll_spellcheck(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let completed = self.spellcheck_worker.drain_completed();
+        for res in completed {
+            match res {
+                crate::spellcheck::SpellcheckResult::Suggest {
+                    request_id,
+                    suggestions,
+                } => {
+                    if let Some(menu) = &mut self.spellcheck_menu
+                        && menu.suggest_request_id == request_id
+                    {
+                        menu.suggestions = suggestions;
+                        menu.loading_suggestions = false;
+                        changed = true;
+                    }
+                }
+                crate::spellcheck::SpellcheckResult::Check {
+                    tab_id,
+                    edit_rev,
+                    settings_epoch,
+                    mode_tag,
+                    block_errors,
+                    source_errors,
+                } => {
+                    if !self.spellcheck_enabled || settings_epoch != self.spellcheck_settings_epoch
+                    {
+                        continue;
+                    }
+                    let doc_opt = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id)
+                        .and_then(Tab::as_document_mut)
+                        .or_else(|| {
+                            self.other_windows
+                                .values_mut()
+                                .flat_map(|slot| slot.tabs.iter_mut())
+                                .find(|t| t.id == tab_id)
+                                .and_then(Tab::as_document_mut)
+                        });
+                    if let Some(doc) = doc_opt {
+                        let cur_mode_tag = match doc.mode {
+                            DocumentMode::Preview => 1u8,
+                            DocumentMode::Source => 2u8,
+                            DocumentMode::Split => 3u8,
+                        };
+                        if doc.edit_rev == edit_rev && cur_mode_tag == mode_tag {
+                            let mut updated = false;
+                            if let Some(next_blocks) = block_errors
+                                && doc.spellcheck.block_errors != next_blocks
+                            {
+                                doc.spellcheck.block_errors = next_blocks;
+                                updated = true;
+                            }
+                            if let Some(next_source) = source_errors
+                                && doc.spellcheck.source_errors != next_source
+                            {
+                                doc.spellcheck.source_errors = next_source;
+                                updated = true;
+                            }
+                            if updated {
+                                doc.spellcheck.results_rev =
+                                    doc.spellcheck.results_rev.wrapping_add(1);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.spellcheck_enabled {
+            for tab in &mut self.tabs {
+                if let Some(doc) = tab.as_document_mut()
+                    && doc.spellcheck.clear_results()
+                {
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        let settings_epoch = self.spellcheck_settings_epoch;
+        let language = self.spellcheck_language.clone();
+        let dicts_dir =
+            crate::spellcheck::dictionaries_dir_from_config(self.config_path.as_deref());
+        let custom_words = self.custom_dictionary_words.clone();
+        let handle = self.primary_handle.clone();
+        let mut next_wake: Option<f64> = None;
+
+        for tab in &mut self.tabs {
+            let tab_id = tab.id;
+            let Some(doc) = tab.as_document_mut() else {
+                continue;
+            };
+            let mode_tag = match doc.mode {
+                DocumentMode::Preview => 1u8,
+                DocumentMode::Source => 2u8,
+                DocumentMode::Split => 3u8,
+            };
+            let desired_key = (doc.edit_rev, settings_epoch, mode_tag);
+            if doc.spellcheck.checked_key == Some(desired_key) {
+                continue;
+            }
+            if doc.spellcheck.debounce_key != Some(desired_key) {
+                doc.spellcheck.debounce_key = Some(desired_key);
+                doc.spellcheck.debounce_at =
+                    Some(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+            }
+            let due = doc
+                .spellcheck
+                .debounce_at
+                .unwrap_or(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+            if now < due {
+                let rem = (due - now).max(0.001);
+                next_wake = Some(next_wake.map_or(rem, |prev| prev.min(rem)));
+                continue;
+            }
+            doc.spellcheck.checked_key = Some(desired_key);
+            doc.spellcheck.debounce_key = None;
+            doc.spellcheck.debounce_at = None;
+            let rich_blocks = if doc.mode.shows_preview() {
+                let mut items = Vec::new();
+                for idx in 0..doc.blocks.len() {
+                    if let Some(block_id) = doc.blocks.id_at(idx) {
+                        doc.blocks.with_block(idx, doc.focused_block, |b| {
+                            if let Some(edit) = b.rich_edit()
+                                && !edit.text.is_empty()
+                            {
+                                items.push(crate::spellcheck::SpellcheckRichBlockInput {
+                                    block_id,
+                                    text: edit.text.clone(),
+                                    marks: edit.marks().to_vec(),
+                                });
+                            }
+                        });
+                    }
+                }
+                Some(items)
+            } else {
+                None
+            };
+            let source_text = if doc.mode.uses_source_buffer() {
+                Some(doc.edit.text.clone())
+            } else {
+                None
+            };
+            self.spellcheck_worker
+                .enqueue_check(crate::spellcheck::CheckDocumentJob {
+                    tab_id,
+                    edit_rev: doc.edit_rev,
+                    settings_epoch,
+                    mode_tag,
+                    language: language.clone(),
+                    dicts_dir: dicts_dir.clone(),
+                    custom_words: custom_words.clone(),
+                    ignored_words: doc.spellcheck.ignored_words.clone(),
+                    rich_blocks,
+                    source_text,
+                    handle: handle.clone(),
+                });
+        }
+
+        if let Some(rem) = next_wake {
+            tx.wake_after(Duration::from_secs_f64(rem));
+        }
+        if self.primary_handle.is_none() && self.spellcheck_worker.has_pending_or_in_flight() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed
+    }
+
     pub(crate) fn open_files_menu_for_anchor(
         &mut self,
         kind: FilesMenuKind,
@@ -4091,6 +4558,9 @@ impl State {
             return true;
         }
         if self.dismiss_tab_context_menu(tx) {
+            return true;
+        }
+        if self.dismiss_spellcheck_menu(tx) {
             return true;
         }
         if self.dismiss_files_menu(tx) {
@@ -11257,6 +11727,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.mermaid_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let spellcheck_changed = s.poll_spellcheck(now, tx);
     let folder_scan_changed = s.apply_completed_folder_scans();
     if s.primary_handle.is_none() && s.folder_scan_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
@@ -11298,6 +11769,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || image_save_changed
         || image_load_changed
         || mermaid_render_changed
+        || spellcheck_changed
         || folder_scan_changed
         || file_tree_op_changed
         || workspace_search_changed
