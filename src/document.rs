@@ -1574,6 +1574,7 @@ pub(crate) struct OpenDocument {
     pub(crate) source_scroll_y: f32,
     pub(crate) source_scroll_origin_y: Option<f32>,
     pub(crate) split_scroll_lock: Option<SplitScrollLock>,
+    pub(crate) ui_pane_scope: Option<(crate::app::ActivePane, u64)>,
     pub(crate) cached_text_scale: f32,
     pub(crate) cached_prose_width: crate::settings::ProseWidth,
     pub(crate) cached_line_height: f32,
@@ -1717,6 +1718,7 @@ impl OpenDocument {
             source_scroll_y: 0.0,
             source_scroll_origin_y: None,
             split_scroll_lock: None,
+            ui_pane_scope: None,
             cached_text_scale,
             cached_prose_width: crate::settings::ProseWidth::Standard,
             cached_line_height: crate::settings::LINE_HEIGHT_DEFAULT,
@@ -4912,7 +4914,8 @@ impl OpenDocument {
         self.update_dirty_flag();
         self.sync_find_matches();
         if let Some(tx) = tx {
-            tx.focus("source-editor", false);
+            let source_editor_key = self.source_editor_key();
+            tx.focus(source_editor_key, false);
             let now = tx.clock();
             if let Some(offset) = mapped_offset {
                 self.source_scroll_y = self.source_scroll_y_for_offset(offset);
@@ -4924,7 +4927,8 @@ impl OpenDocument {
             {
                 let target_y = self.preview_scroll_y_for_block(block_idx);
                 self.lock_split_scroll(ScrollOrigin::Source, now);
-                tx.scroll_to_y("document-scroll", target_y);
+                let doc_scroll_key = self.document_scroll_key();
+                tx.scroll_to_y(doc_scroll_key, target_y);
             }
         }
     }
@@ -5242,7 +5246,9 @@ impl OpenDocument {
         if let Some(idx) = self.blocks.position_by_id(block_id)
             && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
         {
-            tx.scroll_center_in("document-scroll", row_key);
+            let scroll_key = self.document_scroll_key();
+            let scoped_row = self.scoped_row_key(&row_key);
+            tx.scroll_center_in(scroll_key, scoped_row);
         }
         self.bump_block_rev(block_id);
         true
@@ -5259,7 +5265,9 @@ impl OpenDocument {
         if let Some(idx) = self.blocks.position_by_id(block_id)
             && let Some(row_key) = self.cached_row_keys.get(idx).cloned()
         {
-            tx.scroll_center_in("document-scroll", row_key);
+            let scroll_key = self.document_scroll_key();
+            let scoped_row = self.scoped_row_key(&row_key);
+            tx.scroll_center_in(scroll_key, scoped_row);
         }
         self.bump_block_rev(block_id);
         true
@@ -8259,9 +8267,12 @@ impl OpenDocument {
         let Some(loc) = self.find_replace.current_match().cloned() else {
             return;
         };
+        let doc_scroll_key = self.document_scroll_key();
         match loc {
             MatchLocation::Source { .. } => {
-                tx.scroll_center_highlight_in("source-editor", "input", "find-active-match");
+                let editor_key = self.source_editor_key();
+                let input_key = self.source_input_key();
+                tx.scroll_center_highlight_in(editor_key, input_key, "find-active-match");
             }
             MatchLocation::Code {
                 block_id,
@@ -8272,7 +8283,8 @@ impl OpenDocument {
                     self.expanded_code.push(block_id);
                 }
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_highlight_in("document-scroll", row_key, "find-active-match");
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_highlight_in(doc_scroll_key, scoped, "find-active-match");
                 }
             }
             MatchLocation::Frontmatter {
@@ -8282,27 +8294,58 @@ impl OpenDocument {
             } => {
                 self.collapsed_frontmatter.retain(|id| *id != block_id);
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_in(doc_scroll_key, scoped);
                 }
             }
             MatchLocation::MathBlock { block_index, .. }
             | MatchLocation::FootnoteDef { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_in(doc_scroll_key, scoped);
                 }
             }
             MatchLocation::Rich { block_index, .. }
             | MatchLocation::TableCell { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_highlight_in("document-scroll", row_key, "find-active-match");
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_highlight_in(doc_scroll_key, scoped, "find-active-match");
                 }
             }
             MatchLocation::Html { block_index, .. } => {
                 if let Some(row_key) = self.cached_row_keys.get(block_index).cloned() {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scoped = self.scoped_row_key(&row_key);
+                    tx.scroll_center_in(doc_scroll_key, scoped);
                 }
             }
         }
+    }
+
+    pub(crate) fn scoped_key(&self, base: &str) -> String {
+        match self.ui_pane_scope {
+            Some((pane, tab_id)) => format!("{}-{tab_id}-{base}", pane.key_tag()),
+            None => base.to_owned(),
+        }
+    }
+
+    pub(crate) fn document_scroll_key(&self) -> String {
+        self.scoped_key("document-scroll")
+    }
+
+    pub(crate) fn source_scroll_key(&self) -> String {
+        self.scoped_key("source-scroll")
+    }
+
+    pub(crate) fn source_editor_key(&self) -> String {
+        self.scoped_key("source-editor")
+    }
+
+    pub(crate) fn source_input_key(&self) -> String {
+        self.scoped_key("input")
+    }
+
+    pub(crate) fn scoped_row_key(&self, row_key: &str) -> String {
+        self.scoped_key(row_key)
     }
 
     pub(crate) fn find_next(&mut self, tx: &mut Tx) {

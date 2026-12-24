@@ -27337,6 +27337,8 @@ Tail paragraph
                     ],
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -27361,6 +27363,8 @@ Tail paragraph
                     ],
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
             ],
         };
@@ -27530,6 +27534,8 @@ Tail paragraph
                 ],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &original_manifest)
@@ -27761,6 +27767,8 @@ Tail paragraph
                 ],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(
@@ -27850,6 +27858,8 @@ Tail paragraph
                 }],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
@@ -27908,6 +27918,8 @@ Tail paragraph
                     tabs: win1_tabs,
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -27915,6 +27927,8 @@ Tail paragraph
                     tabs: win2_tabs,
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
             ],
         };
@@ -49174,6 +49188,284 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn dual_pane_open_focus_swap_and_close_lifecycle() {
+        let mut s = State::default();
+        let doc_a = OpenDocument::file("# Alpha\n\nPrimary body.\n".into(), PathBuf::from("a.md"));
+        let doc_b = OpenDocument::file("# Beta\n\nSecondary body.\n".into(), PathBuf::from("b.md"));
+        s.tabs = vec![Tab::document(1, doc_a), Tab::document(2, doc_b)];
+        s.active = 0;
+        s.next_tab_id = 3;
+
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.active_tab().id, 1);
+
+        // Open tab 2 to the side: secondary pane is set and focused.
+        assert!(s.open_tab_to_side(2));
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert_eq!(s.active_tab().id, 2);
+
+        // Active document mut edits secondary document while primary remains untouched.
+        s.active_document_mut()
+            .expect("secondary doc")
+            .switch_to_source();
+        assert_eq!(
+            s.document_by_tab_id(2).expect("doc 2").mode,
+            DocumentMode::Source
+        );
+        assert_eq!(
+            s.document_by_tab_id(1).expect("doc 1").mode,
+            DocumentMode::Preview
+        );
+
+        // Focus other pane toggles between Secondary and Primary.
+        assert!(s.focus_other_pane());
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Swap panes exchanges primary and secondary tab IDs and keeps focus on the same document.
+        assert!(s.swap_split_panes());
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(1));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Closing primary pane promotes secondary tab to primary and exits dual-pane.
+        assert!(s.close_primary_pane());
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Re-open tab 2 to the side, then close secondary pane.
+        assert!(s.open_tab_to_side(2));
+        assert!(s.close_secondary_pane());
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+    }
+
+    #[test]
+    fn dual_pane_select_tab_never_duplicates_tab_id() {
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+                Tab::document(3, OpenDocument::file("# C\n".into(), PathBuf::from("c.md"))),
+            ],
+            active: 0,
+            next_tab_id: 4,
+            ..Default::default()
+        };
+
+        assert!(s.open_tab_to_side(2));
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+        // Selecting tab 3 while Secondary is focused replaces secondary tab.
+        s.select_tab_by_id("3");
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+        // Selecting tab 1 (already in Primary) while Secondary is focused switches focus to Primary without duplicating.
+        s.select_tab_by_id("1");
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Selecting tab 2 while Primary is focused replaces primary tab.
+        s.select_tab_by_id("2");
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Selecting tab 3 (already in Secondary) while Primary is focused switches focus to Secondary without duplicating.
+        s.select_tab_by_id("3");
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+    }
+
+    #[test]
+    fn dual_pane_window_swap_and_tear_out_preserve_or_clear_secondary() {
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+                Tab::document(3, OpenDocument::file("# C\n".into(), PathBuf::from("c.md"))),
+            ],
+            active: 0,
+            next_tab_id: 4,
+            ..Default::default()
+        };
+        assert!(s.open_tab_to_side(2));
+        s.doc_split_ratio = 0.62;
+        s.focused_pane = ActivePane::Secondary;
+
+        // Tear out secondary tab 2 (index 1) into a new OS window: source window clears secondary_tab_id.
+        let mut tx = Tx::default();
+        let new_win_key = windows::detach_tab_to_new_window(&mut s, 1, None, None, &mut tx)
+            .expect("detach secondary tab");
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.secondary_tab_id, None);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Re-open tab 3 to the side in primary window, swap to new window and back:
+        // dual-pane state and doc_split_ratio are preserved per window.
+        assert!(s.open_tab_to_side(3));
+        s.doc_split_ratio = 0.38;
+        s.focused_pane = ActivePane::Secondary;
+        let primary_key = windows::PRIMARY_WINDOW_KEY.to_owned();
+
+        s.swap_loaded_window(&new_win_key);
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].id, 2);
+
+        s.swap_loaded_window(&primary_key);
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert!((s.doc_split_ratio - 0.38).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dual_pane_narrow_width_collapses_without_clearing_secondary() {
+        let make_state = || {
+            let mut s = State::default();
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::file(
+                        "# Primary Doc\n\nBody 1.\n".into(),
+                        PathBuf::from("primary.md"),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::file(
+                        "# Secondary Doc\n\nBody 2.\n".into(),
+                        PathBuf::from("secondary.md"),
+                    ),
+                ),
+            ];
+            s.active = 0;
+            s.next_tab_id = 3;
+            assert!(s.open_tab_to_side(2));
+            s
+        };
+
+        // At 1200px wide, both primary and secondary panes + split divider are rendered.
+        let mut wide_rt = Runtime::new(
+            make_state(),
+            view,
+            (1200.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        wide_rt.frame(1.0 / 60.0);
+        wide_rt.update(|_, _| {});
+        wide_rt.frame(1.0 / 60.0);
+        assert!(wide_rt.find("dual-pane-header-p").is_some());
+        assert!(wide_rt.find("dual-pane-header-s").is_some());
+        assert!(wide_rt.find("split-resize-handle").is_some());
+
+        // Narrow below SPLIT_MIN_TOTAL_WIDTH (560px): collapses to focused secondary pane only,
+        // without clearing secondary_tab_id.
+        let mut narrow_rt = Runtime::new(
+            make_state(),
+            view,
+            (520.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.frame(1.0 / 60.0);
+        narrow_rt.update(|_, _| {});
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(narrow_rt.state.secondary_tab_id, Some(2));
+        assert_eq!(narrow_rt.state.focused_pane, ActivePane::Secondary);
+        assert!(narrow_rt.find("dual-pane-header-s").is_some());
+        assert!(narrow_rt.find("dual-pane-header-p").is_none());
+        assert!(narrow_rt.find("split-resize-handle").is_none());
+    }
+
+    #[test]
+    fn dual_pane_session_manifest_roundtrip_and_v1_backward_compat() {
+        // 1. Legacy v1 JSON without secondary_tab_index / doc_split_ratio deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "clean_shutdown": true,
+            "windows": [{
+                "key": "main",
+                "active": 0,
+                "tabs": [],
+                "sidebar_open": false,
+                "pinned_folder_root": null
+            }]
+        }"#;
+        let legacy: crate::session::SessionManifest =
+            serde_json::from_str(legacy_json).expect("deserialize legacy v1 manifest");
+        assert_eq!(legacy.windows.len(), 1);
+        assert_eq!(legacy.windows[0].secondary_tab_index, None);
+        assert_eq!(legacy.windows[0].doc_split_ratio, None);
+
+        // 2. Round-trip snapshot + async restore preserves secondary_tab_index and doc_split_ratio.
+        let dir = make_temp_test_dir("dual-pane-session-roundtrip");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+
+        let mut writer = State::default();
+        writer.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        writer.tabs = vec![
+            Tab::document(1, OpenDocument::file("# A\n".into(), a_path.clone())),
+            Tab::document(2, OpenDocument::file("# B\n".into(), b_path.clone())),
+        ];
+        writer.active = 0;
+        writer.next_tab_id = 3;
+        assert!(writer.open_tab_to_side(2));
+        writer.doc_split_ratio = 0.58;
+
+        let manifest = writer.snapshot_session_manifest(true);
+        assert_eq!(manifest.windows[0].secondary_tab_index, Some(1));
+        assert!((manifest.windows[0].doc_split_ratio.unwrap() - 0.58).abs() < 1e-5);
+        crate::session::save_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+            &manifest,
+        )
+        .expect("save manifest");
+
+        let mut reader = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        reader.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        let mut tx = Tx::default();
+        reader.restore_startup_session(&mut tx);
+        reader.startup_restore_worker.flush();
+        assert!(reader.apply_completed_startup_restore(&mut tx));
+
+        assert_eq!(reader.tabs.len(), 2);
+        assert!(reader.has_secondary_pane());
+        assert_eq!(reader.secondary_tab_index(), Some(1));
+        assert!((reader.doc_split_ratio - 0.58).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn general_settings_attachment_controls_update_state_and_persist() {
         let dir = make_temp_test_dir("attachment-settings");
         let cfg_path = dir.join("config.json");
@@ -50246,6 +50538,78 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_eq!(open_document(&rt.state).path(), Some(created.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_pane_shortcuts_availability_and_dispatch() {
+        use crate::shortcuts::ShortcutAction;
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+            ],
+            active: 0,
+            next_tab_id: 3,
+            ..Default::default()
+        };
+
+        assert!(is_shortcut_action_available(&s, ShortcutAction::OpenToSide));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::SwapSplitPanes
+        ));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::FocusOtherPane
+        ));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::CloseSecondaryPane
+        ));
+
+        let mut tx = Tx::default();
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::OpenToSide,
+            &mut tx
+        ));
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::SwapSplitPanes
+        ));
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::FocusOtherPane
+        ));
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::CloseSecondaryPane
+        ));
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::FocusOtherPane,
+            &mut tx
+        ));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::SwapSplitPanes,
+            &mut tx
+        ));
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(1));
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::CloseSecondaryPane,
+            &mut tx
+        ));
+        assert!(!s.has_secondary_pane());
     }
 
     #[test]

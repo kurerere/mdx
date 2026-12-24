@@ -191,8 +191,40 @@ pub(crate) struct OutlineDragState {
     pub(crate) start_width: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ActivePane {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+impl ActivePane {
+    #[inline]
+    pub(crate) const fn key_tag(self) -> &'static str {
+        match self {
+            Self::Primary => "p",
+            Self::Secondary => "s",
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn other(self) -> Self {
+        match self {
+            Self::Primary => Self::Secondary,
+            Self::Secondary => Self::Primary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitDragTarget {
+    SingleDoc,
+    DualPane,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SplitDragState {
+    pub(crate) target: SplitDragTarget,
     pub(crate) start_ratio: f32,
     pub(crate) start_source_w: f32,
 }
@@ -874,6 +906,9 @@ impl RecoveryPromptState {
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
+    pub(crate) secondary_tab_id: Option<u64>,
+    pub(crate) focused_pane: ActivePane,
+    pub(crate) doc_split_ratio: f32,
     pub(crate) next_tab_id: u64,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
@@ -1372,6 +1407,8 @@ pub(crate) struct PreparedRestoredTab {
 
 pub(crate) struct PreparedRestoredWindow {
     pub(crate) active_idx: usize,
+    pub(crate) secondary_orig_idx: Option<usize>,
+    pub(crate) doc_split_ratio: Option<f32>,
     pub(crate) tabs: Vec<PreparedRestoredTab>,
     pub(crate) sidebar_open: bool,
     pub(crate) pinned_folder_root: Option<PathBuf>,
@@ -1402,6 +1439,8 @@ pub(crate) enum StartupRestoreResult {
     Finished {
         primary_active_emitted: bool,
         primary_restored_active: usize,
+        primary_secondary_orig_idx: Option<usize>,
+        primary_doc_split_ratio: Option<f32>,
         primary_remaining: Vec<PreparedRestoredTab>,
         primary_sidebar_open: bool,
         primary_pinned_folder_root: Option<PathBuf>,
@@ -1749,6 +1788,8 @@ fn execute_startup_restore_job(
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut primary_active_emitted = false;
     let mut primary_restored_active: usize = 0;
+    let mut primary_secondary_orig_idx: Option<usize> = None;
+    let mut primary_doc_split_ratio: Option<f32> = None;
     let mut primary_remaining: Vec<PreparedRestoredTab> = Vec::new();
     let mut primary_sidebar_open = false;
     let mut primary_pinned_folder_root: Option<PathBuf> = None;
@@ -1757,6 +1798,8 @@ fn execute_startup_restore_job(
     if let Some(win0) = manifest.windows.first() {
         primary_sidebar_open = win0.sidebar_open;
         primary_pinned_folder_root = win0.pinned_folder_root.clone();
+        primary_secondary_orig_idx = win0.secondary_tab_index;
+        primary_doc_split_ratio = win0.doc_split_ratio;
         let handled_priority_idx = if !win0.tabs.is_empty() {
             let priority_idx = if win0.active < win0.tabs.len() {
                 win0.active
@@ -1842,6 +1885,8 @@ fn execute_startup_restore_job(
         if !tabs.is_empty() {
             secondary_windows.push(PreparedRestoredWindow {
                 active_idx: restored_active,
+                secondary_orig_idx: win.secondary_tab_index,
+                doc_split_ratio: win.doc_split_ratio,
                 tabs,
                 sidebar_open: win.sidebar_open,
                 pinned_folder_root: win.pinned_folder_root.clone(),
@@ -1856,6 +1901,8 @@ fn execute_startup_restore_job(
     emit(StartupRestoreResult::Finished {
         primary_active_emitted,
         primary_restored_active,
+        primary_secondary_orig_idx,
+        primary_doc_split_ratio,
         primary_remaining,
         primary_sidebar_open,
         primary_pinned_folder_root,
@@ -2344,6 +2391,9 @@ impl Default for State {
         Self {
             tabs: vec![Tab::empty(1)],
             active: 0,
+            secondary_tab_id: None,
+            focused_pane: ActivePane::Primary,
+            doc_split_ratio: settings::SPLIT_RATIO_DEFAULT,
             next_tab_id: 2,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
@@ -2486,8 +2536,35 @@ impl State {
         Self::window_title_for_tab(self.active_tab(), self.appearance.language)
     }
 
-    pub(crate) fn active_tab(&self) -> &Tab {
+    pub(crate) fn primary_tab(&self) -> &Tab {
         &self.tabs[self.active]
+    }
+
+    pub(crate) fn secondary_tab_index(&self) -> Option<usize> {
+        let sec_id = self.secondary_tab_id?;
+        let idx = self.tabs.iter().position(|t| t.id == sec_id)?;
+        (idx != self.active).then_some(idx)
+    }
+
+    pub(crate) fn secondary_tab(&self) -> Option<&Tab> {
+        self.secondary_tab_index().map(|idx| &self.tabs[idx])
+    }
+
+    pub(crate) fn has_secondary_pane(&self) -> bool {
+        self.secondary_tab_index().is_some()
+    }
+
+    pub(crate) fn focused_tab_index(&self) -> usize {
+        if self.focused_pane == ActivePane::Secondary
+            && let Some(sec_idx) = self.secondary_tab_index()
+        {
+            return sec_idx;
+        }
+        self.active
+    }
+
+    pub(crate) fn active_tab(&self) -> &Tab {
+        &self.tabs[self.focused_tab_index()]
     }
 
     pub(crate) fn active_document(&self) -> Option<&OpenDocument> {
@@ -2495,7 +2572,204 @@ impl State {
     }
 
     pub(crate) fn active_document_mut(&mut self) -> Option<&mut OpenDocument> {
-        self.tabs[self.active].as_document_mut()
+        let idx = self.focused_tab_index();
+        self.tabs[idx].as_document_mut()
+    }
+
+    pub(crate) fn document_by_tab_id(&self, tab_id: u64) -> Option<&OpenDocument> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(Tab::as_document)
+    }
+
+    pub(crate) fn document_by_tab_id_mut(&mut self, tab_id: u64) -> Option<&mut OpenDocument> {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .and_then(Tab::as_document_mut)
+    }
+
+    pub(crate) fn sync_pane_scopes(&mut self) {
+        let primary_id = self.tabs.get(self.active).map(|t| t.id);
+        let secondary_id = self.secondary_tab_index().map(|idx| self.tabs[idx].id);
+        for tab in &mut self.tabs {
+            let tab_id = tab.id;
+            if let Some(doc) = tab.as_document_mut() {
+                doc.ui_pane_scope = if secondary_id.is_some() {
+                    if Some(tab_id) == primary_id {
+                        Some((ActivePane::Primary, tab_id))
+                    } else if Some(tab_id) == secondary_id {
+                        Some((ActivePane::Secondary, tab_id))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    pub(crate) fn sanitize_dual_pane_state(&mut self) {
+        if let Some(sec_id) = self.secondary_tab_id {
+            let valid = self
+                .tabs
+                .iter()
+                .position(|t| t.id == sec_id)
+                .is_some_and(|idx| idx != self.active);
+            if !valid {
+                self.secondary_tab_id = None;
+                self.focused_pane = ActivePane::Primary;
+            }
+        } else {
+            self.focused_pane = ActivePane::Primary;
+        }
+        self.doc_split_ratio = settings::sanitize_split_ratio(self.doc_split_ratio);
+        self.sync_pane_scopes();
+    }
+
+    pub(crate) fn focus_pane(&mut self, pane: ActivePane) {
+        let target = if pane == ActivePane::Secondary && self.has_secondary_pane() {
+            ActivePane::Secondary
+        } else {
+            ActivePane::Primary
+        };
+        if self.focused_pane == target {
+            return;
+        }
+        self.commit_active_document_block();
+        self.focused_pane = target;
+        if self.sidebar_open
+            && self.sidebar_mode == SidebarMode::Outline
+            && let Some(doc) = self.active_document_mut()
+            && doc.mode.uses_source_buffer()
+        {
+            doc.refresh_source_headings_if_dirty();
+        }
+        self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+    }
+
+    pub(crate) fn focus_other_pane(&mut self) -> bool {
+        if !self.has_secondary_pane() {
+            return false;
+        }
+        self.focus_pane(self.focused_pane.other());
+        true
+    }
+
+    pub(crate) fn open_tab_to_side(&mut self, tab_id: u64) -> bool {
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.split_drag = None;
+        self.reset_outline_minimap_state();
+        let Some(target_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        self.commit_active_document_block();
+        if target_idx == self.active {
+            // If opening the primary tab to the side, keep primary in place and
+            // pick the next tab as the secondary pane.
+            let other_idx = (self.active + 1) % self.tabs.len();
+            self.secondary_tab_id = Some(self.tabs[other_idx].id);
+        } else {
+            self.secondary_tab_id = Some(tab_id);
+        }
+        self.focused_pane = ActivePane::Secondary;
+        self.sanitize_dual_pane_state();
+        self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+        self.mark_session_manifest_dirty();
+        true
+    }
+
+    pub(crate) fn open_to_side(&mut self) -> bool {
+        self.tab_context_menu = None;
+        self.outline_drag = None;
+        self.split_drag = None;
+        self.reset_outline_minimap_state();
+        self.commit_active_document_block();
+        if self.tabs.len() <= 1 {
+            let id = self.alloc_tab_id();
+            self.tabs.push(Tab::empty(id));
+            self.secondary_tab_id = Some(id);
+            self.focused_pane = ActivePane::Secondary;
+            self.sanitize_dual_pane_state();
+            self.sync_active_document_text_scale();
+            self.mark_session_manifest_dirty();
+            return true;
+        }
+        if let Some(sec_idx) = self.secondary_tab_index() {
+            // Cycle secondary to another tab if available, otherwise focus secondary.
+            let next_idx = (sec_idx + 1) % self.tabs.len();
+            if next_idx != self.active {
+                self.secondary_tab_id = Some(self.tabs[next_idx].id);
+            }
+            self.focused_pane = ActivePane::Secondary;
+            self.sanitize_dual_pane_state();
+            self.sync_active_document_text_scale();
+            self.sync_auto_folder_root();
+            self.mark_session_manifest_dirty();
+            return true;
+        }
+        let other_idx = (self.active + 1) % self.tabs.len();
+        let other_id = self.tabs[other_idx].id;
+        self.open_tab_to_side(other_id)
+    }
+
+    pub(crate) fn swap_split_panes(&mut self) -> bool {
+        let Some(sec_idx) = self.secondary_tab_index() else {
+            return false;
+        };
+        self.tab_context_menu = None;
+        self.split_drag = None;
+        self.commit_active_document_block();
+        let old_primary_id = self.tabs[self.active].id;
+        self.active = sec_idx;
+        self.secondary_tab_id = Some(old_primary_id);
+        self.focused_pane = self.focused_pane.other();
+        self.sanitize_dual_pane_state();
+        self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+        self.mark_session_manifest_dirty();
+        true
+    }
+
+    pub(crate) fn close_secondary_pane(&mut self) -> bool {
+        if !self.has_secondary_pane() {
+            return false;
+        }
+        self.tab_context_menu = None;
+        self.split_drag = None;
+        self.commit_active_document_block();
+        self.secondary_tab_id = None;
+        self.focused_pane = ActivePane::Primary;
+        self.sanitize_dual_pane_state();
+        self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+        self.mark_session_manifest_dirty();
+        true
+    }
+
+    pub(crate) fn close_primary_pane(&mut self) -> bool {
+        let Some(sec_idx) = self.secondary_tab_index() else {
+            return false;
+        };
+        self.tab_context_menu = None;
+        self.split_drag = None;
+        self.commit_active_document_block();
+        self.active = sec_idx;
+        self.secondary_tab_id = None;
+        self.focused_pane = ActivePane::Primary;
+        self.sanitize_dual_pane_state();
+        self.sync_active_document_text_scale();
+        self.sync_auto_folder_root();
+        self.mark_session_manifest_dirty();
+        true
     }
 
     pub(crate) fn has_unsaved_documents(&self) -> bool {
@@ -2720,7 +2994,9 @@ impl State {
                     && let Some(idx) = doc.blocks.position_by_id(block_id)
                     && let Some(row_key) = doc.cached_row_keys.get(idx).cloned()
                 {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scroll_key = doc.document_scroll_key();
+                    let scoped_row = doc.scoped_row_key(&row_key);
+                    tx.scroll_center_in(scroll_key, scoped_row);
                 }
             }
             DocumentMode::Source | DocumentMode::Split => {
@@ -2731,7 +3007,8 @@ impl State {
                 }
                 doc.typewriter_last_source_line = Some(line);
                 let target_y = doc.source_typewriter_scroll_y();
-                tx.scroll_to_y("source-scroll", target_y);
+                let source_scroll_key = doc.source_scroll_key();
+                tx.scroll_to_y(source_scroll_key, target_y);
             }
         }
     }
@@ -4556,7 +4833,12 @@ impl State {
         self.reset_outline_minimap_state();
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
-        self.active = self.tabs.len() - 1;
+        if self.focused_pane == ActivePane::Secondary && self.has_secondary_pane() {
+            self.secondary_tab_id = Some(id);
+        } else {
+            self.active = self.tabs.len() - 1;
+        }
+        self.sanitize_dual_pane_state();
     }
 
     pub(crate) fn select_tab_by_id(&mut self, id: &str) {
@@ -4565,7 +4847,23 @@ impl State {
         self.reset_outline_minimap_state();
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
-            self.active = idx;
+            let clicked_tab_id = self.tabs[idx].id;
+            if self.has_secondary_pane() {
+                if self.focused_pane == ActivePane::Secondary {
+                    if idx == self.active {
+                        self.focused_pane = ActivePane::Primary;
+                    } else {
+                        self.secondary_tab_id = Some(clicked_tab_id);
+                    }
+                } else if self.secondary_tab_id == Some(clicked_tab_id) {
+                    self.focused_pane = ActivePane::Secondary;
+                } else {
+                    self.active = idx;
+                }
+            } else {
+                self.active = idx;
+            }
+            self.sanitize_dual_pane_state();
             if self.sidebar_open
                 && self.sidebar_mode == SidebarMode::Outline
                 && let Some(doc) = self.active_document_mut()
@@ -4593,11 +4891,16 @@ impl State {
         if self.tabs.len() > 1 {
             self.tabs.remove(idx);
             self.clear_tab_io_activity(closing_tab_id);
+            if self.secondary_tab_id == Some(closing_tab_id) {
+                self.secondary_tab_id = None;
+                self.focused_pane = ActivePane::Primary;
+            }
             if idx < self.active {
                 self.active -= 1;
             } else if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
             }
+            self.sanitize_dual_pane_state();
             self.sync_active_document_text_scale();
             self.errors.clear_for_tab_save(closing_tab_id);
             self.mark_session_manifest_dirty();
@@ -4605,6 +4908,9 @@ impl State {
             self.tabs[0].content = TabContent::Empty;
             self.clear_tab_io_activity(closing_tab_id);
             self.active = 0;
+            self.secondary_tab_id = None;
+            self.focused_pane = ActivePane::Primary;
+            self.sanitize_dual_pane_state();
             self.errors.clear_for_tab_save(closing_tab_id);
             self.mark_session_manifest_dirty();
         }
@@ -4633,6 +4939,9 @@ impl State {
         }
         self.tabs.push(keep);
         self.active = 0;
+        self.secondary_tab_id = None;
+        self.focused_pane = ActivePane::Primary;
+        self.sanitize_dual_pane_state();
         self.sync_active_document_text_scale();
         for (_, draft_id) in removed {
             if let Some(draft_id) = draft_id {
@@ -4663,6 +4972,7 @@ impl State {
             self.clear_tab_io_activity(*removed_id);
         }
         self.active = self.active.saturating_sub(idx);
+        self.sanitize_dual_pane_state();
         self.sync_active_document_text_scale();
         for (_, draft_id) in removed {
             if let Some(draft_id) = draft_id {
@@ -4693,6 +5003,7 @@ impl State {
             self.clear_tab_io_activity(*removed_id);
         }
         self.active = self.active.min(idx);
+        self.sanitize_dual_pane_state();
         self.sync_active_document_text_scale();
         for (_, draft_id) in removed {
             if let Some(draft_id) = draft_id {
@@ -6209,23 +6520,29 @@ impl State {
     pub(crate) fn snapshot_session_manifest(&self, clean_shutdown: bool) -> SessionManifest {
         let mut windows = Vec::new();
         for key in self.open_window_keys_ordered() {
-            let Some((tabs, active, sidebar_open, folder_tree)) = (if key == self.loaded_window {
-                Some((
-                    &self.tabs,
-                    self.active,
-                    self.sidebar_open,
-                    &self.folder_tree,
-                ))
-            } else {
-                self.other_windows.get(&key).map(|slot| {
-                    (
-                        &slot.tabs,
-                        slot.active,
-                        slot.sidebar_open,
-                        &slot.folder_tree,
-                    )
+            let Some((tabs, active, secondary_tab_id, doc_split_ratio, sidebar_open, folder_tree)) =
+                (if key == self.loaded_window {
+                    Some((
+                        &self.tabs,
+                        self.active,
+                        self.secondary_tab_id,
+                        self.doc_split_ratio,
+                        self.sidebar_open,
+                        &self.folder_tree,
+                    ))
+                } else {
+                    self.other_windows.get(&key).map(|slot| {
+                        (
+                            &slot.tabs,
+                            slot.active,
+                            slot.secondary_tab_id,
+                            slot.doc_split_ratio,
+                            slot.sidebar_open,
+                            &slot.folder_tree,
+                        )
+                    })
                 })
-            }) else {
+            else {
                 continue;
             };
             let pinned_folder_root = if folder_tree.pinned {
@@ -6274,12 +6591,19 @@ impl State {
             } else {
                 active.min(persisted_tabs.len() - 1)
             };
+            let secondary_tab_index = secondary_tab_id
+                .and_then(|sec_id| tabs.iter().position(|t| t.id == sec_id))
+                .filter(|&idx| idx != active && idx < persisted_tabs.len());
+            let doc_split_ratio =
+                secondary_tab_index.map(|_| settings::sanitize_split_ratio(doc_split_ratio));
             windows.push(PersistedWindow {
                 key,
                 active,
                 tabs: persisted_tabs,
                 sidebar_open,
                 pinned_folder_root,
+                secondary_tab_index,
+                doc_split_ratio,
             });
         }
         SessionManifest {
@@ -6526,11 +6850,14 @@ impl State {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_restored_secondary_window_with_key(
         &mut self,
         new_key: String,
         tabs: Vec<Tab>,
         active: usize,
+        secondary_tab_id: Option<u64>,
+        doc_split_ratio: Option<f32>,
         sidebar_open: bool,
         pinned_folder_root: Option<PathBuf>,
         tx: &mut Tx,
@@ -6541,10 +6868,21 @@ impl State {
             .get(active.min(tabs.len().saturating_sub(1)))
             .map(|tab| Self::window_title_for_tab(tab, self.appearance.language))
             .unwrap_or_else(|| "mdx".to_owned());
-        self.other_windows.insert(
-            new_key.clone(),
-            WindowSlot::with_tabs_and_sidebar(tabs, active, sidebar_open, pinned_folder_root),
-        );
+        let mut slot =
+            WindowSlot::with_tabs_and_sidebar(tabs, active, sidebar_open, pinned_folder_root);
+        if let Some(sec_id) = secondary_tab_id
+            && slot
+                .tabs
+                .iter()
+                .position(|t| t.id == sec_id)
+                .is_some_and(|idx| idx != slot.active)
+        {
+            slot.secondary_tab_id = Some(sec_id);
+        }
+        if let Some(ratio) = doc_split_ratio {
+            slot.doc_split_ratio = settings::sanitize_split_ratio(ratio);
+        }
+        self.other_windows.insert(new_key.clone(), slot);
         let spec = crate::windows::build_secondary_window_spec(new_key.clone(), title, size, None);
         let handle = tx.open_shared_window(spec);
         let focus_seq = self.next_focus_seq;
@@ -6764,6 +7102,8 @@ impl State {
                 StartupRestoreResult::Finished {
                     primary_active_emitted,
                     mut primary_restored_active,
+                    mut primary_secondary_orig_idx,
+                    mut primary_doc_split_ratio,
                     mut primary_remaining,
                     mut primary_sidebar_open,
                     mut primary_pinned_folder_root,
@@ -6781,12 +7121,15 @@ impl State {
                         let promoted = secondary_windows.remove(0);
                         primary_remaining = promoted.tabs;
                         primary_restored_active = promoted.active_idx;
+                        primary_secondary_orig_idx = promoted.secondary_orig_idx;
+                        primary_doc_split_ratio = promoted.doc_split_ratio;
                         primary_sidebar_open = promoted.sidebar_open;
                         primary_pinned_folder_root = promoted.pinned_folder_root;
                     }
 
                     let primary_has_restored_window =
                         primary_active_emitted || !primary_remaining.is_empty();
+                    let mut primary_restored_secondary_tab_id: Option<u64> = None;
 
                     if let (Some(anchor_tab_id), Some(anchor_orig_idx)) = (
                         restore_state.primary_active_tab_id,
@@ -6798,9 +7141,9 @@ impl State {
                             let orig_idx = prepared.orig_idx;
                             let MaterializedRestoredTab {
                                 new_tab,
+                                dedup_match,
                                 recovered,
                                 conflict,
-                                ..
                             } = self.materialize_prepared_tab(PRIMARY_WINDOW_KEY, prepared);
                             if let Some(r) = recovered {
                                 restore_state.primary_recovered_tabs.push((orig_idx, r));
@@ -6809,11 +7152,19 @@ impl State {
                                 restore_state.primary_conflicts.push((orig_idx, c));
                             }
                             if let Some(tab) = new_tab {
+                                if primary_secondary_orig_idx == Some(orig_idx) {
+                                    primary_restored_secondary_tab_id = Some(tab.id);
+                                }
                                 if orig_idx < anchor_orig_idx {
                                     before_tabs.push(tab);
                                 } else {
                                     after_tabs.push(tab);
                                 }
+                            } else if primary_secondary_orig_idx == Some(orig_idx)
+                                && let Some((win_key, existing_id)) = dedup_match
+                                && win_key == PRIMARY_WINDOW_KEY
+                            {
+                                primary_restored_secondary_tab_id = Some(existing_id);
                             }
                         }
                         if !before_tabs.is_empty() || !after_tabs.is_empty() {
@@ -6861,6 +7212,9 @@ impl State {
                                 restore_state.primary_conflicts.push((orig_idx, c));
                             }
                             if let Some(tab) = new_tab {
+                                if primary_secondary_orig_idx == Some(orig_idx) {
+                                    primary_restored_secondary_tab_id = Some(tab.id);
+                                }
                                 if idx == primary_restored_active {
                                     adjusted_active = new_tabs.len();
                                 }
@@ -6890,6 +7244,15 @@ impl State {
                     }
 
                     if primary_has_restored_window {
+                        self.with_window_slot(PRIMARY_WINDOW_KEY, |s| {
+                            if let Some(sec_id) = primary_restored_secondary_tab_id {
+                                s.secondary_tab_id = Some(sec_id);
+                            }
+                            if let Some(ratio) = primary_doc_split_ratio {
+                                s.doc_split_ratio = settings::sanitize_split_ratio(ratio);
+                            }
+                            s.sanitize_dual_pane_state();
+                        });
                         self.apply_restored_primary_sidebar(
                             primary_sidebar_open,
                             primary_pinned_folder_root,
@@ -6902,9 +7265,13 @@ impl State {
                         let candidate_key = format!("win-{}", self.next_window_id);
                         let mut new_tabs: Vec<Tab> = Vec::new();
                         let mut adjusted_active: usize = 0;
+                        let mut restored_sec_tab_id: Option<u64> = None;
                         let sec_sidebar_open = sec_win.sidebar_open;
                         let sec_pinned_folder_root = sec_win.pinned_folder_root;
+                        let sec_secondary_orig_idx = sec_win.secondary_orig_idx;
+                        let sec_doc_split_ratio = sec_win.doc_split_ratio;
                         for (idx, prepared) in sec_win.tabs.into_iter().enumerate() {
+                            let orig_idx = prepared.orig_idx;
                             let MaterializedRestoredTab {
                                 new_tab,
                                 recovered,
@@ -6918,6 +7285,9 @@ impl State {
                                 secondary_conflicts.push(c);
                             }
                             if let Some(tab) = new_tab {
+                                if sec_secondary_orig_idx == Some(orig_idx) {
+                                    restored_sec_tab_id = Some(tab.id);
+                                }
                                 if idx == sec_win.active_idx {
                                     adjusted_active = new_tabs.len();
                                 }
@@ -6931,6 +7301,8 @@ impl State {
                                 candidate_key,
                                 new_tabs,
                                 active,
+                                restored_sec_tab_id,
+                                sec_doc_split_ratio,
                                 sec_sidebar_open,
                                 sec_pinned_folder_root,
                                 tx,
@@ -7033,6 +7405,8 @@ impl State {
             key: String,
             tabs: Vec<Tab>,
             active: usize,
+            secondary_tab_id: Option<u64>,
+            doc_split_ratio: Option<f32>,
             sidebar_open: bool,
             pinned_folder_root: Option<PathBuf>,
         }
@@ -7042,6 +7416,7 @@ impl State {
         for win in &manifest.windows {
             let mut new_tabs: Vec<Tab> = Vec::new();
             let mut restored_active: usize = 0;
+            let mut restored_secondary_tab_id: Option<u64> = None;
 
             for (orig_idx, ptab) in win.tabs.iter().enumerate() {
                 let Some(prepared) = prepare_restored_tab(
@@ -7091,6 +7466,9 @@ impl State {
                 if orig_idx == win.active {
                     restored_active = new_tabs.len();
                 }
+                if win.secondary_tab_index == Some(orig_idx) {
+                    restored_secondary_tab_id = Some(tab_id);
+                }
                 new_tabs.push(tab);
             }
 
@@ -7099,6 +7477,8 @@ impl State {
                     key: win.key.clone(),
                     tabs: new_tabs,
                     active: restored_active,
+                    secondary_tab_id: restored_secondary_tab_id,
+                    doc_split_ratio: win.doc_split_ratio,
                     sidebar_open: win.sidebar_open,
                     pinned_folder_root: win.pinned_folder_root.clone(),
                 });
@@ -7110,6 +7490,12 @@ impl State {
             if !primary_restored {
                 self.tabs = restored.tabs;
                 self.active = restored.active.min(self.tabs.len().saturating_sub(1));
+                self.secondary_tab_id = restored.secondary_tab_id;
+                self.focused_pane = ActivePane::Primary;
+                if let Some(ratio) = restored.doc_split_ratio {
+                    self.doc_split_ratio = settings::sanitize_split_ratio(ratio);
+                }
+                self.sanitize_dual_pane_state();
                 self.apply_restored_primary_sidebar(
                     restored.sidebar_open,
                     restored.pinned_folder_root,
@@ -7132,6 +7518,8 @@ impl State {
                     new_key,
                     restored.tabs,
                     restored.active,
+                    restored.secondary_tab_id,
+                    restored.doc_split_ratio,
                     restored.sidebar_open,
                     restored.pinned_folder_root,
                     tx,
@@ -7382,12 +7770,13 @@ impl State {
         if reorder.from >= len || reorder.to >= len || reorder.from == reorder.to {
             return;
         }
-        let active_id = self.active_tab().id;
+        let primary_id = self.tabs[self.active].id;
         let tab = self.tabs.remove(reorder.from);
         self.tabs.insert(reorder.to, tab);
-        if let Some(idx) = self.tabs.iter().position(|t| t.id == active_id) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == primary_id) {
             self.active = idx;
         }
+        self.sanitize_dual_pane_state();
         self.mark_session_manifest_dirty();
     }
 
@@ -7400,9 +7789,10 @@ impl State {
             return;
         }
         self.commit_active_document_block();
-        self.active = (self.active as isize + delta).rem_euclid(len as isize) as usize;
-        self.sync_active_document_text_scale();
-        self.sync_auto_folder_root();
+        let cur_idx = self.focused_tab_index();
+        let next_idx = (cur_idx as isize + delta).rem_euclid(len as isize) as usize;
+        let next_id = self.tabs[next_idx].key_id();
+        self.select_tab_by_id(&next_id);
         self.mark_session_manifest_dirty();
     }
 
@@ -7431,21 +7821,26 @@ impl State {
             {
                 **existing = doc;
             }
-            self.active = idx;
+            let existing_key = self.tabs[idx].key_id();
+            self.select_tab_by_id(&existing_key);
             self.mark_session_manifest_dirty();
-            self.sync_active_document_text_scale();
-            self.sync_auto_folder_root();
             self.reconcile_file_watcher();
             return;
         }
         self.commit_active_document_block();
         if self.active_tab().is_empty() {
-            self.tabs[self.active].content = TabContent::Document(Box::new(doc));
+            let idx = self.focused_tab_index();
+            self.tabs[idx].content = TabContent::Document(Box::new(doc));
         } else {
             let id = self.alloc_tab_id();
             self.tabs.push(Tab::document(id, doc));
-            self.active = self.tabs.len() - 1;
+            if self.focused_pane == ActivePane::Secondary && self.has_secondary_pane() {
+                self.secondary_tab_id = Some(id);
+            } else {
+                self.active = self.tabs.len() - 1;
+            }
         }
+        self.sanitize_dual_pane_state();
         self.mark_session_manifest_dirty();
         self.sync_active_document_text_scale();
         self.sync_auto_folder_root();
@@ -9098,7 +9493,9 @@ impl State {
                     doc.blocks.map_source_offset_to_block(nav.byte_offset)
                     && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
                 {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    let scroll_key = doc.document_scroll_key();
+                    let scoped_row = doc.scoped_row_key(&row_key);
+                    tx.scroll_center_in(scroll_key, scoped_row);
                 }
             }
         }
