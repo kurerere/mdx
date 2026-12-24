@@ -49068,4 +49068,216 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             );
         }
     }
+
+    #[test]
+    fn refresh_block_metadata_updates_footnote_index_incrementally_for_sparse_and_splice() {
+        let mut md = String::new();
+        for i in 0..80 {
+            md.push_str(&format!("Paragraph {i} without footnotes.\n\n"));
+        }
+        md.push_str("Paragraph with ref[^a].\n\n[^a]: Footnote A definition.\n");
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("footnotes-incremental.md"));
+        doc.switch_to_preview();
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+        assert!(doc.blocks.has_footnote_def("a"));
+        assert!(doc.blocks.has_footnote_ref("a"));
+
+        // 1. PendingMetadataDelta::None must perform zero footnote slot scans and zero rebuilds.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_none = doc.blocks.footnote_index_rev();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_rev(), rev_before_none);
+
+        // 2. Sparse edit without changing footnote labels must scan only 1 slot, not rebuild,
+        //    and keep footnote_index_rev stable.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_noop_sparse = doc.blocks.footnote_index_rev();
+        if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5)
+        {
+            edit.text.push_str(" edited plain text");
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(doc.blocks.footnote_index_rev(), rev_before_noop_sparse);
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 3. Sparse edit adding a new footnote ref updates index incrementally and bumps rev once.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_ref_add = doc.blocks.footnote_index_rev();
+        if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5)
+        {
+            edit.text.push_str(" [^b]");
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(
+            doc.blocks.footnote_index_rev(),
+            rev_before_ref_add.wrapping_add(1)
+        );
+        assert!(doc.blocks.has_footnote_ref("b"));
+        assert_eq!(
+            doc.blocks.find_footnote_ref_block_id("b"),
+            doc.blocks.id_at(5)
+        );
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 4. Sparse 1-for-1 splice_slots reusing the same block ID (as in undo/redo) with the same
+        //    footnote label must keep the block indexed and keep rev stable.
+        let ref_idx = 80;
+        let orig_ref_snap = doc
+            .blocks
+            .snapshot_slot(ref_idx)
+            .expect("ref slot snapshot");
+        let orig_ref_id = doc.blocks.id_at(ref_idx).expect("ref block id");
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_reuse = doc.blocks.footnote_index_rev();
+        doc.blocks
+            .splice_slots(ref_idx, 1, vec![orig_ref_snap.clone()]);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(doc.blocks.footnote_index_rev(), rev_before_reuse);
+        assert!(doc.blocks.has_footnote_ref("a"));
+        assert_eq!(
+            doc.blocks.find_footnote_ref_block_id("a"),
+            Some(orig_ref_id)
+        );
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 5. Splice insert of a new FootnoteDef updates index incrementally without rebuild.
+        let new_def_id = doc.alloc_block_id();
+        let new_def = crate::rich_md::EditorBlock::FootnoteDef {
+            id: new_def_id,
+            label: "b".to_owned(),
+            edit: crate::rich_md::new_rich_edit("Footnote B definition.".to_owned(), Vec::new()),
+        };
+        let insert_idx = doc.blocks.len();
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_def_insert = doc.blocks.footnote_index_rev();
+        doc.blocks.splice_blocks(insert_idx, 0, vec![new_def]);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(
+            doc.blocks.footnote_index_rev(),
+            rev_before_def_insert.wrapping_add(1)
+        );
+        assert!(doc.blocks.has_footnote_def("b"));
+        assert_eq!(doc.blocks.find_footnote_def_id("b"), Some(new_def_id));
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 6. Splice delete of the newly inserted FootnoteDef removes it without scanning any slots.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_def_delete = doc.blocks.footnote_index_rev();
+        doc.blocks.splice_slots(insert_idx, 1, Vec::new());
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 0);
+        assert_eq!(
+            doc.blocks.footnote_index_rev(),
+            rev_before_def_delete.wrapping_add(1)
+        );
+        assert!(!doc.blocks.has_footnote_def("b"));
+        assert_eq!(doc.blocks.find_footnote_def_id("b"), None);
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+    }
+
+    #[test]
+    fn refresh_block_metadata_full_and_restore_block_ids_rebuild_footnote_index() {
+        let md = "Intro[^1].\n\nBody.\n\n[^1]: First note.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("footnotes-full.md"));
+        doc.switch_to_preview();
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // Force inconsistent cache lengths so refresh_block_metadata takes the Full fallback arm.
+        doc.cached_row_heights.pop();
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 1);
+        assert_eq!(
+            doc.blocks.footnote_index_slot_scan_count(),
+            doc.blocks.len()
+        );
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // Verify restore_block_ids rebuilds FootnoteIndex with the restored IDs.
+        let restored_ids: Vec<u64> = (0..doc.blocks.len()).map(|i| 500 + i as u64).collect();
+        doc.blocks.reset_footnote_index_rebuild_count();
+        assert!(doc.blocks.restore_block_ids(&restored_ids));
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 1);
+        assert_eq!(doc.blocks.find_footnote_ref_block_id("1"), Some(500));
+        assert_eq!(doc.blocks.find_footnote_def_id("1"), Some(502));
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // Subsequent refresh_block_metadata handles the PendingMetadataDelta::Full set by restore_block_ids.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 1);
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+    }
+
+    #[test]
+    fn large_document_structural_footnote_updates_scale_with_delta_not_doc_size() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..2_000 {
+            if i % 20 == 0 {
+                md.push_str(&format!("Paragraph {i} with footnote[^fn{i}].\n\n"));
+            } else {
+                md.push_str(&format!("Paragraph {i} body text.\n\n"));
+            }
+        }
+        md.push_str("[^fn0]: Root note.\n");
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("large-footnotes.md"));
+        doc.switch_to_preview();
+        let total_blocks = doc.blocks.len();
+        assert!(total_blocks >= 2_000);
+
+        // Perform a structural splice inserting 2 blocks in the middle of the 2,000+ block doc.
+        let id1 = doc.alloc_block_id();
+        let id2 = doc.alloc_block_id();
+        let b1 = crate::rich_md::EditorBlock::Rich {
+            id: id1,
+            kind: crate::rich_md::RichBlockKind::Paragraph,
+            edit: crate::rich_md::new_rich_edit("Inserted[^new_note].".to_owned(), Vec::new()),
+        };
+        let b2 = crate::rich_md::EditorBlock::FootnoteDef {
+            id: id2,
+            label: "new_note".to_owned(),
+            edit: crate::rich_md::new_rich_edit("Inserted definition.".to_owned(), Vec::new()),
+        };
+
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        doc.blocks.splice_blocks(1_000, 0, vec![b1, b2]);
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.blocks.footnote_index_rebuild_count(),
+            0,
+            "structural splice on large document must not rebuild full footnote index"
+        );
+        assert_eq!(
+            doc.blocks.footnote_index_slot_scan_count(),
+            2,
+            "structural splice of 2 blocks must scan only 2 slots, not {total_blocks}"
+        );
+        assert!(doc.blocks.has_footnote_ref("new_note"));
+        assert!(doc.blocks.has_footnote_def("new_note"));
+        assert_eq!(doc.blocks.find_footnote_ref_block_id("new_note"), Some(id1));
+        assert_eq!(doc.blocks.find_footnote_def_id("new_note"), Some(id2));
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+    }
 }
