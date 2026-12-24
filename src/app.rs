@@ -5414,37 +5414,44 @@ impl State {
                         }
                         continue;
                     }
-                    let loaded = self.with_window_slot(&window_key, |s| match outcome {
-                        Ok(doc) => {
-                            s.outline_drag = None;
-                            s.outline_minimap_open = false;
-                            s.open_document_in_tab(*doc);
-                            s.errors.clear_for_path(&path);
-                            record_recent(&mut s.recent, path);
-                            s.apply_pending_search_navigation(tx);
-                            true
-                        }
-                        Err(e) => {
-                            if s.workspace_search
-                                .pending_navigation
-                                .as_ref()
-                                .is_some_and(|nav| nav.path == path)
-                            {
-                                s.workspace_search.pending_navigation = None;
+                    let (loaded, pruned_recent) =
+                        self.with_window_slot(&window_key, |s| match outcome {
+                            Ok(doc) => {
+                                s.outline_drag = None;
+                                s.outline_minimap_open = false;
+                                s.open_document_in_tab(*doc);
+                                s.errors.clear_for_path(&path);
+                                record_recent(&mut s.recent, path);
+                                s.apply_pending_search_navigation(tx);
+                                (true, false)
                             }
-                            s.push_error(AppError::read_file(path, &e, None, false));
-                            false
-                        }
-                    });
+                            Err(e) => {
+                                if s.workspace_search
+                                    .pending_navigation
+                                    .as_ref()
+                                    .is_some_and(|nav| nav.path == path)
+                                {
+                                    s.workspace_search.pending_navigation = None;
+                                }
+                                let pruned = e.kind() == std::io::ErrorKind::NotFound
+                                    && prune_recent_path(&mut s.recent, &path);
+                                s.push_error(AppError::read_file(path, &e, None, false));
+                                (false, pruned)
+                            }
+                        });
                     match persist {
-                        OpenPersistPolicy::None => {}
+                        OpenPersistPolicy::None => {
+                            if pruned_recent {
+                                self.persist_config();
+                            }
+                        }
                         OpenPersistPolicy::Immediate => {
-                            if loaded {
+                            if loaded || pruned_recent {
                                 self.persist_config();
                             }
                         }
                         OpenPersistPolicy::Batch(batch_id) => {
-                            self.complete_open_batch_item(batch_id, loaded);
+                            self.complete_open_batch_item(batch_id, loaded || pruned_recent);
                         }
                     }
                     changed = true;
@@ -8065,6 +8072,32 @@ impl State {
         }
     }
 
+    pub(crate) fn remove_recent_file(&mut self, path: &Path) {
+        if prune_recent_path(&mut self.recent, path) {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn clear_recent_files(&mut self) {
+        if !self.recent.is_empty() {
+            self.recent.clear();
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn remove_recent_folder(&mut self, path: &Path) {
+        if prune_recent_path(&mut self.recent_folders, path) {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn clear_recent_folders(&mut self) {
+        if !self.recent_folders.is_empty() {
+            self.recent_folders.clear();
+            self.persist_config();
+        }
+    }
+
     pub(crate) fn sync_auto_folder_root(&mut self) {
         if self.folder_tree.pinned {
             return;
@@ -9619,8 +9652,12 @@ impl State {
                 s.folder_tree.prune_deleted_path(deleted_path);
             });
         }
+        let recent_len = self.recent.len();
         self.recent
             .retain(|p| !path_matches_or_descends(p, deleted_path));
+        if self.recent.len() != recent_len {
+            self.persist_config();
+        }
         self.mark_session_manifest_dirty();
     }
 
@@ -10083,6 +10120,12 @@ pub(crate) fn parent_name(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn prune_recent_path(recent: &mut Vec<PathBuf>, path: &Path) -> bool {
+    let before = recent.len();
+    recent.retain(|p| p != path);
+    recent.len() != before
+}
+
 pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
     recent.retain(|p| p != &path);
     recent.insert(0, path);
@@ -10217,6 +10260,12 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
             true
         }
         Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound && prune_recent_path(&mut s.recent, path) {
+                match persist {
+                    OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
+                    OpenPersistPolicy::Immediate | OpenPersistPolicy::None => s.persist_config(),
+                }
+            }
             s.push_error(AppError::read_file(path.to_path_buf(), &e, None, false));
             false
         }

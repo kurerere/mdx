@@ -49546,6 +49546,385 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn missing_recent_file_sync_open_prunes_recent_persists_config_and_updates_palette() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let existing = dir.path().join("existing.md");
+        let missing = dir.path().join("deleted.md");
+        std::fs::write(&existing, "# Existing\n").expect("write existing");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.recent = vec![missing.clone(), existing.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("recent-0").is_some());
+        assert!(rt.find("recent-1").is_some());
+        let before_palette =
+            crate::palette::palette_items(&rt.state, crate::palette::CommandPaletteMode::Files, "");
+        assert!(
+            before_palette
+                .iter()
+                .any(|item| matches!(item, crate::palette::PaletteItem::File { path, .. } if path == &missing)),
+            "missing file should initially appear in Quick Switcher"
+        );
+
+        click(&mut rt, "recent-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent, vec![existing.clone()]);
+        assert!(
+            rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &missing
+            )),
+            "expected AppError::ReadFile for missing recent file"
+        );
+        assert!(rt.find("recent-0").is_some());
+        assert!(rt.find("recent-1").is_none());
+
+        let after_palette =
+            crate::palette::palette_items(&rt.state, crate::palette::CommandPaletteMode::Files, "");
+        assert!(
+            !after_palette
+                .iter()
+                .any(|item| matches!(item, crate::palette::PaletteItem::File { path, .. } if path == &missing)),
+            "missing file should be removed from Quick Switcher after sync NotFound"
+        );
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after sync recent prune");
+        assert_eq!(loaded.recent, vec![existing]);
+    }
+
+    #[test]
+    fn missing_recent_file_async_open_prunes_recent_persists_config_and_updates_palette() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let existing = dir.path().join("existing.md");
+        let missing = dir.path().join("missing-async.md");
+        std::fs::write(&existing, "# Existing\n").expect("write existing");
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let state = State {
+            force_async_doc_io: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.update(|s, _| {
+            s.reset_to_empty();
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.recent = vec![missing.clone(), existing.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "recent-0");
+        rt.frame(1.0 / 60.0);
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent, vec![existing.clone()]);
+        assert!(
+            rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &missing
+            )),
+            "expected AppError::ReadFile for missing async recent file"
+        );
+        assert!(rt.find("recent-0").is_some());
+        assert!(rt.find("recent-1").is_none());
+
+        let after_palette =
+            crate::palette::palette_items(&rt.state, crate::palette::CommandPaletteMode::Files, "");
+        assert!(
+            !after_palette
+                .iter()
+                .any(|item| matches!(item, crate::palette::PaletteItem::File { path, .. } if path == &missing)),
+            "missing file should be removed from Quick Switcher after async NotFound"
+        );
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after async recent prune");
+        assert_eq!(loaded.recent, vec![existing]);
+    }
+
+    #[test]
+    fn non_not_found_open_error_retains_recent_file_in_sync_and_async_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        // Opening a directory with std::fs::read_to_string fails with IsADirectory/PermissionDenied
+        // (never NotFound) across Linux, macOS, and Windows.
+        let unreadable_dir = dir.path().join("not-a-file.md");
+        std::fs::create_dir_all(&unreadable_dir).expect("create dir");
+
+        // Sync path
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![unreadable_dir.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            load_file(s, &unreadable_dir);
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent, vec![unreadable_dir.clone()]);
+        assert!(
+            rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &unreadable_dir
+            )),
+            "expected AppError::ReadFile on sync non-NotFound error"
+        );
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config still readable");
+        assert_eq!(loaded.recent, vec![unreadable_dir.clone()]);
+
+        // Async path
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let state = State {
+            force_async_doc_io: true,
+            ..State::default()
+        };
+        let mut async_rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        async_rt.update(|s, _| {
+            s.reset_to_empty();
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![unreadable_dir.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        async_rt.frame(1.0 / 60.0);
+
+        async_rt.update(|s, _| {
+            load_file(s, &unreadable_dir);
+        });
+        async_rt.frame(1.0 / 60.0);
+        async_rt.state.doc_io_worker.flush();
+        async_rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+            s.flush_config_sync();
+        });
+        async_rt.frame(1.0 / 60.0);
+
+        assert_eq!(async_rt.state.recent, vec![unreadable_dir.clone()]);
+        assert!(
+            async_rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &unreadable_dir
+            )),
+            "expected AppError::ReadFile on async non-NotFound error"
+        );
+    }
+
+    #[test]
+    fn in_app_delete_prunes_recent_files_and_persists_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let file_a = dir.path().join("a.md");
+        let file_b = dir.path().join("b.md");
+        std::fs::write(&file_a, "# A\n").expect("write a");
+        std::fs::write(&file_b, "# B\n").expect("write b");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![file_a.clone(), file_b.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            s.sync_open_tabs_for_delete(&file_a, None);
+            s.flush_config_sync();
+        });
+
+        assert_eq!(rt.state.recent, vec![file_b.clone()]);
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after in-app delete");
+        assert_eq!(loaded.recent, vec![file_b]);
+    }
+
+    #[test]
+    fn empty_state_recent_list_controls_remove_clear_tooltips_and_i18n() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let alpha_dir = dir.path().join("alpha");
+        let beta_dir = dir.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).expect("create alpha");
+        std::fs::create_dir_all(&beta_dir).expect("create beta");
+        let file_a = alpha_dir.join("README.md");
+        let file_b = beta_dir.join("README.md");
+        std::fs::write(&file_a, "# Alpha\n").expect("write a");
+        std::fs::write(&file_b, "# Beta\n").expect("write b");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![file_a.clone(), file_b.clone()];
+            s.recent_folders = vec![alpha_dir.clone(), beta_dir.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+
+        // Verify localized labels, sibling accessible buttons, and full-path tooltips in EN and ZH.
+        let en = strings(Language::En);
+        let zh = strings(Language::Zh);
+        assert_ne!(en.clear_recent, zh.clear_recent);
+        assert_ne!(en.clear_recent_files, zh.clear_recent_files);
+        assert_ne!(en.clear_recent_folders, zh.clear_recent_folders);
+        assert_ne!(
+            crate::i18n::remove_recent_file_label(Language::En, "README.md"),
+            crate::i18n::remove_recent_file_label(Language::Zh, "README.md")
+        );
+        assert_ne!(
+            crate::i18n::remove_recent_folder_label(Language::En, "alpha"),
+            crate::i18n::remove_recent_folder_label(Language::Zh, "alpha")
+        );
+
+        for lang in [Language::En, Language::Zh] {
+            let t = strings(lang);
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let r0 = element_info(&rt, "recent-0");
+            let r1 = element_info(&rt, "recent-1");
+            let f0 = element_info(&rt, "recent-folder-0");
+            let f1 = element_info(&rt, "recent-folder-1");
+            assert_eq!(r0.role, "button");
+            assert!(r0.focusable);
+            assert_eq!(
+                r0.help.as_deref(),
+                Some(file_a.display().to_string().as_str())
+            );
+            assert_eq!(
+                r1.help.as_deref(),
+                Some(file_b.display().to_string().as_str())
+            );
+            assert_eq!(f0.role, "button");
+            assert!(f0.focusable);
+            assert_eq!(
+                f0.help.as_deref(),
+                Some(alpha_dir.display().to_string().as_str())
+            );
+            assert_eq!(
+                f1.help.as_deref(),
+                Some(beta_dir.display().to_string().as_str())
+            );
+
+            let r0_rm = element_info(&rt, "recent-remove-0");
+            let f0_rm = element_info(&rt, "recent-folder-remove-0");
+            let files_clear = element_info(&rt, "recent-files-clear");
+            let folders_clear = element_info(&rt, "recent-folders-clear");
+            for btn in [&r0_rm, &f0_rm, &files_clear, &folders_clear] {
+                assert_eq!(btn.role, "button");
+                assert!(btn.focusable);
+            }
+            // Sibling remove button sits to the right of the open button without overlapping.
+            assert!(
+                r0.rect[0] + r0.rect[2] < r0_rm.rect[0],
+                "remove button must not overlap open button ({lang:?})"
+            );
+            assert!(
+                f0.rect[0] + f0.rect[2] < f0_rm.rect[0],
+                "folder remove button must not overlap open button ({lang:?})"
+            );
+
+            let tree = rt.accessibility_json();
+            let r0_rm_node = find_a11y_node(&tree, "recent-remove-0").expect("recent-remove-0");
+            assert_eq!(
+                r0_rm_node["name"],
+                crate::i18n::remove_recent_file_label(lang, "README.md")
+            );
+            let f0_rm_node =
+                find_a11y_node(&tree, "recent-folder-remove-0").expect("recent-folder-remove-0");
+            assert_eq!(
+                f0_rm_node["name"],
+                crate::i18n::remove_recent_folder_label(lang, "alpha")
+            );
+            let files_clear_node =
+                find_a11y_node(&tree, "recent-files-clear").expect("recent-files-clear");
+            assert_eq!(files_clear_node["name"], t.clear_recent_files);
+            let folders_clear_node =
+                find_a11y_node(&tree, "recent-folders-clear").expect("recent-folders-clear");
+            assert_eq!(folders_clear_node["name"], t.clear_recent_folders);
+        }
+
+        // Remove single recent file and verify persistence.
+        click(&mut rt, "recent-remove-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent, vec![file_b.clone()]);
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after single recent file remove");
+        assert_eq!(loaded.recent, vec![file_b]);
+
+        // Clear all recent files and verify section hides + persistence.
+        click(&mut rt, "recent-files-clear");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent.is_empty());
+        assert!(rt.find("recent-files").is_none());
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after clear recent files");
+        assert!(loaded.recent.is_empty());
+
+        // Remove single recent folder and verify persistence.
+        click(&mut rt, "recent-folder-remove-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent_folders, vec![beta_dir.clone()]);
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after single recent folder remove");
+        assert_eq!(loaded.recent_folders, vec![beta_dir]);
+
+        // Clear all recent folders and verify section hides + persistence.
+        click(&mut rt, "recent-folders-clear");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent_folders.is_empty());
+        assert!(rt.find("recent-folders").is_none());
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after clear recent folders");
+        assert!(loaded.recent_folders.is_empty());
+    }
+
+    #[test]
     fn dual_pane_open_focus_swap_and_close_lifecycle() {
         let mut s = State::default();
         let doc_a = OpenDocument::file("# Alpha\n\nPrimary body.\n".into(), PathBuf::from("a.md"));
