@@ -1150,6 +1150,8 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let can_move_left = s.tabs.len() > 1 && idx > 0;
     let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
     let can_move_new_window = s.tabs.len() > 1;
+    let has_secondary_pane = s.has_secondary_pane();
+    let can_open_to_side = s.tabs.len() > 1 && s.secondary_tab_id != Some(s.tabs[idx].id);
     let can_close = !(only_empty && s.tabs[idx].is_empty());
     let can_close_others = s.tabs.len() > 1;
     let can_close_left = idx > 0;
@@ -1216,11 +1218,41 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     }
                 }),
         )
+        .item(
+            MenuItem::new(t.open_to_side)
+                .key("tab-ctx-open-to-side")
+                .disabled(!can_open_to_side)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.open_tab_to_side(tab_id);
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.swap_split_panes)
+                .key("tab-ctx-swap-split-panes")
+                .disabled(!has_secondary_pane)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.swap_split_panes();
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.close_secondary_pane)
+                .key("tab-ctx-close-secondary-pane")
+                .disabled(!has_secondary_pane)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.close_secondary_pane();
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
         .separator()
         .item(
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
-                .disabled(!is_document_tab)
+                .disabled(!is_document_tab || s.is_tab_printing(tab_id))
                 .on_select(move |s: &mut State| {
                     let _ = request_print_for_tab(s, tab_id);
                 }),
@@ -1712,6 +1744,7 @@ pub(crate) fn document_action_rail(
     let reloading = s.is_tab_reloading(tab_id);
     let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
     let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
+    let printing = s.is_tab_printing(tab_id);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1850,14 +1883,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-print",
-            label: Cow::Borrowed(t.print_document),
+            label: Cow::Borrowed(if printing {
+                t.printing_document
+            } else {
+                t.print_document
+            }),
             action: ShortcutAction::Print,
             glyph: &PRINT_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !printing,
+            busy: printing,
             attention_dot: false,
             reduced_motion,
         },
@@ -1871,10 +1908,12 @@ pub(crate) fn document_action_rail(
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
         .align(Align::End)
-        .gap(6.0)
-        .child(split_toggle(s, document, lang, k));
-    if split_active {
-        rail = rail.child(split_ratio_presets(s, lang, k));
+        .gap(6.0);
+    if !s.has_secondary_pane() {
+        rail = rail.child(split_toggle(s, document, lang, k));
+        if split_active {
+            rail = rail.child(split_ratio_presets(s, lang, k));
+        }
     }
     rail.child(find_btn)
         .child(save_btn)

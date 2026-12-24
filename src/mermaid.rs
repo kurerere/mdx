@@ -541,7 +541,7 @@ impl MermaidWorker {
             let fallback_results = {
                 let mut worker = lock(&self.worker);
                 worker.enqueue(job);
-                if worker.has_pending_or_in_flight() {
+                if worker.has_worker() {
                     Vec::new()
                 } else {
                     // Synchronous fallback ran when OS thread creation failed.

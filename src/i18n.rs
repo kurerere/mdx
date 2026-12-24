@@ -212,6 +212,14 @@ pub struct Strings {
     pub no_backlinks: &'static str,
     pub backlinks_loading: &'static str,
     pub backlinks_open_folder_hint: &'static str,
+    pub tags: &'static str,
+    pub no_tags: &'static str,
+    pub tags_loading: &'static str,
+    pub tags_open_folder_hint: &'static str,
+    pub refresh_tags: &'static str,
+    pub tags_sort_by_name: &'static str,
+    pub tags_sort_by_count: &'static str,
+    pub filter_tag_in_search: &'static str,
     pub no_matching_notes: &'static str,
     pub wikilink_autocomplete_label: &'static str,
     pub slash_menu_label: &'static str,
@@ -286,6 +294,9 @@ pub struct Strings {
     pub new_from_template: &'static str,
     pub recent_files: &'static str,
     pub recent_folders: &'static str,
+    pub clear_recent: &'static str,
+    pub clear_recent_files: &'static str,
+    pub clear_recent_folders: &'static str,
     pub switch_folder: &'static str,
     pub open_another_folder: &'static str,
     pub open_markdown_title: &'static str,
@@ -301,6 +312,7 @@ pub struct Strings {
     pub copied_as_markdown: &'static str,
     pub exporting_html: &'static str,
     pub exporting_pdf: &'static str,
+    pub printing_document: &'static str,
     pub export_open_file: &'static str,
     pub export_reveal_folder: &'static str,
     pub open_print_html: &'static str,
@@ -336,6 +348,11 @@ pub struct Strings {
     pub spellcheck_no_suggestions: &'static str,
     pub spellcheck_add_to_dictionary: &'static str,
     pub spellcheck_ignore_in_document: &'static str,
+    pub auto_update_links: &'static str,
+    pub auto_update_links_description: &'static str,
+    pub link_rewrite_in_progress: &'static str,
+    pub link_rewrite_undo: &'static str,
+    pub link_rewrite_undoing: &'static str,
     pub attachment_folder: &'static str,
     pub attachment_folder_description: &'static str,
     pub attachment_mode_same_folder: &'static str,
@@ -606,10 +623,21 @@ pub struct Strings {
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
     pub shortcut_toggle_split: &'static str,
+    pub open_to_side: &'static str,
+    pub swap_split_panes: &'static str,
+    pub focus_other_pane: &'static str,
+    pub close_secondary_pane: &'static str,
+    pub close_pane: &'static str,
+    pub focused_pane_badge: &'static str,
     pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
     pub shortcut_toggle_typewriter_mode: &'static str,
+    pub shortcut_toggle_fold: &'static str,
+    pub shortcut_fold_all: &'static str,
+    pub shortcut_unfold_all: &'static str,
+    pub fold_section: &'static str,
+    pub unfold_section: &'static str,
     pub shortcut_zoom_in: &'static str,
     pub shortcut_zoom_out: &'static str,
     pub shortcut_zoom_reset: &'static str,
@@ -675,6 +703,14 @@ pub static ZH: Strings = Strings {
     no_backlinks: "暂无反向链接",
     backlinks_loading: "正在索引链接…",
     backlinks_open_folder_hint: "打开文件夹中的文档以查看反向链接",
+    tags: "标签",
+    no_tags: "暂无标签",
+    tags_loading: "正在索引标签…",
+    tags_open_folder_hint: "打开文件夹以浏览标签",
+    refresh_tags: "刷新标签",
+    tags_sort_by_name: "按名称排序 (A–Z)",
+    tags_sort_by_count: "按数量排序 (高–低)",
+    filter_tag_in_search: "在搜索中筛选此标签",
     no_matching_notes: "无匹配笔记",
     wikilink_autocomplete_label: "笔记链接补全",
     slash_menu_label: "斜杠命令",
@@ -767,6 +803,9 @@ pub static ZH: Strings = Strings {
     new_from_template: "从模板新建",
     recent_files: "最近打开",
     recent_folders: "最近文件夹",
+    clear_recent: "清空",
+    clear_recent_files: "清空最近打开",
+    clear_recent_folders: "清空最近文件夹",
     switch_folder: "切换文件夹",
     open_another_folder: "打开文件夹…",
     open_markdown_title: "打开 Markdown",
@@ -782,6 +821,7 @@ pub static ZH: Strings = Strings {
     copied_as_markdown: "已复制 Markdown 到剪贴板",
     exporting_html: "正在导出 HTML…",
     exporting_pdf: "正在导出 PDF…",
+    printing_document: "正在准备打印…",
     export_open_file: "打开",
     export_reveal_folder: "打开所在文件夹",
     open_print_html: "打开可打印 HTML",
@@ -817,6 +857,11 @@ pub static ZH: Strings = Strings {
     spellcheck_no_suggestions: "暂无拼写建议",
     spellcheck_add_to_dictionary: "添加到词典",
     spellcheck_ignore_in_document: "在本文档中忽略",
+    auto_update_links: "重命名时自动更新内部链接",
+    auto_update_links_description: "重命名笔记或文件夹时，自动更新工作区中的双链和相对 Markdown 链接。",
+    link_rewrite_in_progress: "正在更新链接…",
+    link_rewrite_undo: "撤销",
+    link_rewrite_undoing: "正在撤销链接更新…",
     attachment_folder: "附件存放位置",
     attachment_folder_description: "设置粘贴图片和复制拖入图片时的默认保存位置。",
     attachment_mode_same_folder: "当前目录",
@@ -1087,10 +1132,21 @@ pub static ZH: Strings = Strings {
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
     shortcut_toggle_split: "切换分屏视图",
+    open_to_side: "在侧边分屏打开",
+    swap_split_panes: "交换分屏窗格",
+    focus_other_pane: "切换焦点窗格",
+    close_secondary_pane: "关闭侧边窗格",
+    close_pane: "关闭窗格",
+    focused_pane_badge: "当前焦点",
     shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
     shortcut_toggle_typewriter_mode: "切换打字机模式",
+    shortcut_toggle_fold: "折叠 / 展开当前区块",
+    shortcut_fold_all: "全部折叠",
+    shortcut_unfold_all: "全部展开",
+    fold_section: "折叠区块",
+    unfold_section: "展开区块",
     shortcut_zoom_in: "放大",
     shortcut_zoom_out: "缩小",
     shortcut_zoom_reset: "重置缩放",
@@ -1156,6 +1212,14 @@ pub static EN: Strings = Strings {
     no_backlinks: "No backlinks",
     backlinks_loading: "Indexing links…",
     backlinks_open_folder_hint: "Open a note in a folder to see backlinks",
+    tags: "Tags",
+    no_tags: "No tags",
+    tags_loading: "Indexing tags…",
+    tags_open_folder_hint: "Open a folder to browse tags",
+    refresh_tags: "Refresh Tags",
+    tags_sort_by_name: "Sort by name (A–Z)",
+    tags_sort_by_count: "Sort by count (high–low)",
+    filter_tag_in_search: "Filter tag in search",
     no_matching_notes: "No matching notes",
     wikilink_autocomplete_label: "Wiki-link note suggestions",
     slash_menu_label: "Slash commands",
@@ -1250,6 +1314,9 @@ pub static EN: Strings = Strings {
     new_from_template: "New from Template",
     recent_files: "Recent Files",
     recent_folders: "Recent Folders",
+    clear_recent: "Clear",
+    clear_recent_files: "Clear Recent Files",
+    clear_recent_folders: "Clear Recent Folders",
     switch_folder: "Switch Folder",
     open_another_folder: "Open Folder…",
     open_markdown_title: "Open Markdown",
@@ -1265,6 +1332,7 @@ pub static EN: Strings = Strings {
     copied_as_markdown: "Copied Markdown to clipboard",
     exporting_html: "Exporting HTML…",
     exporting_pdf: "Exporting PDF…",
+    printing_document: "Preparing print…",
     export_open_file: "Open",
     export_reveal_folder: "Reveal Folder",
     open_print_html: "Open Print HTML",
@@ -1300,6 +1368,11 @@ pub static EN: Strings = Strings {
     spellcheck_no_suggestions: "No suggestions",
     spellcheck_add_to_dictionary: "Add to dictionary",
     spellcheck_ignore_in_document: "Ignore in document",
+    auto_update_links: "Auto-Update Internal Links on Rename",
+    auto_update_links_description: "Automatically update incoming wikilinks and relative Markdown links when renaming notes or folders.",
+    link_rewrite_in_progress: "Updating links…",
+    link_rewrite_undo: "Undo",
+    link_rewrite_undoing: "Undoing link updates…",
     attachment_folder: "Attachment Folder",
     attachment_folder_description: "Choose where pasted and copied images are saved.",
     attachment_mode_same_folder: "Same Folder",
@@ -1570,10 +1643,21 @@ pub static EN: Strings = Strings {
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
     shortcut_toggle_split: "Toggle Split View",
+    open_to_side: "Open to the Side",
+    swap_split_panes: "Swap Split Panes",
+    focus_other_pane: "Focus Other Pane",
+    close_secondary_pane: "Close Side Pane",
+    close_pane: "Close Pane",
+    focused_pane_badge: "Focused",
     shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
     shortcut_toggle_typewriter_mode: "Toggle Typewriter Mode",
+    shortcut_toggle_fold: "Toggle Fold",
+    shortcut_fold_all: "Fold All",
+    shortcut_unfold_all: "Unfold All",
+    fold_section: "Fold section",
+    unfold_section: "Unfold section",
     shortcut_zoom_in: "Zoom In",
     shortcut_zoom_out: "Zoom Out",
     shortcut_zoom_reset: "Reset Zoom",
@@ -1608,6 +1692,19 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub fn folded_blocks_label(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("展开已折叠的 {count} 个区块"),
+        Language::En => {
+            if count == 1 {
+                "Expand 1 folded block".to_owned()
+            } else {
+                format!("Expand {count} folded blocks")
+            }
+        }
     }
 }
 
@@ -2475,6 +2572,13 @@ pub(crate) fn export_in_progress_message(
     }
 }
 
+pub(crate) fn print_in_progress_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("正在准备打印视图（{name}）…"),
+        Language::En => format!("Preparing print view ({name})…"),
+    }
+}
+
 pub fn export_succeeded_message(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("已导出至 {name}"),
@@ -3105,6 +3209,20 @@ pub fn recent_folder_label(lang: Language, name: &str, parent: Option<&str>) -> 
     }
 }
 
+pub fn remove_recent_file_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("从最近打开中移除 {name}"),
+        Language::En => format!("Remove {name} from Recent Files"),
+    }
+}
+
+pub fn remove_recent_folder_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("从最近文件夹中移除 {name}"),
+        Language::En => format!("Remove {name} from Recent Folders"),
+    }
+}
+
 pub fn starter_template_label(lang: Language, title: &str, description: &str) -> String {
     match lang {
         Language::Zh => format!("{title}：{description}"),
@@ -3285,6 +3403,64 @@ pub fn word_count_details(
             let word_unit = if words == 1 { "word" } else { "words" };
             let char_unit = if chars == 1 { "char" } else { "chars" };
             format!("{words} {word_unit} · {chars} {char_unit} · {reading_minutes} min read")
+        }
+    }
+}
+
+pub fn link_rewrite_completed_message(
+    lang: Language,
+    links_updated: usize,
+    files_updated: usize,
+    files_skipped: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if files_skipped > 0 {
+                format!(
+                    "已更新 {files_updated} 个文件中的 {links_updated} 处链接（跳过 {files_skipped} 个文件）"
+                )
+            } else {
+                format!("已更新 {files_updated} 个文件中的 {links_updated} 处链接")
+            }
+        }
+        Language::En => {
+            let link_unit = if links_updated == 1 { "link" } else { "links" };
+            let file_unit = if files_updated == 1 { "file" } else { "files" };
+            if files_skipped > 0 {
+                format!(
+                    "Updated {links_updated} {link_unit} in {files_updated} {file_unit} ({files_skipped} skipped)"
+                )
+            } else {
+                format!("Updated {links_updated} {link_unit} in {files_updated} {file_unit}")
+            }
+        }
+    }
+}
+
+pub fn link_rewrite_undone_message(
+    lang: Language,
+    restored_files: usize,
+    skipped_files: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if skipped_files > 0 {
+                format!(
+                    "已撤销 {restored_files} 个文件的链接更新（跳过 {skipped_files} 个已修改文件）"
+                )
+            } else {
+                format!("已撤销 {restored_files} 个文件的链接更新")
+            }
+        }
+        Language::En => {
+            let file_unit = if restored_files == 1 { "file" } else { "files" };
+            if skipped_files > 0 {
+                format!(
+                    "Restored links in {restored_files} {file_unit} ({skipped_files} modified skipped)"
+                )
+            } else {
+                format!("Restored links in {restored_files} {file_unit}")
+            }
         }
     }
 }

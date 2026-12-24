@@ -19628,6 +19628,7 @@ let c = 3;
             let quote_h2 = RichBlockKind::Quote {
                 heading: Some(2),
                 alert: None,
+                continuation: false,
             }
             .a11y_label(lang);
             assert!(quote_h2.contains(t.slash_quote));
@@ -27337,6 +27338,8 @@ Tail paragraph
                     ],
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -27361,6 +27364,8 @@ Tail paragraph
                     ],
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
             ],
         };
@@ -27530,6 +27535,8 @@ Tail paragraph
                 ],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &original_manifest)
@@ -27761,6 +27768,8 @@ Tail paragraph
                 ],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(
@@ -27850,6 +27859,8 @@ Tail paragraph
                 }],
                 sidebar_open: false,
                 pinned_folder_root: None,
+                secondary_tab_index: None,
+                doc_split_ratio: None,
             }],
         };
         crate::session::save_session_manifest(&manifest_path, &manifest).expect("save manifest");
@@ -27908,6 +27919,8 @@ Tail paragraph
                     tabs: win1_tabs,
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
                 crate::session::PersistedWindow {
                     key: "win-2".to_owned(),
@@ -27915,6 +27928,8 @@ Tail paragraph
                     tabs: win2_tabs,
                     sidebar_open: false,
                     pinned_folder_root: None,
+                    secondary_tab_index: None,
+                    doc_split_ratio: None,
                 },
             ],
         };
@@ -31320,6 +31335,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
         });
+        assert!(rt.state.is_tab_printing(tab_id));
         rt.state.export_worker.flush();
         assert_ne!(
             rt.state.export_worker.last_worker_thread_id(),
@@ -31331,7 +31347,20 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         });
         rt.frame(1.0 / 60.0);
 
-        assert!(rt.state.errors.is_empty());
+        assert!(!rt.state.is_tab_printing(tab_id));
+        // Headless tx.open_url rejects file:// URIs; apply_completed_exports must surface
+        // an actionable BrowserLaunch error retaining the generated HTML path rather than
+        // failing silently.
+        assert_eq!(rt.state.errors.items().len(), 1);
+        let launch_err = &rt.state.errors.items()[0].error;
+        assert!(matches!(
+            launch_err,
+            crate::error::AppError::ExportDocument {
+                error: crate::export::ExportError::BrowserLaunch(_),
+                ..
+            }
+        ));
+        assert_eq!(launch_err.export_fallback_path(), Some(print_out.as_path()));
         let notice = rt
             .state
             .export_notice
@@ -31453,6 +31482,172 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert!(!copy_active_as_html(s, tx));
         });
         assert_eq!(cb.text(), prev_clip);
+    }
+
+    #[test]
+    fn copy_as_markdown_and_html_respect_source_and_split_selections() {
+        let md = "# Title\n\nSelected **中文** snippet with $x^2$.\n\nTrailing paragraph.\n";
+        let path = temp_markdown("copy-source-split", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+            let doc = s.active_document_mut().unwrap();
+            doc.set_mode_for_restore(DocumentMode::Source);
+            let target = "Selected **中文** snippet with $x^2$.";
+            let start = doc.edit.text.find(target).unwrap();
+            let end = start + target.len();
+            // Reversed anchor > focus selection must still extract the exact UTF-8 slice.
+            doc.edit.anchor = end;
+            doc.edit.focus = start;
+        });
+        let _ = std::fs::remove_file(&path);
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("Selected **中文** snippet with $x^2$.")
+        );
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied Markdown to clipboard")
+        );
+
+        rt.update(|s, tx| {
+            assert!(copy_active_as_html(s, tx));
+        });
+        let html = cb.text().expect("expected selected HTML in source mode");
+        assert!(html.contains("<strong>中文</strong>"));
+        assert!(html.contains("<span class=\"mdx-math-inline\"><math>"));
+        assert!(html.contains("<msup>"));
+        assert!(!html.contains("<h1>Title</h1>"));
+        assert!(!html.contains("Trailing paragraph"));
+
+        // Split mode with a source selection copies only that selection.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.set_mode_for_restore(DocumentMode::Split);
+            let start = doc.edit.text.find("Trailing paragraph.").unwrap();
+            doc.edit.anchor = start;
+            doc.edit.focus = start + "Trailing paragraph.".len();
+        });
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("Trailing paragraph.")
+        );
+
+        // Collapsed source selection falls back to copying the full document.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.set_mode_for_restore(DocumentMode::Source);
+            doc.edit.anchor = 0;
+            doc.edit.focus = 0;
+        });
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(cb.text().as_deref().map(String::as_str), Some(md));
+    }
+
+    #[test]
+    fn print_lifecycle_guards_concurrency_shows_in_progress_css_fallback_and_clears_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("notes.md");
+        std::fs::write(&src_path, "# Print Notes\n\nBody text.\n").unwrap();
+        let missing_css = dir.path().join("missing-print.css");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.export_css_path = Some(missing_css.clone());
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let print_out = dir.path().join("notes.print.html");
+
+        rt.update(|s, _| {
+            assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+            // Duplicate print request on the same tab must be rejected while active.
+            assert!(!enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+            assert!(!request_print_for_tab(s, tab_id));
+        });
+        assert!(rt.state.is_tab_printing(tab_id));
+        assert!(rt.state.is_tab_exporting_any(tab_id));
+        assert!(rt.state.is_tab_busy(tab_id));
+
+        rt.frame(1.0 / 60.0);
+        let in_progress = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("in-progress print notice should be shown");
+        assert_eq!(
+            in_progress.kind,
+            crate::export::ExportNoticeKind::InProgress
+        );
+        assert!(in_progress.message.contains("notes.print.html"));
+        assert!(rt.find("export-notice-loader").is_some());
+
+        let a11y_str = rt.accessibility_json().to_string();
+        assert!(
+            a11y_str.contains("Preparing print"),
+            "print rail button should indicate active print job: {a11y_str}"
+        );
+
+        // Flush worker and apply PrintReady completion.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.is_tab_printing(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+        let ready_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("PrintReady notice should be shown");
+        assert_eq!(
+            ready_notice.kind,
+            crate::export::ExportNoticeKind::PrintReady
+        );
+        assert!(
+            ready_notice.message.contains("missing-print.css"),
+            "PrintReady notice should include custom CSS fallback warning: {}",
+            ready_notice.message
+        );
+        assert_eq!(rt.state.errors.items().len(), 1);
+        assert_eq!(
+            rt.state.errors.items()[0].error.export_fallback_path(),
+            Some(print_out.as_path())
+        );
+
+        // Failed print job (writing to a directory path) clears active state and in-progress notice.
+        let bad_target = dir.path().join("cannot-write-dir");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        rt.update(|s, _| {
+            s.errors.clear();
+            assert!(enqueue_print_for_tab(s, tab_id, Some(bad_target.clone())));
+        });
+        assert!(rt.state.is_tab_printing(tab_id));
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        assert!(!rt.state.is_tab_printing(tab_id));
+        assert!(rt.state.export_notice.is_none());
+        assert_eq!(rt.state.errors.items().len(), 1);
     }
 
     #[test]
@@ -40460,6 +40655,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 Some(RichBlockKind::Quote {
                     heading: None,
                     alert: Some(expected_alert),
+                    continuation: false,
                 })
             );
             assert!(
@@ -40467,6 +40663,180 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "expected markdown to start with {expected_marker}, got {:?}",
                 doc.markdown_text()
             );
+        }
+    }
+
+    #[test]
+    fn gfm_alert_header_picker_and_format_toolbar_convert_entire_group_in_one_undo_step() {
+        let md = concat!(
+            "> [!NOTE]\n",
+            "> First alert paragraph.\n",
+            ">\n",
+            "> Second alert paragraph.\n",
+            "\n",
+            "Outside paragraph.\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        rt.frame(0.016);
+
+        let (id0, id1) = {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.blocks.len(), 3);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(1).unwrap())
+        };
+
+        // Format block choice key selects the active alert instead of falling back to "para".
+        for idx in [0usize, 1usize] {
+            let doc = open_document(&rt.state);
+            let kind = doc
+                .blocks
+                .with_block(idx, None, |b| match b {
+                    EditorBlock::Rich { kind, .. } => *kind,
+                    other => panic!("expected rich block, got {other:?}"),
+                })
+                .unwrap();
+            assert_eq!(
+                crate::format::format_block_choice_key_for_kind(kind),
+                "alert-note"
+            );
+        }
+        for key in [
+            "alert-note",
+            "alert-tip",
+            "alert-important",
+            "alert-warning",
+            "alert-caution",
+        ] {
+            assert!(
+                crate::format::BLOCK_TYPE_CHOICES.iter().any(|c| c.0 == key),
+                "expected BLOCK_TYPE_CHOICES to include {key}"
+            );
+        }
+
+        // Only the head block renders the interactive alert header button; continuation omits it.
+        let header0_key = format!("alert-header-{id0}");
+        let header1_key = format!("alert-header-{id1}");
+        let tree = rt.accessibility_json();
+        let header_node =
+            find_a11y_node(&tree, &header0_key).expect("head alert header button a11y node");
+        assert_eq!(header_node["role"], "button");
+        assert!(
+            find_a11y_node(&tree, &header1_key).is_none(),
+            "continuation alert block must not render a duplicate header button"
+        );
+
+        // Open the alert picker by clicking the alert header button.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, Some(id0));
+        let open_tree = rt.accessibility_json();
+        for slug in ["note", "tip", "important", "warning", "caution", "quote"] {
+            let opt_key = format!("alert-picker-{slug}");
+            assert!(
+                find_a11y_node(&open_tree, &opt_key).is_some(),
+                "expected alert picker option {opt_key}"
+            );
+        }
+
+        // Pressing Escape dismisses the alert picker.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, None);
+
+        // Re-open and convert the entire multi-paragraph group to Warning.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        rt.click("alert-picker-warning");
+        rt.frame(0.016);
+        assert_eq!(open_document(&rt.state).alert_picker, None);
+        {
+            let doc = open_document(&rt.state);
+            let k0 = doc.blocks.with_block(0, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            let k1 = doc.blocks.with_block(1, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            assert_eq!(
+                k0,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(crate::rich_md::AlertKind::Warning),
+                    continuation: false,
+                })
+            );
+            assert_eq!(
+                k1,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: Some(crate::rich_md::AlertKind::Warning),
+                    continuation: true,
+                })
+            );
+            let saved = doc.markdown_text();
+            assert_eq!(saved.matches("[!WARNING]").count(), 1);
+            assert!(saved.contains("> First alert paragraph.\n>\n> Second alert paragraph."));
+        }
+
+        // A single undo step reverts every block in the alert group back to Note.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.apply_undo(tx));
+        });
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            let saved = doc.markdown_text();
+            assert_eq!(saved.matches("[!NOTE]").count(), 1);
+            assert_eq!(saved.matches("[!WARNING]").count(), 0);
+            assert!(saved.contains("> First alert paragraph.\n>\n> Second alert paragraph."));
+        }
+
+        // Converting via the picker to a plain quote updates all blocks in the group in one undo step.
+        rt.click(&header0_key);
+        rt.frame(0.016);
+        rt.click("alert-picker-quote");
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            let k0 = doc.blocks.with_block(0, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            let k1 = doc.blocks.with_block(1, None, |b| match b {
+                EditorBlock::Rich { kind, .. } => *kind,
+                _ => panic!("expected rich"),
+            });
+            assert_eq!(
+                k0,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                })
+            );
+            assert_eq!(
+                k1,
+                Some(RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                })
+            );
+        }
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            assert!(doc.apply_undo(tx));
+        });
+        rt.frame(0.016);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.markdown_text().matches("[!NOTE]").count(), 1);
         }
     }
 
@@ -44570,6 +44940,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                 edit,
                 ..
@@ -44946,6 +45317,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                     RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                 edit,
                 ..
@@ -49511,6 +49883,663 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn missing_recent_file_sync_open_prunes_recent_persists_config_and_updates_palette() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let existing = dir.path().join("existing.md");
+        let missing = dir.path().join("deleted.md");
+        std::fs::write(&existing, "# Existing\n").expect("write existing");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.recent = vec![missing.clone(), existing.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("recent-0").is_some());
+        assert!(rt.find("recent-1").is_some());
+        let before_palette =
+            crate::palette::palette_items(&rt.state, crate::palette::CommandPaletteMode::Files, "");
+        assert!(
+            before_palette
+                .iter()
+                .any(|item| matches!(item, crate::palette::PaletteItem::File { path, .. } if path == &missing)),
+            "missing file should initially appear in Quick Switcher"
+        );
+
+        click(&mut rt, "recent-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent, vec![existing.clone()]);
+        assert!(
+            rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &missing
+            )),
+            "expected AppError::ReadFile for missing recent file"
+        );
+        assert!(rt.find("recent-0").is_some());
+        assert!(rt.find("recent-1").is_none());
+
+        let after_palette =
+            crate::palette::palette_items(&rt.state, crate::palette::CommandPaletteMode::Files, "");
+        assert!(
+            !after_palette
+                .iter()
+                .any(|item| matches!(item, crate::palette::PaletteItem::File { path, .. } if path == &missing)),
+            "missing file should be removed from Quick Switcher after sync NotFound"
+        );
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after sync recent prune");
+        assert_eq!(loaded.recent, vec![existing]);
+    }
+
+    #[test]
+    fn missing_recent_file_async_open_prunes_recent_persists_config_and_updates_palette() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let existing = dir.path().join("existing.md");
+        let missing = dir.path().join("missing-async.md");
+        std::fs::write(&existing, "# Existing\n").expect("write existing");
+
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let state = State {
+            force_async_doc_io: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.update(|s, _| {
+            s.reset_to_empty();
+            s.load_config(cfg_path.clone(), None);
+            s.appearance.language = Language::En;
+            s.recent = vec![missing.clone(), existing.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "recent-0");
+        rt.frame(1.0 / 60.0);
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent, vec![existing.clone()]);
+        assert!(
+            rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &missing
+            )),
+            "expected AppError::ReadFile for missing async recent file"
+        );
+        assert!(rt.find("recent-0").is_some());
+        assert!(rt.find("recent-1").is_none());
+
+        let after_palette =
+            crate::palette::palette_items(&rt.state, crate::palette::CommandPaletteMode::Files, "");
+        assert!(
+            !after_palette
+                .iter()
+                .any(|item| matches!(item, crate::palette::PaletteItem::File { path, .. } if path == &missing)),
+            "missing file should be removed from Quick Switcher after async NotFound"
+        );
+
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after async recent prune");
+        assert_eq!(loaded.recent, vec![existing]);
+    }
+
+    #[test]
+    fn non_not_found_open_error_retains_recent_file_in_sync_and_async_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        // Opening a directory with std::fs::read_to_string fails with IsADirectory/PermissionDenied
+        // (never NotFound) across Linux, macOS, and Windows.
+        let unreadable_dir = dir.path().join("not-a-file.md");
+        std::fs::create_dir_all(&unreadable_dir).expect("create dir");
+
+        // Sync path
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![unreadable_dir.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            load_file(s, &unreadable_dir);
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.recent, vec![unreadable_dir.clone()]);
+        assert!(
+            rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &unreadable_dir
+            )),
+            "expected AppError::ReadFile on sync non-NotFound error"
+        );
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config still readable");
+        assert_eq!(loaded.recent, vec![unreadable_dir.clone()]);
+
+        // Async path
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let state = State {
+            force_async_doc_io: true,
+            ..State::default()
+        };
+        let mut async_rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        async_rt.update(|s, _| {
+            s.reset_to_empty();
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![unreadable_dir.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        async_rt.frame(1.0 / 60.0);
+
+        async_rt.update(|s, _| {
+            load_file(s, &unreadable_dir);
+        });
+        async_rt.frame(1.0 / 60.0);
+        async_rt.state.doc_io_worker.flush();
+        async_rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+            s.flush_config_sync();
+        });
+        async_rt.frame(1.0 / 60.0);
+
+        assert_eq!(async_rt.state.recent, vec![unreadable_dir.clone()]);
+        assert!(
+            async_rt.state.errors.items().iter().any(|item| matches!(
+                &item.error,
+                crate::error::AppError::ReadFile { path, .. } if path == &unreadable_dir
+            )),
+            "expected AppError::ReadFile on async non-NotFound error"
+        );
+    }
+
+    #[test]
+    fn in_app_delete_prunes_recent_files_and_persists_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let file_a = dir.path().join("a.md");
+        let file_b = dir.path().join("b.md");
+        std::fs::write(&file_a, "# A\n").expect("write a");
+        std::fs::write(&file_b, "# B\n").expect("write b");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![file_a.clone(), file_b.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            s.sync_open_tabs_for_delete(&file_a, None);
+            s.flush_config_sync();
+        });
+
+        assert_eq!(rt.state.recent, vec![file_b.clone()]);
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config persisted after in-app delete");
+        assert_eq!(loaded.recent, vec![file_b]);
+    }
+
+    #[test]
+    fn empty_state_recent_list_controls_remove_clear_tooltips_and_i18n() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let alpha_dir = dir.path().join("alpha");
+        let beta_dir = dir.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).expect("create alpha");
+        std::fs::create_dir_all(&beta_dir).expect("create beta");
+        let file_a = alpha_dir.join("README.md");
+        let file_b = beta_dir.join("README.md");
+        std::fs::write(&file_a, "# Alpha\n").expect("write a");
+        std::fs::write(&file_b, "# Beta\n").expect("write b");
+
+        let mut rt = empty_runtime();
+        rt.update(|s, _| {
+            s.load_config(cfg_path.clone(), None);
+            s.recent = vec![file_a.clone(), file_b.clone()];
+            s.recent_folders = vec![alpha_dir.clone(), beta_dir.clone()];
+            s.persist_config();
+            s.flush_config_sync();
+        });
+
+        // Verify localized labels, sibling accessible buttons, and full-path tooltips in EN and ZH.
+        let en = strings(Language::En);
+        let zh = strings(Language::Zh);
+        assert_ne!(en.clear_recent, zh.clear_recent);
+        assert_ne!(en.clear_recent_files, zh.clear_recent_files);
+        assert_ne!(en.clear_recent_folders, zh.clear_recent_folders);
+        assert_ne!(
+            crate::i18n::remove_recent_file_label(Language::En, "README.md"),
+            crate::i18n::remove_recent_file_label(Language::Zh, "README.md")
+        );
+        assert_ne!(
+            crate::i18n::remove_recent_folder_label(Language::En, "alpha"),
+            crate::i18n::remove_recent_folder_label(Language::Zh, "alpha")
+        );
+
+        for lang in [Language::En, Language::Zh] {
+            let t = strings(lang);
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let r0 = element_info(&rt, "recent-0");
+            let r1 = element_info(&rt, "recent-1");
+            let f0 = element_info(&rt, "recent-folder-0");
+            let f1 = element_info(&rt, "recent-folder-1");
+            assert_eq!(r0.role, "button");
+            assert!(r0.focusable);
+            assert_eq!(
+                r0.help.as_deref(),
+                Some(file_a.display().to_string().as_str())
+            );
+            assert_eq!(
+                r1.help.as_deref(),
+                Some(file_b.display().to_string().as_str())
+            );
+            assert_eq!(f0.role, "button");
+            assert!(f0.focusable);
+            assert_eq!(
+                f0.help.as_deref(),
+                Some(alpha_dir.display().to_string().as_str())
+            );
+            assert_eq!(
+                f1.help.as_deref(),
+                Some(beta_dir.display().to_string().as_str())
+            );
+
+            let r0_rm = element_info(&rt, "recent-remove-0");
+            let f0_rm = element_info(&rt, "recent-folder-remove-0");
+            let files_clear = element_info(&rt, "recent-files-clear");
+            let folders_clear = element_info(&rt, "recent-folders-clear");
+            for btn in [&r0_rm, &f0_rm, &files_clear, &folders_clear] {
+                assert_eq!(btn.role, "button");
+                assert!(btn.focusable);
+            }
+            // Sibling remove button sits to the right of the open button without overlapping.
+            assert!(
+                r0.rect[0] + r0.rect[2] < r0_rm.rect[0],
+                "remove button must not overlap open button ({lang:?})"
+            );
+            assert!(
+                f0.rect[0] + f0.rect[2] < f0_rm.rect[0],
+                "folder remove button must not overlap open button ({lang:?})"
+            );
+
+            let tree = rt.accessibility_json();
+            let r0_rm_node = find_a11y_node(&tree, "recent-remove-0").expect("recent-remove-0");
+            assert_eq!(
+                r0_rm_node["name"],
+                crate::i18n::remove_recent_file_label(lang, "README.md")
+            );
+            let f0_rm_node =
+                find_a11y_node(&tree, "recent-folder-remove-0").expect("recent-folder-remove-0");
+            assert_eq!(
+                f0_rm_node["name"],
+                crate::i18n::remove_recent_folder_label(lang, "alpha")
+            );
+            let files_clear_node =
+                find_a11y_node(&tree, "recent-files-clear").expect("recent-files-clear");
+            assert_eq!(files_clear_node["name"], t.clear_recent_files);
+            let folders_clear_node =
+                find_a11y_node(&tree, "recent-folders-clear").expect("recent-folders-clear");
+            assert_eq!(folders_clear_node["name"], t.clear_recent_folders);
+        }
+
+        // Remove single recent file and verify persistence.
+        click(&mut rt, "recent-remove-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent, vec![file_b.clone()]);
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after single recent file remove");
+        assert_eq!(loaded.recent, vec![file_b]);
+
+        // Clear all recent files and verify section hides + persistence.
+        click(&mut rt, "recent-files-clear");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent.is_empty());
+        assert!(rt.find("recent-files").is_none());
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after clear recent files");
+        assert!(loaded.recent.is_empty());
+
+        // Remove single recent folder and verify persistence.
+        click(&mut rt, "recent-folder-remove-0");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent_folders, vec![beta_dir.clone()]);
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after single recent folder remove");
+        assert_eq!(loaded.recent_folders, vec![beta_dir]);
+
+        // Clear all recent folders and verify section hides + persistence.
+        click(&mut rt, "recent-folders-clear");
+        rt.update(|s, _| s.flush_config_sync());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent_folders.is_empty());
+        assert!(rt.find("recent-folders").is_none());
+        let loaded = crate::settings::load_config_from(&cfg_path)
+            .into_loaded()
+            .expect("config after clear recent folders");
+        assert!(loaded.recent_folders.is_empty());
+    }
+
+    #[test]
+    fn dual_pane_open_focus_swap_and_close_lifecycle() {
+        let mut s = State::default();
+        let doc_a = OpenDocument::file("# Alpha\n\nPrimary body.\n".into(), PathBuf::from("a.md"));
+        let doc_b = OpenDocument::file("# Beta\n\nSecondary body.\n".into(), PathBuf::from("b.md"));
+        s.tabs = vec![Tab::document(1, doc_a), Tab::document(2, doc_b)];
+        s.active = 0;
+        s.next_tab_id = 3;
+
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.active_tab().id, 1);
+
+        // Open tab 2 to the side: secondary pane is set and focused.
+        assert!(s.open_tab_to_side(2));
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert_eq!(s.active_tab().id, 2);
+
+        // Active document mut edits secondary document while primary remains untouched.
+        s.active_document_mut()
+            .expect("secondary doc")
+            .switch_to_source();
+        assert_eq!(
+            s.document_by_tab_id(2).expect("doc 2").mode,
+            DocumentMode::Source
+        );
+        assert_eq!(
+            s.document_by_tab_id(1).expect("doc 1").mode,
+            DocumentMode::Preview
+        );
+
+        // Focus other pane toggles between Secondary and Primary.
+        assert!(s.focus_other_pane());
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Swap panes exchanges primary and secondary tab IDs and keeps focus on the same document.
+        assert!(s.swap_split_panes());
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(1));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Closing primary pane promotes secondary tab to primary and exits dual-pane.
+        assert!(s.close_primary_pane());
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+        assert_eq!(s.active_tab().id, 1);
+
+        // Re-open tab 2 to the side, then close secondary pane.
+        assert!(s.open_tab_to_side(2));
+        assert!(s.close_secondary_pane());
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+    }
+
+    #[test]
+    fn dual_pane_select_tab_never_duplicates_tab_id() {
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+                Tab::document(3, OpenDocument::file("# C\n".into(), PathBuf::from("c.md"))),
+            ],
+            active: 0,
+            next_tab_id: 4,
+            ..Default::default()
+        };
+
+        assert!(s.open_tab_to_side(2));
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+        // Selecting tab 3 while Secondary is focused replaces secondary tab.
+        s.select_tab_by_id("3");
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+        // Selecting tab 1 (already in Primary) while Secondary is focused switches focus to Primary without duplicating.
+        s.select_tab_by_id("1");
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Selecting tab 2 while Primary is focused replaces primary tab.
+        s.select_tab_by_id("2");
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Selecting tab 3 (already in Secondary) while Primary is focused switches focus to Secondary without duplicating.
+        s.select_tab_by_id("3");
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+    }
+
+    #[test]
+    fn dual_pane_window_swap_and_tear_out_preserve_or_clear_secondary() {
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+                Tab::document(3, OpenDocument::file("# C\n".into(), PathBuf::from("c.md"))),
+            ],
+            active: 0,
+            next_tab_id: 4,
+            ..Default::default()
+        };
+        assert!(s.open_tab_to_side(2));
+        s.doc_split_ratio = 0.62;
+        s.focused_pane = ActivePane::Secondary;
+
+        // Tear out secondary tab 2 (index 1) into a new OS window: source window clears secondary_tab_id.
+        let mut tx = Tx::default();
+        let new_win_key = windows::detach_tab_to_new_window(&mut s, 1, None, None, &mut tx)
+            .expect("detach secondary tab");
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.secondary_tab_id, None);
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        // Re-open tab 3 to the side in primary window, swap to new window and back:
+        // dual-pane state and doc_split_ratio are preserved per window.
+        assert!(s.open_tab_to_side(3));
+        s.doc_split_ratio = 0.38;
+        s.focused_pane = ActivePane::Secondary;
+        let primary_key = windows::PRIMARY_WINDOW_KEY.to_owned();
+
+        s.swap_loaded_window(&new_win_key);
+        assert!(!s.has_secondary_pane());
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].id, 2);
+
+        s.swap_loaded_window(&primary_key);
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.primary_tab().id, 1);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(3));
+        assert_eq!(s.focused_pane, ActivePane::Secondary);
+        assert!((s.doc_split_ratio - 0.38).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dual_pane_narrow_width_collapses_without_clearing_secondary() {
+        let make_state = || {
+            let mut s = State::default();
+            s.appearance.language = Language::En;
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::file(
+                        "# Primary Doc\n\nBody 1.\n".into(),
+                        PathBuf::from("primary.md"),
+                    ),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::file(
+                        "# Secondary Doc\n\nBody 2.\n".into(),
+                        PathBuf::from("secondary.md"),
+                    ),
+                ),
+            ];
+            s.active = 0;
+            s.next_tab_id = 3;
+            assert!(s.open_tab_to_side(2));
+            s
+        };
+
+        // At 1200px wide, both primary and secondary panes + split divider are rendered.
+        let mut wide_rt = Runtime::new(
+            make_state(),
+            view,
+            (1200.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        wide_rt.frame(1.0 / 60.0);
+        wide_rt.update(|_, _| {});
+        wide_rt.frame(1.0 / 60.0);
+        assert!(wide_rt.find("dual-pane-header-p").is_some());
+        assert!(wide_rt.find("dual-pane-header-s").is_some());
+        assert!(wide_rt.find("split-resize-handle").is_some());
+
+        // Narrow below SPLIT_MIN_TOTAL_WIDTH (560px): collapses to focused secondary pane only,
+        // without clearing secondary_tab_id.
+        let mut narrow_rt = Runtime::new(
+            make_state(),
+            view,
+            (520.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        narrow_rt.frame(1.0 / 60.0);
+        narrow_rt.update(|_, _| {});
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(narrow_rt.state.secondary_tab_id, Some(2));
+        assert_eq!(narrow_rt.state.focused_pane, ActivePane::Secondary);
+        assert!(narrow_rt.find("dual-pane-header-s").is_some());
+        assert!(narrow_rt.find("dual-pane-header-p").is_none());
+        assert!(narrow_rt.find("split-resize-handle").is_none());
+    }
+
+    #[test]
+    fn dual_pane_session_manifest_roundtrip_and_v1_backward_compat() {
+        // 1. Legacy v1 JSON without secondary_tab_index / doc_split_ratio deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "clean_shutdown": true,
+            "windows": [{
+                "key": "main",
+                "active": 0,
+                "tabs": [],
+                "sidebar_open": false,
+                "pinned_folder_root": null
+            }]
+        }"#;
+        let legacy: crate::session::SessionManifest =
+            serde_json::from_str(legacy_json).expect("deserialize legacy v1 manifest");
+        assert_eq!(legacy.windows.len(), 1);
+        assert_eq!(legacy.windows[0].secondary_tab_index, None);
+        assert_eq!(legacy.windows[0].doc_split_ratio, None);
+
+        // 2. Round-trip snapshot + async restore preserves secondary_tab_index and doc_split_ratio.
+        let dir = make_temp_test_dir("dual-pane-session-roundtrip");
+        let cfg_path = dir.join("config.json");
+        let a_path = dir.join("a.md");
+        let b_path = dir.join("b.md");
+        std::fs::write(&a_path, "# A\n").expect("write a");
+        std::fs::write(&b_path, "# B\n").expect("write b");
+
+        let mut writer = State::default();
+        writer.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        writer.tabs = vec![
+            Tab::document(1, OpenDocument::file("# A\n".into(), a_path.clone())),
+            Tab::document(2, OpenDocument::file("# B\n".into(), b_path.clone())),
+        ];
+        writer.active = 0;
+        writer.next_tab_id = 3;
+        assert!(writer.open_tab_to_side(2));
+        writer.doc_split_ratio = 0.58;
+
+        let manifest = writer.snapshot_session_manifest(true);
+        assert_eq!(manifest.windows[0].secondary_tab_index, Some(1));
+        assert!((manifest.windows[0].doc_split_ratio.unwrap() - 0.58).abs() < 1e-5);
+        crate::session::save_session_manifest(
+            &crate::session::session_manifest_path(&cfg_path),
+            &manifest,
+        )
+        .expect("save manifest");
+
+        let mut reader = State {
+            force_async_doc_io: true,
+            ..Default::default()
+        };
+        reader.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        let mut tx = Tx::default();
+        reader.restore_startup_session(&mut tx);
+        reader.startup_restore_worker.flush();
+        assert!(reader.apply_completed_startup_restore(&mut tx));
+
+        assert_eq!(reader.tabs.len(), 2);
+        assert!(reader.has_secondary_pane());
+        assert_eq!(reader.secondary_tab_index(), Some(1));
+        assert!((reader.doc_split_ratio - 0.58).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn general_settings_attachment_controls_update_state_and_persist() {
         let dir = make_temp_test_dir("attachment-settings");
         let cfg_path = dir.join("config.json");
@@ -50586,6 +51615,78 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn dual_pane_shortcuts_availability_and_dispatch() {
+        use crate::shortcuts::ShortcutAction;
+        let mut s = State {
+            tabs: vec![
+                Tab::document(1, OpenDocument::file("# A\n".into(), PathBuf::from("a.md"))),
+                Tab::document(2, OpenDocument::file("# B\n".into(), PathBuf::from("b.md"))),
+            ],
+            active: 0,
+            next_tab_id: 3,
+            ..Default::default()
+        };
+
+        assert!(is_shortcut_action_available(&s, ShortcutAction::OpenToSide));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::SwapSplitPanes
+        ));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::FocusOtherPane
+        ));
+        assert!(!is_shortcut_action_available(
+            &s,
+            ShortcutAction::CloseSecondaryPane
+        ));
+
+        let mut tx = Tx::default();
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::OpenToSide,
+            &mut tx
+        ));
+        assert!(s.has_secondary_pane());
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(2));
+
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::SwapSplitPanes
+        ));
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::FocusOtherPane
+        ));
+        assert!(is_shortcut_action_available(
+            &s,
+            ShortcutAction::CloseSecondaryPane
+        ));
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::FocusOtherPane,
+            &mut tx
+        ));
+        assert_eq!(s.focused_pane, ActivePane::Primary);
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::SwapSplitPanes,
+            &mut tx
+        ));
+        assert_eq!(s.primary_tab().id, 2);
+        assert_eq!(s.secondary_tab().map(|t| t.id), Some(1));
+
+        assert!(dispatch_shortcut_action(
+            &mut s,
+            ShortcutAction::CloseSecondaryPane,
+            &mut tx
+        ));
+        assert!(!s.has_secondary_pane());
+    }
+
+    #[test]
     fn files_empty_new_file_prompts_inline_and_restores_empty_state_on_escape() {
         let dir = make_temp_test_dir("empty-inline-new-file");
 
@@ -50769,6 +51870,374 @@ let badident = wrngfn();
                 "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn rename_note_auto_rewrites_closed_files_updates_index_and_supports_undo() {
+        let dir = make_temp_test_dir("auto-link-rewrite-single");
+        let note_path = dir.join("Note.md");
+        let index_path = dir.join("Index.md");
+        let original_index = "\
+See [[Note]], [[Note|Alias]], [[Note#Heading]], and [rel](Note.md).
+Keep `[[Note]]` and `[code](Note.md)` unchanged.
+
+```markdown
+[[Note]]
+[fenced](Note.md)
+```
+";
+        std::fs::write(&note_path, "# Note\n").unwrap();
+        std::fs::write(&index_path, original_index).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Start inline rename of Note.md -> Renamed.md.
+        rt.update(|s, tx| {
+            s.start_inline_rename(note_path.clone(), false, "tree-file-note".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("Renamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Verify background thread executed the rewrite.
+        assert_ne!(
+            rt.state.link_rewrite_worker.last_worker_thread_id(),
+            Some(std::thread::current().id())
+        );
+
+        // Verify closed file was rewritten while code spans & fenced blocks were untouched.
+        let updated_index = std::fs::read_to_string(&index_path).unwrap();
+        assert!(updated_index.contains("[[Renamed]]"));
+        assert!(updated_index.contains("[[Renamed|Alias]]"));
+        assert!(updated_index.contains("[[Renamed#Heading]]"));
+        assert!(updated_index.contains("[rel](Renamed.md)"));
+        assert!(updated_index.contains("`[[Note]]`"));
+        assert!(updated_index.contains("`[code](Note.md)`"));
+        assert!(updated_index.contains("```markdown\n[[Note]]\n[fenced](Note.md)\n```"));
+
+        // Verify completion notice banner and Undo button are visible.
+        let notice = rt
+            .state
+            .link_rewrite_notice
+            .as_ref()
+            .expect("completion notice");
+        assert!(notice.message.contains("4 links"));
+        assert!(notice.message.contains("1 file"));
+        assert!(rt.find("link-rewrite-notice-bar").is_some());
+        assert!(rt.find("link-rewrite-notice-undo").is_some());
+
+        // Verify WorkspaceLinkIndex refreshed backlinks for Renamed.md.
+        let renamed_path = dir.join("Renamed.md");
+        let renamed_canon = std::fs::canonicalize(&renamed_path).ok();
+        let backlinks = rt
+            .state
+            .folder_tree
+            .link_index
+            .backlinks_for(Some(&renamed_path), renamed_canon.as_deref());
+        assert!(
+            !backlinks.is_empty(),
+            "backlinks should resolve to Renamed.md"
+        );
+
+        // Click Undo button in completion banner and verify file is restored.
+        rt.click("link-rewrite-notice-undo");
+        rt.frame(1.0 / 60.0);
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let restored_index = std::fs::read_to_string(&index_path).unwrap();
+        assert_eq!(restored_index, original_index);
+        assert!(rt.state.link_rewrite_undo.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_folder_auto_rewrites_descendant_links() {
+        let dir = make_temp_test_dir("auto-link-rewrite-folder");
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("intro.md"), "See [API](api.md)\n").unwrap();
+        std::fs::write(docs_dir.join("api.md"), "# API\n").unwrap();
+        let index_path = dir.join("index.md");
+        std::fs::write(
+            &index_path,
+            "Links: [[docs/intro]], [[docs/api|API]], [Intro](./docs/intro.md)\n",
+        )
+        .unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(docs_dir.clone(), true, "tree-dir-docs".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("guides");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let updated_index = std::fs::read_to_string(&index_path).unwrap();
+        assert_eq!(
+            updated_index,
+            "Links: [[guides/intro]], [[guides/api|API]], [Intro](./guides/intro.md)\n"
+        );
+        // Sibling relative link inside the renamed folder stays intact.
+        let updated_intro = std::fs::read_to_string(dir.join("guides/intro.md")).unwrap();
+        assert_eq!(updated_intro, "See [API](api.md)\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_note_updates_open_dirty_and_clean_tabs_without_external_change_notice() {
+        let dir = make_temp_test_dir("auto-link-rewrite-open-tabs");
+        let target_path = dir.join("Target.md");
+        let dirty_path = dir.join("Dirty.md");
+        let clean_path = dir.join("Clean.md");
+        std::fs::write(&target_path, "# Target\n").unwrap();
+        std::fs::write(&dirty_path, "Original [[Target]]\n").unwrap();
+        std::fs::write(&clean_path, "Clean [[Target]]\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+            load_file(s, &dirty_path);
+            let dirty_doc = s.active_document_mut().expect("dirty doc");
+            dirty_doc.switch_to_source();
+            dirty_doc.apply_rewritten_markdown(
+                "Unsaved edit\nSee [[Target]] and [t](Target.md)\n".to_owned(),
+                None,
+            );
+            assert!(dirty_doc.is_dirty());
+
+            load_file(s, &clean_path);
+            let clean_doc = s.active_document().expect("clean doc");
+            assert!(!clean_doc.is_dirty());
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(
+                target_path.clone(),
+                false,
+                "tree-file-target".to_owned(),
+                tx,
+            );
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("TargetRenamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_link_rewrites(tx));
+        });
+        // Flush clean-tab background disk write as well.
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            s.apply_completed_link_rewrites(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Verify dirty open tab kept unsaved edits, updated links, stayed dirty, no ExternalChange.
+        let dirty_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&dirty_path)))
+            .expect("dirty tab");
+        assert!(dirty_tab.is_dirty());
+        assert!(dirty_tab.notice.is_none());
+        assert_eq!(
+            dirty_tab.markdown_text(),
+            "Unsaved edit\nSee [[TargetRenamed]] and [t](TargetRenamed.md)\n"
+        );
+        // Dirty tab's disk file was NOT overwritten.
+        assert_eq!(
+            std::fs::read_to_string(&dirty_path).unwrap(),
+            "Original [[Target]]\n"
+        );
+
+        // Verify clean open tab updated in memory AND on disk, stayed clean, no ExternalChange.
+        let clean_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&clean_path)))
+            .expect("clean tab");
+        assert!(!clean_tab.is_dirty());
+        assert!(clean_tab.notice.is_none());
+        assert!(clean_tab.markdown_text().contains("[[TargetRenamed]]"));
+        assert!(
+            std::fs::read_to_string(&clean_path)
+                .unwrap()
+                .contains("[[TargetRenamed]]")
+        );
+
+        // Undo restores both open tabs properly.
+        rt.update(|s, tx| {
+            assert!(s.undo_last_link_rewrite(tx));
+        });
+        rt.state.link_rewrite_worker.flush();
+        rt.update(|s, tx| {
+            s.apply_completed_link_rewrites(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let dirty_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&dirty_path)))
+            .expect("dirty tab");
+        assert!(dirty_tab.is_dirty());
+        assert_eq!(
+            dirty_tab.markdown_text(),
+            "Unsaved edit\nSee [[Target]] and [t](Target.md)\n"
+        );
+
+        let clean_tab = rt
+            .state
+            .tabs
+            .iter()
+            .find_map(|t| t.as_document().filter(|d| d.path() == Some(&clean_path)))
+            .expect("clean tab");
+        assert!(!clean_tab.is_dirty());
+        assert!(clean_tab.markdown_text().contains("[[Target]]"));
+        assert_eq!(
+            std::fs::read_to_string(&clean_path).unwrap(),
+            "Clean [[Target]]\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_auto_update_links_in_settings_persists_and_skips_rewrite_while_refreshing_index() {
+        let dir = make_temp_test_dir("auto-link-rewrite-disabled");
+        let cfg_path = dir.join("config.json");
+        let vault_dir = dir.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let note_path = vault_dir.join("Note.md");
+        let index_path = vault_dir.join("Index.md");
+        std::fs::write(&note_path, "# Note\n").unwrap();
+        std::fs::write(&index_path, "See [[Note]]\n").unwrap();
+
+        let mut state = State::default();
+        state.appearance.language = Language::En;
+        state.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+        assert!(state.auto_update_links_on_rename);
+
+        state.open_settings();
+        if let Some(dialog) = &mut state.settings {
+            dialog.section = settings::SettingsSection::General;
+        }
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in("settings-content", "auto-update-links-toggle");
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("setting-auto-update-links").is_some());
+        assert!(rt.find("auto-update-links-toggle").is_some());
+
+        rt.click("auto-update-links-toggle");
+        rt.frame(0.1);
+        assert!(!rt.state.auto_update_links_on_rename);
+
+        rt.state.flush_config_sync();
+        let persisted = settings::load_config_from(&cfg_path);
+        let persisted = persisted.as_loaded().expect("persisted config");
+        assert!(!persisted.auto_update_links_on_rename);
+
+        // Close settings, open folder, rename Note.md -> Renamed.md.
+        rt.update(|s, tx| {
+            s.close_settings(tx);
+            s.open_folder(&vault_dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+            s.apply_completed_link_index();
+        });
+
+        rt.update(|s, tx| {
+            s.start_inline_rename(note_path.clone(), false, "tree-file-note".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("Renamed.md");
+            }
+            assert!(s.commit_file_tree_inline_edit(tx));
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+
+        // File content was NOT modified, no rewrite notice was shown, and link_index refreshed.
+        assert_eq!(
+            std::fs::read_to_string(&index_path).unwrap(),
+            "See [[Note]]\n"
+        );
+        assert!(rt.state.link_rewrite_notice.is_none());
+        assert!(
+            rt.state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.stem == "Renamed"),
+            "link_index should refresh even when auto_update_links_on_rename is false"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -50985,6 +52454,381 @@ let badident = wrngfn();
         rt.frame(1.0 / 60.0);
         assert!(rt.state.command_palette.is_none());
         assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-button"));
+    }
+
+    #[test]
+    fn preview_folding_nested_heading_boundaries_and_non_mutation() {
+        let md = "\
+# H1 First
+
+Intro paragraph.
+
+## H2 Section A
+
+Body A1.
+
+### H3 Subsection A1
+
+Body A1 deep.
+
+## H2 Section B
+
+Body B1.
+
+# H1 Second
+
+Ending paragraph.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("headings.md"));
+        let original_md = doc.blocks.to_markdown();
+        assert!(!doc.is_dirty());
+        assert!(!doc.history.has_undo());
+
+        // Expected block layout:
+        // 0: H1 First, 1: Intro, 2: H2 A, 3: Body A1, 4: H3 A1, 5: Body A1 deep,
+        // 6: H2 B, 7: Body B1, 8: H1 Second, 9: Ending
+        assert_eq!(doc.blocks.len(), 10);
+        let h1_first_id = doc.blocks.id_at(0).unwrap();
+        let h2_a_id = doc.blocks.id_at(2).unwrap();
+        let h2_b_id = doc.blocks.id_at(6).unwrap();
+
+        // Folding H2 Section A hides blocks 3, 4, 5 (stops at H2 Section B).
+        assert!(doc.toggle_fold_block(h2_a_id));
+        assert!(doc.is_block_folded(h2_a_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+        assert_eq!(doc.visible_row_count(), 7);
+        assert_eq!(doc.visible_index_for_block(3), None);
+        assert_eq!(doc.visible_index_for_block(4), None);
+        assert_eq!(doc.visible_index_for_block(5), None);
+        assert_eq!(doc.visible_index_for_block(6), Some(3));
+
+        // Folding H1 First hides blocks 1..8 (stops at H1 Second).
+        assert!(doc.toggle_fold_block(h1_first_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 8, 9]);
+        assert_eq!(doc.visible_row_count(), 3);
+
+        // Folding must not mutate Markdown text, dirty state, or undo history.
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+        assert!(!doc.is_dirty());
+        assert!(!doc.history.has_undo());
+
+        // Unfolding H1 First restores H2 Section A still folded, and H2 Section B visible.
+        assert!(doc.toggle_fold_block(h1_first_id));
+        assert!(doc.is_block_folded(h2_a_id));
+        assert!(!doc.is_block_folded(h2_b_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+
+        // Unfolding H2 Section A restores all blocks and clears sparse visible cache.
+        assert!(doc.toggle_fold_block(h2_a_id));
+        assert!(doc.folded_blocks.is_empty());
+        assert_eq!(doc.visible_row_count(), 10);
+        assert_eq!(doc.cached_row_heights.len(), 10);
+        assert_eq!(doc.cached_row_offsets.len(), 11);
+
+        // Switching to Source mode while folded preserves full Markdown content without loss.
+        assert!(doc.toggle_fold_block(h1_first_id));
+        assert_eq!(doc.visible_row_count(), 3);
+        doc.switch_to_source();
+        assert_eq!(doc.edit.text, original_md);
+        doc.switch_to_preview();
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+    }
+
+    #[test]
+    fn preview_folding_nested_list_levels_bullet_numbered_task() {
+        let md = "\
+- Bullet parent
+  - Bullet child 1
+    - Bullet grandchild
+  - Bullet child 2
+- Bullet leaf
+
+1. Numbered parent
+   1. Numbered child
+2. Numbered leaf
+
+- [ ] Task parent
+  - [x] Task child
+
+Trailing paragraph.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("lists.md"));
+        // 0: Bullet parent (L0)
+        // 1: Bullet child 1 (L1)
+        // 2: Bullet grandchild (L2)
+        // 3: Bullet child 2 (L1)
+        // 4: Bullet leaf (L0)
+        // 5: Numbered parent (L0)
+        // 6: Numbered child (L1)
+        // 7: Numbered leaf (L0)
+        // 8: Task parent (L0)
+        // 9: Task child (L1)
+        // 10: Trailing paragraph
+        assert_eq!(doc.blocks.len(), 11);
+        assert!(doc.blocks.is_foldable_at(0));
+        assert!(doc.blocks.is_foldable_at(1));
+        assert!(!doc.blocks.is_foldable_at(2));
+        assert!(!doc.blocks.is_foldable_at(3));
+        assert!(!doc.blocks.is_foldable_at(4));
+        assert!(doc.blocks.is_foldable_at(5));
+        assert!(!doc.blocks.is_foldable_at(6));
+        assert!(!doc.blocks.is_foldable_at(7));
+        assert!(doc.blocks.is_foldable_at(8));
+        assert!(!doc.blocks.is_foldable_at(9));
+        assert!(!doc.blocks.is_foldable_at(10));
+
+        // Folding Bullet child 1 (L1) hides only Bullet grandchild (L2).
+        let child1_id = doc.blocks.id_at(1).unwrap();
+        assert!(doc.toggle_fold_block(child1_id));
+        assert_eq!(
+            doc.cached_visible_blocks,
+            vec![0, 1, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+
+        // Folding Bullet parent (L0) hides blocks 1, 2, 3 and stops at Bullet leaf (4).
+        let bullet_parent_id = doc.blocks.id_at(0).unwrap();
+        assert!(doc.toggle_fold_block(bullet_parent_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 4, 5, 6, 7, 8, 9, 10]);
+
+        // Folding Numbered parent (5) hides Numbered child (6).
+        let num_parent_id = doc.blocks.id_at(5).unwrap();
+        assert!(doc.toggle_fold_block(num_parent_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 4, 5, 7, 8, 9, 10]);
+
+        // Folding Task parent (8) hides Task child (9) and stops at Trailing paragraph (10).
+        let task_parent_id = doc.blocks.id_at(8).unwrap();
+        assert!(doc.toggle_fold_block(task_parent_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 4, 5, 7, 8, 10]);
+
+        // Leaf list item cannot be folded.
+        let bullet_leaf_id = doc.blocks.id_at(4).unwrap();
+        assert!(!doc.toggle_fold_block(bullet_leaf_id));
+    }
+
+    #[test]
+    fn preview_folding_visible_row_offsets_and_compute_target_slot_alignment() {
+        use crate::ui::preview::compute_target_slot_visible;
+
+        let md = "\
+# Section 1
+
+Paragraph 1A.
+
+Paragraph 1B.
+
+# Section 2
+
+Paragraph 2A.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("offsets.md"));
+        assert_eq!(doc.blocks.len(), 5);
+        let h1_id = doc.blocks.id_at(0).unwrap();
+
+        assert!(doc.toggle_fold_block(h1_id));
+        // Visible blocks: [0 (# Section 1), 3 (# Section 2), 4 (Paragraph 2A)]
+        assert_eq!(doc.cached_visible_blocks, vec![0, 3, 4]);
+        assert_eq!(doc.cached_row_heights.len(), 3);
+        assert_eq!(doc.cached_row_offsets.len(), 4);
+
+        let mut acc = 0.0_f32;
+        for (i, &h) in doc.cached_row_heights.iter().enumerate() {
+            assert!((doc.cached_row_offsets[i] - acc).abs() < 1e-2);
+            acc += h;
+        }
+        assert!((doc.cached_row_offsets[3] - acc).abs() < 1e-2);
+
+        // Dropping after visible row 0 (# Section 1) targets block slot 3 (after hidden children 1, 2).
+        let mid_after_row0 = 48.0 + doc.cached_row_offsets[0] + doc.cached_row_heights[0] * 0.75;
+        let slot_after_row0 = compute_target_slot_visible(
+            &doc.blocks,
+            Some(&doc.cached_visible_blocks),
+            &doc.block_rects,
+            &doc.block_doc_y,
+            &doc.cached_row_heights,
+            &doc.cached_row_offsets,
+            0.0,
+            mid_after_row0,
+        );
+        assert_eq!(slot_after_row0, 3);
+
+        // Dropping past the last visible row targets blocks.len() (5).
+        let past_end = 48.0 + doc.cached_row_offsets[3] + 50.0;
+        let slot_end = compute_target_slot_visible(
+            &doc.blocks,
+            Some(&doc.cached_visible_blocks),
+            &doc.block_rects,
+            &doc.block_doc_y,
+            &doc.cached_row_heights,
+            &doc.cached_row_offsets,
+            0.0,
+            past_end,
+        );
+        assert_eq!(slot_end, 5);
+    }
+
+    #[test]
+    fn preview_folding_auto_unfold_on_outline_find_and_footnote_navigation() {
+        let md = "\
+# Outer
+
+## Nested Target
+
+Paragraph with needle[^fn1].
+
+# Footnotes
+
+[^fn1]: Hidden footnote definition.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("nav-unfold.md"));
+        let mut tx = Tx::default();
+
+        // Fold all headings.
+        assert!(doc.fold_all());
+        let nested_heading_key = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Nested Target")
+            .expect("nested heading")
+            .key
+            .clone();
+        let nested_heading_idx = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Nested Target")
+            .unwrap()
+            .block_index;
+        assert_eq!(doc.visible_index_for_block(nested_heading_idx), None);
+
+        // 1. Outline jump unfolds Outer so Nested Target becomes visible.
+        assert!(doc.unfold_ancestors_of_heading_key(&nested_heading_key));
+        assert!(doc.visible_index_for_block(nested_heading_idx).is_some());
+
+        // 2. Find & Replace navigation unfolds Nested Target to reveal the match.
+        doc.open_find_replace(false, &mut tx);
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+        assert!(!doc.find_replace.matches.is_empty());
+        doc.scroll_to_current_find_match(&mut tx);
+        let needle_idx = doc
+            .find_replace
+            .current_match()
+            .unwrap()
+            .block_index()
+            .unwrap();
+        assert!(doc.visible_index_for_block(needle_idx).is_some());
+
+        // 3. Footnote definition jump unfolds # Footnotes to reveal [^fn1].
+        let fn_def_id = doc.blocks.find_footnote_def_id("fn1").expect("fn1 def");
+        let fn_def_idx = doc.blocks.position_by_id(fn_def_id).unwrap();
+        assert_eq!(doc.visible_index_for_block(fn_def_idx), None);
+        assert!(doc.jump_to_footnote_def("fn1", &mut tx));
+        assert!(doc.visible_index_for_block(fn_def_idx).is_some());
+    }
+
+    #[test]
+    fn preview_folding_commands_and_gutter_disclosure_a11y() {
+        let md = "\
+# Alpha
+
+Alpha body.
+
+- Parent item
+  - Child item
+";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("a11y-fold.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (h1_id, list_parent_id) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(2).unwrap())
+        };
+
+        // Initially expanded: disclosure buttons exist for heading and parent list item.
+        let tree = rt.accessibility_json();
+        let h1_btn = find_a11y_node(&tree, &format!("block-fold-{h1_id}"))
+            .expect("heading fold disclosure button");
+        assert_eq!(h1_btn["role"], "button");
+        assert!(a11y_states(h1_btn).contains(&"expanded"));
+
+        let list_btn = find_a11y_node(&tree, &format!("block-fold-{list_parent_id}"))
+            .expect("parent list fold disclosure button");
+        assert_eq!(list_btn["role"], "button");
+        assert!(a11y_states(list_btn).contains(&"expanded"));
+
+        // Dispatch FoldAll via shortcut action.
+        rt.update(|s, tx| {
+            assert!(crate::input::dispatch_shortcut_action(
+                s,
+                crate::shortcuts::ShortcutAction::FoldAll,
+                tx
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).visible_row_count(), 1);
+        let tree_folded = rt.accessibility_json();
+        let h1_btn_folded = find_a11y_node(&tree_folded, &format!("block-fold-{h1_id}"))
+            .expect("folded heading disclosure button");
+        assert!(!a11y_states(h1_btn_folded).contains(&"expanded"));
+
+        // Dispatch UnfoldAll via shortcut action.
+        rt.update(|s, tx| {
+            assert!(crate::input::dispatch_shortcut_action(
+                s,
+                crate::shortcuts::ShortcutAction::UnfoldAll,
+                tx
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).visible_row_count(), 4);
+
+        // Dispatch ToggleFold on focused heading.
+        rt.update(|s, tx| {
+            open_document_mut(s).focused_block = Some(h1_id);
+            assert!(crate::input::dispatch_shortcut_action(
+                s,
+                crate::shortcuts::ShortcutAction::ToggleFold,
+                tx
+            ));
+        });
+        assert!(open_document(&rt.state).is_block_folded(h1_id));
+    }
+
+    #[test]
+    fn preview_folding_drag_moves_entire_folded_subtree_with_undo() {
+        let md = "\
+# First
+
+First body.
+
+# Second
+
+Second body.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("drag-fold.md"));
+        let original_md = doc.blocks.to_markdown();
+        assert_eq!(doc.blocks.len(), 4);
+        let first_id = doc.blocks.id_at(0).unwrap();
+
+        // Fold # First (hides "First body.") and drag it after # Second's section (slot 4).
+        assert!(doc.toggle_fold_block(first_id));
+        assert!(doc.move_block_slot(0, 4));
+        assert!(doc.is_block_folded(first_id));
+        assert_eq!(
+            doc.blocks.to_markdown(),
+            "# Second\n\nSecond body.\n\n# First\n\nFirst body.\n"
+        );
+
+        // Undo restores the original order of the entire subtree.
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
     }
 
     #[test]
