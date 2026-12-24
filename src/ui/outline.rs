@@ -1982,6 +1982,9 @@ pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, 
                                                             doc.jump_to_source_offset(offset, tx);
                                                         }
                                                     }
+                                                    doc.unfold_ancestors_of_heading_key(
+                                                        &key_for_state,
+                                                    );
                                                 }
                                                 tx.scroll_key_to(key.clone(), 24.0);
                                             },
@@ -2389,6 +2392,7 @@ pub(crate) fn outline_minimap(
                                 .on_press(move |s: &mut State, tx: &mut Tx| {
                                     if let Some(doc) = s.active_document_mut() {
                                         doc.active_heading = Some(key_for_state.clone());
+                                        doc.unfold_ancestors_of_heading_key(&key_for_state);
                                     }
                                     tx.scroll_key_to(key_for_scroll.clone(), 24.0);
                                     if !s.has_overlay_focus(OverlayKind::OutlineMinimap)

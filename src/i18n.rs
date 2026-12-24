@@ -570,6 +570,11 @@ pub struct Strings {
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
     pub shortcut_toggle_typewriter_mode: &'static str,
+    pub shortcut_toggle_fold: &'static str,
+    pub shortcut_fold_all: &'static str,
+    pub shortcut_unfold_all: &'static str,
+    pub fold_section: &'static str,
+    pub unfold_section: &'static str,
     pub shortcut_zoom_in: &'static str,
     pub shortcut_zoom_out: &'static str,
     pub shortcut_zoom_reset: &'static str,
@@ -1006,6 +1011,11 @@ pub static ZH: Strings = Strings {
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
     shortcut_toggle_typewriter_mode: "切换打字机模式",
+    shortcut_toggle_fold: "折叠 / 展开当前区块",
+    shortcut_fold_all: "全部折叠",
+    shortcut_unfold_all: "全部展开",
+    fold_section: "折叠区块",
+    unfold_section: "展开区块",
     shortcut_zoom_in: "放大",
     shortcut_zoom_out: "缩小",
     shortcut_zoom_reset: "重置缩放",
@@ -1444,6 +1454,11 @@ pub static EN: Strings = Strings {
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
     shortcut_toggle_typewriter_mode: "Toggle Typewriter Mode",
+    shortcut_toggle_fold: "Toggle Fold",
+    shortcut_fold_all: "Fold All",
+    shortcut_unfold_all: "Unfold All",
+    fold_section: "Fold section",
+    unfold_section: "Unfold section",
     shortcut_zoom_in: "Zoom In",
     shortcut_zoom_out: "Zoom Out",
     shortcut_zoom_reset: "Reset Zoom",
@@ -1473,6 +1488,19 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub fn folded_blocks_label(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("展开已折叠的 {count} 个区块"),
+        Language::En => {
+            if count == 1 {
+                "Expand 1 folded block".to_owned()
+            } else {
+                format!("Expand {count} folded blocks")
+            }
+        }
     }
 }
 

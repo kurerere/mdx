@@ -47699,4 +47699,379 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             crate::i18n::footnote_ref_label(Language::Zh, "note")
         );
     }
+
+    #[test]
+    fn preview_folding_nested_heading_boundaries_and_non_mutation() {
+        let md = "\
+# H1 First
+
+Intro paragraph.
+
+## H2 Section A
+
+Body A1.
+
+### H3 Subsection A1
+
+Body A1 deep.
+
+## H2 Section B
+
+Body B1.
+
+# H1 Second
+
+Ending paragraph.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("headings.md"));
+        let original_md = doc.blocks.to_markdown();
+        assert!(!doc.is_dirty());
+        assert!(!doc.history.has_undo());
+
+        // Expected block layout:
+        // 0: H1 First, 1: Intro, 2: H2 A, 3: Body A1, 4: H3 A1, 5: Body A1 deep,
+        // 6: H2 B, 7: Body B1, 8: H1 Second, 9: Ending
+        assert_eq!(doc.blocks.len(), 10);
+        let h1_first_id = doc.blocks.id_at(0).unwrap();
+        let h2_a_id = doc.blocks.id_at(2).unwrap();
+        let h2_b_id = doc.blocks.id_at(6).unwrap();
+
+        // Folding H2 Section A hides blocks 3, 4, 5 (stops at H2 Section B).
+        assert!(doc.toggle_fold_block(h2_a_id));
+        assert!(doc.is_block_folded(h2_a_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+        assert_eq!(doc.visible_row_count(), 7);
+        assert_eq!(doc.visible_index_for_block(3), None);
+        assert_eq!(doc.visible_index_for_block(4), None);
+        assert_eq!(doc.visible_index_for_block(5), None);
+        assert_eq!(doc.visible_index_for_block(6), Some(3));
+
+        // Folding H1 First hides blocks 1..8 (stops at H1 Second).
+        assert!(doc.toggle_fold_block(h1_first_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 8, 9]);
+        assert_eq!(doc.visible_row_count(), 3);
+
+        // Folding must not mutate Markdown text, dirty state, or undo history.
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+        assert!(!doc.is_dirty());
+        assert!(!doc.history.has_undo());
+
+        // Unfolding H1 First restores H2 Section A still folded, and H2 Section B visible.
+        assert!(doc.toggle_fold_block(h1_first_id));
+        assert!(doc.is_block_folded(h2_a_id));
+        assert!(!doc.is_block_folded(h2_b_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+
+        // Unfolding H2 Section A restores all blocks and clears sparse visible cache.
+        assert!(doc.toggle_fold_block(h2_a_id));
+        assert!(doc.folded_blocks.is_empty());
+        assert_eq!(doc.visible_row_count(), 10);
+        assert_eq!(doc.cached_row_heights.len(), 10);
+        assert_eq!(doc.cached_row_offsets.len(), 11);
+
+        // Switching to Source mode while folded preserves full Markdown content without loss.
+        assert!(doc.toggle_fold_block(h1_first_id));
+        assert_eq!(doc.visible_row_count(), 3);
+        doc.switch_to_source();
+        assert_eq!(doc.edit.text, original_md);
+        doc.switch_to_preview();
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+    }
+
+    #[test]
+    fn preview_folding_nested_list_levels_bullet_numbered_task() {
+        let md = "\
+- Bullet parent
+  - Bullet child 1
+    - Bullet grandchild
+  - Bullet child 2
+- Bullet leaf
+
+1. Numbered parent
+   1. Numbered child
+2. Numbered leaf
+
+- [ ] Task parent
+  - [x] Task child
+
+Trailing paragraph.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("lists.md"));
+        // 0: Bullet parent (L0)
+        // 1: Bullet child 1 (L1)
+        // 2: Bullet grandchild (L2)
+        // 3: Bullet child 2 (L1)
+        // 4: Bullet leaf (L0)
+        // 5: Numbered parent (L0)
+        // 6: Numbered child (L1)
+        // 7: Numbered leaf (L0)
+        // 8: Task parent (L0)
+        // 9: Task child (L1)
+        // 10: Trailing paragraph
+        assert_eq!(doc.blocks.len(), 11);
+        assert!(doc.blocks.is_foldable_at(0));
+        assert!(doc.blocks.is_foldable_at(1));
+        assert!(!doc.blocks.is_foldable_at(2));
+        assert!(!doc.blocks.is_foldable_at(3));
+        assert!(!doc.blocks.is_foldable_at(4));
+        assert!(doc.blocks.is_foldable_at(5));
+        assert!(!doc.blocks.is_foldable_at(6));
+        assert!(!doc.blocks.is_foldable_at(7));
+        assert!(doc.blocks.is_foldable_at(8));
+        assert!(!doc.blocks.is_foldable_at(9));
+        assert!(!doc.blocks.is_foldable_at(10));
+
+        // Folding Bullet child 1 (L1) hides only Bullet grandchild (L2).
+        let child1_id = doc.blocks.id_at(1).unwrap();
+        assert!(doc.toggle_fold_block(child1_id));
+        assert_eq!(
+            doc.cached_visible_blocks,
+            vec![0, 1, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+
+        // Folding Bullet parent (L0) hides blocks 1, 2, 3 and stops at Bullet leaf (4).
+        let bullet_parent_id = doc.blocks.id_at(0).unwrap();
+        assert!(doc.toggle_fold_block(bullet_parent_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 4, 5, 6, 7, 8, 9, 10]);
+
+        // Folding Numbered parent (5) hides Numbered child (6).
+        let num_parent_id = doc.blocks.id_at(5).unwrap();
+        assert!(doc.toggle_fold_block(num_parent_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 4, 5, 7, 8, 9, 10]);
+
+        // Folding Task parent (8) hides Task child (9) and stops at Trailing paragraph (10).
+        let task_parent_id = doc.blocks.id_at(8).unwrap();
+        assert!(doc.toggle_fold_block(task_parent_id));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 4, 5, 7, 8, 10]);
+
+        // Leaf list item cannot be folded.
+        let bullet_leaf_id = doc.blocks.id_at(4).unwrap();
+        assert!(!doc.toggle_fold_block(bullet_leaf_id));
+    }
+
+    #[test]
+    fn preview_folding_visible_row_offsets_and_compute_target_slot_alignment() {
+        use crate::ui::preview::compute_target_slot_visible;
+
+        let md = "\
+# Section 1
+
+Paragraph 1A.
+
+Paragraph 1B.
+
+# Section 2
+
+Paragraph 2A.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("offsets.md"));
+        assert_eq!(doc.blocks.len(), 5);
+        let h1_id = doc.blocks.id_at(0).unwrap();
+
+        assert!(doc.toggle_fold_block(h1_id));
+        // Visible blocks: [0 (# Section 1), 3 (# Section 2), 4 (Paragraph 2A)]
+        assert_eq!(doc.cached_visible_blocks, vec![0, 3, 4]);
+        assert_eq!(doc.cached_row_heights.len(), 3);
+        assert_eq!(doc.cached_row_offsets.len(), 4);
+
+        let mut acc = 0.0_f32;
+        for (i, &h) in doc.cached_row_heights.iter().enumerate() {
+            assert!((doc.cached_row_offsets[i] - acc).abs() < 1e-2);
+            acc += h;
+        }
+        assert!((doc.cached_row_offsets[3] - acc).abs() < 1e-2);
+
+        // Dropping after visible row 0 (# Section 1) targets block slot 3 (after hidden children 1, 2).
+        let mid_after_row0 = 48.0 + doc.cached_row_offsets[0] + doc.cached_row_heights[0] * 0.75;
+        let slot_after_row0 = compute_target_slot_visible(
+            &doc.blocks,
+            Some(&doc.cached_visible_blocks),
+            &doc.block_rects,
+            &doc.block_doc_y,
+            &doc.cached_row_heights,
+            &doc.cached_row_offsets,
+            0.0,
+            mid_after_row0,
+        );
+        assert_eq!(slot_after_row0, 3);
+
+        // Dropping past the last visible row targets blocks.len() (5).
+        let past_end = 48.0 + doc.cached_row_offsets[3] + 50.0;
+        let slot_end = compute_target_slot_visible(
+            &doc.blocks,
+            Some(&doc.cached_visible_blocks),
+            &doc.block_rects,
+            &doc.block_doc_y,
+            &doc.cached_row_heights,
+            &doc.cached_row_offsets,
+            0.0,
+            past_end,
+        );
+        assert_eq!(slot_end, 5);
+    }
+
+    #[test]
+    fn preview_folding_auto_unfold_on_outline_find_and_footnote_navigation() {
+        let md = "\
+# Outer
+
+## Nested Target
+
+Paragraph with needle[^fn1].
+
+# Footnotes
+
+[^fn1]: Hidden footnote definition.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("nav-unfold.md"));
+        let mut tx = Tx::default();
+
+        // Fold all headings.
+        assert!(doc.fold_all());
+        let nested_heading_key = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Nested Target")
+            .expect("nested heading")
+            .key
+            .clone();
+        let nested_heading_idx = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Nested Target")
+            .unwrap()
+            .block_index;
+        assert_eq!(doc.visible_index_for_block(nested_heading_idx), None);
+
+        // 1. Outline jump unfolds Outer so Nested Target becomes visible.
+        assert!(doc.unfold_ancestors_of_heading_key(&nested_heading_key));
+        assert!(doc.visible_index_for_block(nested_heading_idx).is_some());
+
+        // 2. Find & Replace navigation unfolds Nested Target to reveal the match.
+        doc.open_find_replace(false, &mut tx);
+        doc.find_replace.query = rune::TextEdit::new("needle");
+        doc.refresh_find_matches();
+        assert!(!doc.find_replace.matches.is_empty());
+        doc.scroll_to_current_find_match(&mut tx);
+        let needle_idx = doc
+            .find_replace
+            .current_match()
+            .unwrap()
+            .block_index()
+            .unwrap();
+        assert!(doc.visible_index_for_block(needle_idx).is_some());
+
+        // 3. Footnote definition jump unfolds # Footnotes to reveal [^fn1].
+        let fn_def_id = doc.blocks.find_footnote_def_id("fn1").expect("fn1 def");
+        let fn_def_idx = doc.blocks.position_by_id(fn_def_id).unwrap();
+        assert_eq!(doc.visible_index_for_block(fn_def_idx), None);
+        assert!(doc.jump_to_footnote_def("fn1", &mut tx));
+        assert!(doc.visible_index_for_block(fn_def_idx).is_some());
+    }
+
+    #[test]
+    fn preview_folding_commands_and_gutter_disclosure_a11y() {
+        let md = "\
+# Alpha
+
+Alpha body.
+
+- Parent item
+  - Child item
+";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("a11y-fold.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (h1_id, list_parent_id) = {
+            let doc = open_document(&rt.state);
+            (doc.blocks.id_at(0).unwrap(), doc.blocks.id_at(2).unwrap())
+        };
+
+        // Initially expanded: disclosure buttons exist for heading and parent list item.
+        let tree = rt.accessibility_json();
+        let h1_btn = find_a11y_node(&tree, &format!("block-fold-{h1_id}"))
+            .expect("heading fold disclosure button");
+        assert_eq!(h1_btn["role"], "button");
+        assert!(a11y_states(h1_btn).contains(&"expanded"));
+
+        let list_btn = find_a11y_node(&tree, &format!("block-fold-{list_parent_id}"))
+            .expect("parent list fold disclosure button");
+        assert_eq!(list_btn["role"], "button");
+        assert!(a11y_states(list_btn).contains(&"expanded"));
+
+        // Dispatch FoldAll via shortcut action.
+        rt.update(|s, tx| {
+            assert!(crate::input::dispatch_shortcut_action(
+                s,
+                crate::shortcuts::ShortcutAction::FoldAll,
+                tx
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).visible_row_count(), 1);
+        let tree_folded = rt.accessibility_json();
+        let h1_btn_folded = find_a11y_node(&tree_folded, &format!("block-fold-{h1_id}"))
+            .expect("folded heading disclosure button");
+        assert!(!a11y_states(h1_btn_folded).contains(&"expanded"));
+
+        // Dispatch UnfoldAll via shortcut action.
+        rt.update(|s, tx| {
+            assert!(crate::input::dispatch_shortcut_action(
+                s,
+                crate::shortcuts::ShortcutAction::UnfoldAll,
+                tx
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).visible_row_count(), 4);
+
+        // Dispatch ToggleFold on focused heading.
+        rt.update(|s, tx| {
+            open_document_mut(s).focused_block = Some(h1_id);
+            assert!(crate::input::dispatch_shortcut_action(
+                s,
+                crate::shortcuts::ShortcutAction::ToggleFold,
+                tx
+            ));
+        });
+        assert!(open_document(&rt.state).is_block_folded(h1_id));
+    }
+
+    #[test]
+    fn preview_folding_drag_moves_entire_folded_subtree_with_undo() {
+        let md = "\
+# First
+
+First body.
+
+# Second
+
+Second body.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("drag-fold.md"));
+        let original_md = doc.blocks.to_markdown();
+        assert_eq!(doc.blocks.len(), 4);
+        let first_id = doc.blocks.id_at(0).unwrap();
+
+        // Fold # First (hides "First body.") and drag it after # Second's section (slot 4).
+        assert!(doc.toggle_fold_block(first_id));
+        assert!(doc.move_block_slot(0, 4));
+        assert!(doc.is_block_folded(first_id));
+        assert_eq!(
+            doc.blocks.to_markdown(),
+            "# Second\n\nSecond body.\n\n# First\n\nFirst body.\n"
+        );
+
+        // Undo restores the original order of the entire subtree.
+        let mut tx = Tx::default();
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.blocks.to_markdown(), original_md);
+    }
 }

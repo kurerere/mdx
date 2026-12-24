@@ -1292,6 +1292,7 @@ pub(crate) fn rich_block_widget(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn compute_target_slot(
     blocks: &BlockStore,
     block_rects: &HashMap<u64, [f32; 4]>,
@@ -1301,17 +1302,42 @@ pub(crate) fn compute_target_slot(
     canvas_y: f32,
     y: f32,
 ) -> usize {
+    compute_target_slot_visible(
+        blocks,
+        None,
+        block_rects,
+        block_doc_y,
+        cached_row_heights,
+        cached_row_offsets,
+        canvas_y,
+        y,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_target_slot_visible(
+    blocks: &BlockStore,
+    visible_blocks: Option<&[usize]>,
+    block_rects: &HashMap<u64, [f32; 4]>,
+    block_doc_y: &HashMap<u64, f32>,
+    cached_row_heights: &[f32],
+    cached_row_offsets: &[f32],
+    canvas_y: f32,
+    y: f32,
+) -> usize {
+    let vis_len = visible_blocks.map_or_else(|| blocks.len(), |v| v.len());
     let mut lo = 0usize;
-    let mut hi = blocks.len();
+    let mut hi = vis_len;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
+        let block_idx = visible_blocks.map_or(mid, |v| v[mid]);
         let est_h = cached_row_heights.get(mid).copied().unwrap_or(48.0);
         let fallback_doc_y = 48.0
             + cached_row_offsets
                 .get(mid)
                 .copied()
                 .unwrap_or(48.0 * mid as f32);
-        let Some(id) = blocks.id_at(mid) else {
+        let Some(id) = blocks.id_at(block_idx) else {
             hi = mid;
             continue;
         };
@@ -1328,7 +1354,10 @@ pub(crate) fn compute_target_slot(
             hi = mid;
         }
     }
-    lo
+    match visible_blocks {
+        Some(v) => v.get(lo).copied().unwrap_or_else(|| blocks.len()),
+        None => lo,
+    }
 }
 
 struct InlineMarkCursor<'a> {
@@ -3323,6 +3352,9 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) doc_tab_id: u64,
     pub(crate) block_id: u64,
     pub(crate) is_heading: bool,
+    pub(crate) foldable: bool,
+    pub(crate) folded: bool,
+    pub(crate) folded_count: usize,
     pub(crate) badge: &'static str,
     pub(crate) top_gap: f32,
     pub(crate) handle_top_offset: f32,
@@ -3335,6 +3367,84 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) prose_width: crate::settings::ProseWidth,
 }
 
+fn fold_disclosure_button(block_id: u64, folded: bool, lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let label = if folded {
+        t.unfold_section
+    } else {
+        t.fold_section
+    };
+    let glyph = if folded {
+        &glyphs::CHEVRON_RIGHT
+    } else {
+        &glyphs::CHEVRON_DOWN
+    };
+    accessible_disclosure_button(
+        accessible_button(
+            hit_target(icon(glyph, 12.0).color(c.icon_muted).a11y_hidden())
+                .key(format!("block-fold-{block_id}"))
+                .help(label)
+                .radius(5.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .on_focus_change(move |s: &mut State, focused, _| {
+                    if let Some(doc) = s.active_document_mut() {
+                        if focused {
+                            doc.focused_gutter_block = Some(block_id);
+                        } else if doc.focused_gutter_block == Some(block_id) {
+                            doc.focused_gutter_block = None;
+                        }
+                    }
+                }),
+            label,
+            true,
+            k,
+            move |s: &mut State| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.toggle_fold_block(block_id);
+                }
+            },
+        ),
+        !folded,
+        None,
+    )
+}
+
+fn folded_indicator_pill(block_id: u64, folded_count: usize, lang: Language, k: &Kit) -> El {
+    let c = &k.c;
+    let label = crate::i18n::folded_blocks_label(lang, folded_count);
+    let pill_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.06 });
+    accessible_button(
+        ensure_min_target(
+            row()
+                .key(format!("block-folded-pill-{block_id}"))
+                .px(6.0)
+                .py(1.0)
+                .center()
+                .radius(4.0)
+                .fill(pill_bg)
+                .hover(c.hover)
+                .press(c.pressed)
+                .help(label.clone())
+                .child(
+                    text("⋯")
+                        .font(k.text(TextStyle::new(11.0, 600.0).lh(14.0)))
+                        .color(c.text_muted)
+                        .a11y_hidden(),
+                ),
+        ),
+        label,
+        true,
+        k,
+        move |s: &mut State| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.toggle_fold_block(block_id);
+            }
+        },
+    )
+}
+
 pub(crate) fn render_block_with_gutter(
     spec: GutterBlockSpec,
     content: El,
@@ -3345,6 +3455,9 @@ pub(crate) fn render_block_with_gutter(
         doc_tab_id,
         block_id,
         is_heading,
+        foldable,
+        folded,
+        folded_count,
         badge,
         top_gap,
         handle_top_offset,
@@ -3486,8 +3599,11 @@ pub(crate) fn render_block_with_gutter(
                         let moved = prev_moved || d.dy.abs() > 4.0;
                         let pointer_y = drag.origin_y + d.dy;
                         let target_slot = if moved {
-                            compute_target_slot(
+                            let visible_slice = (!doc.folded_blocks.is_empty())
+                                .then_some(doc.cached_visible_blocks.as_slice());
+                            compute_target_slot_visible(
                                 &doc.blocks,
+                                visible_slice,
                                 &doc.block_rects,
                                 &doc.block_doc_y,
                                 &doc.cached_row_heights,
@@ -3548,18 +3664,39 @@ pub(crate) fn render_block_with_gutter(
     );
 
     let gutter_w = crate::ui::gutter_width(k);
-    let mut gutter = row()
+    let mut handles = row().gap(2.0).center_y().child(add_btn).child(drag_btn);
+    if !always_show_handles && !menu_open && !dragging_this {
+        handles = handles.group_opacity(0.0, 1.0);
+    }
+    let fold_slot = if foldable {
+        let mut fold_btn = fold_disclosure_button(block_id, folded, lang, k);
+        if !folded && !always_show_handles && !menu_open && !dragging_this {
+            fold_btn = fold_btn.group_opacity(0.0, 1.0);
+        }
+        fold_btn
+    } else {
+        el().w(24.0)
+    };
+    let gutter = row()
         .key("gutter")
         .w(gutter_w)
         .pr(6.0)
         .pt(handle_top_offset)
         .gap(2.0)
         .center_y()
-        .child(add_btn)
-        .child(drag_btn);
-    if !always_show_handles && !menu_open && !dragging_this {
-        gutter = gutter.group_opacity(0.0, 1.0);
-    }
+        .child(handles)
+        .child(fold_slot);
+
+    let content = if folded && folded_count > 0 {
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(col().grow(1.0).min_w(0.0).child(content))
+            .child(folded_indicator_pill(block_id, folded_count, lang, k))
+    } else {
+        content
+    };
 
     let prose_max_w = prose_width.max_width();
     let column_max_w = prose_max_w.map(|w| w + gutter_w);
@@ -3691,6 +3828,7 @@ pub(crate) fn markdown_document_with_options(
     let gutter_w = crate::ui::gutter_width(k);
     let column_max_w = prose_width.max_width().map(|w| w + gutter_w);
     let total_blocks = document.blocks.len();
+    let visible_blocks_len = document.visible_row_count();
     if total_blocks == 0 {
         if read_only {
             return col()
@@ -3780,14 +3918,16 @@ pub(crate) fn markdown_document_with_options(
         ))
         .virtual_row_heights(move |s: &State, i: usize| -> Option<f32> {
             let doc = s.active_document()?;
-            if i == doc.blocks.len() {
+            let vis_len = doc.visible_row_count();
+            if i == vis_len {
                 return Some(96.0);
             }
-            if let Some(block_id) = doc.blocks.id_at(i)
+            let block_idx = doc.visible_block_at(i)?;
+            if let Some(block_id) = doc.blocks.id_at(block_idx)
                 && doc.expanded_code.contains(&block_id)
             {
                 return Some(doc.blocks.estimate_slot_height_with_layout(
-                    i,
+                    block_idx,
                     true,
                     text_scale,
                     prose_width,
@@ -3801,7 +3941,7 @@ pub(crate) fn markdown_document_with_options(
                 doc.cached_row_heights.get(i).copied()
             } else {
                 Some(doc.blocks.estimate_slot_height_with_layout(
-                    i,
+                    block_idx,
                     false,
                     text_scale,
                     prose_width,
@@ -3811,35 +3951,38 @@ pub(crate) fn markdown_document_with_options(
         })
         .virtual_rows(
             if read_only {
-                total_blocks
+                visible_blocks_len
             } else {
-                total_blocks + 1
+                visible_blocks_len + 1
             },
             48.0,
             |s: &State, i: usize| -> Cow<'_, str> {
                 let Some(doc) = s.active_document() else {
                     return Cow::Borrowed("empty-row");
                 };
-                if let Some(k) = doc.cached_row_keys.get(i) {
+                if let Some(block_idx) = doc.visible_block_at(i)
+                    && let Some(k) = doc.cached_row_keys.get(block_idx)
+                {
                     Cow::Borrowed(k.as_str())
-                } else if i == doc.blocks.len() {
+                } else if i == doc.visible_row_count() {
                     Cow::Borrowed("append-block-area")
                 } else {
                     Cow::Borrowed("empty-row")
                 }
             },
-            move |s: &State, idx: usize| -> El {
+            move |s: &State, vis_idx: usize| -> El {
                 let Some(doc) = s.active_document() else {
                     return el().key("empty-row");
                 };
                 let doc_tab_id = s.active_tab().id;
                 let total = doc.blocks.len();
+                let vis_len = doc.visible_row_count();
                 let drop_slot = doc
                     .block_drag
                     .as_ref()
                     .filter(|d| d.moved)
                     .map(|d| d.target_slot);
-                if idx == total {
+                if vis_idx == vis_len {
                     let drop_at_end = drop_slot == Some(total);
                     let lang = s.appearance.language;
                     let append_label = strings(lang).insert_block_below;
@@ -3871,8 +4014,18 @@ pub(crate) fn markdown_document_with_options(
                         },
                     );
                 }
+                let Some(idx) = doc.visible_block_at(vis_idx) else {
+                    return el().key("empty-row");
+                };
                 let Some(block_id) = doc.blocks.id_at(idx) else {
                     return el().key("empty-row");
+                };
+                let foldable_here = doc.blocks.is_foldable_at(idx);
+                let folded_here = foldable_here && doc.is_block_folded(block_id);
+                let folded_count_here = if folded_here {
+                    doc.blocks.folded_descendant_count_at(idx)
+                } else {
+                    0
                 };
                 let top_gap = doc.blocks.collapsed_gap_at(idx);
                 let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
@@ -4055,6 +4208,7 @@ pub(crate) fn markdown_document_with_options(
                             image_editing_here: bool,
                             footnote_rev: u64,
                             wikilink_active_option: Option<usize>,
+                            folded_count: usize,
                         }
                         let is_heading = matches!(
                             block,
@@ -4104,7 +4258,9 @@ pub(crate) fn markdown_document_with_options(
                             | (u32::from(active_math_here) << 14)
                             | (u32::from(focus_dimmed) << 15)
                             | (u32::from(read_only) << 16)
-                            | (u32::from(wikilink_open_here) << 17);
+                            | (u32::from(wikilink_open_here) << 17)
+                            | (u32::from(foldable_here) << 18)
+                            | (u32::from(folded_here) << 19);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
@@ -4133,6 +4289,7 @@ pub(crate) fn markdown_document_with_options(
                             image_editing_here,
                             footnote_rev,
                             wikilink_active_option,
+                            folded_count: folded_count_here,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -4397,43 +4554,96 @@ pub(crate) fn markdown_document_with_options(
                             }
 
                             if read_only {
-                                col().w_full().pt(top_gap).child(apply_optional_max_w(
-                                    col()
-                                        .key(format!("center-{doc_tab_id}-{block_id}"))
+                                let ro_content = if folded_here && folded_count_here > 0 {
+                                    row()
                                         .w_full()
-                                        .self_center()
-                                        .on_layout_tx(move |s: &mut State, rect, tx| {
-                                            if s.active_tab().id != doc_tab_id {
-                                                tx.live_only();
-                                                return;
-                                            }
-                                            let changed =
-                                                s.active_document_mut().is_some_and(|doc| {
-                                                    let doc_y = rect[1] - doc.canvas_y;
-                                                    let doc_y_changed =
-                                                        doc.block_doc_y.get(&block_id).is_none_or(
-                                                            |prev| (*prev - doc_y).abs() > 0.5,
-                                                        );
-                                                    if doc_y_changed {
-                                                        doc.block_doc_y.insert(block_id, doc_y);
-                                                    }
-                                                    is_heading
-                                                        && doc_y_changed
-                                                        && doc.update_active_heading_from_scroll()
-                                                });
-                                            if !changed {
-                                                tx.live_only();
-                                            }
-                                        })
-                                        .child(content),
-                                    prose_width.max_width(),
-                                ))
+                                        .items_center()
+                                        .gap(6.0)
+                                        .child(col().grow(1.0).min_w(0.0).child(content))
+                                        .child(folded_indicator_pill(
+                                            block_id,
+                                            folded_count_here,
+                                            lang,
+                                            &row_kit,
+                                        ))
+                                } else {
+                                    content
+                                };
+                                let ro_fold_slot = if foldable_here {
+                                    let mut fold_btn = fold_disclosure_button(
+                                        block_id,
+                                        folded_here,
+                                        lang,
+                                        &row_kit,
+                                    );
+                                    if !folded_here && !always_show_handles {
+                                        fold_btn = fold_btn.group_opacity(0.0, 1.0);
+                                    }
+                                    row()
+                                        .w(24.0)
+                                        .pt(block_handle_top_offset(block))
+                                        .center_y()
+                                        .child(fold_btn)
+                                } else {
+                                    el().w(24.0)
+                                };
+                                let ro_max_w = prose_width.max_width().map(|w| w + 24.0);
+                                col()
+                                    .w_full()
+                                    .pt(top_gap)
+                                    .hover_group()
+                                    .child(apply_optional_max_w(
+                                        row()
+                                            .w_full()
+                                            .self_center()
+                                            .items_start()
+                                            .child(ro_fold_slot)
+                                            .child(
+                                                col()
+                                                    .key(format!("center-{doc_tab_id}-{block_id}"))
+                                                    .grow(1.0)
+                                                    .min_w(0.0)
+                                                    .on_layout_tx(move |s: &mut State, rect, tx| {
+                                                        if s.active_tab().id != doc_tab_id {
+                                                            tx.live_only();
+                                                            return;
+                                                        }
+                                                        let changed = s
+                                                            .active_document_mut()
+                                                            .is_some_and(|doc| {
+                                                                let doc_y = rect[1] - doc.canvas_y;
+                                                                let doc_y_changed = doc
+                                                                    .block_doc_y
+                                                                    .get(&block_id)
+                                                                    .is_none_or(|prev| {
+                                                                        (*prev - doc_y).abs() > 0.5
+                                                                    });
+                                                                if doc_y_changed {
+                                                                    doc.block_doc_y
+                                                                        .insert(block_id, doc_y);
+                                                                }
+                                                                is_heading
+                                                                    && doc_y_changed
+                                                                    && doc
+                                                                        .update_active_heading_from_scroll()
+                                                            });
+                                                        if !changed {
+                                                            tx.live_only();
+                                                        }
+                                                    })
+                                                    .child(ro_content),
+                                            ),
+                                        ro_max_w,
+                                    ))
                             } else {
                                 render_block_with_gutter(
                                     GutterBlockSpec {
                                         doc_tab_id,
                                         block_id,
                                         is_heading,
+                                        foldable: foldable_here,
+                                        folded: folded_here,
+                                        folded_count: folded_count_here,
                                         badge: block.badge(),
                                         top_gap,
                                         handle_top_offset: block_handle_top_offset(block),

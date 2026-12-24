@@ -905,6 +905,9 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                         | ShortcutAction::ToggleOutline
                         | ShortcutAction::ToggleFocusMode
                         | ShortcutAction::ToggleTypewriterMode
+                        | ShortcutAction::ToggleFold
+                        | ShortcutAction::FoldAll
+                        | ShortcutAction::UnfoldAll
                         | ShortcutAction::Save
                         | ShortcutAction::ExportHtml
                         | ShortcutAction::ExportPdf

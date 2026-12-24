@@ -8685,9 +8685,11 @@ impl State {
                     doc.scroll_to_current_find_match(tx);
                 } else if let Some((block_idx, _, _)) =
                     doc.blocks.map_source_offset_to_block(nav.byte_offset)
-                    && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
                 {
-                    tx.scroll_center_in("document-scroll", row_key);
+                    doc.unfold_ancestors_of_block(block_idx);
+                    if let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned() {
+                        tx.scroll_center_in("document-scroll", row_key);
+                    }
                 }
             }
         }

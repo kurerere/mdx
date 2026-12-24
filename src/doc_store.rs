@@ -2569,6 +2569,57 @@ impl BlockStore {
         self.slots.get(idx).and_then(BlockSlot::list_level)
     }
 
+    pub(crate) fn heading_level_at(&self, idx: usize) -> Option<u8> {
+        match self.kind_tag_at(idx)? {
+            BlockKindTag::Rich(kind) => kind.heading_level(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_foldable_at(&self, idx: usize) -> bool {
+        if self.heading_level_at(idx).is_some() {
+            return true;
+        }
+        if let Some(level) = self.list_level_at(idx) {
+            return self.list_level_at(idx + 1).is_some_and(|next| next > level);
+        }
+        false
+    }
+
+    pub(crate) fn fold_range_at(&self, idx: usize) -> Option<Range<usize>> {
+        if let Some(level) = self.heading_level_at(idx) {
+            let mut end = idx + 1;
+            while end < self.slots.len() {
+                if self
+                    .heading_level_at(end)
+                    .is_some_and(|next_lvl| next_lvl <= level)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            return Some((idx + 1)..end);
+        }
+        if let Some(level) = self.list_level_at(idx) {
+            let mut end = idx + 1;
+            while end < self.slots.len() {
+                if self
+                    .list_level_at(end)
+                    .is_none_or(|next_lvl| next_lvl <= level)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            return (end > idx + 1).then_some((idx + 1)..end);
+        }
+        None
+    }
+
+    pub(crate) fn folded_descendant_count_at(&self, idx: usize) -> usize {
+        self.fold_range_at(idx).map_or(0, |r| r.len())
+    }
+
     pub(crate) fn heading_info_at(&self, idx: usize) -> Option<(u64, usize, &str)> {
         self.slots
             .get(idx)

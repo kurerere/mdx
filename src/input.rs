@@ -24,6 +24,9 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::ToggleSplit
         | ShortcutAction::ToggleOutline => s.active_document().is_some(),
         ShortcutAction::Reload => s.active_document().is_some_and(|d| d.path().is_some()),
+        ShortcutAction::ToggleFold | ShortcutAction::FoldAll | ShortcutAction::UnfoldAll => {
+            s.active_document().is_some_and(|d| d.mode.shows_preview())
+        }
         ShortcutAction::FindNext | ShortcutAction::FindPrev => s
             .active_document()
             .is_some_and(OpenDocument::find_replace_open),
@@ -221,6 +224,36 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         ShortcutAction::ToggleTypewriterMode => {
             s.toggle_typewriter_mode(tx);
             true
+        }
+        ShortcutAction::ToggleFold => {
+            if let Some(doc) = s.active_document_mut()
+                && doc.mode.shows_preview()
+            {
+                doc.toggle_fold_active();
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::FoldAll => {
+            if let Some(doc) = s.active_document_mut()
+                && doc.mode.shows_preview()
+            {
+                doc.fold_all();
+                true
+            } else {
+                false
+            }
+        }
+        ShortcutAction::UnfoldAll => {
+            if let Some(doc) = s.active_document_mut()
+                && doc.mode.shows_preview()
+            {
+                doc.unfold_all();
+                true
+            } else {
+                false
+            }
         }
         ShortcutAction::ZoomIn => {
             s.zoom_in();
@@ -699,6 +732,9 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::ToggleOutline,
         ShortcutAction::ToggleFocusMode,
         ShortcutAction::ToggleTypewriterMode,
+        ShortcutAction::ToggleFold,
+        ShortcutAction::FoldAll,
+        ShortcutAction::UnfoldAll,
         ShortcutAction::ZoomIn,
         ShortcutAction::ZoomOut,
         ShortcutAction::ZoomReset,
