@@ -926,6 +926,7 @@ pub(crate) struct State {
     pub(crate) custom_dictionary_words: Vec<String>,
     pub(crate) spellcheck_settings_epoch: u64,
     pub(crate) next_spellcheck_suggest_id: u64,
+    pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) last_system_dark: AtomicBool,
     pub(crate) last_body_width: AtomicU32,
@@ -1888,6 +1889,8 @@ pub(crate) struct DocumentSaveJob {
     pub(crate) path: PathBuf,
     pub(crate) snapshot: Arc<FingerprintSnapshot>,
     pub(crate) staged_dirs: Vec<Arc<tempfile::TempDir>>,
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) expected_disk_fingerprint: Option<ContentFingerprint>,
     pub(crate) expected_disk_metadata: Option<DiskMetadata>,
     pub(crate) force_overwrite: bool,
@@ -2037,6 +2040,8 @@ pub(crate) fn execute_document_save_job_at(
         path,
         snapshot,
         staged_dirs,
+        workspace_root,
+        attachments,
         expected_disk_fingerprint,
         expected_disk_metadata,
         force_overwrite,
@@ -2158,6 +2163,8 @@ pub(crate) fn execute_document_save_job_at(
                 &raw_md,
                 &staged_dirs,
                 &target_path,
+                workspace_root.as_deref(),
+                &attachments,
             )?;
             migrated_images = migrated;
             {
@@ -2254,6 +2261,8 @@ pub(crate) struct ImageSaveJob {
     pub(crate) target: ImageSaveTarget,
     pub(crate) insert_offset: usize,
     pub(crate) doc_path: Option<PathBuf>,
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) image: rune::clipboard::ClipboardImage,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
@@ -2284,8 +2293,13 @@ impl WorkerPolicy for ImageSavePolicy {
         queue.push_back(job);
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
-        let (staged_dir, outcome) =
-            execute_image_save_target(job.image.png(), job.doc_path.as_deref(), job.staged_dir);
+        let (staged_dir, outcome) = execute_image_save_target(
+            job.image.png(),
+            job.doc_path.as_deref(),
+            job.workspace_root.as_deref(),
+            &job.attachments,
+            job.staged_dir,
+        );
         let wake_handle = job.wake_handle;
         Some((
             ImageSaveResult {
@@ -2311,10 +2325,15 @@ pub(crate) type ImageSaveWorker = SingleThreadWorker<ImageSavePolicy>;
 fn execute_image_save_target(
     png: &[u8],
     doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    attachments: &settings::AttachmentSettings,
     existing_staged_dir: Option<Arc<tempfile::TempDir>>,
 ) -> (Option<Arc<tempfile::TempDir>>, std::io::Result<PathBuf>) {
     if let Some(doc_path) = doc_path {
-        (None, crate::format::save_pasted_png(png, doc_path))
+        (
+            None,
+            crate::format::save_pasted_png(png, doc_path, workspace_root, attachments),
+        )
     } else {
         let dir = match existing_staged_dir {
             Some(d) => d,
@@ -2384,6 +2403,7 @@ impl Default for State {
             custom_dictionary_words: Vec::new(),
             spellcheck_settings_epoch: 1,
             next_spellcheck_suggest_id: 1,
+            attachments: settings::AttachmentSettings::default(),
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             last_system_dark: AtomicBool::new(false),
             last_body_width: AtomicU32::new(DEFAULT_WINDOW_WIDTH.to_bits()),
@@ -2544,6 +2564,12 @@ impl State {
             spellcheck_enabled: self.spellcheck_enabled,
             spellcheck_language: self.spellcheck_language.clone(),
             custom_dictionary_words: self.custom_dictionary_words.clone(),
+            attachment_folder_mode: self.attachments.folder_mode,
+            attachment_subfolder: settings::sanitize_attachment_subfolder(
+                &self.attachments.subfolder,
+            ),
+            attachment_custom_folder: self.attachments.custom_folder.clone(),
+            copy_dropped_images: self.attachments.copy_dropped_images,
         }
     }
 
@@ -2694,6 +2720,45 @@ impl State {
         doc.spellcheck.invalidate();
         doc.spellcheck.debounce_at = Some(0.0);
         true
+    }
+
+    pub(crate) fn set_attachment_folder_mode(&mut self, mode: settings::AttachmentFolderMode) {
+        if self.attachments.folder_mode == mode {
+            return;
+        }
+        self.attachments.folder_mode = mode;
+        if mode == settings::AttachmentFolderMode::Subfolder
+            && let Some(dialog) = &mut self.settings
+        {
+            dialog.attachment_subfolder_edit = rune::TextEdit::new(&self.attachments.subfolder);
+        }
+        self.persist_config();
+    }
+
+    pub(crate) fn set_attachment_subfolder(&mut self, raw: &str) {
+        let sanitized = settings::sanitize_attachment_subfolder(raw);
+        if self.attachments.subfolder == sanitized {
+            return;
+        }
+        self.attachments.subfolder = sanitized;
+        self.persist_config();
+    }
+
+    pub(crate) fn set_attachment_custom_folder(&mut self, path: Option<PathBuf>) {
+        let normalized = path.filter(|p| !p.as_os_str().is_empty());
+        if self.attachments.custom_folder == normalized {
+            return;
+        }
+        self.attachments.custom_folder = normalized;
+        self.persist_config();
+    }
+
+    pub(crate) fn set_copy_dropped_images(&mut self, enabled: bool) {
+        if self.attachments.copy_dropped_images == enabled {
+            return;
+        }
+        self.attachments.copy_dropped_images = enabled;
+        self.persist_config();
     }
 
     fn reset_auto_save_timers(&mut self) {
@@ -3090,6 +3155,14 @@ impl State {
             crate::spellcheck::normalize_custom_words(cfg.custom_dictionary_words);
         self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
         self.invalidate_all_documents_spellcheck(!self.spellcheck_enabled, self.spellcheck_enabled);
+        self.attachments = settings::AttachmentSettings {
+            folder_mode: cfg.attachment_folder_mode,
+            subfolder: settings::sanitize_attachment_subfolder(&cfg.attachment_subfolder),
+            custom_folder: cfg
+                .attachment_custom_folder
+                .filter(|p| !p.as_os_str().is_empty()),
+            copy_dropped_images: cfg.copy_dropped_images,
+        };
         self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
@@ -3257,6 +3330,7 @@ impl State {
     fn is_text_input_focus_key(key: &str) -> bool {
         key == "source-editor"
             || key == "files-inline-edit"
+            || key == "attachment-subfolder-input"
             || key.starts_with("rich-block-")
             || key.starts_with("footnote-block-")
             || key.ends_with("/input")
@@ -4755,6 +4829,7 @@ impl State {
                 feedback: None,
                 error_details_open: false,
             },
+            attachment_subfolder_edit: rune::TextEdit::new(&self.attachments.subfolder),
             ..SettingsDialogState::default()
         });
         if !setting {
@@ -6134,6 +6209,8 @@ impl State {
             target: req.target,
             insert_offset: req.insert_offset,
             doc_path: req.doc_path,
+            workspace_root: self.folder_tree.root.clone(),
+            attachments: self.attachments.clone(),
             staged_dir,
             image: req.image,
             wake_handle,
@@ -6746,6 +6823,8 @@ impl State {
             settings::sanitize_auto_save_interval_secs(self.auto_save_interval_secs) as f64;
         let has_config_path = self.config_path.is_some();
         let wake_handle = self.primary_handle.clone();
+        let workspace_root = self.folder_tree.root.clone();
+        let attachments = self.attachments.clone();
 
         let mut auto_save_jobs: Vec<DocumentSaveJob> = Vec::new();
         let mut drafts_to_write: Vec<(String, Arc<FingerprintSnapshot>)> = Vec::new();
@@ -6788,6 +6867,8 @@ impl State {
                             path: path.clone(),
                             snapshot: doc.fingerprint_snapshot(),
                             staged_dirs: doc.staged_assets_dirs.clone(),
+                            workspace_root: workspace_root.clone(),
+                            attachments: attachments.clone(),
                             expected_disk_fingerprint: Some(doc.saved_fingerprint),
                             expected_disk_metadata: doc.disk_metadata,
                             force_overwrite: false,
@@ -9775,6 +9856,36 @@ pub(crate) fn request_pick_export_css(s: &mut State, tx: &mut Tx) {
     });
 }
 
+pub(crate) fn pick_attachment_folder_dialog_result(s: &mut State, result: FileDialogResult) {
+    match result {
+        Ok(Some(path)) => {
+            s.set_attachment_custom_folder(Some(path));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            s.push_error(AppError::open_dialog(&e));
+        }
+    }
+}
+
+pub(crate) fn request_pick_attachment_folder(s: &mut State, tx: &mut Tx) {
+    s.errors.clear_open_dialog();
+    let t = strings(s.appearance.language);
+    let directory = s
+        .attachments
+        .custom_folder
+        .clone()
+        .or_else(|| s.folder_tree.root.clone());
+    let options = FileDialogOptions {
+        title: t.attachment_custom_folder_dialog_title.into(),
+        directory,
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut State, result, _| {
+        pick_attachment_folder_dialog_result(s, result);
+    });
+}
+
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
     s.errors.clear();
@@ -9817,6 +9928,8 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
             expected_disk_metadata,
         )
     };
+    let workspace_root = s.folder_tree.root.clone();
+    let attachments = s.attachments.clone();
     let (job_id, coalesced) = s.doc_save_worker.enqueue(DocumentSaveJob {
         job_id: 0,
         tab_id,
@@ -9824,6 +9937,8 @@ pub(crate) fn enqueue_document_save_for_tab_with_options(
         path,
         snapshot,
         staged_dirs,
+        workspace_root,
+        attachments,
         expected_disk_fingerprint,
         expected_disk_metadata,
         force_overwrite,

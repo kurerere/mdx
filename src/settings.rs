@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -852,6 +852,77 @@ pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
 pub const SPLIT_RATIO_MIN: f32 = 0.15;
 pub const SPLIT_RATIO_MAX: f32 = 0.85;
 
+pub const DEFAULT_ATTACHMENT_SUBFOLDER: &str = "assets";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttachmentFolderMode {
+    SameFolder,
+    #[default]
+    Subfolder,
+    CustomFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentSettings {
+    pub folder_mode: AttachmentFolderMode,
+    pub subfolder: String,
+    pub custom_folder: Option<PathBuf>,
+    pub copy_dropped_images: bool,
+}
+
+impl Default for AttachmentSettings {
+    fn default() -> Self {
+        Self {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: DEFAULT_ATTACHMENT_SUBFOLDER.to_owned(),
+            custom_folder: None,
+            copy_dropped_images: false,
+        }
+    }
+}
+
+pub fn sanitize_attachment_subfolder(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+                };
+                let s = s.trim();
+                if s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || s.chars().any(|c| {
+                        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                    })
+                {
+                    return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+                }
+                parts.push(s.to_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+            }
+        }
+    }
+    if parts.is_empty() {
+        DEFAULT_ATTACHMENT_SUBFOLDER.to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
 pub fn sanitize_split_ratio(ratio: f32) -> f32 {
     if !ratio.is_finite() {
         SPLIT_RATIO_DEFAULT
@@ -893,6 +964,10 @@ pub struct PersistedConfig {
     pub spellcheck_enabled: bool,
     pub spellcheck_language: String,
     pub custom_dictionary_words: Vec<String>,
+    pub attachment_folder_mode: AttachmentFolderMode,
+    pub attachment_subfolder: String,
+    pub attachment_custom_folder: Option<PathBuf>,
+    pub copy_dropped_images: bool,
 }
 
 impl Default for PersistedConfig {
@@ -928,6 +1003,10 @@ impl Default for PersistedConfig {
             spellcheck_enabled: true,
             spellcheck_language: crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE.to_owned(),
             custom_dictionary_words: Vec::new(),
+            attachment_folder_mode: AttachmentFolderMode::default(),
+            attachment_subfolder: DEFAULT_ATTACHMENT_SUBFOLDER.to_owned(),
+            attachment_custom_folder: None,
+            copy_dropped_images: false,
         }
     }
 }
@@ -1249,7 +1328,7 @@ impl ShortcutRecordingError {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SettingsDialogState {
     pub section: SettingsSection,
     pub code_font_picker: ComboboxState,
@@ -1258,6 +1337,22 @@ pub struct SettingsDialogState {
     pub recording_shortcut: Option<ShortcutAction>,
     pub shortcut_error: Option<ShortcutRecordingError>,
     pub custom_dict_input: TextEdit,
+    pub attachment_subfolder_edit: TextEdit,
+}
+
+impl Default for SettingsDialogState {
+    fn default() -> Self {
+        Self {
+            section: SettingsSection::default(),
+            code_font_picker: ComboboxState::default(),
+            base_font_picker: ComboboxState::default(),
+            default_editor: DefaultEditorUiState::default(),
+            recording_shortcut: None,
+            shortcut_error: None,
+            custom_dict_input: TextEdit::default(),
+            attachment_subfolder_edit: TextEdit::new(DEFAULT_ATTACHMENT_SUBFOLDER),
+        }
+    }
 }
 
 struct BundledFamilyEntry {
@@ -2936,6 +3031,278 @@ pub fn settings_dialog(
                         .child(custom_words_view),
                 );
 
+            let attachment_mode = s.attachments.folder_mode;
+            let mut attachment_mode_buttons = row().w_full().flex_wrap().center_y().gap(6.0);
+            for (mode, key_name, label) in [
+                (
+                    AttachmentFolderMode::SameFolder,
+                    "attachment-mode-same-folder",
+                    t.attachment_mode_same_folder,
+                ),
+                (
+                    AttachmentFolderMode::Subfolder,
+                    "attachment-mode-subfolder",
+                    t.attachment_mode_subfolder,
+                ),
+                (
+                    AttachmentFolderMode::CustomFolder,
+                    "attachment-mode-custom-folder",
+                    t.attachment_mode_custom_folder,
+                ),
+            ] {
+                let selected = attachment_mode == mode;
+                let btn = crate::ui::with_selected_state(
+                    Button::new(label)
+                        .variant(if selected {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.set_attachment_folder_mode(mode);
+                        })
+                        .build(k)
+                        .key(key_name),
+                    selected,
+                );
+                attachment_mode_buttons = attachment_mode_buttons.child(btn);
+            }
+
+            let mut attachments_group = col().w_full().gap(12.0).child(
+                col()
+                    .key("setting-attachment-folder-mode")
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                text(t.attachment_folder)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(t.attachment_folder_description)
+                                    .key("attachment-folder-description")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full(),
+                            ),
+                    )
+                    .child(attachment_mode_buttons),
+            );
+
+            match attachment_mode {
+                AttachmentFolderMode::Subfolder => {
+                    let input_bg = k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.04 });
+                    let subfolder_input = crate::ui::scaled_row_height(
+                        text_input(&dialog.attachment_subfolder_edit, k.ty.ui_compact)
+                            .single_line()
+                            .key("attachment-subfolder-input")
+                            .label(t.attachment_subfolder)
+                            .w_full(),
+                        k,
+                        28.0,
+                        3.0,
+                    )
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(input_bg)
+                    .border(
+                        1.0,
+                        crate::ui::focus_border_color(
+                            dialog.attachment_subfolder_edit.focused,
+                            crate::ui::control_border(k),
+                            k,
+                        ),
+                    )
+                    .color(k.c.text_base)
+                    .caret(k.c.text_base, k.selection())
+                    .placeholder(DEFAULT_ATTACHMENT_SUBFOLDER, k.c.text_faint)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .settings
+                            .as_mut()
+                            .expect("settings dialog missing")
+                            .attachment_subfolder_edit
+                    })
+                    .on_focus_change(|s: &mut State, focused, _| {
+                        let sanitized = s.attachments.subfolder.clone();
+                        if let Some(dialog) = &mut s.settings {
+                            dialog.attachment_subfolder_edit.focused = focused;
+                            if !focused && dialog.attachment_subfolder_edit.text != sanitized {
+                                dialog.attachment_subfolder_edit.text = sanitized;
+                                let len = dialog.attachment_subfolder_edit.text.len();
+                                dialog.attachment_subfolder_edit.anchor = len;
+                                dialog.attachment_subfolder_edit.focus = len;
+                            }
+                        }
+                    })
+                    .on_input_change(|s: &mut State, _| {
+                        let raw = s
+                            .settings
+                            .as_ref()
+                            .map(|d| d.attachment_subfolder_edit.text.clone())
+                            .unwrap_or_default();
+                        s.set_attachment_subfolder(&raw);
+                    })
+                    .on_input_key(|s: &mut State, ev, _| {
+                        if ev.key == Key::Enter {
+                            let sanitized = s.attachments.subfolder.clone();
+                            if let Some(dialog) = &mut s.settings
+                                && dialog.attachment_subfolder_edit.text != sanitized
+                            {
+                                dialog.attachment_subfolder_edit.text = sanitized;
+                                let len = dialog.attachment_subfolder_edit.text.len();
+                                dialog.attachment_subfolder_edit.anchor = len;
+                                dialog.attachment_subfolder_edit.focus = len;
+                            }
+                            return true;
+                        }
+                        false
+                    });
+
+                    attachments_group = attachments_group.child(
+                        col()
+                            .key("setting-attachment-subfolder")
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                text(t.attachment_subfolder)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(subfolder_input)
+                            .child(
+                                text(t.attachment_subfolder_hint)
+                                    .key("attachment-subfolder-hint")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full(),
+                            ),
+                    );
+                }
+                AttachmentFolderMode::CustomFolder => {
+                    let has_custom_folder = s.attachments.custom_folder.is_some();
+                    let choose_btn = Button::new(t.attachment_custom_folder_choose)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            crate::app::request_pick_attachment_folder(s, tx);
+                        })
+                        .build(k)
+                        .key("attachment-custom-folder-choose");
+                    let clear_btn = Button::new(t.export_css_clear)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(!has_custom_folder)
+                        .on_press(|s: &mut State| {
+                            s.set_attachment_custom_folder(None);
+                        })
+                        .build(k)
+                        .key("attachment-custom-folder-clear");
+                    let custom_folder_readout = match s
+                        .attachments
+                        .custom_folder
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                    {
+                        Some(path_text) => text(path_text)
+                            .key("attachment-custom-folder-path")
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                        None => text(t.attachment_custom_folder_none)
+                            .key("attachment-custom-folder-path")
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_faint)
+                            .wrap()
+                            .w_full(),
+                    };
+                    attachments_group = attachments_group.child(
+                        col()
+                            .key("setting-attachment-custom-folder")
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .gap(16.0)
+                                    .child(
+                                        text(t.attachment_custom_folder)
+                                            .font(k.ty.ui_medium)
+                                            .color(k.c.text_base),
+                                    )
+                                    .child(
+                                        row()
+                                            .center_y()
+                                            .gap(8.0)
+                                            .child(choose_btn)
+                                            .child(clear_btn),
+                                    ),
+                            )
+                            .child(custom_folder_readout),
+                    );
+                }
+                AttachmentFolderMode::SameFolder => {}
+            }
+
+            let copy_dropped = s.attachments.copy_dropped_images;
+            let copy_dropped_toggle = crate::ui::with_pressed_state(
+                Button::new(if copy_dropped {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if copy_dropped {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_copy_dropped_images(!s.attachments.copy_dropped_images);
+                })
+                .build(k)
+                .key("copy-dropped-images-toggle")
+                .label(t.copy_dropped_images),
+                copy_dropped,
+            );
+            attachments_group = attachments_group.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .key("setting-copy-dropped-images")
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(16.0)
+                            .child(
+                                text(t.copy_dropped_images)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(copy_dropped_toggle),
+                    )
+                    .child(
+                        text(t.copy_dropped_images_description)
+                            .key("copy-dropped-images-description")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+
             col()
                 .w_full()
                 .px(content_px)
@@ -3015,6 +3382,8 @@ pub fn settings_dialog(
                     text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
                     auto_pair_toggle,
                 ))
+                .child(horizontal_rule(k))
+                .child(attachments_group)
                 .child(horizontal_rule(k))
                 .child(spellcheck_group)
         }
@@ -3297,16 +3666,23 @@ pub fn settings_dialog(
         }
     };
 
-    let mut content = col()
-        .key("settings-content")
-        .role("tabpanel")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(section_body);
+    let section_label = match dialog.section {
+        SettingsSection::Appearance => t.appearance,
+        SettingsSection::General => t.general,
+        SettingsSection::Shortcuts => t.shortcuts,
+    };
+    let mut content = crate::ui::accessible_tabpanel(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(section_body),
+        "settings-content",
+        section_label,
+    );
     content = if is_narrow {
         content.w_full()
     } else {
@@ -3676,6 +4052,10 @@ mod tests {
             spellcheck_enabled: false,
             spellcheck_language: "en_GB".to_owned(),
             custom_dictionary_words: vec!["MdxWord".to_owned()],
+            attachment_folder_mode: AttachmentFolderMode::CustomFolder,
+            attachment_subfolder: "${filename}.assets".to_owned(),
+            attachment_custom_folder: Some(PathBuf::from("media/uploads")),
+            copy_dropped_images: true,
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path).into_loaded().expect("load config");
@@ -3717,6 +4097,13 @@ mod tests {
             crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE
         );
         assert!(parsed.custom_dictionary_words.is_empty());
+        assert_eq!(
+            parsed.attachment_folder_mode,
+            AttachmentFolderMode::Subfolder
+        );
+        assert_eq!(parsed.attachment_subfolder, DEFAULT_ATTACHMENT_SUBFOLDER);
+        assert_eq!(parsed.attachment_custom_folder, None);
+        assert!(!parsed.copy_dropped_images);
         assert_eq!(
             parsed.shortcuts.spec(ShortcutAction::ZoomIn),
             ShortcutAction::ZoomIn.default_spec()
@@ -4014,6 +4401,40 @@ mod tests {
             let back: ProseWidth = serde_json::from_str(&json).expect("deserialize prose width");
             assert_eq!(back, preset);
         }
+    }
+
+    #[test]
+    fn attachment_folder_mode_serde_and_subfolder_sanitization() {
+        for (mode, json) in [
+            (AttachmentFolderMode::SameFolder, "\"same-folder\""),
+            (AttachmentFolderMode::Subfolder, "\"subfolder\""),
+            (AttachmentFolderMode::CustomFolder, "\"custom-folder\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).expect("serialize"), json);
+            let parsed: AttachmentFolderMode = serde_json::from_str(json).expect("deserialize");
+            assert_eq!(parsed, mode);
+        }
+
+        assert_eq!(sanitize_attachment_subfolder("assets"), "assets");
+        assert_eq!(
+            sanitize_attachment_subfolder("${filename}.assets"),
+            "${filename}.assets"
+        );
+        assert_eq!(
+            sanitize_attachment_subfolder("images/${filename}"),
+            "images/${filename}"
+        );
+        assert_eq!(sanitize_attachment_subfolder("./media/img"), "media/img");
+        assert_eq!(sanitize_attachment_subfolder(""), "assets");
+        assert_eq!(sanitize_attachment_subfolder("   "), "assets");
+        assert_eq!(sanitize_attachment_subfolder("."), "assets");
+        assert_eq!(sanitize_attachment_subfolder(".."), "assets");
+        assert_eq!(sanitize_attachment_subfolder("../outside"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("a/../b"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("/etc/assets"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("C:\\assets"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("bad:dir"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("bad*dir"), "assets");
     }
 
     #[test]
