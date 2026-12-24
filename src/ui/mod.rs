@@ -498,6 +498,26 @@ pub(crate) fn focusable_button_ring(el: El, k: &Kit) -> El {
     k.focus_ring(el, 2.0, 2.0)
 }
 
+pub(crate) fn danger_button(label: &'static str, k: &Kit) -> Button {
+    let danger_fg = k.c.danger.fg;
+    let danger_bg = k.c.danger.bg;
+    let danger_border = k.c.danger.border;
+    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
+    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
+    Button::new(label)
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular)
+        .skin_with(move |skin| {
+            skin.fill(danger_bg)
+                .ring(Some((1.0, danger_border)))
+                .ink(danger_fg)
+                .icon(danger_fg)
+                .hover(danger_hover)
+                .pressed(danger_pressed)
+                .shadows(Vec::new())
+        })
+}
+
 pub(crate) fn focus_border_color(focused: bool, hairline: Color, k: &Kit) -> Color {
     if focused { k.c.border_focus } else { hairline }
 }

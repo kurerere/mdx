@@ -601,9 +601,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 .key("save-conflict-reload"),
         )
         .child(
-            Button::new(t.save_conflict_overwrite)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
+            danger_button(t.save_conflict_overwrite, k)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.resolve_save_conflict_overwrite(tx);
                 })
@@ -628,26 +626,6 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         .child(body)
         .footer(footer)
         .build(k, overlays);
-}
-
-fn danger_button(label: &'static str, k: &Kit) -> Button {
-    let danger_fg = k.c.danger.fg;
-    let danger_bg = k.c.danger.bg;
-    let danger_border = k.c.danger.border;
-    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
-    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
-    Button::new(label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .skin_with(move |skin| {
-            skin.fill(danger_bg)
-                .ring(Some((1.0, danger_border)))
-                .ink(danger_fg)
-                .icon(danger_fg)
-                .hover(danger_hover)
-                .pressed(danger_pressed)
-                .shadows(Vec::new())
-        })
 }
 
 pub(crate) fn recovery_prompt_dialog(
