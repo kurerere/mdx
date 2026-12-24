@@ -450,9 +450,7 @@ fn files_panel_body(s: &State, lang: Language, k: &Kit) -> El {
             )
         });
         let ctx_menu_path = s.file_tree_context_menu.as_ref().map(|m| m.path.clone());
-        col()
-            .key("files-tree-list")
-            .role("tree")
+        crate::ui::accessible_tree(col().key("files-tree-list"), t.files)
             .w_full()
             .gap(1.0)
             .padding(6.0)
@@ -1424,9 +1422,7 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         let row_height = k.text_size(28.0).round();
         let results_rev = ws.results_rev;
         let scanning = ws.scanning;
-        col()
-            .key("search-results-list")
-            .role("tree")
+        crate::ui::accessible_tree(col().key("search-results-list"), t.search_results_label)
             .w_full()
             .gap(1.0)
             .padding(6.0)
@@ -2129,96 +2125,100 @@ pub(crate) fn outline_resize_handle(
         }
     }
 
-    let handle = el()
-        .key("outline-resize-handle")
-        .role("separator")
-        .orientation(Orientation::Vertical)
-        .label(strings(lang).resize_outline)
-        .focusable(true)
-        .cursor(Cursor::ResizeColumn)
-        .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
-        .w(OUTLINE_HANDLE_WIDTH)
-        .fill(Color::TRANSPARENT)
-        .hover_group_pointer()
-        .motion(drawer_spring)
-        .transition(Transition::none())
-        .on_key(move |s: &mut State, ev, tx| {
-            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-                return false;
-            }
-            let next = match &ev.key {
-                Key::Left => {
-                    let step = if ev.mods.shift {
-                        OUTLINE_KEY_STEP_LARGE
-                    } else {
-                        OUTLINE_KEY_STEP
-                    };
-                    Some(clamp_outline_width(s.outline_width - step, body_w))
-                }
-                Key::Right => {
-                    let step = if ev.mods.shift {
-                        OUTLINE_KEY_STEP_LARGE
-                    } else {
-                        OUTLINE_KEY_STEP
-                    };
-                    Some(clamp_outline_width(s.outline_width + step, body_w))
-                }
-                Key::Home if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_MIN_WIDTH, body_w)),
-                Key::End if !ev.mods.shift => Some(outline_max_width(body_w)),
-                Key::Enter if !ev.mods.shift => {
-                    Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
-                }
-                Key::Text(t) if !ev.mods.shift && t == " " => {
-                    Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
-                }
-                _ => None,
-            };
-            let Some(next) = next else {
-                return false;
-            };
-            s.outline_drag = None;
-            s.outline_width = next;
-            s.persist_config();
-            tx.instant();
-            true
-        })
-        .on_drag(move |s: &mut State, d, tx| match d.phase {
-            Phase::Down => {
-                let start_width = clamp_outline_width(s.outline_width, body_w);
-                s.outline_width = start_width;
-                s.outline_drag = Some(OutlineDragState { start_width });
-            }
-            Phase::Move => {
-                let Some(drag) = s.outline_drag else {
-                    tx.live_only();
-                    return;
-                };
-                let next = clamp_outline_width(drag.start_width + d.dx, body_w);
-                if (next - s.outline_width).abs() > 0.01 {
-                    s.outline_width = next;
-                    tx.instant();
+    let cur_px = outline_w.round();
+    let min_px = OUTLINE_MIN_WIDTH.round();
+    let max_px = outline_max_width(body_w).round();
+    let handle = crate::ui::accessible_separator(
+        el().key("outline-resize-handle"),
+        strings(lang).resize_outline,
+        Orientation::Vertical,
+        f64::from(cur_px),
+        f64::from(min_px),
+        f64::from(max_px),
+        crate::i18n::outline_width_value_text(lang, cur_px as u32),
+    )
+    .cursor(Cursor::ResizeColumn)
+    .pin(Some(outline_w - overhang), Some(0.0), None, Some(0.0))
+    .w(OUTLINE_HANDLE_WIDTH)
+    .fill(Color::TRANSPARENT)
+    .hover_group_pointer()
+    .motion(drawer_spring)
+    .transition(Transition::none())
+    .on_key(move |s: &mut State, ev, tx| {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        let next = match &ev.key {
+            Key::Left => {
+                let step = if ev.mods.shift {
+                    OUTLINE_KEY_STEP_LARGE
                 } else {
-                    tx.live_only();
-                }
-            }
-            Phase::Up => {
-                let Some(drag) = s.outline_drag.take() else {
-                    return;
+                    OUTLINE_KEY_STEP
                 };
-                if d.cancelled() {
-                    s.outline_width = drag.start_width;
-                    tx.instant();
-                } else {
-                    s.persist_config();
-                }
+                Some(clamp_outline_width(s.outline_width - step, body_w))
             }
-        })
-        .on_double_press(|s: &mut State| {
-            s.outline_drag = None;
-            s.outline_width = OUTLINE_PANEL_WIDTH;
-            s.persist_config();
-        })
-        .child(indicator);
+            Key::Right => {
+                let step = if ev.mods.shift {
+                    OUTLINE_KEY_STEP_LARGE
+                } else {
+                    OUTLINE_KEY_STEP
+                };
+                Some(clamp_outline_width(s.outline_width + step, body_w))
+            }
+            Key::Home if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_MIN_WIDTH, body_w)),
+            Key::End if !ev.mods.shift => Some(outline_max_width(body_w)),
+            Key::Enter if !ev.mods.shift => Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w)),
+            Key::Text(t) if !ev.mods.shift && t == " " => {
+                Some(clamp_outline_width(OUTLINE_PANEL_WIDTH, body_w))
+            }
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        s.outline_drag = None;
+        s.outline_width = next;
+        s.persist_config();
+        tx.instant();
+        true
+    })
+    .on_drag(move |s: &mut State, d, tx| match d.phase {
+        Phase::Down => {
+            let start_width = clamp_outline_width(s.outline_width, body_w);
+            s.outline_width = start_width;
+            s.outline_drag = Some(OutlineDragState { start_width });
+        }
+        Phase::Move => {
+            let Some(drag) = s.outline_drag else {
+                tx.live_only();
+                return;
+            };
+            let next = clamp_outline_width(drag.start_width + d.dx, body_w);
+            if (next - s.outline_width).abs() > 0.01 {
+                s.outline_width = next;
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        }
+        Phase::Up => {
+            let Some(drag) = s.outline_drag.take() else {
+                return;
+            };
+            if d.cancelled() {
+                s.outline_width = drag.start_width;
+                tx.instant();
+            } else {
+                s.persist_config();
+            }
+        }
+    })
+    .on_double_press(|s: &mut State| {
+        s.outline_drag = None;
+        s.outline_width = OUTLINE_PANEL_WIDTH;
+        s.persist_config();
+    })
+    .child(indicator);
     k.focus_ring(handle, 2.0, 2.0)
 }
 

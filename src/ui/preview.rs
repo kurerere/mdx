@@ -322,6 +322,8 @@ fn rich_focused_field(
     find_ranges: &[(usize, usize, bool)],
     wikilink_open: bool,
     wikilink_active_option: Option<usize>,
+    slash_open: bool,
+    slash_active_option: Option<&'static str>,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -346,6 +348,15 @@ fn rich_focused_field(
             label,
             true,
             Some("wikilink-menu"),
+            active_key.as_deref(),
+        );
+    } else if slash_open {
+        let active_key = slash_active_option.map(|id| format!("slash-item-{id}"));
+        field = crate::ui::accessible_combobox_input(
+            field,
+            label,
+            true,
+            Some("slash-menu"),
             active_key.as_deref(),
         );
     } else {
@@ -1236,6 +1247,8 @@ pub(crate) fn rich_block_widget(
     focused_here: bool,
     wikilink_open: bool,
     wikilink_active_option: Option<usize>,
+    slash_open: bool,
+    slash_active_option: Option<&'static str>,
     selection: Option<(usize, usize)>,
     find_ranges: &[(usize, usize, bool)],
     line_height: f32,
@@ -1276,6 +1289,8 @@ pub(crate) fn rich_block_widget(
             find_ranges,
             wikilink_open,
             wikilink_active_option,
+            slash_open,
+            slash_active_option,
             lang,
             k,
         )
@@ -4055,6 +4070,7 @@ pub(crate) fn markdown_document_with_options(
                             image_editing_here: bool,
                             footnote_rev: u64,
                             wikilink_active_option: Option<usize>,
+                            slash_active_option: Option<&'static str>,
                         }
                         let is_heading = matches!(
                             block,
@@ -4065,6 +4081,21 @@ pub(crate) fn markdown_document_with_options(
                             && popup.block_id == Some(block_id)
                         {
                             (true, popup.active_option)
+                        } else {
+                            (false, None)
+                        };
+                        let (slash_open_here, slash_active_option) = if focused_here
+                            && !wikilink_open_here
+                            && let Some(query) =
+                                crate::slash::active_slash_query(block, doc.slash_dismissed_block)
+                        {
+                            let cmds = crate::slash::filter_commands(query);
+                            let active_id = if cmds.is_empty() {
+                                None
+                            } else {
+                                Some(cmds[doc.slash_selected.min(cmds.len() - 1)].id())
+                            };
+                            (true, active_id)
                         } else {
                             (false, None)
                         };
@@ -4104,7 +4135,8 @@ pub(crate) fn markdown_document_with_options(
                             | (u32::from(active_math_here) << 14)
                             | (u32::from(focus_dimmed) << 15)
                             | (u32::from(read_only) << 16)
-                            | (u32::from(wikilink_open_here) << 17);
+                            | (u32::from(wikilink_open_here) << 17)
+                            | (u32::from(slash_open_here) << 18);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
@@ -4133,6 +4165,7 @@ pub(crate) fn markdown_document_with_options(
                             image_editing_here,
                             footnote_rev,
                             wikilink_active_option,
+                            slash_active_option,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
                         let build_row = || {
@@ -4156,6 +4189,8 @@ pub(crate) fn markdown_document_with_options(
                                         focused_here,
                                         wikilink_open_here,
                                         wikilink_active_option,
+                                        slash_open_here,
+                                        slash_active_option,
                                         sel_range,
                                         &find_linear,
                                         line_height,

@@ -249,6 +249,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
     let commands = filter_commands(&query);
+    let commands_len = commands.len();
     let selected = if commands.is_empty() {
         0
     } else {
@@ -323,7 +324,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                         .a11y_hidden(),
                 );
             }
-            let item = crate::ui::accessible_option_button(
+            let item = crate::ui::accessible_listbox_option(
                 item,
                 cmd_label,
                 active_row,
@@ -350,14 +351,29 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .child(list)
         .scroll_bar(k);
 
-    let menu = col()
-        .key("slash-menu")
-        .w(crate::ui::scaled_width(k, 244.0))
-        .radius(10.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
-        .clip_rounded(10.0)
-        .child(scroll_list);
+    let mut menu = crate::ui::accessible_listbox(
+        col()
+            .key("slash-menu")
+            .w(crate::ui::scaled_width(k, 244.0))
+            .radius(10.0)
+            .fill(c.bg_base)
+            .border(1.0, hairline)
+            .clip_rounded(10.0)
+            .child(scroll_list),
+        t.slash_menu_label,
+    );
+    if commands_len > 0 {
+        let count_msg = crate::i18n::slash_result_count(lang, commands_len);
+        menu = menu.child(crate::ui::status_region(
+            row()
+                .key("slash-status")
+                .label(count_msg.clone())
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .child(text(count_msg).font(k.ty.small).color(c.text_faint)),
+        ));
+    }
     let menu = k.elevate(menu, &k.elevation.overlay).anchored_fit(
         format!("rich-block-{focused_id}"),
         Side::Bottom,
@@ -729,6 +745,8 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let menu_w = crate::ui::scaled_width(k, if rich_kind.is_some() { 156.0 } else { 140.0 });
     let menu = col()
         .key("block-menu")
+        .role("menu")
+        .label(t.block_menu_label)
         .w(menu_w)
         .radius(10.0)
         .clip_rounded(10.0)

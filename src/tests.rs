@@ -18864,7 +18864,7 @@ let c = 3;
             assert_in_viewport(&slash_menu, vp);
             let s1 = element_info(&rt, "slash-item-h1");
             let s2 = element_info(&rt, "slash-item-h2");
-            assert_eq!(s1.role, "button");
+            assert_eq!(s1.role, "option");
             assert!(s1.focusable);
             assert!(
                 s1.rect[3] > ui_compact_lh,
@@ -19015,7 +19015,7 @@ let c = 3;
                 "code-lang-search height ({}) must exceed 200% line height ({ui_compact_lh})",
                 code_search.rect[3]
             );
-            assert_eq!(opt_plain.role, "button");
+            assert_eq!(opt_plain.role, "option");
             assert!(opt_plain.focusable);
             assert!(
                 opt_plain.rect[3] > ui_compact_lh,
@@ -47698,5 +47698,303 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             fn_node["name"],
             crate::i18n::footnote_ref_label(Language::Zh, "note")
         );
+    }
+
+    #[test]
+    fn slash_menu_exposes_combobox_listbox_and_live_result_count_status() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file("/h2\n".into(), PathBuf::from("slash-a11y.md"));
+            doc.switch_to_preview();
+            let id = doc.blocks.id_at(0).expect("first block id");
+            doc.focus_rich_block(id, None);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let block_id = open_document(&rt.state).blocks.id_at(0).expect("block id");
+        let input_key = format!("rich-block-{block_id}");
+        rt.update(|_, tx| tx.focus(input_key.clone(), true));
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let input_node = find_a11y_node(&tree, &input_key).expect("rich block combobox");
+        assert_eq!(input_node["role"], "editable-combo-box");
+        assert!(a11y_states(input_node).contains(&"expanded"));
+        assert_eq!(input_node["controls"], serde_json::json!(["slash-menu"]));
+        assert_eq!(input_node["activeDescendant"], "slash-item-h2");
+
+        let menu_node = find_a11y_node(&tree, "slash-menu").expect("slash-menu listbox");
+        assert_eq!(menu_node["role"], "list-box");
+        assert_eq!(menu_node["name"], crate::i18n::EN.slash_menu_label);
+
+        let opt_node = find_a11y_node(&tree, "slash-item-h2").expect("slash-item-h2 option");
+        assert_eq!(opt_node["role"], "list-box-option");
+        assert!(a11y_states(opt_node).contains(&"selected"));
+
+        let status_node = find_a11y_node(&tree, "slash-status").expect("slash-status live region");
+        assert_eq!(status_node["role"], "status");
+        assert_eq!(
+            status_node["name"],
+            crate::i18n::slash_result_count(Language::En, 1)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some(input_key.as_str()));
+    }
+
+    #[test]
+    fn code_lang_picker_exposes_controls_combobox_and_listbox_semantics() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "```rust\nfn main() {}\n```\n".into(),
+                PathBuf::from("code-lang-a11y.md"),
+            );
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let code_id = open_document(&rt.state).blocks.id_at(0).expect("code id");
+        let trigger_key = format!("code-lang-{code_id}");
+
+        let closed_tree = rt.accessibility_json();
+        let closed_trigger =
+            find_a11y_node(&closed_tree, &trigger_key).expect("closed code-lang trigger");
+        assert!(a11y_states(closed_trigger).contains(&"collapsed"));
+
+        click(&mut rt, &trigger_key);
+        let open_tree = rt.accessibility_json();
+
+        let search_node = find_a11y_node(&open_tree, "code-lang-search").expect("code-lang-search");
+        assert_eq!(search_node["role"], "editable-combo-box");
+        assert!(a11y_states(search_node).contains(&"expanded"));
+        assert_eq!(
+            search_node["controls"],
+            serde_json::json!(["code-lang-list"])
+        );
+        let active_key = search_node["activeDescendant"]
+            .as_str()
+            .expect("activeDescendant on code-lang-search");
+
+        let list_node = find_a11y_node(&open_tree, "code-lang-list").expect("code-lang-list");
+        assert_eq!(list_node["role"], "list-box");
+        assert_eq!(list_node["name"], crate::i18n::EN.code_lang_list_label);
+
+        let active_opt = find_a11y_node(&open_tree, active_key).expect("active code lang option");
+        assert_eq!(active_opt["role"], "list-box-option");
+        assert!(a11y_states(active_opt).contains(&"selected"));
+
+        // Verify code_lang_trigger itself exposes expanded + controls("code-lang-picker")
+        // when the picker container is visible alongside it (modal_tx traps the main tree).
+        let mut trigger_rt = Runtime::new(
+            (),
+            |_: &(), _cx: &mut rune::Cx<()>| {
+                let k = crate::kit(false);
+                rune::col()
+                    .key("root")
+                    .child(crate::code_lang::code_lang_trigger(
+                        7,
+                        Some("rust"),
+                        true,
+                        Language::En,
+                        &k,
+                    ))
+                    .child(rune::col().key("code-lang-picker"))
+            },
+            (320.0, 200.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        trigger_rt.frame(1.0 / 60.0);
+        let trigger_tree = trigger_rt.accessibility_json();
+        let trigger_node = find_a11y_node(&trigger_tree, "code-lang-7").expect("code-lang-7");
+        assert!(a11y_states(trigger_node).contains(&"expanded"));
+        assert_eq!(
+            trigger_node["controls"],
+            serde_json::json!(["code-lang-picker"])
+        );
+    }
+
+    #[test]
+    fn format_toolbar_menus_and_block_menu_expose_aria_roles_and_controls() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc =
+                OpenDocument::file("Hello world\n".into(), PathBuf::from("format-a11y.md"));
+            doc.switch_to_preview();
+            let id = doc.blocks.id_at(0).expect("first block");
+            doc.focus_rich_block(id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(id) {
+                edit.focused = true;
+                edit.focus = 5;
+                edit.anchor = 0;
+            }
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tree = rt.accessibility_json();
+        let toolbar = find_a11y_node(&tree, "format-toolbar").expect("format-toolbar");
+        assert_eq!(toolbar["role"], "toolbar");
+        assert_eq!(toolbar["name"], crate::i18n::EN.format_toolbar_label);
+        assert_eq!(toolbar["orientation"], "horizontal");
+
+        let type_btn = find_a11y_node(&tree, "format-block-type").expect("format-block-type");
+        assert!(a11y_states(type_btn).contains(&"collapsed"));
+
+        let link_btn = find_a11y_node(&tree, "format-link").expect("format-link");
+        assert!(a11y_states(link_btn).contains(&"collapsed"));
+
+        // Open format-block-menu and verify menu role + expanded state + controls.
+        click(&mut rt, "format-block-type");
+        let picker_tree = rt.accessibility_json();
+        let type_btn_open =
+            find_a11y_node(&picker_tree, "format-block-type").expect("open format-block-type");
+        assert!(a11y_states(type_btn_open).contains(&"expanded"));
+        assert_eq!(
+            type_btn_open["controls"],
+            serde_json::json!(["format-block-menu"])
+        );
+        let block_menu =
+            find_a11y_node(&picker_tree, "format-block-menu").expect("format-block-menu");
+        assert_eq!(block_menu["role"], "menu");
+        assert_eq!(block_menu["name"], crate::i18n::EN.change_block_type);
+
+        // Open link-popover and verify format-link expanded state + controls.
+        click(&mut rt, "format-link");
+        let link_tree = rt.accessibility_json();
+        let link_btn_open = find_a11y_node(&link_tree, "format-link").expect("open format-link");
+        assert!(a11y_states(link_btn_open).contains(&"expanded"));
+        assert_eq!(
+            link_btn_open["controls"],
+            serde_json::json!(["link-popover"])
+        );
+
+        // Open block-menu and verify menu role and localized name.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_block_menu(0);
+        });
+        rt.frame(1.0 / 60.0);
+        let bmenu_tree = rt.accessibility_json();
+        let bmenu = find_a11y_node(&bmenu_tree, "block-menu").expect("block-menu");
+        assert_eq!(bmenu["role"], "menu");
+        assert_eq!(bmenu["name"], crate::i18n::EN.block_menu_label);
+    }
+
+    #[test]
+    fn sidebar_trees_splitter_settings_tabpanel_and_release_notes_expose_aria_semantics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let note_path = dir.path().join("note.md");
+        std::fs::write(&note_path, "# Note\nHello world\n").expect("write note");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Files;
+            s.folder_tree.set_root(dir.path().to_path_buf(), true);
+            s.folder_tree.flat_rows = vec![crate::folder_tree::FlatTreeRow {
+                key: "tree-file-note".into(),
+                path: note_path.clone(),
+                canonical_path: None,
+                name: "note.md".into(),
+                depth: 0,
+                kind: crate::folder_tree::FlatRowKind::File { is_markdown: true },
+            }];
+            s.folder_tree.tree_rev += 1;
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tree = rt.accessibility_json();
+        let files_tree = find_a11y_node(&tree, "files-tree-list").expect("files-tree-list");
+        assert_eq!(files_tree["role"], "tree");
+        assert_eq!(files_tree["name"], crate::i18n::EN.files);
+
+        let handle = find_a11y_node(&tree, "outline-resize-handle").expect("outline-resize-handle");
+        assert_eq!(handle["role"], "splitter");
+        assert_eq!(handle["name"], crate::i18n::EN.resize_outline);
+        assert_eq!(handle["orientation"], "vertical");
+        let cur_px = rt.state.outline_width.round();
+        assert_eq!(handle["range"][0], f64::from(cur_px));
+        assert_eq!(
+            handle["range"][1],
+            f64::from(crate::ui::outline::OUTLINE_MIN_WIDTH.round())
+        );
+        assert_eq!(
+            handle["value"],
+            crate::i18n::outline_width_value_text(Language::En, cur_px as u32)
+        );
+
+        // Switch sidebar to Search and populate a result to verify search-results-list tree name.
+        rt.update(|s, _| {
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Search;
+            s.workspace_search.query = rune::TextEdit::new("Hello");
+            s.workspace_search.groups = vec![crate::workspace_search::WorkspaceSearchFileGroup {
+                path: dir.path().join("note.md"),
+                canonical_path: None,
+                display_path: "note.md".to_owned(),
+                matches: vec![crate::workspace_search::WorkspaceSearchMatch {
+                    line_number: 2,
+                    byte_offset: 7,
+                    byte_end: 12,
+                    snippet: "Hello world".to_owned(),
+                    snippet_match_range: 0..5,
+                }],
+            }];
+            s.workspace_search.flat_rows = vec![crate::workspace_search::FlatSearchRow {
+                key: "search-file-0".to_owned(),
+                kind: crate::workspace_search::FlatSearchRowKind::FileHeader { group_idx: 0 },
+            }];
+            s.workspace_search.results_rev += 1;
+        });
+        rt.frame(1.0 / 60.0);
+        let search_tree = rt.accessibility_json();
+        let search_list =
+            find_a11y_node(&search_tree, "search-results-list").expect("search-results-list");
+        assert_eq!(search_list["role"], "tree");
+        assert_eq!(search_list["name"], crate::i18n::EN.search_results_label);
+
+        // Settings tabpanel exposes active section name and updates when switching tabs.
+        click(&mut rt, "settings-button");
+        let settings_tree = rt.accessibility_json();
+        let panel = find_a11y_node(&settings_tree, "settings-content").expect("settings-content");
+        assert_eq!(panel["role"], "tab-panel");
+        assert_eq!(panel["name"], crate::i18n::EN.appearance);
+
+        click(&mut rt, "settings-nav-general");
+        let settings_tree_gen = rt.accessibility_json();
+        let panel_gen = find_a11y_node(&settings_tree_gen, "settings-content")
+            .expect("settings-content general");
+        assert_eq!(panel_gen["role"], "tab-panel");
+        assert_eq!(panel_gen["name"], crate::i18n::EN.general);
+
+        // Updater changelog release notes scroller exposes region role and localized label.
+        rt.update(|s, _| {
+            s.settings = None;
+            s.updater.changelog = Some(crate::updater::PendingChangelog {
+                version: "0.4.0".to_owned(),
+                from_version: Some("0.3.0".to_owned()),
+                tag: "v0.4.0".to_owned(),
+                notes: "## Highlights\n- Improved accessibility\n".to_owned(),
+                html_url: "https://example.com/release".to_owned(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let changelog_tree = rt.accessibility_json();
+        let notes_scroll = find_a11y_node(&changelog_tree, "changelog-notes-scroll")
+            .expect("changelog-notes-scroll");
+        assert_eq!(notes_scroll["role"], "region");
+        assert_eq!(notes_scroll["name"], crate::i18n::EN.release_notes_label);
     }
 }
