@@ -39700,12 +39700,12 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, tx| {
             s.open_workspace_search_match(0, 0, tx);
         });
-        assert!(rt.state.workspace_search.pending_navigation.is_some());
+        assert!(rt.state.pending_navigation.is_some());
         rt.state.doc_io_worker.flush();
         rt.update(|s, tx| {
             assert!(s.apply_completed_document_io(tx));
         });
-        assert!(rt.state.workspace_search.pending_navigation.is_none());
+        assert!(rt.state.pending_navigation.is_none());
         let active_doc = rt.state.active_document().unwrap();
         assert_eq!(active_doc.path(), Some(beta_path.as_path()));
         assert_eq!(active_doc.mode, DocumentMode::Preview);
@@ -47698,5 +47698,325 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             fn_node["name"],
             crate::i18n::footnote_ref_label(Language::Zh, "note")
         );
+    }
+
+    #[test]
+    fn pending_navigation_async_backlink_preserves_previous_tab_and_jumps_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.md");
+        let citing_path = dir.path().join("citing.md");
+
+        let mut origin_body = String::from("# Origin\n\n");
+        for i in 0..40 {
+            origin_body.push_str(&format!("Origin paragraph {i}.\n\n"));
+        }
+        std::fs::write(&origin_path, &origin_body).unwrap();
+
+        let mut citing_body = String::from("# Citing Note\n\n");
+        for i in 0..40 {
+            citing_body.push_str(&format!("Filler paragraph {i} before backlink.\n\n"));
+        }
+        let target_offset = citing_body.len();
+        citing_body.push_str("Reference to [[origin]] lives here.\n");
+        std::fs::write(&citing_path, &citing_body).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(origin_body.clone(), origin_path.clone());
+            doc.switch_to_source();
+            doc.edit.set_caret(12);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.force_async_doc_io = true;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let before_canon = windows::canonicalize_count_on_current_thread();
+        rt.update(|s, tx| {
+            s.open_backlink(&citing_path, target_offset, tx);
+        });
+        assert_eq!(
+            windows::canonicalize_count_on_current_thread(),
+            before_canon,
+            "async open_backlink must not canonicalize on UI thread"
+        );
+        assert!(rt.state.pending_navigation.is_some());
+        // Previous tab remains active and undisturbed while async open is in flight.
+        let origin_doc = rt.state.active_document().unwrap();
+        assert_eq!(origin_doc.path(), Some(origin_path.as_path()));
+        assert_eq!(origin_doc.edit.focus, 12);
+
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        let active_doc = rt.state.active_document().unwrap();
+        assert_eq!(active_doc.path(), Some(citing_path.as_path()));
+        assert_eq!(active_doc.mode, DocumentMode::Preview);
+
+        // Switch citing.md to Source mode and click the backlink again: already-open tab jumps immediately.
+        rt.state.active_document_mut().unwrap().switch_to_source();
+        rt.state.active_document_mut().unwrap().edit.set_caret(0);
+        rt.update(|s, tx| {
+            s.open_backlink(&citing_path, target_offset, tx);
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        assert_eq!(
+            rt.state.active_document().unwrap().edit.focus,
+            target_offset
+        );
+    }
+
+    #[test]
+    fn pending_navigation_async_heading_link_preserves_previous_tab_and_jumps_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.md");
+        let target_path = dir.path().join("target.md");
+
+        let origin_body = "# Origin\n\n## Deep Section\n\nOrigin body.\n".to_owned();
+        let mut target_body = String::from("# Target\n\n");
+        for i in 0..35 {
+            target_body.push_str(&format!("Target filler paragraph {i}.\n\n"));
+        }
+        target_body.push_str("## Deep Section\n\nArrived at deep section.\n");
+        std::fs::write(&origin_path, &origin_body).unwrap();
+        std::fs::write(&target_path, &target_body).unwrap();
+        let origin_canon = windows::canonicalize_path(&origin_path).unwrap();
+        let target_canon = windows::canonicalize_path(&target_path).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file_with_canonical_path(
+                origin_body.clone(),
+                origin_path.clone(),
+                Some(origin_canon.clone()),
+                1.0,
+            );
+            doc.active_heading = Some("origin-sentinel".to_owned());
+            s.folder_tree.set_root(dir.path().to_path_buf(), true);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.force_async_doc_io = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let origin_heading_before = rt.state.active_document().unwrap().active_heading.clone();
+
+        let heading_url = crate::rich_md::encode_wikilink_url("target#Deep Section");
+        rt.update(|s, tx| {
+            assert!(open_link(s, &heading_url, tx));
+        });
+        assert!(rt.state.pending_navigation.is_some());
+        // Origin tab must still be active and its active_heading must not have been overwritten.
+        let origin_doc = rt.state.active_document().unwrap();
+        assert_eq!(origin_doc.path(), Some(origin_path.as_path()));
+        assert_eq!(origin_doc.active_heading, origin_heading_before);
+
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        let target_doc = rt.state.active_document().unwrap();
+        assert_eq!(target_doc.canonical_path(), Some(target_canon.as_path()));
+        let expected_heading_key = target_doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Deep Section")
+            .map(|h| h.key.clone())
+            .expect("Deep Section heading");
+        assert_eq!(
+            target_doc.active_heading.as_deref(),
+            Some(expected_heading_key.as_str())
+        );
+    }
+
+    #[test]
+    fn pending_navigation_already_open_in_other_window_jumps_immediately_and_on_async_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.md");
+        let target_path = dir.path().join("target.md");
+
+        let origin_body = "# Origin\n\nOrigin content.\n".to_owned();
+        let mut target_body = String::from("# Target\n\n");
+        for i in 0..20 {
+            target_body.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        let target_offset = target_body.len();
+        target_body.push_str("## Target Section\n\nBody.\n");
+        std::fs::write(&origin_path, &origin_body).unwrap();
+        std::fs::write(&target_path, &target_body).unwrap();
+        let target_canon = windows::canonicalize_path(&target_path).unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file(origin_body.clone(), origin_path.clone()),
+            )];
+            s.active = 0;
+
+            let mut second_doc = OpenDocument::file_with_canonical_path(
+                target_body.clone(),
+                target_path.clone(),
+                Some(target_canon.clone()),
+                1.0,
+            );
+            second_doc.switch_to_source();
+            second_doc.edit.set_caret(0);
+            let slot = windows::WindowSlot::with_tabs(vec![Tab::document(2, second_doc)], 0);
+            s.other_windows.insert("win-2".to_owned(), slot);
+            s.window_meta.insert(
+                "win-2".to_owned(),
+                windows::WindowMeta {
+                    open: true,
+                    focus_seq: 1,
+                    ..windows::WindowMeta::default()
+                },
+            );
+            s.force_async_doc_io = true;
+        });
+
+        // 1. Direct already-open across-windows match activates tab and jumps immediately.
+        rt.update(|s, tx| {
+            s.open_backlink(&target_path, target_offset, tx);
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        rt.state.with_window_slot("win-2", |s| {
+            let doc = s.active_document().unwrap();
+            assert_eq!(doc.edit.focus, target_offset);
+        });
+
+        // 2. Async AcrossWindows completion matched-tab branch applies pending heading navigation
+        // from the originating window to the matched window.
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let alias_path = sub_dir.join("..").join("target.md");
+        rt.state.with_window_slot("win-2", |s| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(0);
+            doc.active_heading = None;
+        });
+        rt.update(|s, tx| {
+            s.open_document_with_navigation(
+                &alias_path,
+                None,
+                PendingDocumentNavigationTarget::Heading {
+                    heading: "Target Section".to_owned(),
+                },
+                OpenScope::AcrossWindows,
+                OpenPersistPolicy::Immediate,
+                tx,
+            );
+        });
+        assert!(rt.state.pending_navigation.is_some());
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        rt.state.with_window_slot("win-2", |s| {
+            let doc = s.active_document().unwrap();
+            assert_eq!(doc.edit.focus, target_offset);
+            assert!(doc.active_heading.is_some());
+        });
+    }
+
+    #[test]
+    fn jump_to_heading_and_backlink_in_split_mode_scrolls_both_panes() {
+        let mut body = String::from("# Top Heading\n\n");
+        for i in 0..50 {
+            body.push_str(&format!("Split paragraph {i}.\n\n"));
+        }
+        let backlink_offset = body.len();
+        body.push_str("Backlink line here.\n\n");
+        let heading_offset = body.len();
+        body.push_str("## Split Target Heading\n\nTrailing text.\n");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(body.clone(), PathBuf::from("split-nav.md"));
+            doc.switch_to_split();
+            doc.edit.set_caret(0);
+            doc.source_scroll_y = 0.0;
+            // Append a new heading in the source buffer and mark split preview dirty to verify
+            // jump_to_heading_text refreshes dirty split headings before lookup.
+            doc.edit
+                .text
+                .push_str("\n## Fresh Dirty Heading\n\nAfter edit.\n");
+            doc.split_preview_dirty = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            s.active_document_mut()
+                .unwrap()
+                .jump_to_heading_text("Fresh Dirty Heading", tx);
+        });
+        let doc = rt.state.active_document().unwrap();
+        assert!(!doc.split_preview_dirty);
+        assert!(doc.edit.focus > heading_offset);
+        assert!(doc.source_scroll_y > 0.0);
+        let fresh_key = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "Fresh Dirty Heading")
+            .map(|h| h.key.clone())
+            .expect("fresh heading key");
+        assert_eq!(doc.active_heading.as_deref(), Some(fresh_key.as_str()));
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.edit.set_caret(0);
+            doc.source_scroll_y = 0.0;
+            doc.jump_to_backlink_offset(backlink_offset, tx);
+        });
+        let doc = rt.state.active_document().unwrap();
+        assert_eq!(doc.edit.focus, backlink_offset);
+        assert!(doc.source_scroll_y > 0.0);
+        assert!(doc.split_scroll_lock.is_some());
+    }
+
+    #[test]
+    fn pending_navigation_clears_on_failed_open_and_newer_click_replaces_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("missing.md");
+        let other_path = dir.path().join("other.md");
+        std::fs::write(&other_path, "# Other\n\nLine 1.\n\nLine 2.\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.force_async_doc_io = true;
+        });
+
+        // Newer click replaces older unfulfilled pending navigation.
+        rt.update(|s, tx| {
+            s.open_backlink(&other_path, 10, tx);
+            s.open_backlink(&missing_path, 99, tx);
+        });
+        assert_eq!(
+            rt.state
+                .pending_navigation
+                .as_ref()
+                .map(|n| n.path.as_path()),
+            Some(missing_path.as_path())
+        );
+
+        // Failing async open clears pending navigation and pushes read error.
+        rt.state.doc_io_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_io(tx));
+        });
+        assert!(rt.state.pending_navigation.is_none());
+        assert!(!rt.state.errors.is_empty());
+
+        // Synchronous failed open also clears pending navigation.
+        rt.update(|s, tx| {
+            s.force_async_doc_io = false;
+            s.open_backlink(&missing_path, 42, tx);
+        });
+        assert!(rt.state.pending_navigation.is_none());
     }
 }

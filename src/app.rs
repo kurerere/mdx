@@ -46,8 +46,7 @@ use crate::worker::{
     SingleThreadWorker, WorkerContext, WorkerFlushHandle, WorkerPolicy, WorkerQueue,
 };
 use crate::workspace_search::{
-    PendingSearchNavigation, WORKSPACE_SEARCH_DEBOUNCE_SECS, WorkspaceSearchJob,
-    WorkspaceSearchState, WorkspaceSearchWorker,
+    WORKSPACE_SEARCH_DEBOUNCE_SECS, WorkspaceSearchJob, WorkspaceSearchState, WorkspaceSearchWorker,
 };
 use crate::{default_editor, updater};
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -856,6 +855,30 @@ impl RecoveryPromptState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSearchMatchTarget {
+    pub(crate) byte_offset: usize,
+    pub(crate) match_idx: usize,
+    pub(crate) query: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) use_regex: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDocumentNavigationTarget {
+    SearchMatch(PendingSearchMatchTarget),
+    BacklinkOffset { byte_offset: usize },
+    Heading { heading: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDocumentNavigation {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) target: PendingDocumentNavigationTarget,
+}
+
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -870,6 +893,7 @@ pub(crate) struct State {
     pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
     pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
     pub(crate) workspace_search: WorkspaceSearchState,
+    pub(crate) pending_navigation: Option<PendingDocumentNavigation>,
     pub(crate) outline_width: f32,
     pub(crate) outline_drag: Option<OutlineDragState>,
     pub(crate) split_ratio: f32,
@@ -2279,6 +2303,7 @@ impl Default for State {
             file_tree_inline_edit: None,
             file_delete_confirm: None,
             workspace_search: WorkspaceSearchState::default(),
+            pending_navigation: None,
             outline_width: OUTLINE_PANEL_WIDTH,
             outline_drag: None,
             split_ratio: settings::SPLIT_RATIO_DEFAULT,
@@ -4776,14 +4801,40 @@ impl State {
                         && let Some((matched_win_key, tab_idx)) =
                             self.find_open_file_cached_across_windows(&path, doc.canonical_path())
                     {
+                        let opened_canonical = doc.canonical_path().map(Path::to_path_buf);
+                        let pending_nav = if self.is_window_open(&window_key) {
+                            self.with_window_slot(&window_key, |s| {
+                                s.take_matching_pending_navigation(
+                                    &path,
+                                    opened_canonical.as_deref(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         self.with_window_slot(&matched_win_key, |s| {
                             s.tab_context_menu = None;
                             s.outline_drag = None;
                             s.outline_minimap_open = false;
-                            s.commit_active_document_block();
-                            s.active = tab_idx;
-                            s.sync_active_document_text_scale();
+                            if s.active != tab_idx {
+                                s.commit_active_document_block();
+                                s.active = tab_idx;
+                                s.sync_active_document_text_scale();
+                            }
                             s.errors.clear_for_path(&path);
+                            if let Some(nav) = pending_nav {
+                                s.apply_navigation_if_active_matches(
+                                    nav,
+                                    Some((&path, opened_canonical.as_deref())),
+                                    tx,
+                                );
+                            } else {
+                                s.apply_pending_navigation_for_open(
+                                    &path,
+                                    opened_canonical.as_deref(),
+                                    tx,
+                                );
+                            }
                         });
                         self.note_window_focus(&matched_win_key);
                         tx.focus_window(matched_win_key);
@@ -4801,22 +4852,21 @@ impl State {
                     }
                     let loaded = self.with_window_slot(&window_key, |s| match outcome {
                         Ok(doc) => {
+                            let opened_canonical = doc.canonical_path().map(Path::to_path_buf);
                             s.outline_drag = None;
                             s.outline_minimap_open = false;
                             s.open_document_in_tab(*doc);
                             s.errors.clear_for_path(&path);
-                            record_recent(&mut s.recent, path);
-                            s.apply_pending_search_navigation(tx);
+                            record_recent(&mut s.recent, path.clone());
+                            s.apply_pending_navigation_for_open(
+                                &path,
+                                opened_canonical.as_deref(),
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if s.workspace_search
-                                .pending_navigation
-                                .as_ref()
-                                .is_some_and(|nav| nav.path == path)
-                            {
-                                s.workspace_search.pending_navigation = None;
-                            }
+                            s.clear_pending_navigation_for_path(&path);
                             s.push_error(AppError::read_file(path, &e, None, false));
                             false
                         }
@@ -8568,54 +8618,200 @@ impl State {
         };
         let path = group.path.clone();
         let canonical_path = group.canonical_path.clone();
-        let nav = PendingSearchNavigation {
-            path: path.clone(),
-            canonical_path: canonical_path.clone(),
+        let target = PendingDocumentNavigationTarget::SearchMatch(PendingSearchMatchTarget {
             byte_offset: m.byte_offset,
-            byte_end: m.byte_end,
-            line_number: m.line_number,
             match_idx,
             query: self.workspace_search.query.text.clone(),
             case_sensitive: self.workspace_search.case_sensitive,
             whole_word: self.workspace_search.whole_word,
             use_regex: self.workspace_search.use_regex,
-        };
-        self.workspace_search.pending_navigation = Some(nav);
+        });
+        self.open_document_with_navigation(
+            &path,
+            canonical_path,
+            target,
+            OpenScope::Window,
+            OpenPersistPolicy::Immediate,
+            tx,
+        );
+    }
 
-        // If the file is already open in a tab in this window, activate it immediately.
-        let existing_idx = self.tabs.iter().position(|t| {
+    pub(crate) fn open_backlink(&mut self, path: &Path, byte_offset: usize, tx: &mut Tx) {
+        self.open_document_with_navigation(
+            path,
+            None,
+            PendingDocumentNavigationTarget::BacklinkOffset { byte_offset },
+            OpenScope::AcrossWindows,
+            OpenPersistPolicy::Immediate,
+            tx,
+        );
+    }
+
+    pub(crate) fn open_heading_link(&mut self, path: &Path, heading: String, tx: &mut Tx) {
+        self.open_document_with_navigation(
+            path,
+            Some(path.to_path_buf()),
+            PendingDocumentNavigationTarget::Heading { heading },
+            OpenScope::AcrossWindows,
+            OpenPersistPolicy::Immediate,
+            tx,
+        );
+    }
+
+    fn find_open_tab_in_current_window(
+        &self,
+        path: &Path,
+        canonical_path: Option<&Path>,
+    ) -> Option<usize> {
+        self.tabs.iter().position(|t| {
             t.as_document().is_some_and(|d| {
                 d.path().is_some_and(|p| {
-                    crate::windows::cached_paths_match(
-                        p,
-                        d.canonical_path(),
-                        &path,
-                        canonical_path.as_deref(),
-                    )
+                    crate::windows::cached_paths_match(p, d.canonical_path(), path, canonical_path)
                 })
             })
-        });
-        if let Some(idx) = existing_idx {
-            self.tab_context_menu = None;
-            self.outline_drag = None;
-            self.outline_minimap_open = false;
-            self.commit_active_document_block();
-            self.active = idx;
-            self.sync_active_document_text_scale();
-            self.apply_pending_search_navigation(tx);
+        })
+    }
+
+    fn find_open_tab_for_navigation(
+        &self,
+        path: &Path,
+        canonical_path: Option<&Path>,
+        scope: OpenScope,
+    ) -> Option<(String, usize, Option<PathBuf>)> {
+        if let Some(idx) = self.find_open_tab_in_current_window(path, canonical_path) {
+            return Some((
+                self.loaded_window.clone(),
+                idx,
+                canonical_path.map(Path::to_path_buf),
+            ));
+        }
+        if scope == OpenScope::AcrossWindows
+            && let Some((win_key, idx)) =
+                self.find_open_file_cached_across_windows(path, canonical_path)
+        {
+            return Some((win_key, idx, canonical_path.map(Path::to_path_buf)));
+        }
+        if self.should_use_async_doc_io() || canonical_path.is_some() {
+            return None;
+        }
+        let has_canonical = match scope {
+            OpenScope::Window => self.tabs.iter().any(|t| {
+                t.as_document()
+                    .and_then(OpenDocument::canonical_path)
+                    .is_some()
+            }),
+            OpenScope::AcrossWindows => self.has_any_cached_canonical_across_windows(),
+        };
+        if !has_canonical {
+            return None;
+        }
+        let target_canonical = crate::windows::canonicalize_path(path)?;
+        if let Some(idx) =
+            self.find_open_tab_in_current_window(path, Some(target_canonical.as_path()))
+        {
+            return Some((self.loaded_window.clone(), idx, Some(target_canonical)));
+        }
+        if scope == OpenScope::AcrossWindows
+            && let Some((win_key, idx)) =
+                self.find_open_file_cached_across_windows(path, Some(target_canonical.as_path()))
+        {
+            return Some((win_key, idx, Some(target_canonical)));
+        }
+        None
+    }
+
+    pub(crate) fn open_document_with_navigation(
+        &mut self,
+        path: &Path,
+        canonical_path: Option<PathBuf>,
+        target: PendingDocumentNavigationTarget,
+        scope: OpenScope,
+        persist: OpenPersistPolicy,
+        tx: &mut Tx,
+    ) {
+        if let Some((win_key, tab_idx, resolved_canonical)) =
+            self.find_open_tab_for_navigation(path, canonical_path.as_deref(), scope)
+        {
+            self.pending_navigation = None;
+            let same_window = win_key == self.loaded_window;
+            let nav = PendingDocumentNavigation {
+                path: path.to_path_buf(),
+                canonical_path: resolved_canonical,
+                target,
+            };
+            self.with_window_slot(&win_key, |s| {
+                s.tab_context_menu = None;
+                s.outline_drag = None;
+                s.outline_minimap_open = false;
+                if s.active != tab_idx {
+                    s.commit_active_document_block();
+                    s.active = tab_idx;
+                    s.sync_active_document_text_scale();
+                }
+                s.errors.clear_for_path(path);
+                s.pending_navigation = None;
+                s.apply_navigation_if_active_matches(nav, None, tx);
+            });
+            if !same_window {
+                self.note_window_focus(&win_key);
+                tx.focus_window(win_key);
+            }
             return;
         }
 
-        let loaded = load_file_with_persist(self, &path, true);
-        if loaded && !self.should_use_async_doc_io() {
-            self.apply_pending_search_navigation(tx);
-        } else if !loaded {
-            self.workspace_search.pending_navigation = None;
+        self.pending_navigation = Some(PendingDocumentNavigation {
+            path: path.to_path_buf(),
+            canonical_path,
+            target,
+        });
+
+        let loaded = load_file_with_persist_policy_and_scope(self, path, persist, scope);
+        if !loaded {
+            self.pending_navigation = None;
+        } else if !self.should_use_async_doc_io() {
+            self.apply_pending_navigation(tx);
+            if self
+                .pending_navigation
+                .as_ref()
+                .is_some_and(|nav| nav.path == path)
+            {
+                self.pending_navigation = None;
+            }
         }
     }
 
-    pub(crate) fn apply_pending_search_navigation(&mut self, tx: &mut Tx) {
-        let Some(nav) = self.workspace_search.pending_navigation.as_ref() else {
+    fn take_matching_pending_navigation(
+        &mut self,
+        opened_path: &Path,
+        opened_canonical: Option<&Path>,
+    ) -> Option<PendingDocumentNavigation> {
+        let matches = self.pending_navigation.as_ref().is_some_and(|nav| {
+            crate::windows::cached_paths_match(
+                &nav.path,
+                nav.canonical_path.as_deref(),
+                opened_path,
+                opened_canonical,
+            )
+        });
+        if matches {
+            self.pending_navigation.take()
+        } else {
+            None
+        }
+    }
+
+    fn clear_pending_navigation_for_path(&mut self, path: &Path) {
+        if self
+            .pending_navigation
+            .as_ref()
+            .is_some_and(|nav| nav.path == path)
+        {
+            self.pending_navigation = None;
+        }
+    }
+
+    pub(crate) fn apply_pending_navigation(&mut self, tx: &mut Tx) {
+        let Some(nav) = self.pending_navigation.as_ref() else {
             return;
         };
         let matches_active = self.active_document().is_some_and(|doc| {
@@ -8631,64 +8827,123 @@ impl State {
         if !matches_active {
             return;
         }
-        let Some(nav) = self.workspace_search.pending_navigation.take() else {
+        let Some(nav) = self.pending_navigation.take() else {
             return;
         };
-        let Some(doc) = self.active_document_mut() else {
+        if let Some(doc) = self.active_document_mut() {
+            Self::apply_document_navigation_target(doc, nav.target, tx);
+        }
+    }
+
+    fn apply_pending_navigation_for_open(
+        &mut self,
+        opened_path: &Path,
+        opened_canonical: Option<&Path>,
+        tx: &mut Tx,
+    ) {
+        let Some(nav) = self.take_matching_pending_navigation(opened_path, opened_canonical) else {
             return;
         };
+        self.apply_navigation_if_active_matches(nav, Some((opened_path, opened_canonical)), tx);
+    }
 
-        doc.find_replace.open = true;
-        doc.find_replace.query = rune::TextEdit::new(nav.query);
-        doc.find_replace.case_sensitive = nav.case_sensitive;
-        doc.find_replace.whole_word = nav.whole_word;
-        doc.find_replace.use_regex = nav.use_regex;
-        doc.refresh_find_matches();
+    fn apply_navigation_if_active_matches(
+        &mut self,
+        nav: PendingDocumentNavigation,
+        opened: Option<(&Path, Option<&Path>)>,
+        tx: &mut Tx,
+    ) {
+        let matches_active = self.active_document().is_some_and(|doc| {
+            doc.path().is_some_and(|p| {
+                crate::windows::cached_paths_match(
+                    p,
+                    doc.canonical_path(),
+                    &nav.path,
+                    nav.canonical_path.as_deref(),
+                ) || opened.is_some_and(|(opened_path, opened_canonical)| {
+                    crate::windows::cached_paths_match(
+                        p,
+                        doc.canonical_path(),
+                        opened_path,
+                        opened_canonical,
+                    )
+                })
+            })
+        });
+        if !matches_active {
+            return;
+        }
+        if let Some(doc) = self.active_document_mut() {
+            Self::apply_document_navigation_target(doc, nav.target, tx);
+        }
+    }
 
-        match doc.mode {
-            DocumentMode::Source | DocumentMode::Split => {
-                if !doc.find_replace.matches.is_empty() {
-                    let best_idx = doc
-                        .find_replace
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, loc)| match loc {
-                            MatchLocation::Source { range } => {
-                                range.start.abs_diff(nav.byte_offset)
-                            }
-                            _ => usize::MAX,
-                        })
-                        .map_or(0, |(i, _)| i);
-                    doc.find_replace.current = best_idx;
-                    doc.find_replace.bump_rev();
-                }
-                doc.jump_to_source_offset(nav.byte_offset, tx);
-            }
-            DocumentMode::Preview => {
-                if !doc.find_replace.matches.is_empty() {
-                    let target_idx = doc
-                        .blocks
-                        .map_source_offset_to_block(nav.byte_offset)
-                        .and_then(|(_, block_id, _)| {
-                            doc.find_replace
+    fn apply_document_navigation_target(
+        doc: &mut OpenDocument,
+        target: PendingDocumentNavigationTarget,
+        tx: &mut Tx,
+    ) {
+        match target {
+            PendingDocumentNavigationTarget::SearchMatch(nav) => {
+                doc.find_replace.open = true;
+                doc.find_replace.query = rune::TextEdit::new(nav.query);
+                doc.find_replace.case_sensitive = nav.case_sensitive;
+                doc.find_replace.whole_word = nav.whole_word;
+                doc.find_replace.use_regex = nav.use_regex;
+                doc.refresh_find_matches();
+
+                match doc.mode {
+                    DocumentMode::Source | DocumentMode::Split => {
+                        if !doc.find_replace.matches.is_empty() {
+                            let best_idx = doc
+                                .find_replace
                                 .matches
                                 .iter()
-                                .position(|loc| loc.block_id() == Some(block_id))
-                        })
-                        .unwrap_or_else(|| {
-                            nav.match_idx
-                                .min(doc.find_replace.matches.len().saturating_sub(1))
-                        });
-                    doc.find_replace.current = target_idx;
-                    doc.find_replace.bump_rev();
-                    doc.scroll_to_current_find_match(tx);
-                } else if let Some((block_idx, _, _)) =
-                    doc.blocks.map_source_offset_to_block(nav.byte_offset)
-                    && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
-                {
-                    tx.scroll_center_in("document-scroll", row_key);
+                                .enumerate()
+                                .min_by_key(|(_, loc)| match loc {
+                                    MatchLocation::Source { range } => {
+                                        range.start.abs_diff(nav.byte_offset)
+                                    }
+                                    _ => usize::MAX,
+                                })
+                                .map_or(0, |(i, _)| i);
+                            doc.find_replace.current = best_idx;
+                            doc.find_replace.bump_rev();
+                        }
+                        doc.jump_to_source_offset(nav.byte_offset, tx);
+                    }
+                    DocumentMode::Preview => {
+                        if !doc.find_replace.matches.is_empty() {
+                            let target_idx = doc
+                                .blocks
+                                .map_source_offset_to_block(nav.byte_offset)
+                                .and_then(|(_, block_id, _)| {
+                                    doc.find_replace
+                                        .matches
+                                        .iter()
+                                        .position(|loc| loc.block_id() == Some(block_id))
+                                })
+                                .unwrap_or_else(|| {
+                                    nav.match_idx
+                                        .min(doc.find_replace.matches.len().saturating_sub(1))
+                                });
+                            doc.find_replace.current = target_idx;
+                            doc.find_replace.bump_rev();
+                            doc.scroll_to_current_find_match(tx);
+                        } else if let Some((block_idx, _, _)) =
+                            doc.blocks.map_source_offset_to_block(nav.byte_offset)
+                            && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
+                        {
+                            tx.scroll_center_in("document-scroll", row_key);
+                        }
+                    }
                 }
+            }
+            PendingDocumentNavigationTarget::BacklinkOffset { byte_offset } => {
+                doc.jump_to_backlink_offset(byte_offset, tx);
+            }
+            PendingDocumentNavigationTarget::Heading { heading } => {
+                doc.jump_to_heading_text(&heading, tx);
             }
         }
     }
