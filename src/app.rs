@@ -11,8 +11,8 @@ use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
-    ExportFormat, ExportJob, ExportJobKind, ExportNotice, ExportNoticeKind, ExportOutcome,
-    ExportWorker, HtmlExportOptions, default_export_file_name, file_path_to_uri,
+    ExportError, ExportFormat, ExportJob, ExportJobKind, ExportNotice, ExportNoticeKind,
+    ExportOutcome, ExportWorker, HtmlExportOptions, default_export_file_name, file_path_to_uri,
     render_markdown_to_html_fragment_with_lang, temp_print_html_path,
 };
 use crate::file_watcher::{FileWatcher, WatcherEvent};
@@ -28,7 +28,7 @@ use crate::folder_tree::{
 };
 use crate::i18n::{
     Language, export_css_fallback_notice, export_in_progress_message, export_pdf_fallback_message,
-    export_succeeded_message, print_ready_message, strings,
+    export_succeeded_message, print_in_progress_message, print_ready_message, strings,
 };
 use crate::palette::{CommandPaletteMode, CommandPaletteState};
 use crate::session::{
@@ -821,7 +821,7 @@ pub(crate) struct IoActivityState {
     pub(crate) reload_by_tab: BTreeMap<u64, usize>,
     pub(crate) save_by_tab: BTreeMap<u64, usize>,
     pub(crate) image_save_by_tab: BTreeMap<u64, usize>,
-    pub(crate) export_by_tab: BTreeMap<(u64, ExportFormat), usize>,
+    pub(crate) export_by_tab: BTreeMap<(u64, ExportJobKind), usize>,
     pub(crate) saved_badge_by_tab: BTreeMap<u64, SavedBadgeState>,
 }
 
@@ -5247,16 +5247,25 @@ impl State {
             .is_some_and(|&n| n > 0)
     }
 
-    pub(crate) fn is_tab_exporting(&self, tab_id: u64, format: ExportFormat) -> bool {
+    pub(crate) fn is_tab_export_job_active(&self, tab_id: u64, kind: ExportJobKind) -> bool {
         self.io_activity
             .export_by_tab
-            .get(&(tab_id, format))
+            .get(&(tab_id, kind))
             .is_some_and(|&n| n > 0)
+    }
+
+    pub(crate) fn is_tab_exporting(&self, tab_id: u64, format: ExportFormat) -> bool {
+        self.is_tab_export_job_active(tab_id, ExportJobKind::Export(format))
+    }
+
+    pub(crate) fn is_tab_printing(&self, tab_id: u64) -> bool {
+        self.is_tab_export_job_active(tab_id, ExportJobKind::Print)
     }
 
     pub(crate) fn is_tab_exporting_any(&self, tab_id: u64) -> bool {
         self.is_tab_exporting(tab_id, ExportFormat::Html)
             || self.is_tab_exporting(tab_id, ExportFormat::Pdf)
+            || self.is_tab_printing(tab_id)
     }
 
     pub(crate) fn is_tab_busy(&self, tab_id: u64) -> bool {
@@ -5299,20 +5308,20 @@ impl State {
         IoActivityState::dec_tab(&mut self.io_activity.image_save_by_tab, tab_id)
     }
 
-    pub(crate) fn start_export_job(&mut self, tab_id: u64, format: ExportFormat) {
+    pub(crate) fn start_export_job(&mut self, tab_id: u64, kind: ExportJobKind) {
         *self
             .io_activity
             .export_by_tab
-            .entry((tab_id, format))
+            .entry((tab_id, kind))
             .or_insert(0) += 1;
     }
 
-    pub(crate) fn finish_export_job(&mut self, tab_id: u64, format: ExportFormat) -> bool {
-        let Some(count) = self.io_activity.export_by_tab.get_mut(&(tab_id, format)) else {
+    pub(crate) fn finish_export_job(&mut self, tab_id: u64, kind: ExportJobKind) -> bool {
+        let Some(count) = self.io_activity.export_by_tab.get_mut(&(tab_id, kind)) else {
             return false;
         };
         if *count <= 1 {
-            self.io_activity.export_by_tab.remove(&(tab_id, format));
+            self.io_activity.export_by_tab.remove(&(tab_id, kind));
         } else {
             *count -= 1;
         }
@@ -5325,10 +5334,13 @@ impl State {
         self.io_activity.image_save_by_tab.remove(&tab_id);
         self.io_activity
             .export_by_tab
-            .remove(&(tab_id, ExportFormat::Html));
+            .remove(&(tab_id, ExportJobKind::Export(ExportFormat::Html)));
         self.io_activity
             .export_by_tab
-            .remove(&(tab_id, ExportFormat::Pdf));
+            .remove(&(tab_id, ExportJobKind::Export(ExportFormat::Pdf)));
+        self.io_activity
+            .export_by_tab
+            .remove(&(tab_id, ExportJobKind::Print));
         self.io_activity.saved_badge_by_tab.remove(&tab_id);
     }
 
@@ -5453,36 +5465,43 @@ impl State {
                         }
                         continue;
                     }
-                    let loaded = self.with_window_slot(&window_key, |s| match outcome {
-                        Ok(doc) => {
-                            let opened_canonical = doc.canonical_path().map(Path::to_path_buf);
-                            s.outline_drag = None;
-                            s.outline_minimap_open = false;
-                            s.open_document_in_tab(*doc);
-                            s.errors.clear_for_path(&path);
-                            record_recent(&mut s.recent, path.clone());
-                            s.apply_pending_navigation_for_open(
-                                &path,
-                                opened_canonical.as_deref(),
-                                tx,
-                            );
-                            true
-                        }
-                        Err(e) => {
-                            s.clear_pending_navigation_for_path(&path);
-                            s.push_error(AppError::read_file(path, &e, None, false));
-                            false
-                        }
-                    });
+                    let (loaded, pruned_recent) =
+                        self.with_window_slot(&window_key, |s| match outcome {
+                            Ok(doc) => {
+                                let opened_canonical = doc.canonical_path().map(Path::to_path_buf);
+                                s.outline_drag = None;
+                                s.outline_minimap_open = false;
+                                s.open_document_in_tab(*doc);
+                                s.errors.clear_for_path(&path);
+                                record_recent(&mut s.recent, path.clone());
+                                s.apply_pending_navigation_for_open(
+                                    &path,
+                                    opened_canonical.as_deref(),
+                                    tx,
+                                );
+                                (true, false)
+                            }
+                            Err(e) => {
+                                s.clear_pending_navigation_for_path(&path);
+                                let pruned = e.kind() == std::io::ErrorKind::NotFound
+                                    && prune_recent_path(&mut s.recent, &path);
+                                s.push_error(AppError::read_file(path, &e, None, false));
+                                (false, pruned)
+                            }
+                        });
                     match persist {
-                        OpenPersistPolicy::None => {}
+                        OpenPersistPolicy::None => {
+                            if pruned_recent {
+                                self.persist_config();
+                            }
+                        }
                         OpenPersistPolicy::Immediate => {
-                            if loaded {
+                            if loaded || pruned_recent {
                                 self.persist_config();
                             }
                         }
                         OpenPersistPolicy::Batch(batch_id) => {
-                            self.complete_open_batch_item(batch_id, loaded);
+                            self.complete_open_batch_item(batch_id, loaded || pruned_recent);
                         }
                     }
                     changed = true;
@@ -5680,9 +5699,7 @@ impl State {
         }
         let lang = self.appearance.language;
         for res in results {
-            if let ExportJobKind::Export(format) = res.kind {
-                let _ = self.finish_export_job(res.tab_id, format);
-            }
+            let _ = self.finish_export_job(res.tab_id, res.kind);
             let error_format = match res.kind {
                 ExportJobKind::Export(format) => format,
                 ExportJobKind::Print => ExportFormat::Html,
@@ -5690,8 +5707,10 @@ impl State {
             let target_window = self
                 .find_window_for_tab(res.tab_id)
                 .unwrap_or_else(|| res.window_key.clone());
-            let open_print_uri = match &res.outcome {
-                ExportOutcome::PrintReady { html_path } => Some(file_path_to_uri(html_path)),
+            let open_print_target = match &res.outcome {
+                ExportOutcome::PrintReady { html_path } => {
+                    Some((html_path.clone(), file_path_to_uri(html_path)))
+                }
                 _ => None,
             };
             let apply_to = |s: &mut State| match &res.outcome {
@@ -5719,10 +5738,14 @@ impl State {
                 }
                 ExportOutcome::PrintReady { html_path } => {
                     s.errors.clear_for_export(res.tab_id);
-                    s.export_notice = Some(ExportNotice::print_ready(
-                        print_ready_message(lang, &file_name(html_path)),
-                        html_path.clone(),
-                    ));
+                    let base = print_ready_message(lang, &file_name(html_path));
+                    let message = match &res.css_fallback {
+                        Some(fallback) => {
+                            format!("{base} {}", export_css_fallback_notice(lang, fallback))
+                        }
+                        None => base,
+                    };
+                    s.export_notice = Some(ExportNotice::print_ready(message, html_path.clone()));
                 }
                 ExportOutcome::Failed {
                     error,
@@ -5750,8 +5773,25 @@ impl State {
             } else {
                 apply_to(self);
             }
-            if let Some(uri) = open_print_uri {
-                let _ = tx.open_url(&uri);
+            if let Some((html_path, uri)) = open_print_target
+                && let Err(err) = tx.open_url(&uri)
+            {
+                let push_launch_err = |s: &mut State| {
+                    s.push_error(AppError::export_document(
+                        html_path.clone(),
+                        ExportFormat::Html,
+                        ExportError::BrowserLaunch(err.to_string()),
+                        Some(html_path.clone()),
+                        res.tab_id,
+                    ));
+                };
+                if target_window == self.loaded_window
+                    || self.other_windows.contains_key(&target_window)
+                {
+                    self.with_window_slot(&target_window, push_launch_err);
+                } else {
+                    push_launch_err(self);
+                }
             }
         }
         true
@@ -8082,6 +8122,32 @@ impl State {
         }
     }
 
+    pub(crate) fn remove_recent_file(&mut self, path: &Path) {
+        if prune_recent_path(&mut self.recent, path) {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn clear_recent_files(&mut self) {
+        if !self.recent.is_empty() {
+            self.recent.clear();
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn remove_recent_folder(&mut self, path: &Path) {
+        if prune_recent_path(&mut self.recent_folders, path) {
+            self.persist_config();
+        }
+    }
+
+    pub(crate) fn clear_recent_folders(&mut self) {
+        if !self.recent_folders.is_empty() {
+            self.recent_folders.clear();
+            self.persist_config();
+        }
+    }
+
     pub(crate) fn sync_auto_folder_root(&mut self) {
         if self.folder_tree.pinned {
             return;
@@ -9636,8 +9702,12 @@ impl State {
                 s.folder_tree.prune_deleted_path(deleted_path);
             });
         }
+        let recent_len = self.recent.len();
         self.recent
             .retain(|p| !path_matches_or_descends(p, deleted_path));
+        if self.recent.len() != recent_len {
+            self.persist_config();
+        }
         self.mark_session_manifest_dirty();
     }
 
@@ -10270,11 +10340,13 @@ impl State {
                             doc.scroll_to_current_find_match(tx);
                         } else if let Some((block_idx, _, _)) =
                             doc.blocks.map_source_offset_to_block(nav.byte_offset)
-                            && let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned()
                         {
-                            let scroll_key = doc.document_scroll_key();
-                            let scoped_row = doc.scoped_row_key(&row_key);
-                            tx.scroll_center_in(scroll_key, scoped_row);
+                            doc.unfold_ancestors_of_block(block_idx);
+                            if let Some(row_key) = doc.cached_row_keys.get(block_idx).cloned() {
+                                let scroll_key = doc.document_scroll_key();
+                                let scoped_row = doc.scoped_row_key(&row_key);
+                                tx.scroll_center_in(scroll_key, scoped_row);
+                            }
                         }
                     }
                 }
@@ -10301,6 +10373,12 @@ pub(crate) fn parent_name(path: &Path) -> Option<String> {
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn prune_recent_path(recent: &mut Vec<PathBuf>, path: &Path) -> bool {
+    let before = recent.len();
+    recent.retain(|p| p != path);
+    recent.len() != before
 }
 
 pub(crate) fn record_recent(recent: &mut Vec<PathBuf>, path: PathBuf) {
@@ -10437,6 +10515,12 @@ pub(crate) fn load_file_with_persist_policy_and_scope(
             true
         }
         Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound && prune_recent_path(&mut s.recent, path) {
+                match persist {
+                    OpenPersistPolicy::Batch(batch_id) => s.note_open_batch_sync_loaded(batch_id),
+                    OpenPersistPolicy::Immediate | OpenPersistPolicy::None => s.persist_config(),
+                }
+            }
             s.push_error(AppError::read_file(path.to_path_buf(), &e, None, false));
             false
         }
@@ -10796,7 +10880,7 @@ pub(crate) fn enqueue_export_for_tab(
     options.base_dir = base_dir;
     let in_progress_notice =
         ExportNotice::in_progress(export_in_progress_message(lang, format, &file_name(&path)));
-    s.start_export_job(tab_id, format);
+    s.start_export_job(tab_id, ExportJobKind::Export(format));
     let apply_notice = |win: &mut State| {
         win.errors.clear_for_export(tab_id);
         win.export_notice = Some(in_progress_notice.clone());
@@ -10825,6 +10909,9 @@ pub(crate) fn enqueue_print_for_tab(
     tab_id: u64,
     path_override: Option<PathBuf>,
 ) -> bool {
+    if s.is_tab_printing(tab_id) {
+        return false;
+    }
     let lang = s.appearance.language;
     let preset = s.active_theme_preset();
     let dark = preset.is_dark();
@@ -10864,6 +10951,18 @@ pub(crate) fn enqueue_print_for_tab(
     .with_custom_css_path(export_css_path);
     options.auto_print = true;
     options.base_dir = base_dir;
+    let in_progress_notice =
+        ExportNotice::in_progress(print_in_progress_message(lang, &file_name(&path)));
+    s.start_export_job(tab_id, ExportJobKind::Print);
+    let apply_notice = |win: &mut State| {
+        win.errors.clear_for_export(tab_id);
+        win.export_notice = Some(in_progress_notice.clone());
+    };
+    if window_key == s.loaded_window || s.other_windows.contains_key(&window_key) {
+        s.with_window_slot(&window_key, apply_notice);
+    } else {
+        apply_notice(s);
+    }
     s.export_worker.enqueue(ExportJob {
         tab_id,
         window_key,
@@ -10956,8 +11055,13 @@ pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat
 }
 
 pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64) -> bool {
+    if s.is_tab_printing(tab_id) {
+        return false;
+    }
     s.errors.clear_for_export(tab_id);
-    s.export_notice = None;
+    if !s.is_tab_exporting_any(tab_id) {
+        s.export_notice = None;
+    }
     enqueue_print_for_tab(s, tab_id, None)
 }
 
@@ -10980,7 +11084,11 @@ pub(crate) fn copy_tab_as_markdown(s: &mut State, tab_id: u64, tx: &mut Tx) -> b
         else {
             return false;
         };
-        if doc.mode == DocumentMode::Preview
+        if doc.mode.uses_source_buffer()
+            && let Some(range) = crate::format::selection_range(&doc.edit)
+        {
+            doc.edit.text[range].to_owned()
+        } else if doc.mode.shows_preview()
             && let Some(sel) = doc.selection
             && let Some(clip) =
                 crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel)
@@ -11020,7 +11128,11 @@ pub(crate) fn copy_tab_as_html(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool 
         else {
             return false;
         };
-        if doc.mode == DocumentMode::Preview
+        if doc.mode.uses_source_buffer()
+            && let Some(range) = crate::format::selection_range(&doc.edit)
+        {
+            render_markdown_to_html_fragment_with_lang(&doc.edit.text[range], lang)
+        } else if doc.mode.shows_preview()
             && let Some(sel) = doc.selection
             && let Some(clip) =
                 crate::selection::extract_preview_selection_clipboard(&doc.blocks, sel)
