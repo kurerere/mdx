@@ -37,7 +37,6 @@ pub(crate) struct OutgoingLink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BacklinkEntry {
     pub(crate) source_path: PathBuf,
-    pub(crate) source_canonical: PathBuf,
     pub(crate) source_name: String,
     pub(crate) source_relative: String,
     pub(crate) line_number: usize,
@@ -188,7 +187,6 @@ impl WorkspaceLinkIndex {
                     .or_default()
                     .push(BacklinkEntry {
                         source_path: source_note.path.clone(),
-                        source_canonical: source_canon.clone(),
                         source_name: source_name.clone(),
                         source_relative: source_note.relative_path.clone(),
                         line_number: link.line_number,
