@@ -1,5 +1,8 @@
 use crate::app::*;
-use crate::i18n::{recent_folder_label, starter_template_label, strings};
+use crate::i18n::{
+    recent_file_label, recent_folder_label, remove_recent_file_label, remove_recent_folder_label,
+    starter_template_label, strings,
+};
 use crate::shortcuts::ShortcutAction;
 use crate::templates::StarterTemplate;
 use crate::ui::*;
@@ -127,34 +130,91 @@ pub(crate) fn empty_secondary_button<M>(
     crate::ui::accessible_button(btn, label.to_owned(), true, k, on_press)
 }
 
-fn empty_section_header(label: &'static str, k: &Kit) -> El {
-    row()
-        .w_full()
-        .px(8.0)
-        .child(text(label).font(k.ty.small_medium).color(k.c.text_faint))
+struct EmptySectionClear {
+    key: &'static str,
+    text: &'static str,
+    a11y_label: &'static str,
+    on_clear: fn(&mut State),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn empty_recent_section(
+fn empty_section_header(
+    label: &'static str,
+    clear_action: Option<EmptySectionClear>,
+    k: &Kit,
+) -> El {
+    let mut header = row()
+        .w_full()
+        .pl(8.0)
+        .pr(2.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_faint));
+    if let Some(clear) = clear_action {
+        let clear_btn = ensure_min_target(
+            row()
+                .key(clear.key)
+                .px(6.0)
+                .py(2.0)
+                .center()
+                .radius(5.0)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .help(clear.a11y_label)
+                .child(
+                    text(clear.text)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .a11y_hidden(),
+                ),
+        );
+        header = header.child(crate::ui::accessible_button(
+            clear_btn,
+            clear.a11y_label,
+            true,
+            k,
+            clear.on_clear,
+        ));
+    }
+    header
+}
+
+struct EmptyRecentSectionSpec<'a> {
     section_key: &'static str,
     row_key_prefix: &'static str,
     title: &'static str,
+    clear_key: &'static str,
+    clear_text: &'static str,
+    clear_a11y_label: &'static str,
     glyph: &'static Icon,
-    paths: &[std::path::PathBuf],
+    paths: &'a [std::path::PathBuf],
     lang: crate::i18n::Language,
-    k: &Kit,
     label_fn: fn(crate::i18n::Language, &str, Option<&str>) -> String,
+    remove_label_fn: fn(crate::i18n::Language, &str) -> String,
     on_open: fn(&mut State, &std::path::Path),
-) -> El {
+    on_remove: fn(&mut State, &std::path::Path),
+    on_clear: fn(&mut State),
+}
+
+fn empty_recent_section(spec: EmptyRecentSectionSpec<'_>, k: &Kit) -> El {
     let c = &k.c;
     let mut items = col().w_full().gap(2.0);
-    for (index, path) in paths.iter().enumerate() {
+    for (index, path) in spec.paths.iter().enumerate() {
         let name = file_name(path);
         let parent = parent_name(path);
-        let accessible_label = label_fn(lang, &name, parent.as_deref());
-        let target = path.clone();
-        let mut item_row = scaled_row_height(
-            row().key(format!("{row_key_prefix}-{index}")).w_full(),
+        let full_path = path.display().to_string();
+        let accessible_label = (spec.label_fn)(spec.lang, &name, parent.as_deref());
+        let remove_label = (spec.remove_label_fn)(spec.lang, &name);
+        let open_target = path.clone();
+        let remove_target = path.clone();
+        let on_open = spec.on_open;
+        let on_remove = spec.on_remove;
+
+        let mut open_row = scaled_row_height(
+            row()
+                .key(format!("{}-{index}", spec.row_key_prefix))
+                .grow(1.0)
+                .min_w(0.0),
             k,
             30.0,
             3.0,
@@ -166,6 +226,7 @@ fn empty_recent_section(
         .radius(6.0)
         .hover(c.hover)
         .press(c.pressed)
+        .help(full_path)
         .child(
             row()
                 .grow(1.0)
@@ -173,7 +234,7 @@ fn empty_recent_section(
                 .center_y()
                 .gap(8.0)
                 .a11y_hidden()
-                .child(icon(glyph, 14.0).color(c.icon_muted))
+                .child(icon(spec.glyph, 14.0).color(c.icon_muted))
                 .child(
                     text(name)
                         .font(k.ty.ui_compact)
@@ -182,28 +243,63 @@ fn empty_recent_section(
                 ),
         );
         if let Some(dir) = parent {
-            item_row = item_row.child(
+            open_row = open_row.child(
                 text(dir)
                     .font(k.ty.small)
                     .color(c.text_faint)
-                    .max_w(scaled_width(k, 120.0))
+                    .max_w(scaled_width(k, 100.0))
                     .truncate()
                     .a11y_hidden(),
             );
         }
-        items = items.child(crate::ui::accessible_button(
-            item_row,
+        let open_btn = crate::ui::accessible_button(
+            open_row,
             accessible_label,
             true,
             k,
-            move |s: &mut State| on_open(s, &target),
-        ));
+            move |s: &mut State| on_open(s, &open_target),
+        );
+
+        let remove_el = ensure_min_target(
+            row()
+                .key(format!("{}-remove-{index}", spec.row_key_prefix))
+                .w(MIN_TARGET_SIZE)
+                .h(MIN_TARGET_SIZE)
+                .center()
+                .radius(6.0)
+                .hover(c.hover)
+                .press(c.pressed)
+                .help(remove_label.clone())
+                .child(icon(k.glyph.close, 12.0).color(c.icon_muted).a11y_hidden()),
+        );
+        let remove_btn =
+            crate::ui::accessible_button(remove_el, remove_label, true, k, move |s: &mut State| {
+                on_remove(s, &remove_target)
+            });
+
+        items = items.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .child(open_btn)
+                .child(remove_btn),
+        );
     }
     col()
-        .key(section_key)
+        .key(spec.section_key)
         .w_full()
         .gap(4.0)
-        .child(empty_section_header(title, k))
+        .child(empty_section_header(
+            spec.title,
+            Some(EmptySectionClear {
+                key: spec.clear_key,
+                text: spec.clear_text,
+                a11y_label: spec.clear_a11y_label,
+                on_clear: spec.on_clear,
+            }),
+            k,
+        ))
         .child(items)
 }
 
@@ -326,6 +422,11 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
 
     let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0).max_h(112.0);
     let mut secondary_sections = col()
+        .key(format!(
+            "empty-secondary-{}-{}",
+            s.recent.len(),
+            s.recent_folders.len()
+        ))
         .w_full()
         .max_w(scaled_width(k, 320.0))
         .pt(24.0)
@@ -335,31 +436,47 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
 
     if !s.recent.is_empty() {
         secondary_sections = secondary_sections.child(empty_recent_section(
-            "recent-files",
-            "recent",
-            t.recent_files,
-            &glyphs::FILE_TEXT,
-            &s.recent,
-            s.appearance.language,
+            EmptyRecentSectionSpec {
+                section_key: "recent-files",
+                row_key_prefix: "recent",
+                title: t.recent_files,
+                clear_key: "recent-files-clear",
+                clear_text: t.clear_recent,
+                clear_a11y_label: t.clear_recent_files,
+                glyph: &glyphs::FILE_TEXT,
+                paths: &s.recent,
+                lang: s.appearance.language,
+                label_fn: recent_file_label,
+                remove_label_fn: remove_recent_file_label,
+                on_open: load_file,
+                on_remove: State::remove_recent_file,
+                on_clear: State::clear_recent_files,
+            },
             k,
-            crate::i18n::recent_file_label,
-            load_file,
         ));
     }
 
     if !s.recent_folders.is_empty() {
         secondary_sections = secondary_sections.child(empty_recent_section(
-            "recent-folders",
-            "recent-folder",
-            t.recent_folders,
-            &glyphs::FOLDER,
-            &s.recent_folders,
-            s.appearance.language,
-            k,
-            recent_folder_label,
-            |s, path| {
-                s.open_recent_folder(path);
+            EmptyRecentSectionSpec {
+                section_key: "recent-folders",
+                row_key_prefix: "recent-folder",
+                title: t.recent_folders,
+                clear_key: "recent-folders-clear",
+                clear_text: t.clear_recent,
+                clear_a11y_label: t.clear_recent_folders,
+                glyph: &glyphs::FOLDER,
+                paths: &s.recent_folders,
+                lang: s.appearance.language,
+                label_fn: recent_folder_label,
+                remove_label_fn: remove_recent_folder_label,
+                on_open: |s, path| {
+                    s.open_recent_folder(path);
+                },
+                on_remove: State::remove_recent_folder,
+                on_clear: State::clear_recent_folders,
             },
+            k,
         ));
     }
 
@@ -417,7 +534,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         .key("starter-templates")
         .w_full()
         .gap(6.0)
-        .child(empty_section_header(t.starter_templates, k))
+        .child(empty_section_header(t.starter_templates, None, k))
         .child(template_grid);
     secondary_sections = secondary_sections.child(templates_section);
 

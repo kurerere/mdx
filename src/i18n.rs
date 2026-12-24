@@ -280,6 +280,9 @@ pub struct Strings {
     pub new_from_template: &'static str,
     pub recent_files: &'static str,
     pub recent_folders: &'static str,
+    pub clear_recent: &'static str,
+    pub clear_recent_files: &'static str,
+    pub clear_recent_folders: &'static str,
     pub switch_folder: &'static str,
     pub open_another_folder: &'static str,
     pub open_markdown_title: &'static str,
@@ -716,6 +719,9 @@ pub static ZH: Strings = Strings {
     new_from_template: "从模板新建",
     recent_files: "最近打开",
     recent_folders: "最近文件夹",
+    clear_recent: "清空",
+    clear_recent_files: "清空最近打开",
+    clear_recent_folders: "清空最近文件夹",
     switch_folder: "切换文件夹",
     open_another_folder: "打开文件夹…",
     open_markdown_title: "打开 Markdown",
@@ -1154,6 +1160,9 @@ pub static EN: Strings = Strings {
     new_from_template: "New from Template",
     recent_files: "Recent Files",
     recent_folders: "Recent Folders",
+    clear_recent: "Clear",
+    clear_recent_files: "Clear Recent Files",
+    clear_recent_folders: "Clear Recent Folders",
     switch_folder: "Switch Folder",
     open_another_folder: "Open Folder…",
     open_markdown_title: "Open Markdown",
@@ -2931,6 +2940,20 @@ pub fn recent_folder_label(lang: Language, name: &str, parent: Option<&str>) -> 
             Language::En => format!("{name} ({dir})"),
         },
         None => name.to_owned(),
+    }
+}
+
+pub fn remove_recent_file_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("从最近打开中移除 {name}"),
+        Language::En => format!("Remove {name} from Recent Files"),
+    }
+}
+
+pub fn remove_recent_folder_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("从最近文件夹中移除 {name}"),
+        Language::En => format!("Remove {name} from Recent Folders"),
     }
 }
 
