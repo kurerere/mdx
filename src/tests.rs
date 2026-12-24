@@ -12246,6 +12246,90 @@ let c = 3;
     }
 
     #[test]
+    fn window_titles_sync_on_file_open_tab_switch_and_detach() {
+        let mut rt = multi_window_runtime();
+        let a11y_title = |tree: serde_json::Value| -> String {
+            assert_eq!(tree["role"], "window");
+            tree["name"]
+                .as_str()
+                .expect("window accessibility name")
+                .to_owned()
+        };
+
+        // Empty initial tab keeps the static app name.
+        assert_eq!(a11y_title(rt.accessibility_json()), "mdx");
+
+        let path_a = temp_markdown("mw-title-a", "# Alpha\n");
+        let path_b = temp_markdown("mw-title-b", "# Beta\n");
+        let name_a = path_a
+            .file_name()
+            .expect("path_a file name")
+            .to_string_lossy()
+            .into_owned();
+        let name_b = path_b
+            .file_name()
+            .expect("path_b file name")
+            .to_string_lossy()
+            .into_owned();
+
+        // Opening a file updates the primary window title on poll.
+        rt.update(|s, _| {
+            load_file(s, &path_a);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            a11y_title(rt.accessibility_json()),
+            format!("{name_a} - mdx")
+        );
+
+        // Opening a second file switches active tab and updates the title.
+        rt.update(|s, _| {
+            load_file(s, &path_b);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            a11y_title(rt.accessibility_json()),
+            format!("{name_b} - mdx")
+        );
+
+        // Switching back to the first tab updates the title again.
+        rt.update(|s, _| {
+            s.cycle_tab(-1);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            a11y_title(rt.accessibility_json()),
+            format!("{name_a} - mdx")
+        );
+
+        // Switch back to beta and detach it to a new secondary window.
+        rt.update(|s, _| {
+            s.cycle_tab(1);
+        });
+        rt.frame(0.0);
+        let tab_b_key = active_tab_key(&rt.state);
+        tear_tab_to_desktop(&mut rt, &tab_b_key, 120.0);
+
+        assert_eq!(rt.shared_window_keys(), vec!["win-2"]);
+        rt.frame(0.0);
+        assert_eq!(
+            a11y_title(rt.accessibility_json()),
+            format!("{name_a} - mdx")
+        );
+
+        let sec_title = rt
+            .with_window("win-2", |w| {
+                w.frame(0.0);
+                a11y_title(w.accessibility_json())
+            })
+            .expect("win-2 open");
+        assert_eq!(sec_title, format!("{name_b} - mdx"));
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
     fn dragging_sole_tab_onto_another_window_tab_bar_merges_and_closes_source_window() {
         let mut rt = multi_window_runtime();
         let path_a = temp_markdown("mw-merge-a", "# A\n");
