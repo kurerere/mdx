@@ -352,27 +352,39 @@ impl WorkspaceLinkIndex {
         }
     }
 
+    pub(crate) fn resolve_backlinks_key(
+        &self,
+        active_path: Option<&Path>,
+        active_canonical: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(canon) = active_canonical
+            && self.backlinks.contains_key(canon)
+        {
+            return Some(canon.to_path_buf());
+        }
+        if let Some(path) = active_path {
+            if self.backlinks.contains_key(path) {
+                return Some(path.to_path_buf());
+            }
+            if let Ok(canon) = std::fs::canonicalize(path)
+                && self.backlinks.contains_key(&canon)
+            {
+                return Some(canon);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub(crate) fn backlinks_for(
         &self,
         active_path: Option<&Path>,
         active_canonical: Option<&Path>,
     ) -> &[BacklinkEntry] {
-        if let Some(canon) = active_canonical
-            && let Some(entries) = self.backlinks.get(canon)
-        {
-            return entries.as_slice();
-        }
-        if let Some(path) = active_path {
-            if let Some(entries) = self.backlinks.get(path) {
-                return entries.as_slice();
-            }
-            if let Ok(canon) = std::fs::canonicalize(path)
-                && let Some(entries) = self.backlinks.get(&canon)
-            {
-                return entries.as_slice();
-            }
-        }
-        &[]
+        self.resolve_backlinks_key(active_path, active_canonical)
+            .and_then(|key| self.backlinks.get(&key))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub(crate) fn rebuild_tags(&mut self) {

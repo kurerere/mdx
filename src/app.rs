@@ -10347,28 +10347,50 @@ impl State {
         self.workspace_search.toggle_file_collapsed(path);
     }
 
-    pub(crate) fn snapshot_dirty_buffers(&self) -> HashMap<PathBuf, String> {
+    pub(crate) fn snapshot_dirty_buffers(
+        &mut self,
+        root: &Path,
+    ) -> HashMap<PathBuf, Arc<FingerprintSnapshot>> {
+        let canonical_root = std::fs::canonicalize(root).ok();
+        let matches_root = |path: &Path, canon: Option<&Path>| {
+            path.starts_with(root)
+                || canon.is_some_and(|c| c.starts_with(root))
+                || canonical_root.as_deref().is_some_and(|cr| {
+                    path.starts_with(cr) || canon.is_some_and(|c| c.starts_with(cr))
+                })
+        };
+
         let mut dirty = HashMap::new();
-        let mut collect_tabs = |tabs: &[Tab]| {
+        let mut collect_tabs = |tabs: &mut [Tab]| {
             for tab in tabs {
-                if let Some(doc) = tab.as_document()
-                    && doc.is_dirty()
-                    && let Some(path) = doc.path()
-                {
-                    let text = doc.markdown_text();
-                    dirty.insert(path.to_path_buf(), text.clone());
-                    if let Some(canon) = doc.canonical_path()
-                        && canon != path
-                    {
-                        dirty.insert(canon.to_path_buf(), text);
-                    }
+                let Some(doc) = tab.as_document_mut() else {
+                    continue;
+                };
+                if !doc.is_dirty() {
+                    continue;
                 }
+                let Some(path) = doc.path() else {
+                    continue;
+                };
+                let canon = doc.canonical_path();
+                if !matches_root(path, canon) {
+                    continue;
+                }
+                let path = path.to_path_buf();
+                let canon = canon
+                    .filter(|c| *c != path.as_path())
+                    .map(Path::to_path_buf);
+                let snapshot = doc.fingerprint_snapshot();
+                if let Some(canon) = canon {
+                    dirty.insert(canon, Arc::clone(&snapshot));
+                }
+                dirty.insert(path, snapshot);
             }
         };
-        collect_tabs(&self.tabs);
-        for (key, slot) in &self.other_windows {
+        collect_tabs(&mut self.tabs);
+        for (key, slot) in &mut self.other_windows {
             if self.window_meta.get(key).is_some_and(|m| m.open) {
-                collect_tabs(&slot.tabs);
+                collect_tabs(&mut slot.tabs);
             }
         }
         dirty
@@ -10384,7 +10406,7 @@ impl State {
             return;
         };
         let generation = self.workspace_search.begin_scan(root.clone());
-        let dirty_buffers = self.snapshot_dirty_buffers();
+        let dirty_buffers = self.snapshot_dirty_buffers(&root);
         let parsed = crate::workspace_search::parse_workspace_search_query(
             &self.workspace_search.query.text,
         );
