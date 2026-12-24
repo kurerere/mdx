@@ -2878,9 +2878,104 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
         EditorBlock::FootnoteDef { .. } => 2.0,
         EditorBlock::Table { .. } => 7.0,
         EditorBlock::Rule { .. } => 0.0,
+        EditorBlock::Toc { .. } => 6.0,
         EditorBlock::Html { .. } => 2.0,
         EditorBlock::Image { .. } => 6.0,
     }
+}
+
+fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let surface = k.alpha(c.text_base, if k.dark { 0.045 } else { 0.025 });
+    let border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
+    let row_height = k.text_size(26.0).round();
+
+    let mut card = col()
+        .key(format!("rich-toc-{block_id}"))
+        .role("navigation")
+        .label(t.slash_toc)
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(surface)
+        .border(1.0, border)
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.atomic_drag_start(block_id, d, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .child(
+            text(t.slash_toc)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .pb(2.0),
+        );
+
+    if headings.is_empty() {
+        card = card.child(text(t.no_headings).font(k.ty.small).color(c.text_faint));
+    } else {
+        let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+        for h in headings {
+            let indent = 6.0 + (h.level.saturating_sub(min_level) as f32) * 14.0;
+            let key_for_state = h.key.clone();
+            let key = h.key.clone();
+            let label = crate::i18n::jump_to_heading(lang, &h.text);
+            let is_top = h.level == min_level;
+            card = card.child(crate::ui::accessible_option_button(
+                row()
+                    .w_full()
+                    .min_h(row_height)
+                    .pl(indent)
+                    .pr(8.0)
+                    .py(3.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .child(
+                        text(h.text.clone())
+                            .font(if is_top {
+                                k.ty.ui_medium
+                            } else {
+                                k.ty.ui_compact
+                            })
+                            .color(if is_top { c.text_base } else { c.text_muted })
+                            .truncate()
+                            .a11y_hidden(),
+                    ),
+                label,
+                false,
+                true,
+                k,
+                move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        doc.active_heading = Some(key_for_state.clone());
+                        if doc.mode == DocumentMode::Split {
+                            let now = tx.clock();
+                            doc.lock_split_scroll(ScrollOrigin::Source, now);
+                            if let Some(offset) = doc
+                                .cached_headings
+                                .iter()
+                                .find(|h| h.key == key_for_state)
+                                .map(|h| h.offset)
+                            {
+                                doc.source_scroll_y = doc.source_scroll_y_for_offset(offset);
+                                doc.jump_to_source_offset(offset, tx);
+                            }
+                        }
+                    }
+                    tx.scroll_key_to(key.clone(), 24.0);
+                },
+            ));
+        }
+    }
+
+    card
 }
 
 fn commit_active_image_editor(s: &mut State) {
@@ -3969,7 +4064,9 @@ pub(crate) fn markdown_document_with_options(
                                     )),
                                 )
                             }
-                            EditorBlock::Rule { .. } | EditorBlock::Html { .. } => (None, None),
+                            EditorBlock::Rule { .. }
+                            | EditorBlock::Toc { .. }
+                            | EditorBlock::Html { .. } => (None, None),
                             EditorBlock::Image { .. } => {
                                 let ed_sig = doc
                                     .image_editor
@@ -4077,6 +4174,7 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev: u64,
                             image_editing_here: bool,
                             footnote_rev: u64,
+                            toc_structure_rev: u64,
                             wikilink_active_option: Option<usize>,
                         }
                         let is_heading = matches!(
@@ -4094,6 +4192,7 @@ pub(crate) fn markdown_document_with_options(
                         let row_prose_key = match block {
                             EditorBlock::Rich { .. }
                             | EditorBlock::Rule { .. }
+                            | EditorBlock::Toc { .. }
                             | EditorBlock::Frontmatter { .. }
                             | EditorBlock::FootnoteDef { .. }
                             | EditorBlock::MathBlock { .. }
@@ -4134,6 +4233,10 @@ pub(crate) fn markdown_document_with_options(
                             }
                             _ => 0,
                         };
+                        let toc_structure_rev = match block {
+                            EditorBlock::Toc { .. } => doc.structure_rev,
+                            _ => 0,
+                        };
                         let version = RowVersion {
                             block_rev,
                             top_gap_bits: top_gap.to_bits(),
@@ -4155,6 +4258,7 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev,
                             image_editing_here,
                             footnote_rev,
+                            toc_structure_rev,
                             wikilink_active_option,
                         };
                         let row_key = format!("doc-row-{doc_tab_id}-{block_id}");
@@ -4324,6 +4428,9 @@ pub(crate) fn markdown_document_with_options(
                                         }
                                     })
                                     .child(horizontal_rule(&row_kit)),
+                                EditorBlock::Toc { .. } => {
+                                    render_toc_block(block_id, &doc.cached_headings, lang, &row_kit)
+                                }
                                 EditorBlock::Html { raw, .. } => {
                                     let html_view = memo(
                                         format!("html-view-{doc_tab_id}-{block_id}"),

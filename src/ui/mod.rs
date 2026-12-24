@@ -1682,6 +1682,7 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
                     }
                     EditorBlock::Code { .. }
                     | EditorBlock::Rule { .. }
+                    | EditorBlock::Toc { .. }
                     | EditorBlock::Html { .. }
                     | EditorBlock::Frontmatter { .. }
                     | EditorBlock::MathBlock { .. }

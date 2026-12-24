@@ -34902,7 +34902,8 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 EditorBlock::Code { .. } => code_id = Some(id),
                 EditorBlock::Table { .. } => table_id = Some(id),
                 EditorBlock::Html { .. } => html_id = Some(id),
-                EditorBlock::Frontmatter { .. }
+                EditorBlock::Toc { .. }
+                | EditorBlock::Frontmatter { .. }
                 | EditorBlock::MathBlock { .. }
                 | EditorBlock::FootnoteDef { .. }
                 | EditorBlock::Image { .. } => {}
@@ -50431,6 +50432,132 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn slash_command_toc_inserts_toc_block_and_trailing_paragraph() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file("/toc".into(), PathBuf::from("toc-slash.md"));
+            doc.switch_to_preview();
+            let first_id = doc.blocks.id_at(0).expect("initial paragraph id");
+            doc.apply_slash_command(first_id, crate::slash::SlashCommand::Toc, Language::En, tx);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.blocks.len(), 2);
+        let first_is_toc = doc
+            .blocks
+            .with_block(0, doc.focused_block, |b| {
+                matches!(b, EditorBlock::Toc { .. })
+            })
+            .unwrap_or(false);
+        assert!(first_is_toc, "first block should be EditorBlock::Toc");
+
+        let second_is_empty_para = doc
+            .blocks
+            .with_block(1, doc.focused_block, |b| {
+                matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        edit,
+                        ..
+                    } if edit.text.is_empty()
+                )
+            })
+            .unwrap_or(false);
+        assert!(
+            second_is_empty_para,
+            "second block should be an empty trailing paragraph"
+        );
+        assert_eq!(doc.blocks.id_at(1), doc.focused_block);
+        assert_eq!(doc.blocks.to_markdown().trim(), "[TOC]");
+    }
+
+    #[test]
+    fn preview_renders_live_toc_block_and_updates_when_headings_change() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Alpha\n\n## Beta\n".into(),
+                PathBuf::from("live-toc.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let toc_id = {
+            let doc = open_document(&rt.state);
+            doc.blocks.id_at(0).expect("toc block id")
+        };
+
+        let tree = rt.accessibility_json();
+        let toc_node = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("rendered TOC navigation node");
+        assert_eq!(toc_node["role"], "navigation");
+        assert_eq!(toc_node["name"], "Table of Contents");
+        let toc_json = toc_node.to_string();
+        assert!(toc_json.contains("Jump to Alpha"), "got {toc_json}");
+        assert!(toc_json.contains("Jump to Beta"), "got {toc_json}");
+
+        // Update the first heading and confirm the live TOC rebuilds via toc_structure_rev.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text = "Gamma".to_owned();
+                edit.anchor = edit.text.len();
+                edit.focus = edit.text.len();
+            }
+            let h1_id = doc.blocks.id_at(1).expect("heading 1 id");
+            doc.bump_block_rev(h1_id);
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tree_after = rt.accessibility_json();
+        let toc_node_after = find_a11y_node(&tree_after, &format!("rich-toc-{toc_id}"))
+            .expect("updated TOC navigation node");
+        let toc_json_after = toc_node_after.to_string();
+        assert!(
+            toc_json_after.contains("Jump to Gamma"),
+            "expected updated heading in TOC, got {toc_json_after}"
+        );
+        assert!(
+            !toc_json_after.contains("Jump to Alpha"),
+            "old heading should be replaced in TOC, got {toc_json_after}"
+        );
+
+        // Verify empty-state placeholder when there are no headings.
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\nPlain body without headings.\n".into(),
+                PathBuf::from("empty-toc.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(2, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let empty_toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let empty_tree = rt.accessibility_json();
+        let empty_toc_node = find_a11y_node(&empty_tree, &format!("rich-toc-{empty_toc_id}"))
+            .expect("empty TOC navigation node");
+        assert!(
+            empty_toc_node.to_string().contains("No headings"),
+            "expected empty placeholder in TOC, got {empty_toc_node}"
+        );
     }
 
     #[test]

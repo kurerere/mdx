@@ -27,6 +27,7 @@ pub(crate) enum SlashCommand {
     Frontmatter,
     Table,
     Rule,
+    Toc,
 }
 
 const ALL_COMMANDS: &[SlashCommand] = &[
@@ -49,6 +50,7 @@ const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand::Frontmatter,
     SlashCommand::Table,
     SlashCommand::Rule,
+    SlashCommand::Toc,
 ];
 
 impl SlashCommand {
@@ -73,6 +75,7 @@ impl SlashCommand {
             Self::Frontmatter => "frontmatter",
             Self::Table => "table",
             Self::Rule => "rule",
+            Self::Toc => "toc",
         }
     }
 
@@ -98,6 +101,7 @@ impl SlashCommand {
             Self::Frontmatter => t.slash_frontmatter,
             Self::Table => t.slash_table,
             Self::Rule => t.slash_rule,
+            Self::Toc => t.slash_toc,
         }
     }
 
@@ -122,6 +126,7 @@ impl SlashCommand {
             Self::Frontmatter => "YAML",
             Self::Table => "⊞",
             Self::Rule => "—",
+            Self::Toc => "TOC",
         }
     }
 
@@ -146,6 +151,7 @@ impl SlashCommand {
             Self::Frontmatter => "---",
             Self::Table => "| |",
             Self::Rule => "---",
+            Self::Toc => "[TOC]",
         }
     }
 
@@ -182,6 +188,14 @@ impl SlashCommand {
             Self::Frontmatter => &["frontmatter", "yaml", "meta", "metadata", "yuanshuju"],
             Self::Table => &["table", "biaoge"],
             Self::Rule => &["hr", "rule", "divider", "line", "fengexian"],
+            Self::Toc => &[
+                "toc",
+                "contents",
+                "tableofcontents",
+                "outline",
+                "mulu",
+                "dagang",
+            ],
         }
     }
 
@@ -192,7 +206,7 @@ impl SlashCommand {
         }
         self.label(Language::Zh).to_ascii_lowercase().contains(&q)
             || self.label(Language::En).to_ascii_lowercase().contains(&q)
-            || self.hint().contains(&q)
+            || self.hint().to_ascii_lowercase().contains(&q)
             || self.aliases().iter().any(|a| a.contains(&q))
     }
 }
@@ -875,5 +889,16 @@ mod tests {
         assert!(filter_commands("caution").contains(&SlashCommand::AlertCaution));
         assert!(filter_commands("注意").contains(&SlashCommand::AlertNote));
         assert!(filter_commands("警告").contains(&SlashCommand::AlertWarning));
+    }
+
+    #[test]
+    fn slash_filter_matches_toc_command() {
+        assert_eq!(SlashCommand::Toc.id(), "toc");
+        assert_eq!(SlashCommand::Toc.hint(), "[TOC]");
+        assert!(filter_commands("toc").contains(&SlashCommand::Toc));
+        assert!(filter_commands("[toc]").contains(&SlashCommand::Toc));
+        assert!(filter_commands("contents").contains(&SlashCommand::Toc));
+        assert!(filter_commands("目录").contains(&SlashCommand::Toc));
+        assert!(filter_commands("mulu").contains(&SlashCommand::Toc));
     }
 }
