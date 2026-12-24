@@ -440,6 +440,8 @@ pub struct Strings {
     pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
     pub export_table_region_label: &'static str,
+    pub export_code_region_label: &'static str,
+    pub export_skip_to_content: &'static str,
     pub source_editor_exit_hint: &'static str,
     pub source_editor_a11y_description: &'static str,
 
@@ -877,6 +879,8 @@ pub static ZH: Strings = Strings {
     table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
     export_table_region_label: "可滚动表格",
+    export_code_region_label: "代码块",
+    export_skip_to_content: "跳至正文",
     source_editor_exit_hint: "Esc 退出",
     source_editor_a11y_description: "按 Esc 退出源码编辑器",
 
@@ -1316,6 +1320,8 @@ pub static EN: Strings = Strings {
     table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
     export_table_region_label: "Scrollable table",
+    export_code_region_label: "Code block",
+    export_skip_to_content: "Skip to content",
     source_editor_exit_hint: "Esc to exit",
     source_editor_a11y_description: "Press Escape to exit source editor",
 

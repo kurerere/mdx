@@ -2454,6 +2454,18 @@ impl State {
         id
     }
 
+    pub(crate) fn window_title_for_tab(tab: &Tab, lang: Language) -> String {
+        if tab.is_empty() {
+            "mdx".to_owned()
+        } else {
+            format!("{} - mdx", tab.title(lang))
+        }
+    }
+
+    pub(crate) fn window_title(&self) -> String {
+        Self::window_title_for_tab(self.active_tab(), self.appearance.language)
+    }
+
     pub(crate) fn active_tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -6348,11 +6360,15 @@ impl State {
     ) {
         let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
         let has_pinned_root = pinned_folder_root.is_some();
+        let title = tabs
+            .get(active.min(tabs.len().saturating_sub(1)))
+            .map(|tab| Self::window_title_for_tab(tab, self.appearance.language))
+            .unwrap_or_else(|| "mdx".to_owned());
         self.other_windows.insert(
             new_key.clone(),
             WindowSlot::with_tabs_and_sidebar(tabs, active, sidebar_open, pinned_folder_root),
         );
-        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
+        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), title, size, None);
         let handle = tx.open_shared_window(spec);
         let focus_seq = self.next_focus_seq;
         self.next_focus_seq += 1;
@@ -9888,6 +9904,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
     s.sync_typewriter_scroll(tx);
+    tx.set_title(s.window_title());
     config_write_changed
         || doc_io_changed
         || startup_restore_changed
