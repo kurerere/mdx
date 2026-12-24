@@ -48,7 +48,7 @@ sips -z 512 512   "$ICON_PNG" --out "$ICONSET/icon_512x512.png" >/dev/null
 sips -z 1024 1024 "$ICON_PNG" --out "$ICONSET/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/mdx.icns"
 
-codesign --force --deep --sign - "$APP"
+codesign --force --sign - "$APP"
 
 TAR_OUT="$OUT_DIR/mdx-${TAG}-${MATRIX_ID}.tar.gz"
 tar -C "$WORK" -czf "$TAR_OUT" mdx.app

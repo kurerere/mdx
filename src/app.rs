@@ -291,6 +291,10 @@ static SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 pub(crate) fn save_conflict_diff_compute_count_on_current_thread() -> usize {
     SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(std::cell::Cell::get)
 }
@@ -300,13 +304,24 @@ pub(crate) fn save_conflict_diff_worker_compute_count() -> usize {
     SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn save_conflict_diff_doc_io_worker_compute_count() -> usize {
+    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.load(Ordering::Relaxed)
+}
+
 impl SaveConflictDiff {
     pub(crate) fn compute(disk: Option<&ConflictDiskContent>, memory_text: &str) -> Self {
         #[cfg(test)]
         {
             SAVE_CONFLICT_DIFF_COMPUTE_COUNT.with(|c| c.set(c.get() + 1));
-            if std::thread::current().name() == Some(DocumentSavePolicy::THREAD_NAME) {
-                SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+            match std::thread::current().name() {
+                Some(DocumentSavePolicy::THREAD_NAME) => {
+                    SAVE_CONFLICT_DIFF_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(DocumentIoPolicy::THREAD_NAME) => {
+                    SAVE_CONFLICT_DIFF_DOC_IO_WORKER_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
         let Some(disk) = disk else {
@@ -1055,6 +1070,12 @@ pub(crate) enum DocumentIoJob {
         reload_gen: u64,
         wake_handle: Option<rune::AppHandle<State>>,
     },
+    ComputeConflictDiff {
+        tab_id: u64,
+        path: PathBuf,
+        snapshot: Arc<FingerprintSnapshot>,
+        wake_handle: Option<rune::AppHandle<State>>,
+    },
     DropRetired(Box<RetiredReloadData>),
 }
 
@@ -1092,6 +1113,11 @@ pub(crate) enum DocumentIoResult {
         path: PathBuf,
         reload_gen: u64,
         status: FreshnessStatus,
+    },
+    ConflictDiff {
+        tab_id: u64,
+        path: PathBuf,
+        diff: SaveConflictDiff,
     },
 }
 
@@ -1133,6 +1159,17 @@ impl WorkerPolicy for DocumentIoPolicy {
     fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
         match &job {
             DocumentIoJob::Open { .. } | DocumentIoJob::Reload { .. } => {
+                queue.high_priority.push_back(job);
+            }
+            DocumentIoJob::ComputeConflictDiff { tab_id, .. } => {
+                let target_tab_id = *tab_id;
+                queue.high_priority.retain(|existing| {
+                    !matches!(
+                        existing,
+                        DocumentIoJob::ComputeConflictDiff { tab_id, .. }
+                            if *tab_id == target_tab_id
+                    )
+                });
                 queue.high_priority.push_back(job);
             }
             DocumentIoJob::CheckFreshness { tab_id, .. } => {
@@ -1284,6 +1321,26 @@ pub(crate) fn execute_document_io_job(
                 }
                 Ok(DiskFingerprintCheck::Missing) | Err(_) => None,
             }
+        }
+        DocumentIoJob::ComputeConflictDiff {
+            tab_id,
+            path,
+            snapshot,
+            wake_handle,
+        } => {
+            let target_path =
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate::windows::canonicalize_path(&path).unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+            let disk_content = read_bounded_conflict_disk_content(&target_path);
+            let memory_text = snapshot.markdown_text();
+            let diff = SaveConflictDiff::compute(Some(&disk_content), &memory_text);
+            Some((
+                DocumentIoResult::ConflictDiff { tab_id, path, diff },
+                wake_handle,
+            ))
         }
         DocumentIoJob::DropRetired(retired) => {
             drop(retired);
@@ -2397,6 +2454,18 @@ impl State {
         id
     }
 
+    pub(crate) fn window_title_for_tab(tab: &Tab, lang: Language) -> String {
+        if tab.is_empty() {
+            "mdx".to_owned()
+        } else {
+            format!("{} - mdx", tab.title(lang))
+        }
+    }
+
+    pub(crate) fn window_title(&self) -> String {
+        Self::window_title_for_tab(self.active_tab(), self.appearance.language)
+    }
+
     pub(crate) fn active_tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -3077,13 +3146,19 @@ impl State {
         if key.is_empty() {
             return false;
         }
-        if key == "settings-button" {
+        if key == "settings-button" || key == "command-palette-button" {
             return true;
         }
         if key == "files-new-folder" || key == "files-new-file" {
             return self.sidebar_open
                 && self.sidebar_mode == SidebarMode::Files
                 && self.folder_tree.root.is_some();
+        }
+        if key == "files-empty-new-file" {
+            return self.sidebar_open
+                && self.sidebar_mode == SidebarMode::Files
+                && self.folder_tree.root.is_some()
+                && self.folder_tree.flat_rows.is_empty();
         }
         if key == "files-inline-edit" {
             return self.sidebar_open
@@ -3876,34 +3951,70 @@ impl State {
                     }
                 }
             };
-        let collect_folder_dirs = |sidebar_open: bool,
-                                   sidebar_mode: SidebarMode,
-                                   tree: &FolderTreeState,
-                                   out: &mut BTreeSet<PathBuf>| {
-            if !sidebar_open || sidebar_mode != SidebarMode::Files {
-                return;
-            }
-            if let Some(root) = &tree.root {
-                out.insert(root.clone());
-            }
-            if let Some(root_canon) = &tree.root_canonical {
-                out.insert(root_canon.clone());
-            }
-            for dir in &tree.expanded {
-                out.insert(dir.clone());
-                if let Some(dir_canon) = tree.dir_canonical(dir) {
-                    out.insert(dir_canon.to_path_buf());
+        let mut workspace_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let collect_workspace_dirs =
+            |sidebar_open: bool,
+             sidebar_mode: SidebarMode,
+             tree: &FolderTreeState,
+             out: &mut BTreeSet<PathBuf>| {
+                let Some(root) = &tree.root else {
+                    return;
+                };
+                let try_insert = |out: &mut BTreeSet<PathBuf>, dir: PathBuf| -> bool {
+                    if out.len() >= MAX_WATCHED_WORKSPACE_DIRS {
+                        return false;
+                    }
+                    if !dir.as_os_str().is_empty() && !is_hidden_under_workspace(tree, &dir, None) {
+                        out.insert(dir);
+                    }
+                    out.len() < MAX_WATCHED_WORKSPACE_DIRS
+                };
+                let _ = try_insert(out, root.clone());
+                if let Some(root_canon) = &tree.root_canonical {
+                    let _ = try_insert(out, root_canon.clone());
                 }
-            }
-        };
+                if let Some(root_canon) = &tree.link_index.root_canonical {
+                    let _ = try_insert(out, root_canon.clone());
+                }
+                if sidebar_open && sidebar_mode == SidebarMode::Files {
+                    for dir in &tree.expanded {
+                        if !try_insert(out, dir.clone()) {
+                            break;
+                        }
+                        if let Some(dir_canon) = tree.dir_canonical(dir)
+                            && !try_insert(out, dir_canon.to_path_buf())
+                        {
+                            break;
+                        }
+                    }
+                }
+                for note in &tree.link_index.notes {
+                    if out.len() >= MAX_WATCHED_WORKSPACE_DIRS {
+                        break;
+                    }
+                    if let Some(parent) = note.path.parent().filter(|p| !p.as_os_str().is_empty())
+                        && !try_insert(out, parent.to_path_buf())
+                    {
+                        break;
+                    }
+                    if let Some(parent) = note
+                        .canonical_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        && !try_insert(out, parent.to_path_buf())
+                    {
+                        break;
+                    }
+                }
+            };
 
         if self.is_window_open(&self.loaded_window) {
             collect_tab_parents(&self.tabs, &mut desired, &mut uncached_files);
-            collect_folder_dirs(
+            collect_workspace_dirs(
                 self.sidebar_open,
                 self.sidebar_mode,
                 &self.folder_tree,
-                &mut desired,
+                &mut workspace_dirs,
             );
         }
         for (key, slot) in &self.other_windows {
@@ -3911,13 +4022,14 @@ impl State {
                 continue;
             }
             collect_tab_parents(&slot.tabs, &mut desired, &mut uncached_files);
-            collect_folder_dirs(
+            collect_workspace_dirs(
                 slot.sidebar_open,
                 self.sidebar_mode,
                 &slot.folder_tree,
-                &mut desired,
+                &mut workspace_dirs,
             );
         }
+        desired.extend(workspace_dirs);
 
         self.file_watcher
             .sync_watches(desired, uncached_files, self.primary_handle.clone());
@@ -4020,8 +4132,9 @@ impl State {
         }
         let freshness_enqueued = self.check_document_freshness_for_paths(&events, tx);
 
-        let mut folder_refreshed = false;
-        if self.sidebar_mode == SidebarMode::Files {
+        let mut windows_to_refresh: Vec<String> = Vec::new();
+        let mut link_actions: Vec<(String, WatcherLinkAction)> = Vec::new();
+        {
             let fallback_internal: Vec<PathBuf>;
             let internal_paths: &[PathBuf] =
                 if self.internal_watcher_paths_config == self.config_path {
@@ -4036,52 +4149,104 @@ impl State {
                 } else {
                     &[]
                 };
-            let dir_needs_refresh =
-                |tree: &FolderTreeState, dir: &Path, dir_canon: Option<&Path>| -> bool {
-                    folder_dir_needs_refresh(tree, dir, dir_canon, &events, internal_paths)
-                };
 
-            let mut windows_to_refresh: Vec<String> = Vec::new();
-            if self.is_window_open(&self.loaded_window) && self.sidebar_open {
-                let root_canon = self.folder_tree.root_canonical.as_deref();
-                let root_match = self
-                    .folder_tree
-                    .root
-                    .as_deref()
-                    .is_some_and(|r| dir_needs_refresh(&self.folder_tree, r, root_canon));
-                let expanded_match = self.folder_tree.expanded.iter().any(|d| {
-                    dir_needs_refresh(&self.folder_tree, d, self.folder_tree.dir_canonical(d))
-                });
-                if root_match || expanded_match {
-                    windows_to_refresh.push(self.loaded_window.clone());
+            if self.sidebar_mode == SidebarMode::Files {
+                let dir_needs_refresh =
+                    |tree: &FolderTreeState, dir: &Path, dir_canon: Option<&Path>| -> bool {
+                        folder_dir_needs_refresh(tree, dir, dir_canon, &events, internal_paths)
+                    };
+
+                if self.is_window_open(&self.loaded_window) && self.sidebar_open {
+                    let root_canon = self.folder_tree.root_canonical.as_deref();
+                    let root_match = self
+                        .folder_tree
+                        .root
+                        .as_deref()
+                        .is_some_and(|r| dir_needs_refresh(&self.folder_tree, r, root_canon));
+                    let expanded_match = self.folder_tree.expanded.iter().any(|d| {
+                        dir_needs_refresh(&self.folder_tree, d, self.folder_tree.dir_canonical(d))
+                    });
+                    if root_match || expanded_match {
+                        windows_to_refresh.push(self.loaded_window.clone());
+                    }
                 }
+                for (key, slot) in &self.other_windows {
+                    if !self.is_window_open(key) || !slot.sidebar_open {
+                        continue;
+                    }
+                    let root_canon = slot.folder_tree.root_canonical.as_deref();
+                    let root_match = slot
+                        .folder_tree
+                        .root
+                        .as_deref()
+                        .is_some_and(|r| dir_needs_refresh(&slot.folder_tree, r, root_canon));
+                    let expanded_match = slot.folder_tree.expanded.iter().any(|d| {
+                        dir_needs_refresh(&slot.folder_tree, d, slot.folder_tree.dir_canonical(d))
+                    });
+                    if root_match || expanded_match {
+                        windows_to_refresh.push(key.clone());
+                    }
+                }
+            }
+
+            if self.is_window_open(&self.loaded_window)
+                && let Some(action) = classify_watcher_events_for_link_index(
+                    &self.folder_tree,
+                    &events,
+                    internal_paths,
+                )
+            {
+                link_actions.push((self.loaded_window.clone(), action));
             }
             for (key, slot) in &self.other_windows {
-                if !self.is_window_open(key) || !slot.sidebar_open {
+                if !self.is_window_open(key) {
                     continue;
                 }
-                let root_canon = slot.folder_tree.root_canonical.as_deref();
-                let root_match = slot
-                    .folder_tree
-                    .root
-                    .as_deref()
-                    .is_some_and(|r| dir_needs_refresh(&slot.folder_tree, r, root_canon));
-                let expanded_match = slot.folder_tree.expanded.iter().any(|d| {
-                    dir_needs_refresh(&slot.folder_tree, d, slot.folder_tree.dir_canonical(d))
-                });
-                if root_match || expanded_match {
-                    windows_to_refresh.push(key.clone());
+                if let Some(action) = classify_watcher_events_for_link_index(
+                    &slot.folder_tree,
+                    &events,
+                    internal_paths,
+                ) {
+                    link_actions.push((key.clone(), action));
                 }
-            }
-            for win_key in windows_to_refresh {
-                self.with_window_slot(&win_key, |s| {
-                    s.refresh_folder_tree();
-                });
-                folder_refreshed = true;
             }
         }
 
-        freshness_enqueued || folder_refreshed
+        let mut folder_refreshed = false;
+        for win_key in windows_to_refresh {
+            self.with_window_slot(&win_key, |s| {
+                s.refresh_folder_tree();
+            });
+            folder_refreshed = true;
+        }
+
+        let mut link_index_enqueued = false;
+        for (win_key, action) in link_actions {
+            self.with_window_slot(&win_key, |s| match action {
+                WatcherLinkAction::FullScan => {
+                    s.enqueue_link_index_full_scan();
+                    link_index_enqueued = true;
+                }
+                WatcherLinkAction::RefreshFiles(files) => {
+                    if !s.folder_tree.link_index.loaded {
+                        if !s.folder_tree.link_index.loading {
+                            s.enqueue_link_index_full_scan();
+                            link_index_enqueued = true;
+                        }
+                    } else {
+                        for (path, canon) in files {
+                            s.refresh_link_index_for_file_in_current_window(&path, canon);
+                        }
+                        link_index_enqueued = true;
+                    }
+                }
+            });
+        }
+        if link_index_enqueued && self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+
+        freshness_enqueued || folder_refreshed || link_index_enqueued
     }
 
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
@@ -4980,6 +5145,35 @@ impl State {
                         }
                     });
                     if freshness_changed {
+                        changed = true;
+                    }
+                }
+                DocumentIoResult::ConflictDiff { tab_id, path, diff } => {
+                    let Some(win_key) = self.find_window_for_tab(tab_id) else {
+                        continue;
+                    };
+                    if !self.is_window_open(&win_key) {
+                        continue;
+                    }
+                    let opened = self.with_window_slot(&win_key, |s| {
+                        if s.save_conflict.is_some() {
+                            return false;
+                        }
+                        let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        let Some(doc) = s.tabs[tab_idx].as_document() else {
+                            return false;
+                        };
+                        if doc.path() != Some(path.as_path()) {
+                            return false;
+                        }
+                        s.open_save_conflict(SaveConflictDialogState::with_diff(
+                            tab_id, path, diff,
+                        ));
+                        true
+                    });
+                    if opened {
                         changed = true;
                     }
                 }
@@ -6262,11 +6456,15 @@ impl State {
     ) {
         let size = self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
         let has_pinned_root = pinned_folder_root.is_some();
+        let title = tabs
+            .get(active.min(tabs.len().saturating_sub(1)))
+            .map(|tab| Self::window_title_for_tab(tab, self.appearance.language))
+            .unwrap_or_else(|| "mdx".to_owned());
         self.other_windows.insert(
             new_key.clone(),
             WindowSlot::with_tabs_and_sidebar(tabs, active, sidebar_open, pinned_folder_root),
         );
-        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), size, None);
+        let spec = crate::windows::build_secondary_window_spec(new_key.clone(), title, size, None);
         let handle = tx.open_shared_window(spec);
         let focus_seq = self.next_focus_seq;
         self.next_focus_seq += 1;
@@ -7173,7 +7371,7 @@ impl State {
         self.reconcile_file_watcher();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, _tx: &mut Tx) {
+    pub(crate) fn toggle_sidebar(&mut self) {
         self.outline_drag = None;
         self.reset_outline_minimap_state();
         if self.sidebar_open {
@@ -7455,7 +7653,32 @@ impl State {
         self.link_index_worker.enqueue_full_scan(job);
     }
 
-    pub(crate) fn refresh_link_index_for_file(&mut self, path: &Path) {
+    fn open_window_keys_for_workspace(
+        &self,
+        path: &Path,
+        path_canonical: Option<&Path>,
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.is_window_open(&self.loaded_window)
+            && workspace_contains_path(&self.folder_tree, path, path_canonical)
+        {
+            keys.push(self.loaded_window.clone());
+        }
+        for (key, slot) in &self.other_windows {
+            if self.is_window_open(key)
+                && workspace_contains_path(&slot.folder_tree, path, path_canonical)
+            {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
+    fn refresh_link_index_for_file_in_current_window(
+        &mut self,
+        path: &Path,
+        canonical_path: Option<PathBuf>,
+    ) {
         let Some(root) = self.folder_tree.root.clone() else {
             return;
         };
@@ -7470,6 +7693,7 @@ impl State {
             window_key: self.loaded_window.clone(),
             root,
             file_path: path.to_path_buf(),
+            canonical_path,
             index_gen,
             max_file_bytes: crate::wikilink::MAX_LINK_INDEX_FILE_BYTES,
             wake_handle: self.primary_handle.clone(),
@@ -7508,6 +7732,55 @@ impl State {
         self.workspace_search.query.set_selection(len, len);
         tx.focus("workspace-search-input", false);
         self.dispatch_workspace_search_now();
+    }
+
+    pub(crate) fn refresh_link_index_for_file_with_canonical(
+        &mut self,
+        path: &Path,
+        canonical_path: Option<PathBuf>,
+    ) {
+        let window_keys = self.open_window_keys_for_workspace(path, canonical_path.as_deref());
+        for win_key in window_keys {
+            self.with_window_slot(&win_key, |s| {
+                s.refresh_link_index_for_file_in_current_window(path, canonical_path.clone());
+            });
+        }
+    }
+
+    pub(crate) fn refresh_link_index_for_file(&mut self, path: &Path) {
+        self.refresh_link_index_for_file_with_canonical(path, None);
+    }
+
+    pub(crate) fn enqueue_link_index_full_scan_for_path(
+        &mut self,
+        path: &Path,
+        path_canonical: Option<&Path>,
+    ) {
+        let window_keys = self.open_window_keys_for_workspace(path, path_canonical);
+        for win_key in window_keys {
+            self.with_window_slot(&win_key, |s| {
+                s.enqueue_link_index_full_scan();
+            });
+        }
+    }
+
+    pub(crate) fn prune_link_index_for_deleted_path(
+        &mut self,
+        path: &Path,
+        path_canonical: Option<&Path>,
+    ) {
+        let window_keys = self.open_window_keys_for_workspace(path, path_canonical);
+        for win_key in window_keys {
+            self.with_window_slot(&win_key, |s| {
+                if s.folder_tree.link_index.loading {
+                    s.enqueue_link_index_full_scan();
+                } else if s.folder_tree.link_index.loaded {
+                    s.folder_tree
+                        .link_index
+                        .prune_deleted_path(path, path_canonical);
+                }
+            });
+        }
     }
 
     pub(crate) fn apply_completed_link_index(&mut self) -> bool {
@@ -7551,6 +7824,7 @@ impl State {
                     root,
                     index_gen,
                     note,
+                    removed_path,
                     removed_canonical,
                     links,
                     tags,
@@ -7563,6 +7837,7 @@ impl State {
                             &root,
                             index_gen,
                             note,
+                            removed_path,
                             removed_canonical,
                             links,
                             tags,
@@ -7573,6 +7848,9 @@ impl State {
                     }
                 }
             }
+        }
+        if any_applied {
+            self.reconcile_file_watcher();
         }
         any_applied
     }
@@ -7778,6 +8056,13 @@ impl State {
         tx.focus_when_shown("files-inline-edit", false);
     }
 
+    pub(crate) fn start_inline_create_file_in_root(&mut self, trigger_key: &str, tx: &mut Tx) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        self.start_inline_create_file(root, trigger_key.to_owned(), tx);
+    }
+
     pub(crate) fn start_inline_create_folder_in_root(&mut self, tx: &mut Tx) {
         let Some(root) = self.folder_tree.root.clone() else {
             return;
@@ -7832,6 +8117,60 @@ impl State {
         true
     }
 
+    fn set_file_tree_inline_edit_error(&mut self, err: FileNameValidationError, tx: &mut Tx) {
+        if let Some(st) = &mut self.file_tree_inline_edit {
+            st.error = Some(err);
+            st.rev = st.rev.wrapping_add(1);
+        }
+        tx.focus("files-inline-edit", false);
+    }
+
+    fn handle_file_tree_inline_edit_fs_error(
+        &mut self,
+        op: FileTreeOpKind,
+        path: PathBuf,
+        clear_pending_create: bool,
+        err: std::io::Error,
+        tx: &mut Tx,
+    ) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            self.set_file_tree_inline_edit_error(FileNameValidationError::AlreadyExists, tx);
+        } else {
+            self.file_tree_inline_edit = None;
+            if clear_pending_create {
+                self.folder_tree.set_pending_inline_create(None);
+            }
+            self.push_error(AppError::file_tree_op(
+                op,
+                path,
+                err.kind(),
+                err.to_string(),
+            ));
+        }
+    }
+
+    fn finish_file_tree_inline_create(
+        &mut self,
+        parent_dir: &Path,
+        created_path: &Path,
+        is_dir: bool,
+        tx: &mut Tx,
+    ) {
+        self.file_tree_inline_edit = None;
+        self.folder_tree.set_pending_inline_create(None);
+        self.refresh_directory_and_tree(parent_dir);
+        if !is_dir && is_markdown_file(created_path) {
+            self.refresh_link_index_for_file(created_path);
+            load_file(self, created_path);
+        }
+        let focus_key = if is_dir {
+            format!("tree-dir-{}", created_path.to_string_lossy())
+        } else {
+            format!("tree-file-{}", created_path.to_string_lossy())
+        };
+        self.focus_validated_target(focus_key, true, tx);
+    }
+
     pub(crate) fn commit_file_tree_inline_edit(&mut self, tx: &mut Tx) -> bool {
         let Some(root) = self.folder_tree.root.clone() else {
             self.file_tree_inline_edit = None;
@@ -7857,42 +8196,27 @@ impl State {
                 ) {
                     Ok(valid_name) => match create_named_file(&parent_dir, &valid_name) {
                         Ok(created_path) => {
-                            self.file_tree_inline_edit = None;
-                            self.folder_tree.set_pending_inline_create(None);
-                            self.refresh_directory_and_tree(&parent_dir);
-                            if is_markdown_file(&created_path) {
-                                load_file(self, &created_path);
-                            }
-                            let focus_key = format!("tree-file-{}", created_path.to_string_lossy());
-                            self.focus_validated_target(focus_key, true, tx);
+                            self.finish_file_tree_inline_create(
+                                &parent_dir,
+                                &created_path,
+                                false,
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                if let Some(st) = &mut self.file_tree_inline_edit {
-                                    st.error = Some(FileNameValidationError::AlreadyExists);
-                                    st.rev = st.rev.wrapping_add(1);
-                                }
-                                tx.focus("files-inline-edit", false);
-                            } else {
-                                self.file_tree_inline_edit = None;
-                                self.folder_tree.set_pending_inline_create(None);
-                                self.push_error(AppError::file_tree_op(
-                                    FileTreeOpKind::CreateFile,
-                                    parent_dir.join(&valid_name),
-                                    e.kind(),
-                                    e.to_string(),
-                                ));
-                            }
+                            self.handle_file_tree_inline_edit_fs_error(
+                                FileTreeOpKind::CreateFile,
+                                parent_dir.join(&valid_name),
+                                true,
+                                e,
+                                tx,
+                            );
                             false
                         }
                     },
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -7907,39 +8231,27 @@ impl State {
                 ) {
                     Ok(valid_name) => match create_named_subfolder(&parent_dir, &valid_name) {
                         Ok(created_path) => {
-                            self.file_tree_inline_edit = None;
-                            self.folder_tree.set_pending_inline_create(None);
-                            self.refresh_directory_and_tree(&parent_dir);
-                            let focus_key = format!("tree-dir-{}", created_path.to_string_lossy());
-                            self.focus_validated_target(focus_key, true, tx);
+                            self.finish_file_tree_inline_create(
+                                &parent_dir,
+                                &created_path,
+                                true,
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                if let Some(st) = &mut self.file_tree_inline_edit {
-                                    st.error = Some(FileNameValidationError::AlreadyExists);
-                                    st.rev = st.rev.wrapping_add(1);
-                                }
-                                tx.focus("files-inline-edit", false);
-                            } else {
-                                self.file_tree_inline_edit = None;
-                                self.folder_tree.set_pending_inline_create(None);
-                                self.push_error(AppError::file_tree_op(
-                                    FileTreeOpKind::CreateFolder,
-                                    parent_dir.join(&valid_name),
-                                    e.kind(),
-                                    e.to_string(),
-                                ));
-                            }
+                            self.handle_file_tree_inline_edit_fs_error(
+                                FileTreeOpKind::CreateFolder,
+                                parent_dir.join(&valid_name),
+                                true,
+                                e,
+                                tx,
+                            );
                             false
                         }
                     },
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -7980,6 +8292,25 @@ impl State {
                                 );
                                 self.folder_tree.update_paths_for_rename(&path, &new_path);
                                 self.refresh_directory_and_tree(&parent_dir);
+                                if is_dir {
+                                    self.enqueue_link_index_full_scan_for_path(
+                                        &new_path,
+                                        new_canon.as_deref(),
+                                    );
+                                } else {
+                                    if is_markdown_file(&path) {
+                                        self.prune_link_index_for_deleted_path(
+                                            &path,
+                                            old_canon.as_deref(),
+                                        );
+                                    }
+                                    if is_markdown_file(&new_path) {
+                                        self.refresh_link_index_for_file_with_canonical(
+                                            &new_path, new_canon,
+                                        );
+                                    }
+                                }
+                                self.reconcile_file_watcher();
                                 let new_key = if is_dir {
                                     format!("tree-dir-{}", new_path.to_string_lossy())
                                 } else {
@@ -7989,31 +8320,19 @@ impl State {
                                 true
                             }
                             Err(e) => {
-                                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                    if let Some(st) = &mut self.file_tree_inline_edit {
-                                        st.error = Some(FileNameValidationError::AlreadyExists);
-                                        st.rev = st.rev.wrapping_add(1);
-                                    }
-                                    tx.focus("files-inline-edit", false);
-                                } else {
-                                    self.file_tree_inline_edit = None;
-                                    self.push_error(AppError::file_tree_op(
-                                        FileTreeOpKind::Rename,
-                                        path,
-                                        e.kind(),
-                                        e.to_string(),
-                                    ));
-                                }
+                                self.handle_file_tree_inline_edit_fs_error(
+                                    FileTreeOpKind::Rename,
+                                    path,
+                                    false,
+                                    e,
+                                    tx,
+                                );
                                 false
                             }
                         }
                     }
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -8354,10 +8673,20 @@ impl State {
                             s.refresh_folder_tree();
                         }
                     });
+                    let created_canon = std::fs::canonicalize(&created).ok();
+                    if created.is_dir() {
+                        self.enqueue_link_index_full_scan_for_path(
+                            &created,
+                            created_canon.as_deref(),
+                        );
+                    } else if is_markdown_file(&created) {
+                        self.refresh_link_index_for_file_with_canonical(&created, created_canon);
+                    }
                 }
                 FileTreeOpOutcome::Deleted { path, canonical } => {
                     let parent = path.parent().map(Path::to_path_buf);
                     self.sync_open_tabs_for_delete(&path, canonical.as_deref());
+                    self.prune_link_index_for_deleted_path(&path, canonical.as_deref());
                     self.with_window_slot(&target_window, |s| {
                         if let Some(dir) = parent.as_deref() {
                             s.refresh_directory_and_tree(dir);
@@ -8365,6 +8694,7 @@ impl State {
                             s.refresh_folder_tree();
                         }
                     });
+                    self.reconcile_file_watcher();
                 }
                 FileTreeOpOutcome::TrashUnavailable {
                     path,
@@ -9125,12 +9455,7 @@ pub(crate) fn write_document_to_path(s: &mut State, path: PathBuf) {
     }
 }
 
-pub(crate) fn save_dialog_result_for_tab(
-    s: &mut State,
-    tab_id: u64,
-    result: FileDialogResult,
-    _tx: &mut Tx,
-) {
+pub(crate) fn save_dialog_result_for_tab(s: &mut State, tab_id: u64, result: FileDialogResult) {
     match result {
         Ok(Some(path)) => {
             if let Some(job_id) = enqueue_document_save_for_tab_with_options(s, tab_id, path, true)
@@ -9179,8 +9504,8 @@ pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
         ],
         ..Default::default()
     };
-    tx.save_file(options, move |s: &mut State, result, tx| {
-        save_dialog_result_for_tab(s, tab_id, result, tx);
+    tx.save_file(options, move |s: &mut State, result, _| {
+        save_dialog_result_for_tab(s, tab_id, result);
     });
 }
 
@@ -9397,15 +9722,15 @@ pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat
     request_export_for_tab(s, tab_id, format, tx);
 }
 
-pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64, _tx: &mut Tx) -> bool {
+pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64) -> bool {
     s.errors.clear_for_export(tab_id);
     s.export_notice = None;
     enqueue_print_for_tab(s, tab_id, None)
 }
 
-pub(crate) fn request_print_active_document(s: &mut State, tx: &mut Tx) -> bool {
+pub(crate) fn request_print_active_document(s: &mut State) -> bool {
     let tab_id = s.active_tab().id;
-    request_print_for_tab(s, tab_id, tx)
+    request_print_for_tab(s, tab_id)
 }
 
 fn read_snapshot_markdown(snapshot: &FingerprintSnapshot) -> Option<String> {
@@ -9628,19 +9953,54 @@ pub(crate) fn reload_tab_from_disk_force_with_manual(
     }
 }
 
-pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
-    let Some(doc) = s.active_document() else {
+pub(crate) fn request_conflict_diff_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    if s.save_conflict.is_some() {
+        return false;
+    }
+    let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    let Some((path, snapshot)) = s.tabs[tab_idx].as_document_mut().and_then(|doc| {
+        let path = doc.path()?.to_path_buf();
+        let snapshot = doc.fingerprint_snapshot();
+        Some((path, snapshot))
+    }) else {
+        return false;
+    };
+    s.doc_io_worker.enqueue(DocumentIoJob::ComputeConflictDiff {
+        tab_id,
+        path,
+        snapshot,
+        wake_handle: s.primary_handle.clone(),
+    });
+    if s.primary_handle.is_none() {
+        tx.wake_after(Duration::from_millis(16));
+    }
+    true
+}
+
+pub(crate) fn request_reload_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> bool {
+    let Some(doc) = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document)
+    else {
         return false;
     };
     if doc.path().is_none() {
         return true;
     }
-    let tab_id = s.active_tab().id;
     if s.is_tab_reloading(tab_id) {
         return true;
     }
     s.reconcile_dirty_flags_for(UnsavedConfirmAction::ReloadTab(tab_id));
-    let Some(doc) = s.active_document() else {
+    let Some(doc) = s
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(Tab::as_document)
+    else {
         return false;
     };
     if doc.is_dirty() {
@@ -9649,6 +10009,17 @@ pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool
     }
     reload_tab_from_disk_force(s, tab_id, tx);
     true
+}
+
+pub(crate) fn request_reload_active_document(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(doc) = s.active_document() else {
+        return false;
+    };
+    if doc.path().is_none() {
+        return true;
+    }
+    let tab_id = s.active_tab().id;
+    request_reload_tab(s, tab_id, tx)
 }
 
 pub(crate) fn continue_pending_save_and_close(
@@ -9822,6 +10193,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
     s.sync_typewriter_scroll(tx);
+    tx.set_title(s.window_title());
     config_write_changed
         || doc_io_changed
         || startup_restore_changed
@@ -9854,6 +10226,147 @@ fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?;
     let parent_canon = std::fs::canonicalize(parent).ok()?;
     Some(parent_canon.join(name))
+}
+
+/// Upper bound on workspace directories registered with the OS file watcher
+/// to stay within OS inotify/watch limits.
+const MAX_WATCHED_WORKSPACE_DIRS: usize = 256;
+
+/// Coalesce watcher batches affecting more than this many Markdown files in a
+/// single workspace into a full link-index rescan.
+const WATCHER_LINK_INDEX_BULK_THRESHOLD: usize = 16;
+
+fn workspace_contains_path(
+    tree: &FolderTreeState,
+    path: &Path,
+    path_canonical: Option<&Path>,
+) -> bool {
+    let Some(root) = tree.root.as_deref() else {
+        return false;
+    };
+    let root_canon = tree
+        .link_index
+        .root_canonical
+        .as_deref()
+        .or(tree.root_canonical.as_deref());
+    if path_matches_or_descends(path, root) {
+        return true;
+    }
+    if let Some(rc) = root_canon
+        && path_matches_or_descends(path, rc)
+    {
+        return true;
+    }
+    if let Some(pc) = path_canonical {
+        if path_matches_or_descends(pc, root) {
+            return true;
+        }
+        if let Some(rc) = root_canon
+            && path_matches_or_descends(pc, rc)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn relative_has_hidden_component(rel: &Path) -> bool {
+    rel.components().any(|comp| {
+        matches!(comp, std::path::Component::Normal(name)
+            if name.to_str().is_some_and(crate::folder_tree::is_hidden_name))
+    })
+}
+
+fn is_hidden_under_workspace(
+    tree: &FolderTreeState,
+    path: &Path,
+    path_canonical: Option<&Path>,
+) -> bool {
+    let Some(root) = tree.root.as_deref() else {
+        return false;
+    };
+    let root_canon = tree
+        .link_index
+        .root_canonical
+        .as_deref()
+        .or(tree.root_canonical.as_deref());
+    if let Ok(rel) = path.strip_prefix(root) {
+        return relative_has_hidden_component(rel);
+    }
+    if let Some(rc) = root_canon
+        && let Ok(rel) = path.strip_prefix(rc)
+    {
+        return relative_has_hidden_component(rel);
+    }
+    if let Some(pc) = path_canonical {
+        if let Ok(rel) = pc.strip_prefix(root) {
+            return relative_has_hidden_component(rel);
+        }
+        if let Some(rc) = root_canon
+            && let Ok(rel) = pc.strip_prefix(rc)
+        {
+            return relative_has_hidden_component(rel);
+        }
+    }
+    false
+}
+
+enum WatcherLinkAction {
+    FullScan,
+    RefreshFiles(Vec<(PathBuf, Option<PathBuf>)>),
+}
+
+fn classify_watcher_events_for_link_index(
+    tree: &FolderTreeState,
+    events: &[WatcherEvent],
+    internal_paths: &[PathBuf],
+) -> Option<WatcherLinkAction> {
+    tree.root.as_deref()?;
+    let mut md_files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for event in events {
+        let p = event.path.as_path();
+        let p_canon = event.canonical_path.as_deref().filter(|pc| *pc != p);
+        if !workspace_contains_path(tree, p, p_canon) {
+            continue;
+        }
+        if is_mdx_temp_file(p) || p_canon.is_some_and(is_mdx_temp_file) {
+            continue;
+        }
+        if internal_paths.iter().any(|internal| {
+            p == internal.as_path() || p_canon.is_some_and(|pc| pc == internal.as_path())
+        }) {
+            continue;
+        }
+        if is_hidden_under_workspace(tree, p, p_canon) {
+            continue;
+        }
+        if event.is_dir {
+            return Some(WatcherLinkAction::FullScan);
+        }
+        if is_markdown_file(p) || p_canon.is_some_and(is_markdown_file) {
+            md_files.push((event.path.clone(), event.canonical_path.clone()));
+            if md_files.len() > WATCHER_LINK_INDEX_BULK_THRESHOLD {
+                return Some(WatcherLinkAction::FullScan);
+            }
+        } else if !event.exists {
+            let deleted_indexed_subtree = tree.link_index.notes.iter().any(|n| {
+                path_matches_or_descends(&n.path, p)
+                    || path_matches_or_descends(&n.canonical_path, p)
+                    || p_canon.is_some_and(|pc| {
+                        path_matches_or_descends(&n.path, pc)
+                            || path_matches_or_descends(&n.canonical_path, pc)
+                    })
+            });
+            if deleted_indexed_subtree {
+                return Some(WatcherLinkAction::FullScan);
+            }
+        }
+    }
+    if md_files.is_empty() {
+        None
+    } else {
+        Some(WatcherLinkAction::RefreshFiles(md_files))
+    }
 }
 
 fn is_mdx_temp_file(path: &Path) -> bool {
@@ -10300,5 +10813,467 @@ mod watcher_tests {
             elapsed,
             baseline_elapsed.as_secs_f64() / elapsed.as_secs_f64().max(1e-9)
         );
+    }
+
+    fn flush_link_index(state: &mut State) {
+        state.link_index_worker.flush();
+        let _ = state.apply_completed_link_index();
+    }
+
+    fn flush_file_tree_ops(state: &mut State) {
+        state.file_tree_op_worker.flush();
+        let _ = state.apply_completed_file_tree_ops();
+    }
+
+    #[test]
+    fn crud_operations_update_workspace_link_index_and_backlinks_across_windows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        let target = root.join("Target.md");
+        let existing = sub.join("Existing.md");
+        std::fs::write(&target, "# Target\n").expect("write target");
+        std::fs::write(&existing, "Links to [[Target]]\n").expect("write existing");
+
+        let mut state = State::default();
+        state.open_folder(&root);
+        state.folder_scan_worker.flush();
+        let _ = state.apply_completed_folder_scans();
+        flush_link_index(&mut state);
+
+        // Open a second window sharing the same workspace root.
+        let win2_key = "win-2".to_owned();
+        state.window_meta.insert(
+            win2_key.clone(),
+            WindowMeta {
+                open: true,
+                ..WindowMeta::default()
+            },
+        );
+        let tab2_id = state.alloc_tab_id();
+        let mut slot2 = crate::windows::WindowSlot::empty_with_tab(tab2_id);
+        slot2.folder_tree.set_root(root.clone(), true);
+        state.other_windows.insert(win2_key.clone(), slot2);
+        state.with_window_slot(&win2_key, |s| {
+            s.enqueue_link_index_full_scan();
+        });
+        flush_link_index(&mut state);
+
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        assert_eq!(state.folder_tree.link_index.notes.len(), 2);
+        assert_eq!(
+            state.other_windows[&win2_key]
+                .folder_tree
+                .link_index
+                .notes
+                .len(),
+            2
+        );
+
+        let mut tx = Tx::default();
+
+        // 1. Inline file creation updates link index in both windows.
+        state.start_inline_create_file(root.clone(), "trigger".to_owned(), &mut tx);
+        state.file_tree_inline_edit.as_mut().unwrap().edit.text = "Created.md".to_owned();
+        assert!(state.commit_file_tree_inline_edit(&mut tx));
+        flush_link_index(&mut state);
+        let created_path = root.join("Created.md");
+        assert!(
+            state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == created_path)
+        );
+        assert!(
+            state.other_windows[&win2_key]
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == created_path)
+        );
+
+        // Write a backlink into Created.md and rename it inline.
+        std::fs::write(&created_path, "See [[Target]]\n").expect("write link");
+        state.start_inline_rename(created_path.clone(), false, "trigger".to_owned(), &mut tx);
+        state.file_tree_inline_edit.as_mut().unwrap().edit.text = "Renamed.md".to_owned();
+        assert!(state.commit_file_tree_inline_edit(&mut tx));
+        flush_link_index(&mut state);
+        let renamed_path = root.join("Renamed.md");
+        assert!(
+            !state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == created_path),
+            "old file name must be removed on inline rename"
+        );
+        assert!(
+            state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == renamed_path),
+            "new file name must be indexed on inline rename"
+        );
+        assert_eq!(
+            state
+                .folder_tree
+                .link_index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            2
+        );
+
+        // 2. Inline folder rename triggers full rescan and updates notes & backlinks.
+        state.start_inline_rename(sub.clone(), true, "trigger".to_owned(), &mut tx);
+        state.file_tree_inline_edit.as_mut().unwrap().edit.text = "sub_renamed".to_owned();
+        assert!(state.commit_file_tree_inline_edit(&mut tx));
+        flush_link_index(&mut state);
+        let renamed_sub = root.join("sub_renamed");
+        let moved_existing = renamed_sub.join("Existing.md");
+        assert!(
+            !state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == existing)
+        );
+        assert!(
+            state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == moved_existing)
+        );
+        assert_eq!(
+            state
+                .folder_tree
+                .link_index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            2
+        );
+
+        // 3. Duplicate file updates link index.
+        state.request_duplicate_entry(renamed_path.clone(), None, &mut tx);
+        flush_file_tree_ops(&mut state);
+        flush_link_index(&mut state);
+        let dup_file = root.join("Renamed-copy.md");
+        assert!(
+            state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == dup_file),
+            "duplicated Markdown file must be indexed"
+        );
+        assert_eq!(
+            state
+                .folder_tree
+                .link_index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            3
+        );
+
+        // 4. Duplicate folder triggers full rescan and indexes duplicated notes.
+        state.request_duplicate_entry(renamed_sub.clone(), None, &mut tx);
+        flush_file_tree_ops(&mut state);
+        flush_link_index(&mut state);
+        let dup_sub = root.join("sub_renamed-copy");
+        let dup_sub_note = dup_sub.join("Existing.md");
+        assert!(
+            state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == dup_sub_note),
+            "notes inside duplicated folder must be indexed"
+        );
+        assert_eq!(
+            state
+                .folder_tree
+                .link_index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            4
+        );
+
+        // 5. Delete single file prunes across all windows sharing the workspace root.
+        let dup_file_canon = std::fs::canonicalize(&dup_file).ok();
+        state
+            .file_tree_op_worker
+            .enqueue(crate::folder_tree::FileTreeOpJob {
+                window_key: state.loaded_window.clone(),
+                request: crate::folder_tree::FileTreeOpRequest::PermanentDelete {
+                    root: root.clone(),
+                    root_canonical: state.folder_tree.root_canonical.clone(),
+                    path: dup_file.clone(),
+                    canonical: dup_file_canon,
+                },
+                wake_handle: None,
+            });
+        flush_file_tree_ops(&mut state);
+        assert!(
+            !state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == dup_file)
+        );
+        assert!(
+            !state.other_windows[&win2_key]
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == dup_file)
+        );
+
+        // 6. Delete folder prunes entire directory subtree across all windows.
+        let dup_sub_canon = std::fs::canonicalize(&dup_sub).ok();
+        state
+            .file_tree_op_worker
+            .enqueue(crate::folder_tree::FileTreeOpJob {
+                window_key: state.loaded_window.clone(),
+                request: crate::folder_tree::FileTreeOpRequest::PermanentDelete {
+                    root: root.clone(),
+                    root_canonical: state.folder_tree.root_canonical.clone(),
+                    path: dup_sub.clone(),
+                    canonical: dup_sub_canon,
+                },
+                wake_handle: None,
+            });
+        flush_file_tree_ops(&mut state);
+        assert!(
+            !state
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == dup_sub_note)
+        );
+        assert!(
+            !state.other_windows[&win2_key]
+                .folder_tree
+                .link_index
+                .notes
+                .iter()
+                .any(|n| n.path == dup_sub_note)
+        );
+        assert_eq!(
+            state
+                .folder_tree
+                .link_index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn external_watcher_events_update_link_index_in_backlinks_outline_and_search_modes() {
+        for mode in [
+            SidebarMode::Backlinks,
+            SidebarMode::Outline,
+            SidebarMode::Search,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let target = root.join("Target.md");
+            std::fs::write(&target, "# Target\n").expect("write target");
+
+            let mut state = State::default();
+            state.open_folder(&root);
+            state.folder_scan_worker.flush();
+            let _ = state.apply_completed_folder_scans();
+            flush_link_index(&mut state);
+
+            state.sidebar_open = true;
+            state.sidebar_mode = mode;
+            state.reconcile_file_watcher();
+            assert!(
+                state
+                    .file_watcher
+                    .wait_synced(std::time::Duration::from_secs(3))
+            );
+            let root_canon = crate::windows::canonicalize_path(&root).unwrap();
+            let watched = state.file_watcher.watched_dirs();
+            assert!(
+                watched.contains(&root) || watched.contains(&root_canon),
+                "workspace root should be watched in {mode:?} mode"
+            );
+
+            let folder_jobs_before = state.folder_scan_worker.jobs_completed();
+            let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+            let mut tx = Tx::default();
+
+            // External create
+            let ext = root.join("External.md");
+            std::fs::write(&ext, "No links yet\n").expect("create external");
+            let ev = crate::file_watcher::probe_watcher_event(ext.clone());
+            state.file_watcher.push_completed_for_test([ev]);
+            assert!(state.apply_file_watcher_events(&mut tx));
+            flush_link_index(&mut state);
+            assert!(
+                state
+                    .folder_tree
+                    .link_index
+                    .notes
+                    .iter()
+                    .any(|n| n.path == ext),
+                "external create must update link index in {mode:?} mode"
+            );
+
+            // External modify (adds backlink to Target)
+            std::fs::write(&ext, "Now links to [[Target]]\n").expect("modify external");
+            let ev = crate::file_watcher::probe_watcher_event(ext.clone());
+            state.file_watcher.push_completed_for_test([ev]);
+            assert!(state.apply_file_watcher_events(&mut tx));
+            flush_link_index(&mut state);
+            assert_eq!(
+                state
+                    .folder_tree
+                    .link_index
+                    .backlinks_for(Some(&target), Some(&target_canon))
+                    .len(),
+                1,
+                "external modify must update backlinks in {mode:?} mode"
+            );
+
+            // External rename
+            let renamed = root.join("ExternalRenamed.md");
+            std::fs::rename(&ext, &renamed).expect("rename external");
+            let ev_old = crate::file_watcher::probe_watcher_event(ext.clone());
+            let ev_new = crate::file_watcher::probe_watcher_event(renamed.clone());
+            state.file_watcher.push_completed_for_test([ev_old, ev_new]);
+            assert!(state.apply_file_watcher_events(&mut tx));
+            flush_link_index(&mut state);
+            assert!(
+                !state
+                    .folder_tree
+                    .link_index
+                    .notes
+                    .iter()
+                    .any(|n| n.path == ext),
+                "old path must be removed on external rename in {mode:?} mode"
+            );
+            assert!(
+                state
+                    .folder_tree
+                    .link_index
+                    .notes
+                    .iter()
+                    .any(|n| n.path == renamed),
+                "new path must be added on external rename in {mode:?} mode"
+            );
+            assert_eq!(
+                state
+                    .folder_tree
+                    .link_index
+                    .backlinks_for(Some(&target), Some(&target_canon))
+                    .len(),
+                1
+            );
+
+            // External delete
+            std::fs::remove_file(&renamed).expect("delete external");
+            let ev_del = crate::file_watcher::probe_watcher_event(renamed.clone());
+            state.file_watcher.push_completed_for_test([ev_del]);
+            assert!(state.apply_file_watcher_events(&mut tx));
+            flush_link_index(&mut state);
+            assert!(
+                !state
+                    .folder_tree
+                    .link_index
+                    .notes
+                    .iter()
+                    .any(|n| n.path == renamed),
+                "deleted file must be removed in {mode:?} mode"
+            );
+            assert!(
+                state
+                    .folder_tree
+                    .link_index
+                    .backlinks_for(Some(&target), Some(&target_canon))
+                    .is_empty(),
+                "backlinks must clear after external delete in {mode:?} mode"
+            );
+
+            // Folder tree UI rescans must remain gated on SidebarMode::Files.
+            state.folder_scan_worker.flush();
+            assert_eq!(
+                state.folder_scan_worker.jobs_completed(),
+                folder_jobs_before,
+                "folder tree UI scans must not run when sidebar_mode is {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn watcher_classification_coalesces_bulk_and_dir_events_and_ignores_hidden_or_temp() {
+        let root = PathBuf::from("/virtual/ws");
+        let mut tree = FolderTreeState::default();
+        tree.set_root(root.clone(), true);
+
+        // Hidden and temp files are ignored.
+        let ignored = vec![
+            WatcherEvent {
+                path: root.join(".git/COMMIT_EDITMSG.md"),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            },
+            WatcherEvent {
+                path: root.join(".mdx-save-123.tmp"),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            },
+            WatcherEvent {
+                path: root.join("notes.txt"),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            },
+        ];
+        assert!(classify_watcher_events_for_link_index(&tree, &ignored, &[]).is_none());
+
+        // Directory event triggers full scan.
+        let dir_event = vec![WatcherEvent {
+            path: root.join("sub"),
+            canonical_path: None,
+            exists: true,
+            is_dir: true,
+        }];
+        assert!(matches!(
+            classify_watcher_events_for_link_index(&tree, &dir_event, &[]),
+            Some(WatcherLinkAction::FullScan)
+        ));
+
+        // Bulk Markdown events (> WATCHER_LINK_INDEX_BULK_THRESHOLD) coalesce to full scan.
+        let bulk: Vec<WatcherEvent> = (0..=WATCHER_LINK_INDEX_BULK_THRESHOLD)
+            .map(|i| WatcherEvent {
+                path: root.join(format!("note_{i}.md")),
+                canonical_path: None,
+                exists: true,
+                is_dir: false,
+            })
+            .collect();
+        assert!(matches!(
+            classify_watcher_events_for_link_index(&tree, &bulk, &[]),
+            Some(WatcherLinkAction::FullScan)
+        ));
     }
 }
