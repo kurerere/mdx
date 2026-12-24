@@ -23,7 +23,8 @@ use rune_kit::{
 };
 
 pub(crate) fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
-    crate::ui::scaled_width(k, base_w).min((viewport[0] - 40.0).max(320.0))
+    let max_w = (viewport[0] - 32.0).max(280.0).min(viewport[0]);
+    crate::ui::scaled_width(k, base_w).min(max_w)
 }
 
 pub(crate) fn unsaved_confirm_dialog(
@@ -1094,18 +1095,42 @@ pub(crate) fn tab_bar(
             )
     });
     let update_indicator = updater::update_indicator(s, k, cx.is_reduced_motion());
-    match (opening_indicator, update_indicator) {
-        (Some(open_el), Some(upd_el)) => {
-            titlebar = titlebar.trailing(row().gap(6.0).center_y().child(open_el).child(upd_el));
-        }
-        (Some(open_el), None) => {
-            titlebar = titlebar.trailing(open_el);
-        }
-        (None, Some(upd_el)) => {
-            titlebar = titlebar.trailing(upd_el);
-        }
-        (None, None) => {}
+    let cmd_palette_sc = s.shortcuts.label(ShortcutAction::CommandPalette);
+    let cmd_palette_help = if cmd_palette_sc.is_empty() {
+        t.shortcut_command_palette.to_owned()
+    } else {
+        format!("{} ({cmd_palette_sc})", t.shortcut_command_palette)
+    };
+    let command_palette_button = IconButton::new(&COMMAND_PALETTE_ICON)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t.shortcut_command_palette)
+        .help(cmd_palette_help)
+        .expanded(s.command_palette.is_some())
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if s.command_palette.is_some() {
+                s.dismiss_command_palette(tx);
+            } else {
+                s.open_command_palette(crate::palette::CommandPaletteMode::Commands, tx);
+                if s.command_palette.is_some() {
+                    s.push_overlay_focus(
+                        OverlayKind::CommandPalette,
+                        "command-palette-button",
+                        true,
+                    );
+                }
+            }
+        })
+        .build(k)
+        .key("command-palette-button")
+        .no_window_drag();
+    if let Some(open_el) = opening_indicator {
+        titlebar = titlebar.trailing(open_el);
     }
+    if let Some(upd_el) = update_indicator {
+        titlebar = titlebar.trailing(upd_el);
+    }
+    titlebar = titlebar.trailing(command_palette_button);
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
         s.record_tab_bar_rect(rect);
         tx.live_only();
@@ -1125,6 +1150,8 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let can_move_left = s.tabs.len() > 1 && idx > 0;
     let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
     let can_move_new_window = s.tabs.len() > 1;
+    let has_secondary_pane = s.has_secondary_pane();
+    let can_open_to_side = s.tabs.len() > 1 && s.secondary_tab_id != Some(s.tabs[idx].id);
     let can_close = !(only_empty && s.tabs[idx].is_empty());
     let can_close_others = s.tabs.len() > 1;
     let can_close_left = idx > 0;
@@ -1191,11 +1218,41 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     }
                 }),
         )
+        .item(
+            MenuItem::new(t.open_to_side)
+                .key("tab-ctx-open-to-side")
+                .disabled(!can_open_to_side)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.open_tab_to_side(tab_id);
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.swap_split_panes)
+                .key("tab-ctx-swap-split-panes")
+                .disabled(!has_secondary_pane)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.swap_split_panes();
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(t.close_secondary_pane)
+                .key("tab-ctx-close-secondary-pane")
+                .disabled(!has_secondary_pane)
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.close_secondary_pane();
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
+                }),
+        )
         .separator()
         .item(
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
-                .disabled(!is_document_tab)
+                .disabled(!is_document_tab || s.is_tab_printing(tab_id))
                 .on_select(move |s: &mut State| {
                     let _ = request_print_for_tab(s, tab_id);
                 }),
@@ -1463,6 +1520,101 @@ pub(crate) fn split_ratio_presets(s: &State, lang: Language, k: &Kit) -> El {
     group
 }
 
+struct ModeChipSpec {
+    key: &'static str,
+    chip_label: &'static str,
+    accessible_label: &'static str,
+    tooltip: &'static str,
+    action: ShortcutAction,
+}
+
+fn active_mode_chip(
+    s: &State,
+    spec: ModeChipSpec,
+    k: &Kit,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    let badge = accent_badge_palette(k);
+    let border = control_border(k);
+    let mut chip = row()
+        .key(spec.key)
+        .help(spec.tooltip)
+        .help_side(Side::Top)
+        .min_h(k.text_size(26.0).round().max(26.0))
+        .px(10.0)
+        .py(4.0)
+        .gap(5.0)
+        .center()
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(badge.fg).a11y_hidden())
+        .child(
+            text(spec.chip_label)
+                .font(k.ty.small)
+                .color(c.text_base)
+                .a11y_hidden(),
+        );
+    let help_keys = s.shortcuts.help_keys(spec.action);
+    if !help_keys.is_empty() {
+        chip = chip.help_keys(help_keys);
+    }
+    accessible_toggle_button(chip, spec.accessible_label, true, true, k, on_press)
+}
+
+pub(crate) fn document_status_cluster(
+    s: &State,
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let mut cluster = row()
+        .key("document-status-cluster")
+        .pin(Some(14.0), None, Some(14.0), Some(10.0))
+        .justify_end()
+        .center_y()
+        .gap(6.0);
+    if s.focus_mode {
+        cluster = cluster.child(active_mode_chip(
+            s,
+            ModeChipSpec {
+                key: "focus-mode-chip",
+                chip_label: t.focus_mode_chip,
+                accessible_label: t.focus_mode,
+                tooltip: t.focus_mode_exit_tooltip,
+                action: ShortcutAction::ToggleFocusMode,
+            },
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                s.set_focus_mode(false);
+                tx.instant();
+            },
+        ));
+    }
+    if s.typewriter_mode {
+        cluster = cluster.child(active_mode_chip(
+            s,
+            ModeChipSpec {
+                key: "typewriter-mode-chip",
+                chip_label: t.typewriter_mode_chip,
+                accessible_label: t.typewriter_mode,
+                tooltip: t.typewriter_mode_exit_tooltip,
+                action: ShortcutAction::ToggleTypewriterMode,
+            },
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                s.set_typewriter_mode(false, tx);
+                tx.instant();
+            },
+        ));
+    }
+    status_region(cluster.child(word_count_pill(document, lang, k)))
+}
+
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let c = &k.c;
     let stats = document.text_stats();
@@ -1476,7 +1628,6 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
         .label(details.clone())
         .help(details)
         .help_side(Side::Left)
-        .pin(None, None, Some(14.0), Some(10.0))
         .min_h(k.text_size(26.0).round().max(26.0))
         .px(10.0)
         .py(4.0)
@@ -1485,6 +1636,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
         .fill(fill)
         .border(1.0, border)
         .hover(c.hover)
+        .focusable(true)
         .hit()
         .child(
             text(compact)
@@ -1492,7 +1644,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
                 .color(c.text_muted)
                 .a11y_hidden(),
         );
-    status_region(pill)
+    status_region(k.focus_ring(pill, 2.0, 2.0))
 }
 
 struct RailButtonSpec {
@@ -1592,6 +1744,7 @@ pub(crate) fn document_action_rail(
     let reloading = s.is_tab_reloading(tab_id);
     let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
     let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
+    let printing = s.is_tab_printing(tab_id);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1730,14 +1883,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-print",
-            label: Cow::Borrowed(t.print_document),
+            label: Cow::Borrowed(if printing {
+                t.printing_document
+            } else {
+                t.print_document
+            }),
             action: ShortcutAction::Print,
             glyph: &PRINT_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !printing,
+            busy: printing,
             attention_dot: false,
             reduced_motion,
         },
@@ -1751,10 +1908,12 @@ pub(crate) fn document_action_rail(
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
         .align(Align::End)
-        .gap(6.0)
-        .child(split_toggle(s, document, lang, k));
-    if split_active {
-        rail = rail.child(split_ratio_presets(s, lang, k));
+        .gap(6.0);
+    if !s.has_secondary_pane() {
+        rail = rail.child(split_toggle(s, document, lang, k));
+        if split_active {
+            rail = rail.child(split_ratio_presets(s, lang, k));
+        }
     }
     rail.child(find_btn)
         .child(save_btn)

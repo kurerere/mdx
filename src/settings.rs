@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use rune::text::{InstalledFamily, installed_families};
 use rune::{
-    Chord, Color, El, Family, Icon, Orientation, ScrollSpec, TextStyle, Tx, col, el, icon, rich,
-    row, text,
+    Chord, Color, El, Family, Icon, Key, Orientation, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    icon, rich, row, text, text_input,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
@@ -852,6 +852,77 @@ pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
 pub const SPLIT_RATIO_MIN: f32 = 0.15;
 pub const SPLIT_RATIO_MAX: f32 = 0.85;
 
+pub const DEFAULT_ATTACHMENT_SUBFOLDER: &str = "assets";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttachmentFolderMode {
+    SameFolder,
+    #[default]
+    Subfolder,
+    CustomFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentSettings {
+    pub folder_mode: AttachmentFolderMode,
+    pub subfolder: String,
+    pub custom_folder: Option<PathBuf>,
+    pub copy_dropped_images: bool,
+}
+
+impl Default for AttachmentSettings {
+    fn default() -> Self {
+        Self {
+            folder_mode: AttachmentFolderMode::Subfolder,
+            subfolder: DEFAULT_ATTACHMENT_SUBFOLDER.to_owned(),
+            custom_folder: None,
+            copy_dropped_images: false,
+        }
+    }
+}
+
+pub fn sanitize_attachment_subfolder(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+                };
+                let s = s.trim();
+                if s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || s.chars().any(|c| {
+                        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                    })
+                {
+                    return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+                }
+                parts.push(s.to_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return DEFAULT_ATTACHMENT_SUBFOLDER.to_owned();
+            }
+        }
+    }
+    if parts.is_empty() {
+        DEFAULT_ATTACHMENT_SUBFOLDER.to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
 pub fn sanitize_split_ratio(ratio: f32) -> f32 {
     if !ratio.is_finite() {
         SPLIT_RATIO_DEFAULT
@@ -890,6 +961,11 @@ pub struct PersistedConfig {
     pub auto_save_interval_secs: u64,
     pub restore_session_on_startup: bool,
     pub auto_pair_enabled: bool,
+    pub auto_update_links_on_rename: bool,
+    pub attachment_folder_mode: AttachmentFolderMode,
+    pub attachment_subfolder: String,
+    pub attachment_custom_folder: Option<PathBuf>,
+    pub copy_dropped_images: bool,
 }
 
 impl Default for PersistedConfig {
@@ -922,6 +998,11 @@ impl Default for PersistedConfig {
             auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
+            auto_update_links_on_rename: true,
+            attachment_folder_mode: AttachmentFolderMode::default(),
+            attachment_subfolder: DEFAULT_ATTACHMENT_SUBFOLDER.to_owned(),
+            attachment_custom_folder: None,
+            copy_dropped_images: false,
         }
     }
 }
@@ -1243,7 +1324,7 @@ impl ShortcutRecordingError {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SettingsDialogState {
     pub section: SettingsSection,
     pub code_font_picker: ComboboxState,
@@ -1251,6 +1332,21 @@ pub struct SettingsDialogState {
     pub default_editor: DefaultEditorUiState,
     pub recording_shortcut: Option<ShortcutAction>,
     pub shortcut_error: Option<ShortcutRecordingError>,
+    pub attachment_subfolder_edit: TextEdit,
+}
+
+impl Default for SettingsDialogState {
+    fn default() -> Self {
+        Self {
+            section: SettingsSection::default(),
+            code_font_picker: ComboboxState::default(),
+            base_font_picker: ComboboxState::default(),
+            default_editor: DefaultEditorUiState::default(),
+            recording_shortcut: None,
+            shortcut_error: None,
+            attachment_subfolder_edit: TextEdit::new(DEFAULT_ATTACHMENT_SUBFOLDER),
+        }
+    }
 }
 
 struct BundledFamilyEntry {
@@ -1760,6 +1856,23 @@ fn promote_picker_modal(
     }
 }
 
+pub(crate) const SETTINGS_NARROW_BREAKPOINT: f32 = 540.0;
+
+fn settings_row(key: &'static str, narrow: bool, label: El, control: El) -> El {
+    if narrow {
+        col().key(key).w_full().gap(8.0).child(label).child(control)
+    } else {
+        row()
+            .key(key)
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(16.0)
+            .child(label)
+            .child(control)
+    }
+}
+
 pub fn settings_dialog(
     s: &State,
     k: &Kit,
@@ -1777,12 +1890,29 @@ pub fn settings_dialog(
     let mut code_picker_overlays = Vec::new();
     let mut base_picker_overlays = Vec::new();
 
-    let dialog_w = 780.0_f32.min((viewport[0] - 40.0).max(360.0));
+    let dialog_w = crate::ui::scaled_dialog_width(k, 780.0, viewport);
     let dialog_h = k
         .text_size(540.0)
         .round()
         .min((viewport[1] - 40.0).max(320.0));
+    let is_narrow = dialog_w < SETTINGS_NARROW_BREAKPOINT;
     let sidebar_w = k.text_size(196.0).min((dialog_w * 0.34).max(160.0)).round();
+    let content_px = if is_narrow { 16.0 } else { 28.0 };
+    let content_panel_w = if is_narrow {
+        dialog_w
+    } else {
+        dialog_w - sidebar_w - 1.0
+    };
+    let available_content_w = (content_panel_w - content_px * 2.0).max(120.0);
+    let max_font_picker_w = crate::ui::scaled_width(k, 240.0);
+    let font_picker_w = if is_narrow {
+        available_content_w.min(max_font_picker_w)
+    } else {
+        (available_content_w * 0.6)
+            .min(max_font_picker_w)
+            .max(120.0)
+            .min(available_content_w)
+    };
     let nav_icon_size = k.text_size(15.0).min(24.0);
     let heading_style = TextStyle {
         size: k.text_size(15.0),
@@ -1809,145 +1939,134 @@ pub fn settings_dialog(
                 .key("settings-close"),
         );
 
-    let sidebar = col()
-        .key("settings-sidebar")
-        .role("tablist")
-        .orientation(Orientation::Vertical)
-        .w(sidebar_w)
-        .h_full()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .px(10.0)
-        .py(12.0)
-        .gap(4.0)
-        .child(crate::ui::accessible_tab(
-            row()
-                .key("settings-nav-appearance")
-                .w_full()
-                .min_h(k.text_size(32.0).round())
-                .px(10.0)
-                .py(4.0)
-                .center_y()
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if dialog.section == SettingsSection::Appearance {
-                    k.c.layer_02
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .child(
-                    icon(&APPEARANCE_ICON, nav_icon_size)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(t.appearance)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                ),
-            t.appearance,
+    let nav_item = |key: &'static str, active: bool, glyph: &'static Icon, label: &'static str| {
+        let mut item = row()
+            .key(key)
+            .min_h(k.text_size(32.0).round())
+            .px(10.0)
+            .py(4.0)
+            .center_y()
+            .gap(8.0)
+            .radius(8.0)
+            .fill(if active {
+                k.c.layer_02
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .child(
+                icon(glyph, nav_icon_size)
+                    .color(k.c.text_base)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(label)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .a11y_hidden(),
+            );
+        if !is_narrow {
+            item = item.w_full();
+        }
+        item
+    };
+
+    let nav_appearance = crate::ui::accessible_tab(
+        nav_item(
+            "settings-nav-appearance",
             dialog.section == SettingsSection::Appearance,
-            Some("settings-content"),
-            true,
-            k,
-            |s: &mut State| {
-                if let Some(dialog) = &mut s.settings {
-                    dialog.recording_shortcut = None;
-                    dialog.shortcut_error = None;
-                    dialog.section = SettingsSection::Appearance;
-                }
-            },
-        ))
-        .child(crate::ui::accessible_tab(
-            row()
-                .key("settings-nav-general")
-                .w_full()
-                .min_h(k.text_size(32.0).round())
-                .px(10.0)
-                .py(4.0)
-                .center_y()
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if dialog.section == SettingsSection::General {
-                    k.c.layer_02
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .child(
-                    icon(&GENERAL_ICON, nav_icon_size)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(t.general)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                ),
-            t.general,
+            &APPEARANCE_ICON,
+            t.appearance,
+        ),
+        t.appearance,
+        dialog.section == SettingsSection::Appearance,
+        Some("settings-content"),
+        true,
+        k,
+        |s: &mut State| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+                dialog.section = SettingsSection::Appearance;
+            }
+        },
+    );
+    let nav_general = crate::ui::accessible_tab(
+        nav_item(
+            "settings-nav-general",
             dialog.section == SettingsSection::General,
-            Some("settings-content"),
-            true,
-            k,
-            |s: &mut State| {
-                if let Some(dialog) = &mut s.settings {
-                    dialog.code_font_picker.close();
-                    dialog.base_font_picker.close();
-                    dialog.recording_shortcut = None;
-                    dialog.shortcut_error = None;
-                    dialog.section = SettingsSection::General;
-                }
-            },
-        ))
-        .child(crate::ui::accessible_tab(
-            row()
-                .key("settings-nav-shortcuts")
-                .w_full()
-                .min_h(k.text_size(32.0).round())
-                .px(10.0)
-                .py(4.0)
-                .center_y()
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if dialog.section == SettingsSection::Shortcuts {
-                    k.c.layer_02
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .child(
-                    icon(&glyphs::KEYBOARD, nav_icon_size)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(t.shortcuts)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .a11y_hidden(),
-                ),
-            t.shortcuts,
+            &GENERAL_ICON,
+            t.general,
+        ),
+        t.general,
+        dialog.section == SettingsSection::General,
+        Some("settings-content"),
+        true,
+        k,
+        |s: &mut State| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.code_font_picker.close();
+                dialog.base_font_picker.close();
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+                dialog.section = SettingsSection::General;
+            }
+        },
+    );
+    let nav_shortcuts = crate::ui::accessible_tab(
+        nav_item(
+            "settings-nav-shortcuts",
             dialog.section == SettingsSection::Shortcuts,
-            Some("settings-content"),
-            true,
-            k,
-            |s: &mut State| {
-                if let Some(dialog) = &mut s.settings {
-                    dialog.code_font_picker.close();
-                    dialog.base_font_picker.close();
-                    dialog.recording_shortcut = None;
-                    dialog.shortcut_error = None;
-                    dialog.section = SettingsSection::Shortcuts;
-                }
-            },
-        ));
+            &glyphs::KEYBOARD,
+            t.shortcuts,
+        ),
+        t.shortcuts,
+        dialog.section == SettingsSection::Shortcuts,
+        Some("settings-content"),
+        true,
+        k,
+        |s: &mut State| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.code_font_picker.close();
+                dialog.base_font_picker.close();
+                dialog.recording_shortcut = None;
+                dialog.shortcut_error = None;
+                dialog.section = SettingsSection::Shortcuts;
+            }
+        },
+    );
+
+    let sidebar = if is_narrow {
+        row()
+            .key("settings-sidebar")
+            .role("tablist")
+            .orientation(Orientation::Horizontal)
+            .w_full()
+            .flex_wrap()
+            .px(10.0)
+            .py(8.0)
+            .gap(4.0)
+            .child(nav_appearance)
+            .child(nav_general)
+            .child(nav_shortcuts)
+    } else {
+        col()
+            .key("settings-sidebar")
+            .role("tablist")
+            .orientation(Orientation::Vertical)
+            .w(sidebar_w)
+            .h_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .px(10.0)
+            .py(12.0)
+            .gap(4.0)
+            .child(nav_appearance)
+            .child(nav_general)
+            .child(nav_shortcuts)
+    };
 
     let section_body = match dialog.section {
         SettingsSection::Appearance => {
@@ -2108,7 +2227,7 @@ pub fn settings_dialog(
             ))
             .search_placeholder(t.search_fonts)
             .empty_message(t.no_fonts_found)
-            .width(240.0)
+            .width(font_picker_w)
             .max_height(220.0)
             .placement(Placement::BottomEnd)
             .on_choose(|s, id, tx| {
@@ -2137,7 +2256,7 @@ pub fn settings_dialog(
             ))
             .search_placeholder(t.search_fonts)
             .empty_message(t.no_fonts_found)
-            .width(240.0)
+            .width(font_picker_w)
             .max_height(220.0)
             .placement(Placement::BottomEnd)
             .on_choose(|s, id, tx| {
@@ -2260,29 +2379,21 @@ pub fn settings_dialog(
                 );
             }
             font_section = font_section
-                .child(
-                    row()
-                        .key("setting-code-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(code_font_picker),
-                )
-                .child(
-                    row()
-                        .key("setting-base-font")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(base_font_picker),
-                );
+                .child(settings_row(
+                    "setting-code-font",
+                    is_narrow,
+                    text(t.code_font).font(k.ty.ui_medium).color(k.c.text_base),
+                    code_font_picker,
+                ))
+                .child(settings_row(
+                    "setting-base-font",
+                    is_narrow,
+                    text(t.base_font).font(k.ty.ui_medium).color(k.c.text_base),
+                    base_font_picker,
+                ));
 
             let current_prose_width = s.appearance.prose_width;
-            let mut prose_width_buttons = row().center_y().gap(6.0);
+            let mut prose_width_buttons = row().flex_wrap().center_y().gap(6.0);
             for &preset in ProseWidth::ALL {
                 let selected = current_prose_width == preset;
                 let btn = crate::ui::with_selected_state(
@@ -2397,7 +2508,7 @@ pub fn settings_dialog(
 
             col()
                 .w_full()
-                .px(28.0)
+                .px(content_px)
                 .py(18.0)
                 .gap(14.0)
                 .child(text(t.appearance).font(heading_style).color(k.c.text_base))
@@ -2408,107 +2519,82 @@ pub fn settings_dialog(
                         .child(
                             row()
                                 .w_full()
+                                .flex_wrap()
                                 .center_y()
                                 .justify_between()
+                                .gap(8.0)
                                 .child(text(t.theme).font(k.ty.ui_medium).color(k.c.text_base))
                                 .child(system_toggle),
                         )
                         .child(theme_cards),
                 )
                 .child(horizontal_rule(k))
-                .child(
+                .child(settings_row(
+                    "setting-text-scale",
+                    is_narrow,
+                    text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base),
                     row()
-                        .key("setting-text-scale")
-                        .w_full()
+                        .flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(6.0)
-                                .child(zoom_out_btn)
-                                .child(scale_readout)
-                                .child(zoom_in_btn)
-                                .child(zoom_reset_btn),
-                        ),
-                )
+                        .gap(6.0)
+                        .child(zoom_out_btn)
+                        .child(scale_readout)
+                        .child(zoom_in_btn)
+                        .child(zoom_reset_btn),
+                ))
                 .child(horizontal_rule(k))
-                .child(
+                .child(settings_row(
+                    "setting-language",
+                    is_narrow,
+                    text(t.language).font(k.ty.ui_medium).color(k.c.text_base),
                     row()
-                        .key("setting-language")
-                        .w_full()
+                        .flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.language).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(row().center_y().gap(8.0).child(lang_zh).child(lang_en)),
-                )
+                        .gap(8.0)
+                        .child(lang_zh)
+                        .child(lang_en),
+                ))
                 .child(horizontal_rule(k))
                 .child(font_section)
                 .child(horizontal_rule(k))
-                .child(
+                .child(settings_row(
+                    "setting-prose-width",
+                    is_narrow,
+                    text(t.prose_width)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                    prose_width_buttons,
+                ))
+                .child(settings_row(
+                    "setting-line-height",
+                    is_narrow,
+                    text(t.line_height)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
                     row()
-                        .key("setting-prose-width")
-                        .w_full()
+                        .flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(
-                            text(t.prose_width)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(prose_width_buttons),
-                )
-                .child(
-                    row()
-                        .key("setting-line-height")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(
-                            text(t.line_height)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(6.0)
-                                .child(lh_down_btn)
-                                .child(lh_readout)
-                                .child(lh_up_btn)
-                                .child(lh_reset_btn),
-                        ),
-                )
+                        .gap(6.0)
+                        .child(lh_down_btn)
+                        .child(lh_readout)
+                        .child(lh_up_btn)
+                        .child(lh_reset_btn),
+                ))
                 .child(horizontal_rule(k))
-                .child(
-                    row()
-                        .key("setting-focus-mode")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(focus_mode_toggle),
-                )
-                .child(
-                    row()
-                        .key("setting-typewriter-mode")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(
-                            text(t.typewriter_mode)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(typewriter_mode_toggle),
-                )
+                .child(settings_row(
+                    "setting-focus-mode",
+                    is_narrow,
+                    text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base),
+                    focus_mode_toggle,
+                ))
+                .child(settings_row(
+                    "setting-typewriter-mode",
+                    is_narrow,
+                    text(t.typewriter_mode)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                    typewriter_mode_toggle,
+                ))
                 .child(horizontal_rule(k))
                 .child(
                     col()
@@ -2569,20 +2655,14 @@ pub fn settings_dialog(
                         .color(k.c.text_faint),
                 }
             };
-            let mut default_group = col().w_full().gap(8.0).child(
-                row()
-                    .key("setting-default-editor")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(16.0)
-                    .child(
-                        text(t.default_md_editor)
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(default_control),
-            );
+            let mut default_group = col().w_full().gap(8.0).child(settings_row(
+                "setting-default-editor",
+                is_narrow,
+                text(t.default_md_editor)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+                default_control,
+            ));
             if let Some(feedback) = &dialog.default_editor.feedback {
                 let details_open = dialog.default_editor.error_details_open;
                 let feedback_el = match feedback {
@@ -2751,9 +2831,303 @@ pub fn settings_dialog(
                 auto_pair,
             );
 
+            let auto_update_links = s.auto_update_links_on_rename;
+            let auto_update_links_toggle = crate::ui::with_pressed_state(
+                Button::new(if auto_update_links {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if auto_update_links {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_auto_update_links_on_rename(!s.auto_update_links_on_rename);
+                })
+                .build(k)
+                .key("auto-update-links-toggle")
+                .label(t.auto_update_links),
+                auto_update_links,
+            );
+
+            let attachment_mode = s.attachments.folder_mode;
+            let mut attachment_mode_buttons = row().w_full().flex_wrap().center_y().gap(6.0);
+            for (mode, key_name, label) in [
+                (
+                    AttachmentFolderMode::SameFolder,
+                    "attachment-mode-same-folder",
+                    t.attachment_mode_same_folder,
+                ),
+                (
+                    AttachmentFolderMode::Subfolder,
+                    "attachment-mode-subfolder",
+                    t.attachment_mode_subfolder,
+                ),
+                (
+                    AttachmentFolderMode::CustomFolder,
+                    "attachment-mode-custom-folder",
+                    t.attachment_mode_custom_folder,
+                ),
+            ] {
+                let selected = attachment_mode == mode;
+                let btn = crate::ui::with_selected_state(
+                    Button::new(label)
+                        .variant(if selected {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.set_attachment_folder_mode(mode);
+                        })
+                        .build(k)
+                        .key(key_name),
+                    selected,
+                );
+                attachment_mode_buttons = attachment_mode_buttons.child(btn);
+            }
+
+            let mut attachments_group = col().w_full().gap(12.0).child(
+                col()
+                    .key("setting-attachment-folder-mode")
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                text(t.attachment_folder)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(t.attachment_folder_description)
+                                    .key("attachment-folder-description")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full(),
+                            ),
+                    )
+                    .child(attachment_mode_buttons),
+            );
+
+            match attachment_mode {
+                AttachmentFolderMode::Subfolder => {
+                    let input_bg = k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.04 });
+                    let subfolder_input = crate::ui::scaled_row_height(
+                        text_input(&dialog.attachment_subfolder_edit, k.ty.ui_compact)
+                            .single_line()
+                            .key("attachment-subfolder-input")
+                            .label(t.attachment_subfolder)
+                            .w_full(),
+                        k,
+                        28.0,
+                        3.0,
+                    )
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(input_bg)
+                    .border(
+                        1.0,
+                        crate::ui::focus_border_color(
+                            dialog.attachment_subfolder_edit.focused,
+                            crate::ui::control_border(k),
+                            k,
+                        ),
+                    )
+                    .color(k.c.text_base)
+                    .caret(k.c.text_base, k.selection())
+                    .placeholder(DEFAULT_ATTACHMENT_SUBFOLDER, k.c.text_faint)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .settings
+                            .as_mut()
+                            .expect("settings dialog missing")
+                            .attachment_subfolder_edit
+                    })
+                    .on_focus_change(|s: &mut State, focused, _| {
+                        let sanitized = s.attachments.subfolder.clone();
+                        if let Some(dialog) = &mut s.settings {
+                            dialog.attachment_subfolder_edit.focused = focused;
+                            if !focused && dialog.attachment_subfolder_edit.text != sanitized {
+                                dialog.attachment_subfolder_edit.text = sanitized;
+                                let len = dialog.attachment_subfolder_edit.text.len();
+                                dialog.attachment_subfolder_edit.anchor = len;
+                                dialog.attachment_subfolder_edit.focus = len;
+                            }
+                        }
+                    })
+                    .on_input_change(|s: &mut State, _| {
+                        let raw = s
+                            .settings
+                            .as_ref()
+                            .map(|d| d.attachment_subfolder_edit.text.clone())
+                            .unwrap_or_default();
+                        s.set_attachment_subfolder(&raw);
+                    })
+                    .on_input_key(|s: &mut State, ev, _| {
+                        if ev.key == Key::Enter {
+                            let sanitized = s.attachments.subfolder.clone();
+                            if let Some(dialog) = &mut s.settings
+                                && dialog.attachment_subfolder_edit.text != sanitized
+                            {
+                                dialog.attachment_subfolder_edit.text = sanitized;
+                                let len = dialog.attachment_subfolder_edit.text.len();
+                                dialog.attachment_subfolder_edit.anchor = len;
+                                dialog.attachment_subfolder_edit.focus = len;
+                            }
+                            return true;
+                        }
+                        false
+                    });
+
+                    attachments_group = attachments_group.child(
+                        col()
+                            .key("setting-attachment-subfolder")
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                text(t.attachment_subfolder)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(subfolder_input)
+                            .child(
+                                text(t.attachment_subfolder_hint)
+                                    .key("attachment-subfolder-hint")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full(),
+                            ),
+                    );
+                }
+                AttachmentFolderMode::CustomFolder => {
+                    let has_custom_folder = s.attachments.custom_folder.is_some();
+                    let choose_btn = Button::new(t.attachment_custom_folder_choose)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            crate::app::request_pick_attachment_folder(s, tx);
+                        })
+                        .build(k)
+                        .key("attachment-custom-folder-choose");
+                    let clear_btn = Button::new(t.export_css_clear)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(!has_custom_folder)
+                        .on_press(|s: &mut State| {
+                            s.set_attachment_custom_folder(None);
+                        })
+                        .build(k)
+                        .key("attachment-custom-folder-clear");
+                    let custom_folder_readout = match s
+                        .attachments
+                        .custom_folder
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                    {
+                        Some(path_text) => text(path_text)
+                            .key("attachment-custom-folder-path")
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                        None => text(t.attachment_custom_folder_none)
+                            .key("attachment-custom-folder-path")
+                            .font(k.ty.ui_compact)
+                            .color(k.c.text_faint)
+                            .wrap()
+                            .w_full(),
+                    };
+                    attachments_group = attachments_group.child(
+                        col()
+                            .key("setting-attachment-custom-folder")
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .gap(16.0)
+                                    .child(
+                                        text(t.attachment_custom_folder)
+                                            .font(k.ty.ui_medium)
+                                            .color(k.c.text_base),
+                                    )
+                                    .child(
+                                        row()
+                                            .center_y()
+                                            .gap(8.0)
+                                            .child(choose_btn)
+                                            .child(clear_btn),
+                                    ),
+                            )
+                            .child(custom_folder_readout),
+                    );
+                }
+                AttachmentFolderMode::SameFolder => {}
+            }
+
+            let copy_dropped = s.attachments.copy_dropped_images;
+            let copy_dropped_toggle = crate::ui::with_pressed_state(
+                Button::new(if copy_dropped {
+                    t.toggle_on
+                } else {
+                    t.toggle_off
+                })
+                .variant(if copy_dropped {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.set_copy_dropped_images(!s.attachments.copy_dropped_images);
+                })
+                .build(k)
+                .key("copy-dropped-images-toggle")
+                .label(t.copy_dropped_images),
+                copy_dropped,
+            );
+            attachments_group = attachments_group.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .key("setting-copy-dropped-images")
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(16.0)
+                            .child(
+                                text(t.copy_dropped_images)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(copy_dropped_toggle),
+                    )
+                    .child(
+                        text(t.copy_dropped_images_description)
+                            .key("copy-dropped-images-description")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+
             col()
                 .w_full()
-                .px(28.0)
+                .px(content_px)
                 .py(22.0)
                 .gap(20.0)
                 .child(text(t.general).font(heading_style).color(k.c.text_base))
@@ -2767,20 +3141,12 @@ pub fn settings_dialog(
                             col()
                                 .w_full()
                                 .gap(4.0)
-                                .child(
-                                    row()
-                                        .key("setting-auto-save")
-                                        .w_full()
-                                        .center_y()
-                                        .justify_between()
-                                        .gap(16.0)
-                                        .child(
-                                            text(t.auto_save)
-                                                .font(k.ty.ui_medium)
-                                                .color(k.c.text_base),
-                                        )
-                                        .child(auto_save_toggle),
-                                )
+                                .child(settings_row(
+                                    "setting-auto-save",
+                                    is_narrow,
+                                    text(t.auto_save).font(k.ty.ui_medium).color(k.c.text_base),
+                                    auto_save_toggle,
+                                ))
                                 .child(
                                     text(t.auto_save_description)
                                         .key("auto-save-description")
@@ -2814,20 +3180,14 @@ pub fn settings_dialog(
                     col()
                         .w_full()
                         .gap(4.0)
-                        .child(
-                            row()
-                                .key("setting-restore-session")
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(16.0)
-                                .child(
-                                    text(t.restore_session)
-                                        .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
-                                )
-                                .child(restore_session_toggle),
-                        )
+                        .child(settings_row(
+                            "setting-restore-session",
+                            is_narrow,
+                            text(t.restore_session)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            restore_session_toggle,
+                        ))
                         .child(
                             text(t.restore_session_description)
                                 .key("restore-session-description")
@@ -2838,16 +3198,36 @@ pub fn settings_dialog(
                         ),
                 )
                 .child(horizontal_rule(k))
+                .child(settings_row(
+                    "setting-auto-pair",
+                    is_narrow,
+                    text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
+                    auto_pair_toggle,
+                ))
+                .child(horizontal_rule(k))
                 .child(
-                    row()
-                        .key("setting-auto-pair")
+                    col()
                         .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(16.0)
-                        .child(text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(auto_pair_toggle),
+                        .gap(4.0)
+                        .child(settings_row(
+                            "setting-auto-update-links",
+                            is_narrow,
+                            text(t.auto_update_links)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            auto_update_links_toggle,
+                        ))
+                        .child(
+                            text(t.auto_update_links_description)
+                                .key("auto-update-links-description")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        ),
                 )
+                .child(horizontal_rule(k))
+                .child(attachments_group)
         }
         SettingsSection::Shortcuts => {
             let is_all_default = s.shortcuts.is_all_default();
@@ -2866,7 +3246,7 @@ pub fn settings_dialog(
                 .build(k)
                 .key("shortcuts-reset-all");
 
-            let mut page = col().w_full().px(28.0).py(22.0).gap(16.0).child(
+            let mut page = col().w_full().px(content_px).py(22.0).gap(16.0).child(
                 col()
                     .w_full()
                     .gap(6.0)
@@ -3128,16 +3508,46 @@ pub fn settings_dialog(
         }
     };
 
-    let content = col()
-        .key("settings-content")
-        .role("tabpanel")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(section_body);
+    let section_label = match dialog.section {
+        SettingsSection::Appearance => t.appearance,
+        SettingsSection::General => t.general,
+        SettingsSection::Shortcuts => t.shortcuts,
+    };
+    let mut content = crate::ui::accessible_tabpanel(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(section_body),
+        "settings-content",
+        section_label,
+    );
+    content = if is_narrow {
+        content.w_full()
+    } else {
+        content.h_full()
+    };
+
+    let body = if is_narrow {
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar)
+            .child(horizontal_rule(k))
+            .child(content.scroll_bar(k))
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar)
+            .child(vertical_rule(k))
+            .child(content.scroll_bar(k))
+    };
 
     let panel = col()
         .key("settings-panel")
@@ -3148,15 +3558,7 @@ pub fn settings_dialog(
         .clip_rounded(12.0)
         .child(header)
         .child(horizontal_rule(k))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar)
-                .child(vertical_rule(k))
-                .child(content.scroll_bar(k)),
-        );
+        .child(body);
 
     Dialog::new("settings", t.settings)
         .open(true)
@@ -3489,6 +3891,11 @@ mod tests {
             auto_save_interval_secs: 120,
             restore_session_on_startup: false,
             auto_pair_enabled: false,
+            auto_update_links_on_rename: false,
+            attachment_folder_mode: AttachmentFolderMode::CustomFolder,
+            attachment_subfolder: "${filename}.assets".to_owned(),
+            attachment_custom_folder: Some(PathBuf::from("media/uploads")),
+            copy_dropped_images: true,
         };
         save_config_to(&path, &cfg).expect("save config");
         let loaded = load_config_from(&path).into_loaded().expect("load config");
@@ -3524,6 +3931,14 @@ mod tests {
         );
         assert!(parsed.restore_session_on_startup);
         assert!(parsed.auto_pair_enabled);
+        assert!(parsed.auto_update_links_on_rename);
+        assert_eq!(
+            parsed.attachment_folder_mode,
+            AttachmentFolderMode::Subfolder
+        );
+        assert_eq!(parsed.attachment_subfolder, DEFAULT_ATTACHMENT_SUBFOLDER);
+        assert_eq!(parsed.attachment_custom_folder, None);
+        assert!(!parsed.copy_dropped_images);
         assert_eq!(
             parsed.shortcuts.spec(ShortcutAction::ZoomIn),
             ShortcutAction::ZoomIn.default_spec()
@@ -3821,6 +4236,40 @@ mod tests {
             let back: ProseWidth = serde_json::from_str(&json).expect("deserialize prose width");
             assert_eq!(back, preset);
         }
+    }
+
+    #[test]
+    fn attachment_folder_mode_serde_and_subfolder_sanitization() {
+        for (mode, json) in [
+            (AttachmentFolderMode::SameFolder, "\"same-folder\""),
+            (AttachmentFolderMode::Subfolder, "\"subfolder\""),
+            (AttachmentFolderMode::CustomFolder, "\"custom-folder\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).expect("serialize"), json);
+            let parsed: AttachmentFolderMode = serde_json::from_str(json).expect("deserialize");
+            assert_eq!(parsed, mode);
+        }
+
+        assert_eq!(sanitize_attachment_subfolder("assets"), "assets");
+        assert_eq!(
+            sanitize_attachment_subfolder("${filename}.assets"),
+            "${filename}.assets"
+        );
+        assert_eq!(
+            sanitize_attachment_subfolder("images/${filename}"),
+            "images/${filename}"
+        );
+        assert_eq!(sanitize_attachment_subfolder("./media/img"), "media/img");
+        assert_eq!(sanitize_attachment_subfolder(""), "assets");
+        assert_eq!(sanitize_attachment_subfolder("   "), "assets");
+        assert_eq!(sanitize_attachment_subfolder("."), "assets");
+        assert_eq!(sanitize_attachment_subfolder(".."), "assets");
+        assert_eq!(sanitize_attachment_subfolder("../outside"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("a/../b"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("/etc/assets"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("C:\\assets"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("bad:dir"), "assets");
+        assert_eq!(sanitize_attachment_subfolder("bad*dir"), "assets");
     }
 
     #[test]
