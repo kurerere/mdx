@@ -40393,6 +40393,286 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn workspace_search_snapshot_dirty_buffers_filters_by_root_and_reuses_cached_snapshots() {
+        use crate::doc_store::FingerprintSnapshot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join("ws_other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside_preview_path = root.join("inside_preview.md");
+        let inside_other_win_path = root.join("inside_other_win.md");
+        let inside_closed_win_path = root.join("inside_closed_win.md");
+        let inside_clean_path = root.join("inside_clean.md");
+        let outside_preview_path = outside.join("outside_preview.md");
+
+        for p in [
+            &inside_preview_path,
+            &inside_other_win_path,
+            &inside_closed_win_path,
+            &inside_clean_path,
+            &outside_preview_path,
+        ] {
+            std::fs::write(p, "# Title\n\nInitial disk content\n").unwrap();
+        }
+
+        let mut inside_preview = OpenDocument::file(
+            "# Title\n\nInitial disk content\n".to_owned(),
+            inside_preview_path.clone(),
+        );
+        if let Some(EditorBlock::Rich { edit, .. }) = inside_preview.blocks.materialize_mut(1) {
+            edit.text = "unsaved_preview_v1".to_owned();
+        }
+        inside_preview.mark_blocks_modified();
+        inside_preview.cached_dirty = true;
+
+        let mut outside_preview = OpenDocument::file(
+            "# Title\n\nInitial disk content\n".to_owned(),
+            outside_preview_path.clone(),
+        );
+        if let Some(EditorBlock::Rich { edit, .. }) = outside_preview.blocks.materialize_mut(1) {
+            edit.text = "unsaved_outside_preview".to_owned();
+        }
+        outside_preview.mark_blocks_modified();
+        outside_preview.cached_dirty = true;
+
+        let inside_clean = OpenDocument::file(
+            "# Title\n\nInitial disk content\n".to_owned(),
+            inside_clean_path.clone(),
+        );
+
+        let mut untitled_dirty = OpenDocument::blank();
+        untitled_dirty.switch_to_source();
+        untitled_dirty.edit.text = "untitled_unsaved".to_owned();
+        untitled_dirty.mark_source_modified();
+        untitled_dirty.cached_dirty = true;
+
+        let mut other_win_doc = OpenDocument::file(
+            "# Title\n\nInitial disk content\n".to_owned(),
+            inside_other_win_path.clone(),
+        );
+        other_win_doc.switch_to_source();
+        other_win_doc.edit.text = "unsaved_other_window_token\n".to_owned();
+        other_win_doc.mark_source_modified();
+        other_win_doc.cached_dirty = true;
+
+        let mut closed_win_doc = OpenDocument::file(
+            "# Title\n\nInitial disk content\n".to_owned(),
+            inside_closed_win_path.clone(),
+        );
+        closed_win_doc.switch_to_source();
+        closed_win_doc.edit.text = "unsaved_closed_window_token\n".to_owned();
+        closed_win_doc.mark_source_modified();
+        closed_win_doc.cached_dirty = true;
+
+        let missing_root = tmp.path().join("nonexistent_ws");
+        let missing_file_path = missing_root.join("ghost.md");
+        let mut missing_doc =
+            OpenDocument::file("ghost disk\n".to_owned(), missing_file_path.clone());
+        missing_doc.switch_to_source();
+        missing_doc.edit.text = "ghost_unsaved_token\n".to_owned();
+        missing_doc.mark_source_modified();
+        missing_doc.cached_dirty = true;
+
+        let mut rt = runtime();
+        rt.state.open_folder(&root);
+        rt.state.tabs = vec![
+            Tab::document(1, inside_preview),
+            Tab::document(2, outside_preview),
+            Tab::document(3, inside_clean),
+            Tab::document(4, untitled_dirty),
+            Tab::document(5, missing_doc),
+        ];
+        rt.state.active = 0;
+
+        attach_open_other_window(
+            &mut rt.state,
+            "win-open",
+            vec![Tab::document(10, other_win_doc)],
+        );
+        rt.state.other_windows.insert(
+            "win-closed".to_owned(),
+            windows::WindowSlot::with_tabs(vec![Tab::document(20, closed_win_doc)], 0),
+        );
+        rt.state.window_meta.insert(
+            "win-closed".to_owned(),
+            windows::WindowMeta {
+                open: false,
+                ..Default::default()
+            },
+        );
+
+        let first = rt.state.snapshot_dirty_buffers(&root);
+        assert!(first.contains_key(&inside_preview_path));
+        assert!(first.contains_key(&inside_other_win_path));
+        assert!(!first.contains_key(&outside_preview_path));
+        assert!(!first.contains_key(&inside_closed_win_path));
+        assert!(!first.contains_key(&inside_clean_path));
+        assert!(!first.contains_key(&missing_file_path));
+
+        let first_preview_snap = Arc::clone(&first[&inside_preview_path]);
+        assert!(matches!(
+            first_preview_snap.as_ref(),
+            FingerprintSnapshot::Blocks { .. }
+        ));
+
+        // Repeated snapshots and search dispatches reuse the cached Arc<FingerprintSnapshot>.
+        let second = rt.state.snapshot_dirty_buffers(&root);
+        assert!(Arc::ptr_eq(
+            &first_preview_snap,
+            &second[&inside_preview_path]
+        ));
+
+        rt.state.workspace_search.query = rune::TextEdit::new("unsaved_preview_v1");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert_eq!(rt.state.workspace_search.total_files_matched, 1);
+        assert_eq!(
+            rt.state.workspace_search.groups[0].display_path,
+            "inside_preview.md"
+        );
+        let after_dispatch = rt.state.snapshot_dirty_buffers(&root);
+        assert!(Arc::ptr_eq(
+            &first_preview_snap,
+            &after_dispatch[&inside_preview_path]
+        ));
+
+        // Editing the Preview document invalidates the cached snapshot.
+        let doc = rt.state.tabs[0].as_document_mut().unwrap();
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+            edit.text = "unsaved_preview_v2".to_owned();
+        }
+        doc.mark_blocks_modified();
+        doc.cached_dirty = true;
+        let third = rt.state.snapshot_dirty_buffers(&root);
+        assert!(!Arc::ptr_eq(
+            &first_preview_snap,
+            &third[&inside_preview_path]
+        ));
+        assert!(
+            third[&inside_preview_path]
+                .markdown_text()
+                .contains("unsaved_preview_v2")
+        );
+
+        // When canonicalize(root) fails, prefix matching falls back to `root` alone.
+        let missing_dirty = rt.state.snapshot_dirty_buffers(&missing_root);
+        assert!(missing_dirty.contains_key(&missing_file_path));
+        assert!(!missing_dirty.contains_key(&inside_preview_path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_search_snapshot_dirty_buffers_shares_arc_for_symlinked_paths() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let real_path = root.join("real.md");
+        let link_path = root.join("link.md");
+        std::fs::write(&real_path, "# Title\n\ninitial_symlink_disk\n").unwrap();
+        symlink(&real_path, &link_path).unwrap();
+
+        let canon_path = std::fs::canonicalize(&link_path).unwrap();
+        assert_ne!(link_path, canon_path);
+
+        let mut doc = OpenDocument::file_with_canonical_path(
+            "# Title\n\ninitial_symlink_disk\n".to_owned(),
+            link_path.clone(),
+            Some(canon_path.clone()),
+            1.0,
+        );
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+            edit.text = "unsaved_symlink_preview_token".to_owned();
+        }
+        doc.mark_blocks_modified();
+        doc.cached_dirty = true;
+
+        let mut rt = runtime();
+        rt.state.open_folder(root);
+        rt.state.tabs = vec![Tab::document(1, doc)];
+        rt.state.active = 0;
+
+        let dirty = rt.state.snapshot_dirty_buffers(root);
+        let by_path = dirty.get(&link_path).expect("snapshot stored under path");
+        let by_canon = dirty
+            .get(&canon_path)
+            .expect("snapshot stored under canonical_path");
+        assert!(Arc::ptr_eq(by_path, by_canon));
+
+        rt.state.workspace_search.query = rune::TextEdit::new("unsaved_symlink_preview_token");
+        rt.state.dispatch_workspace_search_now();
+        rt.state.workspace_search_worker.flush();
+        rt.state.apply_completed_workspace_search();
+        assert!(rt.state.workspace_search.total_matches >= 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_workspace_search_dispatch_dirty_preview_tabs() {
+        let searched_tmp = tempfile::tempdir().unwrap();
+        let outside_tmp = tempfile::tempdir().unwrap();
+
+        let mut large_md = String::with_capacity(220_000);
+        for i in 0..2000 {
+            large_md.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with some **bold** and *italic* markdown content for serialization benchmark.\n\n"
+            ));
+        }
+
+        let inside_a = searched_tmp.path().join("inside_a.md");
+        let inside_b = searched_tmp.path().join("inside_b.md");
+        let outside_a = outside_tmp.path().join("outside_a.md");
+        let outside_b = outside_tmp.path().join("outside_b.md");
+        for p in [&inside_a, &inside_b, &outside_a, &outside_b] {
+            std::fs::write(p, &large_md).unwrap();
+        }
+
+        let make_dirty_preview = |path: &std::path::Path, marker: &str| {
+            let mut doc = OpenDocument::file(large_md.clone(), path.to_path_buf());
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text.push_str(marker);
+            }
+            doc.mark_blocks_modified();
+            doc.cached_dirty = true;
+            doc
+        };
+
+        let mut rt = runtime();
+        rt.state.open_folder(searched_tmp.path());
+        rt.state.tabs = vec![
+            Tab::document(1, make_dirty_preview(&inside_a, " inside_a_needle")),
+            Tab::document(2, make_dirty_preview(&inside_b, " inside_b_needle")),
+            Tab::document(3, make_dirty_preview(&outside_a, " outside_a_needle")),
+            Tab::document(4, make_dirty_preview(&outside_b, " outside_b_needle")),
+        ];
+        rt.state.active = 0;
+        rt.state.workspace_search.query = rune::TextEdit::new("inside_a_needle");
+
+        let t0 = std::time::Instant::now();
+        rt.state.dispatch_workspace_search_now();
+        let cold = t0.elapsed();
+
+        let warm_iters = 20u32;
+        let t1 = std::time::Instant::now();
+        for _ in 0..warm_iters {
+            rt.state.dispatch_workspace_search_now();
+        }
+        let warm_total = t1.elapsed();
+        rt.state.workspace_search_worker.flush();
+        eprintln!(
+            "DISPATCH_BENCH cold={:?} warm_avg={:?} warm_total={:?}",
+            cold,
+            warm_total / warm_iters,
+            warm_total
+        );
+    }
+
+    #[test]
     fn split_mode_toggle_button_and_shortcut_round_trip() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -47232,6 +47512,143 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    #[test]
+    fn backlinks_panel_virtualizes_large_list_and_memos_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let target_a = root.join("TargetA.md");
+        let target_b = root.join("TargetB.md");
+        std::fs::write(&target_a, "# Target A\n\nBody A.\n").unwrap();
+        std::fs::write(&target_b, "# Target B\n\nBody B.\n").unwrap();
+        let canon_a = std::fs::canonicalize(&target_a).unwrap_or_else(|_| target_a.clone());
+        let canon_b = std::fs::canonicalize(&target_b).unwrap_or_else(|_| target_b.clone());
+
+        let make_entries = |prefix: &str, count: usize| -> Vec<crate::wikilink::BacklinkEntry> {
+            (0..count)
+                .map(|i| crate::wikilink::BacklinkEntry {
+                    source_path: root.join(format!("{prefix}-{i:03}.md")),
+                    source_name: format!("{prefix}-{i:03}.md"),
+                    source_relative: format!("{prefix}-{i:03}.md"),
+                    line_number: i + 1,
+                    byte_offset: 0,
+                    snippet: format!("Reference {prefix} #{i:03}"),
+                })
+                .collect()
+        };
+
+        let entries_a = make_entries("Alpha", 500);
+        let entries_b = make_entries("Beta", 300);
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.link_index.root = Some(root.clone());
+            s.folder_tree.link_index.loaded = true;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.rev = 1;
+            s.folder_tree
+                .link_index
+                .backlinks
+                .insert(canon_a.clone(), entries_a);
+            s.folder_tree
+                .link_index
+                .backlinks
+                .insert(canon_b.clone(), entries_b);
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::file("# Target A\n\nBody A.\n".to_owned(), target_a.clone()),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::file("# Target B\n\nBody B.\n".to_owned(), target_b.clone()),
+                ),
+            ];
+            s.active = 0;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Backlinks;
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Virtualizes 500 backlinks so only visible + overscan rows mount.
+        let mounted_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("backlink-row-"))
+            })
+            .count();
+        assert!(
+            mounted_rows > 0 && mounted_rows < 500,
+            "backlinks panel should virtualize 500 rows, got {mounted_rows}"
+        );
+        assert!(rt.find("backlink-row-0").is_some());
+        assert!(rt.find("backlinks-count").is_some());
+
+        // 2. Unrelated editing frames rebuild zero backlink rows.
+        reset_backlinks_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.insert("\nMore prose.\n");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let edit_rebuilds = backlinks_panel_rebuild_count();
+        assert_eq!(
+            edit_rebuilds, 0,
+            "unrelated editing frame should rebuild 0 backlink rows, got {edit_rebuilds}"
+        );
+
+        // 3. Incrementing link_index.rev rebuilds only visible rows and updates content.
+        reset_backlinks_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(list) = s.folder_tree.link_index.backlinks.get_mut(&canon_a)
+                && let Some(first) = list.first_mut()
+            {
+                first.snippet = "Updated Alpha Snippet".to_owned();
+            }
+            s.folder_tree.link_index.rev = s.folder_tree.link_index.rev.wrapping_add(1);
+        });
+        rt.frame(1.0 / 60.0);
+        let rev_rebuilds = backlinks_panel_rebuild_count();
+        assert!(
+            rev_rebuilds > 0 && rev_rebuilds < 500,
+            "link_index.rev increment should rebuild only visible rows, got {rev_rebuilds}"
+        );
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Updated Alpha Snippet"),
+            "expected updated backlink snippet after link_index.rev increment"
+        );
+
+        // 4. Switching active tab rebuilds visible rows even without changing link_index.rev.
+        reset_backlinks_panel_rebuild_count();
+        rt.update(|s, _| {
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        let tab_rebuilds = backlinks_panel_rebuild_count();
+        assert!(
+            tab_rebuilds > 0 && tab_rebuilds < 300,
+            "switching active tab should rebuild only visible rows for new tab, got {tab_rebuilds}"
+        );
+        let a11y = rt.accessibility_json().to_string();
+        assert!(
+            a11y.contains("Reference Beta #000"),
+            "expected Beta backlinks after switching to TargetB tab"
+        );
+        assert!(
+            !a11y.contains("Updated Alpha Snippet"),
+            "did not expect Alpha backlinks after switching to TargetB tab"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wikilink_open_link_rejects_symlink_escape_without_creating_external_files() {
@@ -52051,6 +52468,218 @@ let badident = wrngfn();
                 "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn refresh_block_metadata_updates_footnote_index_incrementally_for_sparse_and_splice() {
+        let mut md = String::new();
+        for i in 0..80 {
+            md.push_str(&format!("Paragraph {i} without footnotes.\n\n"));
+        }
+        md.push_str("Paragraph with ref[^a].\n\n[^a]: Footnote A definition.\n");
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("footnotes-incremental.md"));
+        doc.switch_to_preview();
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+        assert!(doc.blocks.has_footnote_def("a"));
+        assert!(doc.blocks.has_footnote_ref("a"));
+
+        // 1. PendingMetadataDelta::None must perform zero footnote slot scans and zero rebuilds.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_none = doc.blocks.footnote_index_rev();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_rev(), rev_before_none);
+
+        // 2. Sparse edit without changing footnote labels must scan only 1 slot, not rebuild,
+        //    and keep footnote_index_rev stable.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_noop_sparse = doc.blocks.footnote_index_rev();
+        if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5)
+        {
+            edit.text.push_str(" edited plain text");
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(doc.blocks.footnote_index_rev(), rev_before_noop_sparse);
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 3. Sparse edit adding a new footnote ref updates index incrementally and bumps rev once.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_ref_add = doc.blocks.footnote_index_rev();
+        if let Some(crate::rich_md::EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(5)
+        {
+            edit.text.push_str(" [^b]");
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(
+            doc.blocks.footnote_index_rev(),
+            rev_before_ref_add.wrapping_add(1)
+        );
+        assert!(doc.blocks.has_footnote_ref("b"));
+        assert_eq!(
+            doc.blocks.find_footnote_ref_block_id("b"),
+            doc.blocks.id_at(5)
+        );
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 4. Sparse 1-for-1 splice_slots reusing the same block ID (as in undo/redo) with the same
+        //    footnote label must keep the block indexed and keep rev stable.
+        let ref_idx = 80;
+        let orig_ref_snap = doc
+            .blocks
+            .snapshot_slot(ref_idx)
+            .expect("ref slot snapshot");
+        let orig_ref_id = doc.blocks.id_at(ref_idx).expect("ref block id");
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_reuse = doc.blocks.footnote_index_rev();
+        doc.blocks
+            .splice_slots(ref_idx, 1, vec![orig_ref_snap.clone()]);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(doc.blocks.footnote_index_rev(), rev_before_reuse);
+        assert!(doc.blocks.has_footnote_ref("a"));
+        assert_eq!(
+            doc.blocks.find_footnote_ref_block_id("a"),
+            Some(orig_ref_id)
+        );
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 5. Splice insert of a new FootnoteDef updates index incrementally without rebuild.
+        let new_def_id = doc.alloc_block_id();
+        let new_def = crate::rich_md::EditorBlock::FootnoteDef {
+            id: new_def_id,
+            label: "b".to_owned(),
+            edit: crate::rich_md::new_rich_edit("Footnote B definition.".to_owned(), Vec::new()),
+        };
+        let insert_idx = doc.blocks.len();
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_def_insert = doc.blocks.footnote_index_rev();
+        doc.blocks.splice_blocks(insert_idx, 0, vec![new_def]);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 1);
+        assert_eq!(
+            doc.blocks.footnote_index_rev(),
+            rev_before_def_insert.wrapping_add(1)
+        );
+        assert!(doc.blocks.has_footnote_def("b"));
+        assert_eq!(doc.blocks.find_footnote_def_id("b"), Some(new_def_id));
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // 6. Splice delete of the newly inserted FootnoteDef removes it without scanning any slots.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        let rev_before_def_delete = doc.blocks.footnote_index_rev();
+        doc.blocks.splice_slots(insert_idx, 1, Vec::new());
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 0);
+        assert_eq!(doc.blocks.footnote_index_slot_scan_count(), 0);
+        assert_eq!(
+            doc.blocks.footnote_index_rev(),
+            rev_before_def_delete.wrapping_add(1)
+        );
+        assert!(!doc.blocks.has_footnote_def("b"));
+        assert_eq!(doc.blocks.find_footnote_def_id("b"), None);
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+    }
+
+    #[test]
+    fn refresh_block_metadata_full_and_restore_block_ids_rebuild_footnote_index() {
+        let md = "Intro[^1].\n\nBody.\n\n[^1]: First note.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("footnotes-full.md"));
+        doc.switch_to_preview();
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // Force inconsistent cache lengths so refresh_block_metadata takes the Full fallback arm.
+        doc.cached_row_heights.pop();
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 1);
+        assert_eq!(
+            doc.blocks.footnote_index_slot_scan_count(),
+            doc.blocks.len()
+        );
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // Verify restore_block_ids rebuilds FootnoteIndex with the restored IDs.
+        let restored_ids: Vec<u64> = (0..doc.blocks.len()).map(|i| 500 + i as u64).collect();
+        doc.blocks.reset_footnote_index_rebuild_count();
+        assert!(doc.blocks.restore_block_ids(&restored_ids));
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 1);
+        assert_eq!(doc.blocks.find_footnote_ref_block_id("1"), Some(500));
+        assert_eq!(doc.blocks.find_footnote_def_id("1"), Some(502));
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+
+        // Subsequent refresh_block_metadata handles the PendingMetadataDelta::Full set by restore_block_ids.
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.footnote_index_rebuild_count(), 1);
+        assert!(doc.blocks.footnote_index_matches_rebuild());
+    }
+
+    #[test]
+    fn large_document_structural_footnote_updates_scale_with_delta_not_doc_size() {
+        let mut md = String::with_capacity(64 * 1024);
+        for i in 0..2_000 {
+            if i % 20 == 0 {
+                md.push_str(&format!("Paragraph {i} with footnote[^fn{i}].\n\n"));
+            } else {
+                md.push_str(&format!("Paragraph {i} body text.\n\n"));
+            }
+        }
+        md.push_str("[^fn0]: Root note.\n");
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("large-footnotes.md"));
+        doc.switch_to_preview();
+        let total_blocks = doc.blocks.len();
+        assert!(total_blocks >= 2_000);
+
+        // Perform a structural splice inserting 2 blocks in the middle of the 2,000+ block doc.
+        let id1 = doc.alloc_block_id();
+        let id2 = doc.alloc_block_id();
+        let b1 = crate::rich_md::EditorBlock::Rich {
+            id: id1,
+            kind: crate::rich_md::RichBlockKind::Paragraph,
+            edit: crate::rich_md::new_rich_edit("Inserted[^new_note].".to_owned(), Vec::new()),
+        };
+        let b2 = crate::rich_md::EditorBlock::FootnoteDef {
+            id: id2,
+            label: "new_note".to_owned(),
+            edit: crate::rich_md::new_rich_edit("Inserted definition.".to_owned(), Vec::new()),
+        };
+
+        doc.blocks.reset_footnote_index_rebuild_count();
+        doc.blocks.reset_footnote_index_slot_scan_count();
+        doc.blocks.splice_blocks(1_000, 0, vec![b1, b2]);
+        doc.refresh_block_metadata();
+
+        assert_eq!(
+            doc.blocks.footnote_index_rebuild_count(),
+            0,
+            "structural splice on large document must not rebuild full footnote index"
+        );
+        assert_eq!(
+            doc.blocks.footnote_index_slot_scan_count(),
+            2,
+            "structural splice of 2 blocks must scan only 2 slots, not {total_blocks}"
+        );
+        assert!(doc.blocks.has_footnote_ref("new_note"));
+        assert!(doc.blocks.has_footnote_def("new_note"));
+        assert_eq!(doc.blocks.find_footnote_ref_block_id("new_note"), Some(id1));
+        assert_eq!(doc.blocks.find_footnote_def_id("new_note"), Some(id2));
+        assert!(doc.blocks.footnote_index_matches_rebuild());
     }
 
     #[test]
