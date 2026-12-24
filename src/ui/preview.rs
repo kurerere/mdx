@@ -6057,6 +6057,37 @@ pub(crate) fn source_content(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn source_content_with_notice(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    height: f32,
+    focus_mode: bool,
+    typewriter_mode: bool,
+    drawer_spring: Spring,
+    reduced_motion: bool,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+    top_notice: Option<El>,
+) -> El {
+    source_content_inner(
+        document,
+        tab_id,
+        lang,
+        k,
+        height,
+        focus_mode,
+        typewriter_mode,
+        drawer_spring,
+        reduced_motion,
+        "content-pane",
+        None,
+        wikilink_popup,
+        top_notice,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn source_content_with_key(
     document: &OpenDocument,
     tab_id: u64,
@@ -6070,6 +6101,39 @@ pub(crate) fn source_content_with_key(
     pane_key: impl Into<String>,
     pane_slot: Option<ActivePane>,
     wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+) -> El {
+    source_content_inner(
+        document,
+        tab_id,
+        lang,
+        k,
+        height,
+        focus_mode,
+        typewriter_mode,
+        drawer_spring,
+        reduced_motion,
+        pane_key,
+        pane_slot,
+        wikilink_popup,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn source_content_inner(
+    document: &OpenDocument,
+    tab_id: u64,
+    lang: Language,
+    k: &Kit,
+    height: f32,
+    focus_mode: bool,
+    typewriter_mode: bool,
+    drawer_spring: Spring,
+    reduced_motion: bool,
+    pane_key: impl Into<String>,
+    pane_slot: Option<ActivePane>,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+    top_notice: Option<El>,
 ) -> El {
     let scope_key = |base: &str| -> String {
         match pane_slot {
@@ -6243,6 +6307,17 @@ pub(crate) fn source_content_with_key(
         k.elevate(shell, k.elevation.input())
     };
     let top_pad = if pane_slot.is_some() { 12.0 } else { 48.0 };
+    let mut inner = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(top_pad)
+        .px(18.0)
+        .pb(18.0)
+        .gap(8.0);
+    if let Some(notice) = top_notice {
+        inner = inner.child(row().w_full().pr(36.0).child(notice));
+    }
     let mut pane = col()
         .key(pane_key.into())
         .motion(drawer_spring)
@@ -6250,16 +6325,7 @@ pub(crate) fn source_content_with_key(
         .min_w(0.0)
         .h_full()
         .fill(k.c.page)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .pt(top_pad)
-                .px(18.0)
-                .pb(18.0)
-                .child(shell),
-        );
+        .child(inner.child(shell));
     if document.edit.focused {
         let hint_pill = row()
             .key(scope_key("source-editor-exit-hint-pill"))

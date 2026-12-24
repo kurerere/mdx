@@ -53311,6 +53311,189 @@ Second body.
     }
 
     #[test]
+    fn mode_toggle_in_split_view_matches_preview_transition_and_a11y() {
+        for lang in [Language::En, Language::Zh] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.appearance.language = lang;
+                if let Some(doc) = s.active_document_mut() {
+                    doc.switch_to_split_with_tx(tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+
+            let t = crate::i18n::strings(lang);
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Split);
+            assert!(rt.find("split-pane").is_some());
+
+            let toggle_el = element_info(&rt, "mode-toggle");
+            assert_eq!(toggle_el.label.as_deref(), Some(t.source));
+            assert!(
+                toggle_el
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains(t.preview)),
+                "mode-toggle tooltip in Split View should advertise Preview ({lang:?}): {:?}",
+                toggle_el.help
+            );
+
+            let split_tree = rt.accessibility_json();
+            let toggle_a11y =
+                find_a11y_node(&split_tree, "mode-toggle").expect("mode-toggle in split");
+            assert_eq!(toggle_a11y["role"], "button");
+            assert_eq!(toggle_a11y["name"], t.source);
+            assert!(a11y_states(toggle_a11y).contains(&"checked"));
+
+            // Clicking mode-toggle in Split View switches directly to Preview.
+            click(&mut rt, "mode-toggle");
+            rt.frame(1.0 / 60.0);
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+
+            let preview_el = element_info(&rt, "mode-toggle");
+            assert!(
+                preview_el
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains(t.source)),
+                "mode-toggle tooltip in Preview should advertise Source ({lang:?}): {:?}",
+                preview_el.help
+            );
+            let preview_tree = rt.accessibility_json();
+            let preview_a11y =
+                find_a11y_node(&preview_tree, "mode-toggle").expect("mode-toggle in preview");
+            assert_eq!(preview_a11y["name"], t.source);
+            assert!(a11y_states(preview_a11y).contains(&"unchecked"));
+        }
+    }
+
+    #[test]
+    fn narrow_split_view_shows_paused_toggle_and_inline_fallback_notice() {
+        for lang in [Language::En, Language::Zh] {
+            let t = crate::i18n::strings(lang);
+
+            // 1. Narrow viewport (< 560px) with sidebar closed.
+            let mut narrow_state = State::default();
+            narrow_state.appearance.language = lang;
+            narrow_state.open_document_in_tab(OpenDocument::new(
+                TEST_SAMPLE.to_owned(),
+                DocumentOrigin::Untitled,
+            ));
+            let mut narrow_rt = Runtime::new(
+                narrow_state,
+                view,
+                (520.0, 600.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            narrow_rt.update(|s, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.switch_to_split_with_tx(tx);
+                }
+            });
+            narrow_rt.frame(1.0 / 60.0);
+
+            assert_eq!(open_document(&narrow_rt.state).mode, DocumentMode::Split);
+            assert!(narrow_rt.find("split-pane").is_none());
+            assert!(narrow_rt.find("split-ratio-presets").is_none());
+            assert!(narrow_rt.find("split-toggle-paused-dot").is_some());
+
+            let split_btn = element_info(&narrow_rt, "split-toggle");
+            assert!(
+                split_btn
+                    .help
+                    .as_deref()
+                    .is_some_and(|h| h.contains(t.split_paused_tooltip)),
+                "paused split-toggle tooltip should explain 560 px threshold ({lang:?}): {:?}",
+                split_btn.help
+            );
+
+            let tree = narrow_rt.accessibility_json();
+            let split_a11y = find_a11y_node(&tree, "split-toggle").expect("split-toggle a11y node");
+            assert!(a11y_states(split_a11y).contains(&"unchecked"));
+            assert_eq!(split_a11y["description"], t.split_paused_tooltip);
+
+            let notice = element_info(&narrow_rt, "split-fallback-notice");
+            assert_eq!(notice.role, "status");
+            assert_eq!(notice.label.as_deref(), Some(t.split_paused_notice));
+            assert_in_viewport(&notice, (520.0, 600.0));
+            let rail = element_info(&narrow_rt, "document-action-rail");
+            assert!(
+                notice.rect[0] + notice.rect[2] <= rail.rect[0] + 0.5,
+                "fallback notice must not overlap document-action-rail ({lang:?}): notice={:?}, rail={:?}",
+                notice.rect,
+                rail.rect
+            );
+            assert!(narrow_rt.find("split-fallback-close-sidebar").is_none());
+            assert!(narrow_rt.find("split-fallback-preview").is_some());
+
+            // Widening the viewport back to >= 560px resumes Split View automatically.
+            narrow_rt.set_viewport((900.0, 600.0), 1.0);
+            narrow_rt.frame(1.0 / 60.0);
+            assert_eq!(open_document(&narrow_rt.state).mode, DocumentMode::Split);
+            assert!(narrow_rt.find("split-pane").is_some());
+            assert!(narrow_rt.find("split-ratio-presets").is_some());
+            assert!(narrow_rt.find("split-fallback-notice").is_none());
+            assert!(narrow_rt.find("split-toggle-paused-dot").is_none());
+            let wide_tree = narrow_rt.accessibility_json();
+            let wide_split_a11y =
+                find_a11y_node(&wide_tree, "split-toggle").expect("wide split-toggle a11y");
+            assert!(a11y_states(wide_split_a11y).contains(&"checked"));
+
+            // Narrow again and click quick action to switch to Preview.
+            narrow_rt.set_viewport((520.0, 600.0), 1.0);
+            narrow_rt.frame(1.0 / 60.0);
+            assert!(narrow_rt.find("split-fallback-preview").is_some());
+            click(&mut narrow_rt, "split-fallback-preview");
+            narrow_rt.frame(1.0 / 60.0);
+            assert_eq!(open_document(&narrow_rt.state).mode, DocumentMode::Preview);
+            assert!(narrow_rt.find("split-fallback-notice").is_none());
+
+            // 2. Sidebar narrowing the pane below 560px offers one-click sidebar close to resume Split View.
+            let mut sidebar_state = State::default();
+            sidebar_state.appearance.language = lang;
+            sidebar_state.sidebar_open = true;
+            sidebar_state.outline_width = 240.0;
+            sidebar_state.open_document_in_tab(OpenDocument::new(
+                TEST_SAMPLE.to_owned(),
+                DocumentOrigin::Untitled,
+            ));
+            let mut sidebar_rt = Runtime::new(
+                sidebar_state,
+                view,
+                (720.0, 600.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            sidebar_rt.update(|s, tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.switch_to_split_with_tx(tx);
+                }
+            });
+            sidebar_rt.frame(1.0 / 60.0);
+
+            assert!(sidebar_rt.state.sidebar_open);
+            assert_eq!(open_document(&sidebar_rt.state).mode, DocumentMode::Split);
+            assert!(sidebar_rt.find("split-pane").is_none());
+            assert!(sidebar_rt.find("split-fallback-notice").is_some());
+            let close_sidebar_btn = element_info(&sidebar_rt, "split-fallback-close-sidebar");
+            assert_in_viewport(&close_sidebar_btn, (720.0, 600.0));
+
+            click(&mut sidebar_rt, "split-fallback-close-sidebar");
+            sidebar_rt.frame(1.0 / 60.0);
+            assert!(!sidebar_rt.state.sidebar_open);
+            assert_eq!(open_document(&sidebar_rt.state).mode, DocumentMode::Split);
+            assert!(sidebar_rt.find("split-pane").is_some());
+            assert!(sidebar_rt.find("split-ratio-presets").is_some());
+            assert!(sidebar_rt.find("split-fallback-notice").is_none());
+            assert!(sidebar_rt.find("split-toggle-paused-dot").is_none());
+        }
+    }
+
+    #[test]
     fn pending_navigation_async_backlink_preserves_previous_tab_and_jumps_on_open() {
         let dir = tempfile::tempdir().unwrap();
         let origin_path = dir.path().join("origin.md");
