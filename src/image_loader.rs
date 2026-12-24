@@ -340,6 +340,99 @@ fn validate_remote_image_url(url: &str, policy: &RemoteImagePolicy) -> Result<()
     Ok(())
 }
 
+fn is_blocked_local_network_or_device_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\') {
+        return true;
+    }
+    if bytes.len() >= 4
+        && matches!(bytes[0], b'/' | b'\\')
+        && bytes[1] == b'?'
+        && bytes[2] == b'?'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = Path::new(raw).components().next() {
+            match prefix.kind() {
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
+                    return true;
+                }
+                Prefix::Verbatim(verbatim) => {
+                    let s = verbatim.to_string_lossy();
+                    if s.eq_ignore_ascii_case("UNC")
+                        || s.as_bytes().get(..4).is_some_and(|head| {
+                            head.eq_ignore_ascii_case(b"UNC\\")
+                                || head.eq_ignore_ascii_case(b"UNC/")
+                        })
+                    {
+                        return true;
+                    }
+                }
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+            }
+        }
+    }
+    false
+}
+
+fn parse_local_file_uri(trimmed: &str, scheme_len: usize) -> Result<PathBuf, ImageLoadError> {
+    let after_double_slash = &trimmed[scheme_len + 3..];
+    if after_double_slash.is_empty() {
+        return Err(ImageLoadError::InvalidUrl(
+            "missing path in file URL".to_owned(),
+        ));
+    }
+    if after_double_slash.starts_with('\\') {
+        return Err(ImageLoadError::BlockedHost(trimmed.to_owned()));
+    }
+
+    let rest = if let Some(rest) = after_double_slash.strip_prefix('/') {
+        rest
+    } else {
+        let (authority, remainder) = match after_double_slash.find(['/', '\\']) {
+            Some(idx) => (&after_double_slash[..idx], Some(&after_double_slash[idx..])),
+            None => (after_double_slash, None),
+        };
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return Err(ImageLoadError::BlockedHost(authority.to_owned()));
+        }
+        match remainder.and_then(|r| r.strip_prefix('/')) {
+            Some(rest) => rest,
+            None => {
+                return Err(ImageLoadError::InvalidUrl(
+                    "missing path in file URL".to_owned(),
+                ));
+            }
+        }
+    };
+
+    if rest.is_empty() {
+        return Err(ImageLoadError::InvalidUrl(
+            "missing path in file URL".to_owned(),
+        ));
+    }
+
+    let local = if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        decode_percent_spaces(rest)
+    } else {
+        format!("/{}", decode_percent_spaces(rest))
+    };
+
+    if is_blocked_local_network_or_device_path(rest)
+        || is_blocked_local_network_or_device_path(&local)
+    {
+        return Err(ImageLoadError::BlockedHost(trimmed.to_owned()));
+    }
+
+    Ok(PathBuf::from(local))
+}
+
 pub(crate) fn resolve_image_source(
     raw_url: &str,
     doc_path: Option<&Path>,
@@ -356,29 +449,21 @@ pub(crate) fn resolve_image_source(
             return Ok(ImageSourceKey::Remote(trimmed.to_owned()));
         }
         if scheme.eq_ignore_ascii_case("file") {
-            let local = if let Some(rest) = trimmed
-                .strip_prefix("file:///")
-                .or_else(|| trimmed.strip_prefix("FILE:///"))
-            {
-                if rest.as_bytes().get(1) == Some(&b':') {
-                    decode_percent_spaces(rest)
-                } else {
-                    format!("/{}", decode_percent_spaces(rest))
-                }
-            } else if let Some(rest) = trimmed
-                .strip_prefix("file://")
-                .or_else(|| trimmed.strip_prefix("FILE://"))
-            {
-                decode_percent_spaces(rest)
-            } else {
-                trimmed.to_owned()
-            };
-            return Ok(ImageSourceKey::Local(PathBuf::from(local)));
+            let local = parse_local_file_uri(trimmed, scheme.len())?;
+            return Ok(ImageSourceKey::Local(local));
         }
         return Err(ImageLoadError::UnsupportedScheme(scheme.to_owned()));
     }
 
+    if is_blocked_local_network_or_device_path(trimmed) {
+        return Err(ImageLoadError::BlockedHost(trimmed.to_owned()));
+    }
+
     let decoded = decode_percent_spaces(trimmed);
+    if is_blocked_local_network_or_device_path(&decoded) {
+        return Err(ImageLoadError::BlockedHost(trimmed.to_owned()));
+    }
+
     let candidate = PathBuf::from(&decoded);
     if candidate.is_absolute() {
         Ok(ImageSourceKey::Local(candidate))
@@ -2298,5 +2383,106 @@ mod tests {
             loader.peek(&url_404, None)
         );
         server.join().expect("join 404 server");
+    }
+
+    #[test]
+    fn resolve_image_source_and_loader_reject_unc_device_and_network_file_uris() {
+        let policy = RemoteImagePolicy::default();
+        let doc_path = Path::new("/tmp/untrusted.md");
+        let blocked_sources = [
+            "//example.invalid/share/probe.png",
+            r"\\example.invalid\share\probe.png",
+            r"/\example.invalid/share/probe.png",
+            r"\/example.invalid/share/probe.png",
+            r"\\?\UNC\example.invalid\share\probe.png",
+            r"\\.\pipe\probe",
+            r"\??\UNC\example.invalid\share\probe.png",
+            "file:////example.invalid/share/probe.png",
+            r"file://\\example.invalid\share\probe.png",
+            r"file:///\\example.invalid\share\probe.png",
+            "file://example.invalid/share/probe.png",
+            "FILE://example.invalid/share/probe.png",
+            "File://localhost//example.invalid/share/probe.png",
+            r"File://localhost/\example.invalid\share\probe.png",
+            "//169.254.169.254/share/probe.png",
+            r"<\\example.invalid\share\probe.png>",
+            "file://",
+            "file:///",
+            "file://localhost",
+            "file://localhost/",
+        ];
+
+        for url in blocked_sources {
+            assert!(
+                resolve_image_source(url, None, &policy).is_err(),
+                "expected {url} to be rejected without doc_path"
+            );
+            assert!(
+                resolve_image_source(url, Some(doc_path), &policy).is_err(),
+                "expected {url} to be rejected with doc_path"
+            );
+            let loader = ImageLoader::new();
+            let state = loader.get_or_request(url, Some(doc_path), None);
+            assert!(
+                matches!(state, ImageLoadState::Failed(_)),
+                "expected immediate failure for {url}, got {state:?}"
+            );
+            loader.flush();
+            assert_eq!(
+                loader.jobs_completed(),
+                0,
+                "blocked source {url} must not enqueue a worker job"
+            );
+            assert_eq!(
+                loader.last_worker_thread_id(),
+                None,
+                "blocked source {url} must not spawn or wake a worker thread"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_image_source_preserves_valid_local_paths_and_local_file_uris() {
+        let policy = RemoteImagePolicy::default();
+        let doc_path = Path::new("/tmp/docs/readme.md");
+
+        assert_eq!(
+            resolve_image_source("assets/pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from(
+                "/tmp/docs/assets/pic.png"
+            )))
+        );
+        assert_eq!(
+            resolve_image_source("assets/my%20pic.png", None, &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("assets/my pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source("/tmp/pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("/tmp/pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source(r"C:\dir\pic.png", None, &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from(r"C:\dir\pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source("file:///tmp/my%20pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("/tmp/my pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source("File:///tmp/pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("/tmp/pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source("file:///C:/dir/pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("C:/dir/pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source("file://localhost/tmp/pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("/tmp/pic.png")))
+        );
+        assert_eq!(
+            resolve_image_source("FILE://LOCALHOST/C:/dir/pic.png", Some(doc_path), &policy),
+            Ok(ImageSourceKey::Local(PathBuf::from("C:/dir/pic.png")))
+        );
     }
 }
