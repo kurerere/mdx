@@ -6,6 +6,7 @@ pub(crate) mod preview;
 pub(crate) mod titlebar;
 
 pub(crate) use a11y::*;
+pub(crate) use titlebar::scaled_dialog_width;
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
@@ -514,6 +515,15 @@ pub(crate) static MORE_HORIZONTAL_ICON: Icon = Icon {
         r#"<circle cx="3.5" cy="8" r="1.25" fill="currentColor"/>"#,
         r#"<circle cx="8" cy="8" r="1.25" fill="currentColor"/>"#,
         r#"<circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>"#,
+    ),
+};
+
+pub(crate) static COMMAND_PALETTE_ICON: Icon = Icon {
+    name: "mdx-command-palette",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M8 9.5L11 12L8 14.5M12.5 14.5H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
     ),
 };
 

@@ -49447,6 +49447,348 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn scaled_dialog_width_clamps_narrow_and_preserves_desktop() {
+        let k1 = crate::ui::kit_with_scale(false, 1.0);
+        let k2 = crate::ui::kit_with_scale(false, 2.0);
+
+        // Desktop 1280x800 at 100% scale preserves base widths.
+        assert_eq!(
+            crate::ui::titlebar::scaled_dialog_width(&k1, 420.0, [1280.0, 800.0]),
+            420.0
+        );
+        assert_eq!(
+            crate::ui::titlebar::scaled_dialog_width(&k1, 780.0, [1280.0, 800.0]),
+            780.0
+        );
+
+        // Narrow 320px viewport clamps to 288px (320 - 32) at both 100% and 200% scale.
+        assert_eq!(
+            crate::ui::titlebar::scaled_dialog_width(&k1, 420.0, [320.0, 600.0]),
+            288.0
+        );
+        assert_eq!(
+            crate::ui::titlebar::scaled_dialog_width(&k2, 420.0, [320.0, 600.0]),
+            288.0
+        );
+        assert_eq!(
+            crate::ui::titlebar::scaled_dialog_width(&k2, 780.0, [320.0, 600.0]),
+            288.0
+        );
+
+        // Ultra-narrow viewport (< 280px) never exceeds viewport width.
+        assert_eq!(
+            crate::ui::titlebar::scaled_dialog_width(&k2, 420.0, [260.0, 600.0]),
+            260.0
+        );
+    }
+
+    #[test]
+    fn narrow_320px_200pct_updater_dialogs_fit_viewport_without_clipping() {
+        let narrow_size = (320.0, 600.0);
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            narrow_size,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt.set_system_text_scale(2.0);
+        let release = make_a11y_test_release();
+
+        // 1. ConfirmUpdate
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.updater.phase = updater::UpdatePhase::Available(release.clone());
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmUpdate);
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "update-notes",
+            "update-confirm-later",
+            "update-confirm-start",
+        ] {
+            assert_in_viewport(&element_info(&rt, key), narrow_size);
+        }
+
+        // 2. Downloading
+        rt.update(|s, _| {
+            s.updater.phase = updater::UpdatePhase::Downloading {
+                release: release.clone(),
+                downloaded: 5_000_000,
+                total: Some(10_000_000),
+            };
+            s.updater.display_progress = 0.5;
+            s.updater.dialog = Some(updater::UpdateDialogKind::Downloading);
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "update-dialog-progress-bar",
+            "update-dialog-progress-status",
+            "update-download-cancel",
+            "update-download-hide",
+        ] {
+            assert_in_viewport(&element_info(&rt, key), narrow_size);
+        }
+
+        // 3. ConfirmRestart
+        rt.update(|s, _| {
+            s.updater.set_ready_for_test(release.clone());
+            s.updater.dialog = Some(updater::UpdateDialogKind::ConfirmRestart);
+        });
+        rt.frame(1.0 / 60.0);
+        for key in ["update-restart-later", "update-confirm-restart"] {
+            assert_in_viewport(&element_info(&rt, key), narrow_size);
+        }
+
+        // 4. Error
+        rt.update(|s, _| {
+            s.updater.phase = updater::UpdatePhase::Failed {
+                release: release.clone(),
+                error: updater::UpdateError::from_download_error("network error".to_owned()),
+            };
+            s.updater.dialog = Some(updater::UpdateDialogKind::Error);
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "update-error-message",
+            "update-error-open",
+            "update-error-close",
+            "update-error-retry",
+        ] {
+            assert_in_viewport(&element_info(&rt, key), narrow_size);
+        }
+
+        // 5. Changelog
+        rt.update(|s, _| {
+            s.updater.dialog = None;
+            s.updater.changelog = Some(updater::PendingChangelog {
+                from_version: Some("0.2.0".to_owned()),
+                version: "0.3.0".to_owned(),
+                tag: "v0.3.0".to_owned(),
+                notes: "Changelog notes".to_owned(),
+                html_url: "https://example.com/releases/v0.3.0".to_owned(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "changelog-notes",
+            "changelog-open-release",
+            "changelog-dismiss",
+        ] {
+            assert_in_viewport(&element_info(&rt, key), narrow_size);
+        }
+    }
+
+    #[test]
+    fn format_toolbar_clears_caret_and_titlebar_at_100_and_200_percent() {
+        for scale in [1.0_f32, 2.0] {
+            let mut rt = Runtime::new(
+                State::default(),
+                view,
+                DEFAULT_WINDOW_SIZE,
+                Env {
+                    system_dark: false,
+                    scale,
+                },
+            );
+            rt.set_system_text_scale(scale);
+            let md = "# Top Heading\n\nFirst paragraph near the top.\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph with selectable text.\n";
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                s.tabs = vec![Tab::document(
+                    1,
+                    OpenDocument::file(md.to_owned(), PathBuf::from("format-clearance.md")),
+                )];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+
+            let para_ids: Vec<u64> = {
+                let doc = open_document(&rt.state);
+                (0..doc.blocks.len())
+                    .filter_map(|i| {
+                        let id = doc.blocks.id_at(i)?;
+                        doc.blocks
+                            .with_block(i, doc.focused_block, |b| {
+                                matches!(
+                                    b,
+                                    EditorBlock::Rich {
+                                        kind: RichBlockKind::Paragraph,
+                                        ..
+                                    }
+                                )
+                                .then_some(id)
+                            })
+                            .flatten()
+                    })
+                    .collect()
+            };
+            assert!(para_ids.len() >= 2);
+
+            let top_clamp = crate::app::scaled_titlebar_height(scale) + 8.0;
+            for &pid in &[para_ids[0], *para_ids.last().unwrap()] {
+                rt.update(|s, _| {
+                    let doc = s.active_document_mut().unwrap();
+                    doc.focus_rich_block(pid, None);
+                    if let Some(EditorBlock::Rich { edit, .. }) =
+                        doc.blocks.materialize_by_id_mut(pid)
+                    {
+                        let end = edit.text.len().min(8);
+                        edit.set_selection(0, end);
+                        edit.focused = true;
+                    }
+                });
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+
+                let bold_btn = element_info(&rt, "format-bold");
+                let editor_el = element_info(&rt, &format!("rich-block-{pid}"));
+                let toolbar_top = bold_btn.rect[1] - 4.0;
+                let toolbar_bottom = bold_btn.rect[1] + bold_btn.rect[3] + 4.0;
+
+                assert!(
+                    toolbar_top >= top_clamp - 1.0,
+                    "scale={scale}, pid={pid}: toolbar top {toolbar_top} must stay >= top_clamp {top_clamp}"
+                );
+                let clears_above = toolbar_bottom <= editor_el.rect[1] + 1.0;
+                let clears_below = toolbar_top >= editor_el.rect[1] + editor_el.rect[3] - 1.0;
+                assert!(
+                    clears_above || clears_below,
+                    "scale={scale}, pid={pid}: toolbar [{toolbar_top}, {toolbar_bottom}] overlaps editor line [{}, {}]",
+                    editor_el.rect[1],
+                    editor_el.rect[1] + editor_el.rect[3]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_dialog_reflows_at_320px_200pct_and_preserves_desktop_layout() {
+        // 1. Narrow 320px viewport at 200% text scale.
+        let narrow_size = (320.0, 600.0);
+        let mut narrow = Runtime::new(
+            State::default(),
+            view,
+            narrow_size,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        narrow.set_system_text_scale(2.0);
+        narrow.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_settings();
+        });
+        narrow.frame(1.0 / 60.0);
+
+        let panel = element_info(&narrow, "settings-panel");
+        let sidebar = element_info(&narrow, "settings-sidebar");
+        let content = element_info(&narrow, "settings-content");
+        let code_row = element_info(&narrow, "setting-code-font");
+        let base_row = element_info(&narrow, "setting-base-font");
+        let code_picker = element_info(&narrow, "code-font-picker-trigger");
+        let base_picker = element_info(&narrow, "base-font-picker-trigger");
+
+        assert_in_viewport(&panel, narrow_size);
+        assert!(
+            panel.rect[2] <= 289.0,
+            "narrow settings panel width should clamp to 288px, got {}",
+            panel.rect[2]
+        );
+        // Stacked navigation: sidebar sits above content.
+        assert!(
+            sidebar.rect[1] + sidebar.rect[3] <= content.rect[1] + 2.0,
+            "narrow sidebar {:?} must stack above content {:?}",
+            sidebar.rect,
+            content.rect
+        );
+        // Font pickers stay within content bounds and stack below their row top (label).
+        for (name, row_el, picker_el) in [
+            ("code-font-picker", &code_row, &code_picker),
+            ("base-font-picker", &base_row, &base_picker),
+        ] {
+            assert!(
+                picker_el.rect[0] >= content.rect[0] - 0.5
+                    && picker_el.rect[0] + picker_el.rect[2]
+                        <= content.rect[0] + content.rect[2] + 0.5,
+                "{name} {:?} must stay within settings-content {:?}",
+                picker_el.rect,
+                content.rect
+            );
+            assert!(
+                picker_el.rect[1] > row_el.rect[1] + 10.0,
+                "{name} {:?} must stack below its label in row {:?}",
+                picker_el.rect,
+                row_el.rect
+            );
+        }
+
+        // 2. Desktop 1280x800 at 100% text scale preserves two-column layout and 780px width.
+        let mut desktop = runtime();
+        desktop.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_settings();
+        });
+        desktop.frame(1.0 / 60.0);
+
+        let d_panel = element_info(&desktop, "settings-panel");
+        let d_sidebar = element_info(&desktop, "settings-sidebar");
+        let d_content = element_info(&desktop, "settings-content");
+        let d_code_picker = element_info(&desktop, "code-font-picker-trigger");
+
+        assert!(
+            (d_panel.rect[2] - 780.0).abs() < 1.0,
+            "desktop settings panel width should remain 780px, got {}",
+            d_panel.rect[2]
+        );
+        assert!(
+            d_sidebar.rect[0] + d_sidebar.rect[2] <= d_content.rect[0] + 2.0,
+            "desktop sidebar {:?} must sit to the left of content {:?}",
+            d_sidebar.rect,
+            d_content.rect
+        );
+        assert!(
+            (d_code_picker.rect[2] - 240.0).abs() < 1.0,
+            "desktop font picker width should remain 240px, got {}",
+            d_code_picker.rect[2]
+        );
+    }
+
+    #[test]
+    fn empty_actions_fits_within_320px_viewport_at_200_percent() {
+        let narrow_size = (320.0, 600.0);
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            narrow_size,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt.set_system_text_scale(2.0);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        for key in [
+            "empty-actions",
+            "open-button",
+            "open-folder-button",
+            "new-document",
+        ] {
+            let el = element_info(&rt, key);
+            assert_in_viewport(&el, narrow_size);
+        }
+    }
+
+    #[test]
     fn block_editor_exit_restores_focus_to_parent_cards() {
         settings::register_bundled_fonts();
         let mut rt = Runtime::new(
@@ -50243,5 +50585,95 @@ See ![inline icon](icons/star.png) inside a prose sentence.
                 "file-delete-confirm-accept must match recovery-prompt-discard fill in {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn titlebar_command_palette_trigger_opens_commands_mode_and_restores_focus() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Visible on empty tab with localized label + shortcut tooltip.
+        let sc = rt
+            .state
+            .shortcuts
+            .label(crate::shortcuts::ShortcutAction::CommandPalette);
+        let btn_en = element_info(&rt, "command-palette-button");
+        assert_in_viewport(&btn_en, DEFAULT_WINDOW_SIZE);
+        assert_eq!(btn_en.label.as_deref(), Some("Command Palette"));
+        assert_eq!(
+            btn_en.help.as_deref(),
+            Some(format!("Command Palette ({sc})").as_str())
+        );
+
+        let tab_actions = element_info(&rt, "tab-actions-button");
+        assert!(
+            tab_actions.rect[0] + tab_actions.rect[2] <= btn_en.rect[0] + 0.5,
+            "tab-actions-button must not overlap command-palette-button: tab_actions={:?}, cmd_btn={:?}",
+            tab_actions.rect,
+            btn_en.rect
+        );
+
+        // Clicking opens Command Palette in Commands mode on empty tab.
+        click(&mut rt, "command-palette-button");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .command_palette
+                .as_ref()
+                .map(crate::palette::CommandPaletteState::mode),
+            Some(crate::palette::CommandPaletteMode::Commands)
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-input"));
+
+        // Pressing Escape dismisses and restores focus to the trigger button.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-button"));
+
+        // Switch to a document tab and Chinese UI; verify localized label/tooltip and Escape restore.
+        rt.update(|s, _| {
+            s.appearance.language = Language::Zh;
+            s.tabs = vec![Tab::document(
+                2,
+                OpenDocument::new("# Doc\n".to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let btn_zh = element_info(&rt, "command-palette-button");
+        assert_in_viewport(&btn_zh, DEFAULT_WINDOW_SIZE);
+        assert_eq!(btn_zh.label.as_deref(), Some("命令面板"));
+        assert_eq!(
+            btn_zh.help.as_deref(),
+            Some(format!("命令面板 ({sc})").as_str())
+        );
+
+        click(&mut rt, "command-palette-button");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .command_palette
+                .as_ref()
+                .map(crate::palette::CommandPaletteState::mode),
+            Some(crate::palette::CommandPaletteMode::Commands)
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-button"));
     }
 }
