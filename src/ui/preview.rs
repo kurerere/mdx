@@ -578,27 +578,34 @@ fn rich_focused_field(
         .on_submit(move |s: &mut State, tx| handle_rich_submit(s, block_id, tx))
 }
 
-fn active_wikilink_candidates_for_target(
+fn active_wikilink_query_for_target(
     s: &State,
     expected_block_id: Option<u64>,
-) -> Option<(
-    crate::wikilink::WikiLinkQuery,
-    Vec<crate::wikilink::WikiLinkCandidate>,
-)> {
+) -> Option<crate::wikilink::WikiLinkQuery> {
     s.folder_tree.root.as_ref()?;
     let (query_block_id, wiki_q) = crate::wikilink::active_doc_wikilink_query(s)?;
     if query_block_id != expected_block_id {
         return None;
     }
+    Some(wiki_q)
+}
+
+fn active_wikilink_candidates_for_target(
+    s: &State,
+    expected_block_id: Option<u64>,
+) -> Option<(
+    crate::wikilink::WikiLinkQuery,
+    std::sync::Arc<[crate::wikilink::WikiLinkCandidate]>,
+)> {
+    let wiki_q = active_wikilink_query_for_target(s, expected_block_id)?;
     let active_canon = s
         .active_document()
         .and_then(OpenDocument::canonical_path)
         .map(Path::to_path_buf);
-    let cands = crate::wikilink::filter_wikilink_candidates(
-        &s.folder_tree.link_index.notes,
-        &wiki_q.query,
-        active_canon.as_deref(),
-    );
+    let cands = s
+        .folder_tree
+        .link_index
+        .filtered_candidates(&wiki_q.query, active_canon.as_deref());
     Some((wiki_q, cands))
 }
 
@@ -631,13 +638,15 @@ fn handle_wikilink_autocomplete_key(
     require_unmodified_escape: bool,
     tx: &mut Tx,
 ) -> bool {
-    let Some((wiki_q, cands)) = active_wikilink_candidates_for_target(s, expected_block_id) else {
-        return false;
-    };
-
     let unmodified_escape =
         !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.logo;
-    if ev.key == Key::Escape && (!require_unmodified_escape || unmodified_escape) {
+    if ev.key == Key::Escape {
+        if require_unmodified_escape && !unmodified_escape {
+            return false;
+        }
+        let Some(wiki_q) = active_wikilink_query_for_target(s, expected_block_id) else {
+            return false;
+        };
         s.clear_overlay_focus(crate::app::OverlayKind::WikiLinkAutocomplete);
         if let Some(doc) = s.active_document_mut() {
             doc.wikilink_dismissed = Some((expected_block_id, wiki_q.trigger_start));
@@ -645,6 +654,19 @@ fn handle_wikilink_autocomplete_key(
         return true;
     }
 
+    let complete_key = (ev.key == Key::Tab || (complete_on_enter && ev.key == Key::Enter))
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.logo;
+    let nav_key = matches!(ev.key, Key::Down | Key::Up);
+    if !nav_key && !complete_key {
+        return false;
+    }
+
+    let Some((wiki_q, cands)) = active_wikilink_candidates_for_target(s, expected_block_id) else {
+        return false;
+    };
     if cands.is_empty() {
         return false;
     }
@@ -674,12 +696,7 @@ fn handle_wikilink_autocomplete_key(
         return true;
     }
 
-    let complete_key = ev.key == Key::Tab || (complete_on_enter && ev.key == Key::Enter);
-    if complete_key && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
-        return apply_selected_wikilink_completion(s, expected_block_id, &wiki_q, &cands, tx);
-    }
-
-    false
+    apply_selected_wikilink_completion(s, expected_block_id, &wiki_q, &cands, tx)
 }
 
 fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -6588,12 +6605,17 @@ mod wikilink_autocomplete_key_tests {
     fn make_note(stem: &str) -> WorkspaceNote {
         let rel = format!("{stem}.md");
         let path = PathBuf::from("/virtual/ws").join(&rel);
+        let stem_lower = stem.to_lowercase();
+        let relative_path_lower = rel.to_lowercase();
         WorkspaceNote {
             path: path.clone(),
             canonical_path: path,
             relative_path: rel,
             stem: stem.to_owned(),
             relative_stem: stem.to_owned(),
+            stem_lower: stem_lower.clone(),
+            relative_stem_lower: stem_lower,
+            relative_path_lower,
         }
     }
 
@@ -6623,6 +6645,7 @@ mod wikilink_autocomplete_key_tests {
         state.active = 0;
         state.folder_tree.root = Some(PathBuf::from("/virtual/ws"));
         state.folder_tree.link_index.notes = notes.iter().map(|s| make_note(s)).collect();
+        state.folder_tree.link_index.rebuild_stem_counts();
         (state, block_id)
     }
 
@@ -6644,6 +6667,7 @@ mod wikilink_autocomplete_key_tests {
         state.active = 0;
         state.folder_tree.root = Some(PathBuf::from("/virtual/ws"));
         state.folder_tree.link_index.notes = notes.iter().map(|s| make_note(s)).collect();
+        state.folder_tree.link_index.rebuild_stem_counts();
         state
     }
 
@@ -6827,5 +6851,124 @@ mod wikilink_autocomplete_key_tests {
         let fallback_doc = rich_fallback.active_document().unwrap();
         assert_eq!(fallback_doc.blocks.len(), 2);
         assert!(fallback_doc.markdown_text().contains("See [[NoMatch"));
+    }
+
+    #[test]
+    fn non_navigation_keys_and_escape_skip_candidate_filtering() {
+        let mut tx = Tx::default();
+        let ctrl_tab = key_event(
+            Key::Tab,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        let shift_escape = key_event(
+            Key::Escape,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+
+        // Rich mode: regular typing, arrows, Enter, Ctrl+Tab, and Escape do not scan candidates.
+        let (mut rich_state, block_id) = setup_rich_state("See [[Al", &["Alpha", "Beta"]);
+        for ev in [
+            key_event(Key::Text("p".to_owned()), Mods::default()),
+            key_event(Key::Backspace, Mods::default()),
+            key_event(Key::Left, Mods::default()),
+            key_event(Key::Right, Mods::default()),
+            key_event(Key::Enter, Mods::default()),
+            ctrl_tab.clone(),
+        ] {
+            assert!(!handle_wikilink_autocomplete_key(
+                &mut rich_state,
+                Some(block_id),
+                &ev,
+                false,
+                false,
+                &mut tx,
+            ));
+        }
+        assert_eq!(
+            rich_state.folder_tree.link_index.candidate_cache_misses(),
+            0
+        );
+        assert!(handle_rich_input_key(
+            &mut rich_state,
+            block_id,
+            &key_event(Key::Escape, Mods::default()),
+            &mut tx,
+        ));
+        assert_eq!(
+            rich_state.folder_tree.link_index.candidate_cache_misses(),
+            0,
+            "Escape dismissal must not trigger candidate filtering"
+        );
+
+        // Source mode: regular typing, Shift+Escape, Ctrl+Tab, and Escape do not scan candidates.
+        let mut source_state = setup_source_state("Ref [[Al", &["Alpha", "Beta"]);
+        for ev in [
+            key_event(Key::Text("p".to_owned()), Mods::default()),
+            key_event(Key::Backspace, Mods::default()),
+            key_event(Key::Left, Mods::default()),
+            shift_escape,
+            ctrl_tab,
+        ] {
+            assert!(!handle_wikilink_autocomplete_key(
+                &mut source_state,
+                None,
+                &ev,
+                true,
+                true,
+                &mut tx,
+            ));
+        }
+        assert_eq!(
+            source_state.folder_tree.link_index.candidate_cache_misses(),
+            0
+        );
+        assert!(handle_source_input_key(
+            &mut source_state,
+            &key_event(Key::Escape, Mods::default()),
+            &mut tx,
+        ));
+        assert_eq!(
+            source_state.folder_tree.link_index.candidate_cache_misses(),
+            0,
+            "Source Escape dismissal must not trigger candidate filtering"
+        );
+    }
+
+    #[test]
+    fn navigation_and_rich_submit_reuse_cached_candidates() {
+        let mut tx = Tx::default();
+        let (mut state, block_id) = setup_rich_state("See [[", &["Alpha", "Beta", "Gamma"]);
+
+        assert!(crate::wikilink::active_wikilink_popup(&state).is_some());
+        assert_eq!(state.folder_tree.link_index.candidate_cache_misses(), 1);
+
+        assert!(handle_rich_input_key(
+            &mut state,
+            block_id,
+            &key_event(Key::Down, Mods::default()),
+            &mut tx,
+        ));
+        assert!(handle_rich_input_key(
+            &mut state,
+            block_id,
+            &key_event(Key::Up, Mods::default()),
+            &mut tx,
+        ));
+        handle_rich_submit(&mut state, block_id, &mut tx);
+        assert_eq!(
+            state.folder_tree.link_index.candidate_cache_misses(),
+            1,
+            "navigation and submit should reuse cached candidates for unchanged query/rev"
+        );
+        assert_eq!(
+            state.active_document().unwrap().markdown_text().trim(),
+            "See [[Alpha]]"
+        );
     }
 }

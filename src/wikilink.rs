@@ -1,5 +1,10 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use pulldown_cmark::{Event, LinkType, MetadataBlockKind, Parser, Tag, TagEnd};
 use rune::{Align, El, ScrollSpec, Side, Tx, col, row, text};
@@ -15,6 +20,7 @@ use crate::worker::{SingleThreadWorker, WorkerPolicy};
 pub(crate) const MAX_LINK_INDEX_FILES: usize = 5_000;
 pub(crate) const MAX_LINK_INDEX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SNIPPET_CHARS: usize = 160;
+const MAX_WIKILINK_CANDIDATES: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceNote {
@@ -23,6 +29,9 @@ pub(crate) struct WorkspaceNote {
     pub(crate) relative_path: String,
     pub(crate) stem: String,
     pub(crate) relative_stem: String,
+    pub(crate) stem_lower: String,
+    pub(crate) relative_stem_lower: String,
+    pub(crate) relative_path_lower: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +51,14 @@ pub(crate) struct BacklinkEntry {
     pub(crate) line_number: usize,
     pub(crate) byte_offset: usize,
     pub(crate) snippet: String,
+}
+
+#[derive(Clone, Debug)]
+struct CachedWikiLinkCandidates {
+    rev: u64,
+    query: String,
+    active_canonical: Option<PathBuf>,
+    candidates: Arc<[WikiLinkCandidate]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,14 +111,86 @@ pub(crate) struct WorkspaceLinkIndex {
     pub(crate) truncated: bool,
     pub(crate) rev: u64,
     pub(crate) notes: Vec<WorkspaceNote>,
+    pub(crate) stem_counts: HashMap<String, usize>,
     pub(crate) outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
     pub(crate) backlinks: HashMap<PathBuf, Vec<BacklinkEntry>>,
+    pub(crate) path_to_canonical: HashMap<PathBuf, PathBuf>,
     pub(crate) file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
     pub(crate) tag_tree: Vec<TagTreeNode>,
     pub(crate) total_unique_tags: usize,
+    candidate_cache: RefCell<Option<CachedWikiLinkCandidates>>,
+    #[cfg(test)]
+    candidate_cache_misses: Cell<usize>,
+}
+
+fn increment_stem_count(stem_counts: &mut HashMap<String, usize>, stem_lower: &str) {
+    if let Some(count) = stem_counts.get_mut(stem_lower) {
+        *count += 1;
+    } else {
+        stem_counts.insert(stem_lower.to_owned(), 1);
+    }
+}
+
+fn decrement_stem_count(stem_counts: &mut HashMap<String, usize>, stem_lower: &str) {
+    if let Some(count) = stem_counts.get_mut(stem_lower) {
+        if *count <= 1 {
+            stem_counts.remove(stem_lower);
+        } else {
+            *count -= 1;
+        }
+    }
 }
 
 impl WorkspaceLinkIndex {
+    pub(crate) fn clear_candidate_cache(&self) {
+        self.candidate_cache.borrow_mut().take();
+    }
+
+    pub(crate) fn rebuild_stem_counts(&mut self) {
+        self.stem_counts.clear();
+        self.stem_counts.reserve(self.notes.len());
+        for note in &self.notes {
+            increment_stem_count(&mut self.stem_counts, &note.stem_lower);
+        }
+    }
+
+    pub(crate) fn filtered_candidates(
+        &self,
+        query: &str,
+        active_canonical: Option<&Path>,
+    ) -> Arc<[WikiLinkCandidate]> {
+        if let Some(cached) = self.candidate_cache.borrow().as_ref()
+            && cached.rev == self.rev
+            && cached.query == query
+            && cached.active_canonical.as_deref() == active_canonical
+        {
+            return Arc::clone(&cached.candidates);
+        }
+        #[cfg(test)]
+        self.candidate_cache_misses
+            .set(self.candidate_cache_misses.get().saturating_add(1));
+
+        let candidates: Arc<[WikiLinkCandidate]> = filter_wikilink_candidates_with_stem_counts(
+            &self.notes,
+            query,
+            active_canonical,
+            |stem_lower| self.stem_counts.get(stem_lower).copied().unwrap_or(0),
+        )
+        .into();
+        *self.candidate_cache.borrow_mut() = Some(CachedWikiLinkCandidates {
+            rev: self.rev,
+            query: query.to_owned(),
+            active_canonical: active_canonical.map(Path::to_path_buf),
+            candidates: Arc::clone(&candidates),
+        });
+        candidates
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidate_cache_misses(&self) -> usize {
+        self.candidate_cache_misses.get()
+    }
+
     pub(crate) fn reset_for_root(&mut self, root: Option<PathBuf>) {
         self.root = root;
         self.root_canonical = None;
@@ -110,12 +199,15 @@ impl WorkspaceLinkIndex {
         self.loaded = false;
         self.truncated = false;
         self.notes.clear();
+        self.stem_counts.clear();
         self.outgoing.clear();
         self.backlinks.clear();
+        self.path_to_canonical.clear();
         self.file_tags.clear();
         self.tag_tree.clear();
         self.total_unique_tags = 0;
         self.rev = self.rev.wrapping_add(1);
+        self.clear_candidate_cache();
     }
 
     pub(crate) fn needs_scan(&self, expected_root: &Path) -> bool {
@@ -130,6 +222,7 @@ impl WorkspaceLinkIndex {
         }
         self.loading = true;
         self.rev = self.rev.wrapping_add(1);
+        self.clear_candidate_cache();
         self.index_gen
     }
 
@@ -152,11 +245,13 @@ impl WorkspaceLinkIndex {
         self.loaded = true;
         self.truncated = truncated;
         self.notes = notes;
+        self.rebuild_stem_counts();
         self.outgoing = outgoing;
         self.file_tags = file_tags;
         self.rebuild_backlinks();
         self.rebuild_tags();
         self.rev = self.rev.wrapping_add(1);
+        self.clear_candidate_cache();
         true
     }
 
@@ -184,6 +279,7 @@ impl WorkspaceLinkIndex {
                     .as_deref()
                     .is_some_and(|rp| n.path == rp || n.canonical_path == rp);
                 if matches_canon || matches_raw {
+                    decrement_stem_count(&mut self.stem_counts, &n.stem_lower);
                     removed_canons.push(n.canonical_path.clone());
                     false
                 } else {
@@ -212,8 +308,13 @@ impl WorkspaceLinkIndex {
         if let Some(note) = note {
             let canon = note.canonical_path.clone();
             if let Some(existing) = self.notes.iter_mut().find(|n| n.canonical_path == canon) {
+                if existing.stem_lower != note.stem_lower {
+                    decrement_stem_count(&mut self.stem_counts, &existing.stem_lower);
+                    increment_stem_count(&mut self.stem_counts, &note.stem_lower);
+                }
                 *existing = note;
             } else {
+                increment_stem_count(&mut self.stem_counts, &note.stem_lower);
                 self.notes.push(note);
                 sort_workspace_notes(&mut self.notes);
             }
@@ -227,6 +328,7 @@ impl WorkspaceLinkIndex {
         self.rebuild_backlinks();
         self.rebuild_tags();
         self.rev = self.rev.wrapping_add(1);
+        self.clear_candidate_cache();
         true
     }
 
@@ -245,6 +347,7 @@ impl WorkspaceLinkIndex {
                     || crate::folder_tree::path_matches_or_descends(&n.path, dc)
             });
             if matches_raw || matches_canon {
+                decrement_stem_count(&mut self.stem_counts, &n.stem_lower);
                 removed_canons.push(n.canonical_path.clone());
                 false
             } else {
@@ -278,6 +381,7 @@ impl WorkspaceLinkIndex {
             self.rebuild_backlinks();
             self.rebuild_tags();
             self.rev = self.rev.wrapping_add(1);
+            self.clear_candidate_cache();
             true
         } else {
             false
@@ -286,6 +390,11 @@ impl WorkspaceLinkIndex {
 
     pub(crate) fn rebuild_backlinks(&mut self) {
         self.backlinks.clear();
+        self.path_to_canonical.clear();
+        for note in &self.notes {
+            self.path_to_canonical
+                .insert(note.path.clone(), note.canonical_path.clone());
+        }
         let Some(root) = self.root.as_deref() else {
             return;
         };
@@ -357,19 +466,20 @@ impl WorkspaceLinkIndex {
         active_path: Option<&Path>,
         active_canonical: Option<&Path>,
     ) -> Option<PathBuf> {
-        if let Some(canon) = active_canonical
-            && self.backlinks.contains_key(canon)
-        {
-            return Some(canon.to_path_buf());
+        if let Some(canon) = active_canonical {
+            return self
+                .backlinks
+                .contains_key(canon)
+                .then(|| canon.to_path_buf());
         }
         if let Some(path) = active_path {
             if self.backlinks.contains_key(path) {
                 return Some(path.to_path_buf());
             }
-            if let Ok(canon) = std::fs::canonicalize(path)
-                && self.backlinks.contains_key(&canon)
+            if let Some(canon) = self.path_to_canonical.get(path)
+                && self.backlinks.contains_key(canon)
             {
-                return Some(canon);
+                return Some(canon.clone());
             }
         }
         None
@@ -1114,20 +1224,25 @@ fn build_workspace_note(root: &Path, path: PathBuf, canonical_path: PathBuf) -> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| relative_path.clone());
     let stem = strip_markdown_ext(&file_name);
+    let stem_lower = stem.to_lowercase();
+    let relative_stem_lower = relative_stem.to_lowercase();
+    let relative_path_lower = relative_path.to_lowercase();
     WorkspaceNote {
         path,
         canonical_path,
         relative_path,
         stem,
         relative_stem,
+        stem_lower,
+        relative_stem_lower,
+        relative_path_lower,
     }
 }
 
 fn sort_workspace_notes(notes: &mut [WorkspaceNote]) {
     notes.sort_by(|a, b| {
-        a.relative_path
-            .to_lowercase()
-            .cmp(&b.relative_path.to_lowercase())
+        a.relative_path_lower
+            .cmp(&b.relative_path_lower)
             .then_with(|| a.relative_path.cmp(&b.relative_path))
     });
 }
@@ -1469,58 +1584,115 @@ pub(crate) fn active_wikilink_query(
     })
 }
 
-pub(crate) fn filter_wikilink_candidates(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScoredWikiLinkCandidate<'a> {
+    rank: u8,
+    is_self: bool,
+    stem_lower: &'a str,
+    relative_path_lower: &'a str,
+    note_idx: usize,
+}
+
+impl Ord for ScoredWikiLinkCandidate<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap is a max-heap, so ordering worse candidates as Greater
+        // keeps the worst of the top-K at the root for O(1) rejection and
+        // makes `into_sorted_vec()` return items in exact best-first order.
+        self.rank
+            .cmp(&other.rank)
+            .then_with(|| self.is_self.cmp(&other.is_self))
+            .then_with(|| self.stem_lower.cmp(other.stem_lower))
+            .then_with(|| self.relative_path_lower.cmp(other.relative_path_lower))
+            .then_with(|| self.note_idx.cmp(&other.note_idx))
+    }
+}
+
+impl PartialOrd for ScoredWikiLinkCandidate<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[inline]
+fn push_top_k_wikilink<'a>(
+    heap: &mut BinaryHeap<ScoredWikiLinkCandidate<'a>>,
+    item: ScoredWikiLinkCandidate<'a>,
+) {
+    if heap.len() < MAX_WIKILINK_CANDIDATES {
+        heap.push(item);
+    } else if let Some(mut worst) = heap.peek_mut()
+        && item < *worst
+    {
+        *worst = item;
+    }
+}
+
+fn filter_wikilink_candidates_with_stem_counts(
     notes: &[WorkspaceNote],
     query: &str,
     active_canonical: Option<&Path>,
+    stem_count: impl Fn(&str) -> usize,
 ) -> Vec<WikiLinkCandidate> {
-    let mut stem_counts: HashMap<String, usize> = HashMap::new();
-    for note in notes {
-        *stem_counts.entry(note.stem.to_lowercase()).or_insert(0) += 1;
-    }
-
     let q = query.trim().to_lowercase();
-    let mut scored: Vec<(u8, bool, WorkspaceNote, String)> = Vec::new();
-    for note in notes {
-        let stem_lower = note.stem.to_lowercase();
-        let rel_lower = note.relative_stem.to_lowercase();
-        let rank = if q.is_empty() || stem_lower.starts_with(&q) {
+    let mut top_k: BinaryHeap<ScoredWikiLinkCandidate<'_>> =
+        BinaryHeap::with_capacity(MAX_WIKILINK_CANDIDATES);
+
+    for (note_idx, note) in notes.iter().enumerate() {
+        let rank = if q.is_empty() || note.stem_lower.starts_with(&q) {
             0
-        } else if stem_lower.contains(&q) {
+        } else if note.stem_lower.contains(&q) {
             1
-        } else if rel_lower.contains(&q) {
+        } else if note.relative_stem_lower.contains(&q) {
             2
         } else {
             continue;
         };
         let is_self = active_canonical.is_some_and(|p| p == note.canonical_path.as_path());
-        let insert_target = if stem_counts.get(&stem_lower).copied().unwrap_or(0) <= 1 {
-            note.stem.clone()
-        } else {
-            note.relative_stem.clone()
-        };
-        scored.push((rank, is_self, note.clone(), insert_target));
+        push_top_k_wikilink(
+            &mut top_k,
+            ScoredWikiLinkCandidate {
+                rank,
+                is_self,
+                stem_lower: note.stem_lower.as_str(),
+                relative_path_lower: note.relative_path_lower.as_str(),
+                note_idx,
+            },
+        );
     }
 
-    scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.stem.to_lowercase().cmp(&b.2.stem.to_lowercase()))
-            .then_with(|| {
-                a.2.relative_path
-                    .to_lowercase()
-                    .cmp(&b.2.relative_path.to_lowercase())
-            })
-    });
-
-    scored
+    top_k
+        .into_sorted_vec()
         .into_iter()
-        .take(50)
-        .map(|(_, _, note, insert_target)| WikiLinkCandidate {
-            note,
-            insert_target,
+        .map(|entry| {
+            let note = &notes[entry.note_idx];
+            let insert_target = if stem_count(&note.stem_lower) <= 1 {
+                note.stem.clone()
+            } else {
+                note.relative_stem.clone()
+            };
+            WikiLinkCandidate {
+                note: note.clone(),
+                insert_target,
+            }
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn filter_wikilink_candidates(
+    notes: &[WorkspaceNote],
+    query: &str,
+    active_canonical: Option<&Path>,
+) -> Vec<WikiLinkCandidate> {
+    let mut stem_counts: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
+    for note in notes {
+        *stem_counts.entry(note.stem_lower.as_str()).or_insert(0) += 1;
+    }
+    filter_wikilink_candidates_with_stem_counts(notes, query, active_canonical, |stem_lower| {
+        stem_counts.get(stem_lower).copied().unwrap_or(0)
+    })
 }
 
 pub(crate) fn active_doc_wikilink_query(s: &State) -> Option<(Option<u64>, WikiLinkQuery)> {
@@ -1586,11 +1758,10 @@ pub(crate) fn active_wikilink_popup(s: &State) -> Option<ActiveWikiLinkPopup> {
     s.folder_tree.root.as_ref()?;
     let (block_id, query) = active_doc_wikilink_query(s)?;
     let doc = s.active_document()?;
-    let candidates = filter_wikilink_candidates(
-        &s.folder_tree.link_index.notes,
-        &query.query,
-        doc.canonical_path(),
-    );
+    let candidates = s
+        .folder_tree
+        .link_index
+        .filtered_candidates(&query.query, doc.canonical_path());
     let active_option = if candidates.is_empty() {
         None
     } else {
@@ -1617,11 +1788,10 @@ pub(crate) fn wikilink_autocomplete_overlay(s: &State, k: &Kit, overlays: &mut V
     let t = strings(lang);
     let c = &k.c;
     let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
-    let candidates = filter_wikilink_candidates(
-        &s.folder_tree.link_index.notes,
-        &query.query,
-        doc.canonical_path(),
-    );
+    let candidates = s
+        .folder_tree
+        .link_index
+        .filtered_candidates(&query.query, doc.canonical_path());
     let candidates_len = candidates.len();
     let selected = if candidates_len == 0 {
         0
@@ -1646,7 +1816,7 @@ pub(crate) fn wikilink_autocomplete_overlay(s: &State, k: &Kit, overlays: &mut V
                 .child(text(msg).font(k.ty.ui_compact).color(c.text_faint)),
         ));
     } else {
-        for (idx, cand) in candidates.into_iter().enumerate() {
+        for (idx, cand) in candidates.iter().enumerate() {
             let active_row = idx == selected;
             let row_bg = if active_row {
                 c.layer_02
@@ -2185,27 +2355,21 @@ mod tests {
         assert_eq!(active_wikilink_query("hello [[Pro", 6, 11), None);
 
         let notes = vec![
-            WorkspaceNote {
-                path: PathBuf::from("/v/Project Plan.md"),
-                canonical_path: PathBuf::from("/v/Project Plan.md"),
-                relative_path: "Project Plan.md".to_owned(),
-                stem: "Project Plan".to_owned(),
-                relative_stem: "Project Plan".to_owned(),
-            },
-            WorkspaceNote {
-                path: PathBuf::from("/v/a/Dup.md"),
-                canonical_path: PathBuf::from("/v/a/Dup.md"),
-                relative_path: "a/Dup.md".to_owned(),
-                stem: "Dup".to_owned(),
-                relative_stem: "a/Dup".to_owned(),
-            },
-            WorkspaceNote {
-                path: PathBuf::from("/v/b/Dup.md"),
-                canonical_path: PathBuf::from("/v/b/Dup.md"),
-                relative_path: "b/Dup.md".to_owned(),
-                stem: "Dup".to_owned(),
-                relative_stem: "b/Dup".to_owned(),
-            },
+            build_workspace_note(
+                Path::new("/v"),
+                PathBuf::from("/v/Project Plan.md"),
+                PathBuf::from("/v/Project Plan.md"),
+            ),
+            build_workspace_note(
+                Path::new("/v"),
+                PathBuf::from("/v/a/Dup.md"),
+                PathBuf::from("/v/a/Dup.md"),
+            ),
+            build_workspace_note(
+                Path::new("/v"),
+                PathBuf::from("/v/b/Dup.md"),
+                PathBuf::from("/v/b/Dup.md"),
+            ),
         ];
 
         let filtered = filter_wikilink_candidates(&notes, "pro", None);
@@ -2523,6 +2687,334 @@ let x = \"#fenced-code-tag\";
         ));
     }
 
+    fn naive_filter_wikilink_candidates(
+        notes: &[WorkspaceNote],
+        query: &str,
+        active_canonical: Option<&Path>,
+    ) -> Vec<WikiLinkCandidate> {
+        let mut stem_counts: HashMap<String, usize> = HashMap::new();
+        for note in notes {
+            *stem_counts.entry(note.stem.to_lowercase()).or_insert(0) += 1;
+        }
+        let q = query.trim().to_lowercase();
+        let mut scored: Vec<(u8, bool, WorkspaceNote, String)> = Vec::new();
+        for note in notes {
+            let stem_lower = note.stem.to_lowercase();
+            let rel_lower = note.relative_stem.to_lowercase();
+            let rank = if q.is_empty() || stem_lower.starts_with(&q) {
+                0
+            } else if stem_lower.contains(&q) {
+                1
+            } else if rel_lower.contains(&q) {
+                2
+            } else {
+                continue;
+            };
+            let is_self = active_canonical.is_some_and(|p| p == note.canonical_path.as_path());
+            let insert_target = if stem_counts.get(&stem_lower).copied().unwrap_or(0) <= 1 {
+                note.stem.clone()
+            } else {
+                note.relative_stem.clone()
+            };
+            scored.push((rank, is_self, note.clone(), insert_target));
+        }
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.stem.to_lowercase().cmp(&b.2.stem.to_lowercase()))
+                .then_with(|| {
+                    a.2.relative_path
+                        .to_lowercase()
+                        .cmp(&b.2.relative_path.to_lowercase())
+                })
+        });
+        scored
+            .into_iter()
+            .take(MAX_WIKILINK_CANDIDATES)
+            .map(|(_, _, note, insert_target)| WikiLinkCandidate {
+                note,
+                insert_target,
+            })
+            .collect()
+    }
+
+    fn make_synthetic_notes(count: usize) -> Vec<WorkspaceNote> {
+        let root = Path::new("/vault");
+        let mut notes = Vec::with_capacity(count);
+        for i in 0..count {
+            let folder = match i % 5 {
+                0 => "projects/alpha",
+                1 => "notes/daily",
+                2 => "archive/2026",
+                3 => "sub/dup",
+                _ => "misc",
+            };
+            let file_name = if i % 17 == 0 {
+                format!("Shared_{}.md", i % 51)
+            } else if i % 11 == 0 {
+                format!("My_Note_{i:04}.md")
+            } else {
+                format!("Note_{i:04}.md")
+            };
+            let path = root.join(folder).join(file_name);
+            notes.push(build_workspace_note(root, path.clone(), path));
+        }
+        sort_workspace_notes(&mut notes);
+        notes
+    }
+
+    #[test]
+    fn wikilink_top_50_filtering_matches_full_sort_parity() {
+        let notes = make_synthetic_notes(180);
+        let root = PathBuf::from("/vault");
+        let mut index = WorkspaceLinkIndex::default();
+        let index_gen = index.mark_loading(root.clone());
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(root),
+            index_gen,
+            notes.clone(),
+            HashMap::new(),
+            HashMap::new(),
+            false,
+        ));
+
+        let active_a = notes[0].canonical_path.as_path();
+        let active_b = notes[42].canonical_path.as_path();
+        for query in [
+            "",
+            "note",
+            "  NOTE_00 ",
+            "shared",
+            "alpha",
+            "sub/dup",
+            "zzz",
+        ] {
+            for active in [None, Some(active_a), Some(active_b)] {
+                let expected = naive_filter_wikilink_candidates(&notes, query, active);
+                let actual = index.filtered_candidates(query, active);
+                assert_eq!(
+                    actual.as_ref(),
+                    expected.as_slice(),
+                    "parity mismatch for query={query:?}, active={active:?}"
+                );
+                assert!(actual.len() <= MAX_WIKILINK_CANDIDATES);
+            }
+        }
+    }
+
+    #[test]
+    fn wikilink_candidate_cache_hits_and_invalidates_on_mutations() {
+        let root = PathBuf::from("/vault");
+        let alpha = build_workspace_note(&root, root.join("Alpha.md"), root.join("Alpha.md"));
+        let beta = build_workspace_note(&root, root.join("a/Beta.md"), root.join("a/Beta.md"));
+        let mut index = WorkspaceLinkIndex::default();
+        let index_gen = index.mark_loading(root.clone());
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(root.clone()),
+            index_gen,
+            vec![alpha.clone(), beta.clone()],
+            HashMap::new(),
+            HashMap::new(),
+            false,
+        ));
+        assert_eq!(index.candidate_cache_misses(), 0);
+
+        // First lookup populates cache; repeated lookup hits cache.
+        let c1 = index.filtered_candidates("", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 1);
+        assert_eq!(c1[0].note.stem, "Beta");
+        assert_eq!(c1[0].insert_target, "Beta");
+        assert_eq!(c1[1].note.stem, "Alpha"); // self-link sorted after peer of same rank
+
+        let c2 = index.filtered_candidates("", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 1);
+        assert_eq!(c1.as_ref(), c2.as_ref());
+
+        // Switching active tab (different active_canonical) misses cache and re-sorts self-link.
+        let c3 = index.filtered_candidates("", Some(&beta.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 2);
+        assert_eq!(c3[0].note.stem, "Alpha");
+        assert_eq!(c3[1].note.stem, "Beta");
+
+        // Changing query misses cache.
+        let c4 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 3);
+        assert_eq!(c4.len(), 1);
+        assert_eq!(c4[0].insert_target, "Beta");
+
+        // apply_file_refresh adding a duplicate stem invalidates cache and updates stem_counts.
+        let beta_dup = build_workspace_note(&root, root.join("b/Beta.md"), root.join("b/Beta.md"));
+        assert!(index.apply_file_refresh(
+            &root,
+            index_gen,
+            Some(beta_dup.clone()),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ));
+        let c5 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 4);
+        assert_eq!(c5.len(), 2);
+        assert_eq!(c5[0].insert_target, "a/Beta");
+        assert_eq!(c5[1].insert_target, "b/Beta");
+
+        // apply_file_refresh removing the duplicate invalidates cache and restores short stem.
+        assert!(index.apply_file_refresh(
+            &root,
+            index_gen,
+            None,
+            None,
+            Some(beta_dup.canonical_path.clone()),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let c6 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 5);
+        assert_eq!(c6.len(), 1);
+        assert_eq!(c6[0].insert_target, "Beta");
+
+        // prune_deleted_path invalidates cache and decrements stem_counts.
+        assert!(index.prune_deleted_path(&beta.path, Some(beta.canonical_path.as_path())));
+        let c6_pruned = index.filtered_candidates("bet", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 6);
+        assert!(c6_pruned.is_empty());
+        assert!(!index.stem_counts.contains_key("beta"));
+
+        // apply_full_scan invalidates cache.
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(root.clone()),
+            index_gen,
+            vec![alpha.clone()],
+            HashMap::new(),
+            HashMap::new(),
+            false,
+        ));
+        let c7 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
+        assert_eq!(index.candidate_cache_misses(), 7);
+        assert!(c7.is_empty());
+
+        // reset_for_root clears notes, stem_counts, and cache.
+        index.reset_for_root(None);
+        assert!(index.stem_counts.is_empty());
+        let c8 = index.filtered_candidates("", None);
+        assert_eq!(index.candidate_cache_misses(), 8);
+        assert!(c8.is_empty());
+    }
+
+    #[test]
+    fn wikilink_popup_and_overlay_share_cached_candidates() {
+        let root = PathBuf::from("/vault");
+        let doc_path = root.join("Index.md");
+        let mut doc = OpenDocument::file_with_canonical_path(
+            "See [[Al".to_owned(),
+            doc_path.clone(),
+            Some(doc_path.clone()),
+            1.0,
+        );
+        doc.mode = DocumentMode::Source;
+        doc.edit.text = "See [[Al".to_owned();
+        let len = doc.edit.text.len();
+        doc.edit.set_caret(len);
+        doc.edit.focused = true;
+
+        let mut state = State {
+            tabs: vec![crate::app::Tab::document(1, doc)],
+            active: 0,
+            ..State::default()
+        };
+        state.folder_tree.root = Some(root.clone());
+        let index_gen = state.folder_tree.link_index.mark_loading(root.clone());
+        let alpha = build_workspace_note(&root, root.join("Alpha.md"), root.join("Alpha.md"));
+        let alpine = build_workspace_note(&root, root.join("Alpine.md"), root.join("Alpine.md"));
+        assert!(state.folder_tree.link_index.apply_full_scan(
+            root.clone(),
+            Some(root),
+            index_gen,
+            vec![alpha, alpine],
+            HashMap::new(),
+            HashMap::new(),
+            false,
+        ));
+
+        let popup = active_wikilink_popup(&state);
+        assert_eq!(
+            popup,
+            Some(ActiveWikiLinkPopup {
+                block_id: None,
+                active_option: Some(0),
+            })
+        );
+        assert_eq!(state.folder_tree.link_index.candidate_cache_misses(), 1);
+
+        let kit = Kit::neutral(false);
+        let mut overlays = Vec::new();
+        wikilink_autocomplete_overlay(&state, &kit, &mut overlays);
+        assert_eq!(overlays.len(), 1);
+        assert_eq!(
+            state.folder_tree.link_index.candidate_cache_misses(),
+            1,
+            "overlay render in the same frame must reuse cached candidates"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn wikilink_5000_notes_benchmark() {
+        let notes = make_synthetic_notes(MAX_LINK_INDEX_FILES);
+        let root = PathBuf::from("/vault");
+        let mut index = WorkspaceLinkIndex::default();
+        let index_gen = index.mark_loading(root.clone());
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(root),
+            index_gen,
+            notes.clone(),
+            HashMap::new(),
+            HashMap::new(),
+            false,
+        ));
+        let active = Some(notes[100].canonical_path.as_path());
+
+        let iterations = 20;
+        for query in ["", "note_4", "shared"] {
+            let t0 = std::time::Instant::now();
+            let mut baseline = Vec::new();
+            for _ in 0..iterations {
+                baseline = naive_filter_wikilink_candidates(&notes, query, active);
+            }
+            let baseline_avg = t0.elapsed() / iterations;
+
+            let t1 = std::time::Instant::now();
+            let mut optimized = Arc::from([]);
+            for _ in 0..iterations {
+                index.clear_candidate_cache();
+                optimized = index.filtered_candidates(query, active);
+            }
+            let optimized_cold_avg = t1.elapsed() / iterations;
+
+            let t2 = std::time::Instant::now();
+            let mut cached = Arc::from([]);
+            for _ in 0..iterations {
+                cached = index.filtered_candidates(query, active);
+            }
+            let cached_avg = t2.elapsed() / iterations;
+
+            assert_eq!(optimized.as_ref(), baseline.as_slice());
+            assert_eq!(cached.as_ref(), baseline.as_slice());
+            println!(
+                "5000 notes query={query:?}: baseline={baseline_avg:?}, optimized_cold={optimized_cold_avg:?}, cached_hit={cached_avg:?}"
+            );
+            assert!(
+                optimized_cold_avg < baseline_avg,
+                "expected optimized cold scan ({optimized_cold_avg:?}) < baseline ({baseline_avg:?}) for query={query:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn deleting_file_through_symlinked_workspace_removes_notes_outgoing_and_backlinks() {
@@ -2706,10 +3198,233 @@ let x = \"#fenced-code-tag\";
         // Prune directory subtree by canonical path.
         assert!(index.prune_deleted_path(Path::new("/link/ws"), Some(Path::new("/real/ws")),));
         assert!(index.notes.is_empty());
+        assert!(index.stem_counts.is_empty());
         assert!(index.outgoing.is_empty());
         assert!(index.backlinks.is_empty());
         assert!(index.file_tags.is_empty());
         assert!(index.tag_tree.is_empty());
         assert_eq!(index.total_unique_tags, 0);
+    }
+
+    #[test]
+    fn backlinks_for_zero_backlinks_and_active_canonical_miss_return_empty_without_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("Target.md");
+        let orphan = root.join("Orphan.md");
+        let source = root.join("Source.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&orphan, "# Orphan\n").unwrap();
+        std::fs::write(&source, "See [[Target]].\n").unwrap();
+
+        let root_canon = crate::windows::canonicalize_path(root);
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let orphan_canon = crate::windows::canonicalize_path(&orphan).unwrap();
+        let source_canon = crate::windows::canonicalize_path(&source).unwrap();
+
+        let notes = vec![
+            build_workspace_note(root, orphan.clone(), orphan_canon.clone()),
+            build_workspace_note(root, source.clone(), source_canon.clone()),
+            build_workspace_note(root, target.clone(), target_canon.clone()),
+        ];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            source_canon,
+            extract_links_and_tags_from_markdown("See [[Target]].\n").0,
+        );
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        assert!(index.apply_full_scan(
+            root.to_path_buf(),
+            root_canon,
+            gen1,
+            notes,
+            outgoing,
+            HashMap::new(),
+            false,
+        ));
+
+        // Target has one backlink when queried with its canonical path.
+        assert_eq!(
+            index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            1
+        );
+
+        // Zero-backlink note returns empty for both Some(canon) and None.
+        assert!(
+            index
+                .backlinks_for(Some(&orphan), Some(&orphan_canon))
+                .is_empty()
+        );
+        assert!(index.backlinks_for(Some(&orphan), None).is_empty());
+
+        // When active_canonical is Some(...) and misses, return &[] immediately without
+        // falling through to active_path (even when active_path maps to a note with backlinks).
+        let missing_canon = root.join("NonExistentCanonical.md");
+        assert!(
+            index
+                .backlinks_for(Some(&target), Some(&missing_canon))
+                .is_empty()
+        );
+        assert!(
+            index
+                .backlinks_for(Some(&target_canon), Some(&missing_canon))
+                .is_empty()
+        );
+        assert!(index.backlinks_for(None, None).is_empty());
+    }
+
+    #[test]
+    fn backlinks_for_none_canonical_uses_path_to_canonical_and_stays_in_sync() {
+        let root = PathBuf::from("/virtual/workspace");
+        let alias_target = root.join("alias/Target.md");
+        let canon_target = PathBuf::from("/real/workspace/Target.md");
+        let source_path = root.join("Source.md");
+        let source_canon = PathBuf::from("/real/workspace/Source.md");
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.clone());
+        let notes = vec![
+            build_workspace_note(&root, source_path.clone(), source_canon.clone()),
+            build_workspace_note(&root, alias_target.clone(), canon_target.clone()),
+        ];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            source_canon.clone(),
+            extract_links_and_tags_from_markdown("See [[Target]].\n").0,
+        );
+
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(PathBuf::from("/real/workspace")),
+            gen1,
+            notes,
+            outgoing,
+            HashMap::new(),
+            false,
+        ));
+
+        // path_to_canonical is populated from notes.
+        assert_eq!(
+            index.path_to_canonical.get(&alias_target),
+            Some(&canon_target)
+        );
+        assert_eq!(
+            index.path_to_canonical.get(&source_path),
+            Some(&source_canon)
+        );
+
+        // active_canonical: None resolves via path_to_canonical when active_path != canonical_path.
+        let via_alias = index.backlinks_for(Some(&alias_target), None);
+        assert_eq!(via_alias.len(), 1);
+        assert_eq!(via_alias[0].source_name, "Source.md");
+
+        // active_canonical: None also resolves directly when active_path is already canonical.
+        let via_canon = index.backlinks_for(Some(&canon_target), None);
+        assert_eq!(via_canon.len(), 1);
+
+        // Incremental note update keeps path_to_canonical in sync.
+        let renamed_alias = root.join("renamed/Target.md");
+        let updated_note = build_workspace_note(&root, renamed_alias.clone(), canon_target.clone());
+        assert!(index.apply_file_refresh(
+            &root,
+            gen1,
+            Some(updated_note),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!index.path_to_canonical.contains_key(&alias_target));
+        assert_eq!(
+            index.path_to_canonical.get(&renamed_alias),
+            Some(&canon_target)
+        );
+        assert_eq!(index.backlinks_for(Some(&renamed_alias), None).len(), 1);
+        assert!(index.backlinks_for(Some(&alias_target), None).is_empty());
+
+        // Incremental removal removes the entry from path_to_canonical.
+        assert!(index.apply_file_refresh(
+            &root,
+            gen1,
+            None,
+            None,
+            Some(canon_target.clone()),
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!index.path_to_canonical.contains_key(&renamed_alias));
+        assert!(index.backlinks_for(Some(&renamed_alias), None).is_empty());
+
+        // reset_for_root clears path_to_canonical.
+        assert!(!index.path_to_canonical.is_empty());
+        index.reset_for_root(None);
+        assert!(index.path_to_canonical.is_empty());
+    }
+
+    #[test]
+    fn backlinks_for_does_not_call_fs_canonicalize() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("Target.md");
+        let source = root.join("Source.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&source, "See [[Target]].\n").unwrap();
+
+        let root_canon = crate::windows::canonicalize_path(root);
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let source_canon = crate::windows::canonicalize_path(&source).unwrap();
+
+        let notes = vec![
+            build_workspace_note(root, source.clone(), source_canon.clone()),
+            build_workspace_note(root, target.clone(), target_canon.clone()),
+        ];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            source_canon,
+            extract_links_and_tags_from_markdown("See [[Target]].\n").0,
+        );
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        assert!(index.apply_full_scan(
+            root.to_path_buf(),
+            root_canon,
+            gen1,
+            notes,
+            outgoing,
+            HashMap::new(),
+            false,
+        ));
+
+        // Construct an unnormalized path that exists on disk and canonicalizes to target_canon,
+        // but is not a key in backlinks or path_to_canonical (`Path::eq` ignores `.`, so use `sub/..`).
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let unnormalized_target = root.join("sub").join("..").join("Target.md");
+        assert_ne!(unnormalized_target, target);
+        assert_ne!(unnormalized_target, target_canon);
+        assert_eq!(
+            crate::windows::canonicalize_path(&unnormalized_target).as_deref(),
+            Some(target_canon.as_path()),
+            "precondition: filesystem canonicalize would resolve the unnormalized path"
+        );
+
+        // Because backlinks_for performs zero std::fs::canonicalize calls, this unindexed
+        // unnormalized path must return empty rather than hitting the filesystem.
+        assert!(
+            index
+                .backlinks_for(Some(&unnormalized_target), None)
+                .is_empty()
+        );
+
+        // Conversely, after deleting the file from disk (so fs::canonicalize would fail),
+        // looking up the indexed path with active_canonical: None still succeeds via
+        // in-memory path_to_canonical without touching the filesystem.
+        std::fs::remove_file(&target).unwrap();
+        assert!(std::fs::canonicalize(&target).is_err());
+        assert_eq!(index.backlinks_for(Some(&target), None).len(), 1);
     }
 }
