@@ -1535,6 +1535,7 @@ pub(crate) struct OpenDocument {
     pub(crate) wikilink_selected: usize,
     pub(crate) link_popover: Option<LinkPopoverState>,
     pub(crate) format_block_picker: bool,
+    pub(crate) alert_picker: Option<u64>,
     pub(crate) code_lang_picker: Option<CodeLangPickerState>,
     pub(crate) image_editor: Option<ImageBlockEditorState>,
     pub(crate) staged_assets_dirs: Vec<std::sync::Arc<tempfile::TempDir>>,
@@ -1679,6 +1680,7 @@ impl OpenDocument {
             wikilink_selected: 0,
             link_popover: None,
             format_block_picker: false,
+            alert_picker: None,
             code_lang_picker: None,
             image_editor: None,
             staged_assets_dirs: Vec::new(),
@@ -5212,6 +5214,7 @@ impl OpenDocument {
     pub(crate) fn close_floating_overlays(&mut self) {
         self.link_popover = None;
         self.format_block_picker = false;
+        self.alert_picker = None;
         self.code_lang_picker = None;
         self.block_menu = None;
     }
@@ -5236,6 +5239,7 @@ impl OpenDocument {
     pub(crate) fn open_block_menu(&mut self, pos: usize) -> Option<&'static str> {
         let first_item = self.block_menu_first_item_key(pos)?;
         self.code_lang_picker = None;
+        self.alert_picker = None;
         self.link_popover = None;
         self.format_block_picker = false;
         self.block_menu = Some(pos);
@@ -5257,14 +5261,146 @@ impl OpenDocument {
     pub(crate) fn open_format_block_picker(&mut self, block_id: u64) -> Option<String> {
         let target = self.format_block_picker_initial_key(block_id)?;
         self.link_popover = None;
+        self.alert_picker = None;
         self.format_block_picker = true;
         Some(target)
+    }
+
+    pub(crate) fn open_alert_picker(&mut self, block_id: u64) -> Option<String> {
+        let alert = self
+            .blocks
+            .with_block_by_id(block_id, self.focused_block, |b| match b {
+                EditorBlock::Rich { kind, .. } => kind.alert_kind(),
+                _ => None,
+            })
+            .flatten()?;
+        self.block_menu = None;
+        self.link_popover = None;
+        self.format_block_picker = false;
+        self.code_lang_picker = None;
+        self.alert_picker = Some(block_id);
+        Some(format!("alert-picker-{}", alert.css_slug()))
+    }
+
+    pub(crate) fn alert_group_range(&self, idx: usize) -> Option<std::ops::Range<usize>> {
+        let crate::rich_md::BlockKindTag::Rich(kind) = self.blocks.kind_tag_at(idx)? else {
+            return None;
+        };
+        let alert = kind.alert_kind()?;
+        let mut start = idx;
+        while start > 0 {
+            let Some(crate::rich_md::BlockKindTag::Rich(cur_kind)) = self.blocks.kind_tag_at(start)
+            else {
+                break;
+            };
+            if !cur_kind.is_alert_continuation() {
+                break;
+            }
+            let Some(crate::rich_md::BlockKindTag::Rich(prev_kind)) =
+                self.blocks.kind_tag_at(start - 1)
+            else {
+                break;
+            };
+            if prev_kind.alert_kind() != Some(alert) {
+                break;
+            }
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < self.blocks.len() {
+            let Some(crate::rich_md::BlockKindTag::Rich(next_kind)) = self.blocks.kind_tag_at(end)
+            else {
+                break;
+            };
+            if !next_kind.is_alert_continuation() || next_kind.alert_kind() != Some(alert) {
+                break;
+            }
+            end += 1;
+        }
+        Some(start..end)
+    }
+
+    pub(crate) fn convert_rich_block_or_alert_group(
+        &mut self,
+        block_id: u64,
+        target_kind: RichBlockKind,
+    ) -> bool {
+        let Some(idx) = self.blocks.position_by_id(block_id) else {
+            return false;
+        };
+        if let Some(range) = self.alert_group_range(idx) {
+            if matches!(target_kind, RichBlockKind::Quote { .. }) {
+                let tok = self.begin_splice_history(range.start, range.end);
+                let target_alert = target_kind.alert_kind();
+                for i in range.clone() {
+                    if let Some(EditorBlock::Rich { id, kind, edit }) =
+                        self.blocks.materialize_mut(i)
+                    {
+                        let id = *id;
+                        *kind = RichBlockKind::Quote {
+                            heading: kind.heading_level(),
+                            alert: target_alert,
+                            continuation: target_alert.is_some() && i > range.start,
+                        };
+                        if id == block_id {
+                            edit.focused = true;
+                        }
+                        self.bump_block_rev(id);
+                    }
+                }
+                self.focused_block = Some(block_id);
+                self.refresh_block_metadata();
+                self.mark_blocks_modified();
+                self.finish_splice_history(tok, range.end);
+                return true;
+            }
+            let end = if idx + 1 < range.end {
+                idx + 2
+            } else {
+                idx + 1
+            };
+            let tok = self.begin_splice_history(idx, end);
+            if let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx) {
+                *kind = kind.convert_preserving(target_kind);
+                edit.focused = true;
+            }
+            self.bump_block_rev(block_id);
+            if end == idx + 2
+                && let Some(EditorBlock::Rich { id, kind, .. }) =
+                    self.blocks.materialize_mut(idx + 1)
+            {
+                let next_id = *id;
+                if let RichBlockKind::Quote { continuation, .. } = kind {
+                    *continuation = false;
+                }
+                self.bump_block_rev(next_id);
+            }
+            self.focused_block = Some(block_id);
+            self.refresh_block_metadata();
+            self.mark_blocks_modified();
+            self.finish_splice_history(tok, end);
+            return true;
+        }
+
+        let snap = self.snapshot_block_for_history(block_id);
+        let Some(EditorBlock::Rich { kind, edit, .. }) = self.blocks.materialize_mut(idx) else {
+            return false;
+        };
+        *kind = kind.convert_preserving(target_kind);
+        edit.focused = true;
+        self.focused_block = Some(block_id);
+        self.bump_block_rev(block_id);
+        self.refresh_block_metadata();
+        self.mark_blocks_modified();
+        self.record_block_history(snap, false);
+        true
     }
 
     pub(crate) fn open_code_lang_picker(&mut self, block_id: u64) -> &'static str {
         self.block_menu = None;
         self.link_popover = None;
         self.format_block_picker = false;
+        self.alert_picker = None;
         self.code_lang_picker = Some(CodeLangPickerState::new(block_id));
         "code-lang-search"
     }
@@ -5755,6 +5891,7 @@ impl OpenDocument {
         self.active_math_block = None;
         self.link_popover = None;
         self.format_block_picker = false;
+        self.alert_picker = None;
         self.code_lang_picker = None;
         self.block_menu = None;
     }
@@ -7714,26 +7851,32 @@ impl OpenDocument {
                     SlashCommand::Quote => RichBlockKind::Quote {
                         heading: None,
                         alert: None,
+                        continuation: false,
                     },
                     SlashCommand::AlertNote => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Note),
+                        continuation: false,
                     },
                     SlashCommand::AlertTip => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Tip),
+                        continuation: false,
                     },
                     SlashCommand::AlertImportant => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Important),
+                        continuation: false,
                     },
                     SlashCommand::AlertWarning => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Warning),
+                        continuation: false,
                     },
                     SlashCommand::AlertCaution => RichBlockKind::Quote {
                         heading: None,
                         alert: Some(crate::rich_md::AlertKind::Caution),
+                        continuation: false,
                     },
                     SlashCommand::CodeBlock
                     | SlashCommand::Mermaid

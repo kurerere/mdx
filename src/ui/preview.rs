@@ -16,8 +16,8 @@ use crate::hit_test::*;
 use crate::i18n::{Language, strings};
 use crate::math::{self, RichInlineToken};
 use crate::rich_md::{
-    AlertKind, EditorBlock, RichBlockKind, apply_block_input_rule, apply_inline_input_rule,
-    merge_rich_edits, split_rich_edit,
+    AlertKind, BlockKindTag, EditorBlock, RichBlockKind, apply_block_input_rule,
+    apply_inline_input_rule, merge_rich_edits, split_rich_edit,
 };
 use crate::selection;
 use crate::slash::{active_slash_query, filter_commands};
@@ -26,8 +26,8 @@ use crate::ui::code_block::*;
 use crate::ui::*;
 use rune::{
     Align, Color, Cursor, Drag, DragAutoScroll, El, GrowthSpec, Key, KeyEvent, MAX_LIST_LEVEL,
-    Phase, PointerButton, RichStyle, ScrollSpec, Spring, TextEdit, TextHighlight, TextStyle, Tx,
-    col, el, icon, memo, rich, row, text, text_input,
+    Phase, PointerButton, RichStyle, ScrollSpec, Side, Spring, TextEdit, TextHighlight, TextStyle,
+    Tx, col, el, icon, memo, rich, row, text, text_input,
 };
 use rune_kit::{FieldMetrics, Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
 
@@ -1073,6 +1073,9 @@ fn wrap_rich_container(
     kind: RichBlockKind,
     task_text: &str,
     ordered_num: Option<usize>,
+    alert_join_prev: bool,
+    alert_join_next: bool,
+    alert_picker_here: bool,
     font_style: TextStyle,
     field: El,
     lang: Language,
@@ -1088,25 +1091,79 @@ fn wrap_rich_container(
             let (accent, bg, title_fg) = alert_palette(alert, k);
             let title = alert.label(lang);
             let title_style = k.text(TextStyle::new(13.5, 600.0).lh(20.0));
-            col()
+            let pt = if alert_join_prev { 4.0 } else { 10.0 };
+            let pb = if alert_join_next { 4.0 } else { 10.0 };
+            let radius = if !alert_join_prev && !alert_join_next {
+                6.0
+            } else {
+                0.0
+            };
+            let mut card = col()
                 .key(format!("rich-alert-{block_id}"))
                 .role("note")
                 .label(title)
                 .w_full()
                 .fill(bg)
-                .radius(6.0)
+                .radius(radius)
                 .border_sides([0.0, 0.0, 0.0, 3.5], accent)
                 .px(14.0)
-                .py(10.0)
-                .gap(6.0)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(6.0)
-                        .child(icon(alert_icon(alert), 15.0).color(title_fg).a11y_hidden())
-                        .child(text(title).font(title_style).color(title_fg)),
-                )
-                .child(field)
+                .pt(pt)
+                .pb(pb)
+                .gap(6.0);
+            if !alert_join_prev {
+                let header_label = format!("{title} — {}", t.change_block_type);
+                let mut header_row = row()
+                    .key(format!("alert-header-{block_id}"))
+                    .center_y()
+                    .gap(6.0)
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .hover(k.alpha(accent, if k.dark { 0.16 } else { 0.10 }))
+                    .press(k.alpha(accent, if k.dark { 0.24 } else { 0.16 }))
+                    .child(icon(alert_icon(alert), 15.0).color(title_fg).a11y_hidden())
+                    .child(text(title).font(title_style).color(title_fg).a11y_hidden())
+                    .child(
+                        icon(&glyphs::CHEVRON_DOWN, 12.0)
+                            .color(k.alpha(title_fg, 0.78))
+                            .a11y_hidden(),
+                    );
+                if alert_picker_here {
+                    header_row = header_row.fill(k.alpha(accent, if k.dark { 0.22 } else { 0.14 }));
+                }
+                let header_btn = crate::ui::accessible_expandable_button(
+                    header_row,
+                    header_label,
+                    alert_picker_here,
+                    true,
+                    k,
+                    move |s: &mut State, tx: &mut Tx| {
+                        let mut opened_focus = None;
+                        let mut closed = false;
+                        if let Some(doc) = s.active_document_mut() {
+                            if doc.alert_picker == Some(block_id) {
+                                doc.alert_picker = None;
+                                closed = true;
+                            } else {
+                                opened_focus = doc.open_alert_picker(block_id);
+                            }
+                        }
+                        if let Some(focus_key) = opened_focus {
+                            s.push_overlay_focus(
+                                OverlayKind::AlertPicker,
+                                format!("alert-header-{block_id}"),
+                                true,
+                            );
+                            tx.focus(focus_key, false);
+                        } else if closed {
+                            let fallback = format!("alert-header-{block_id}");
+                            s.restore_overlay_focus(OverlayKind::AlertPicker, Some(&fallback), tx);
+                        }
+                    },
+                );
+                card = card.child(row().center_y().child(header_btn));
+            }
+            card.child(field)
         }
         RichBlockKind::Quote { alert: None, .. } => col()
             .key(format!("rich-quote-{block_id}"))
@@ -1252,6 +1309,9 @@ pub(crate) fn rich_block_widget(
     edit: &TextEdit,
     blocks: &BlockStore,
     ordered_num: Option<usize>,
+    alert_join_prev: bool,
+    alert_join_next: bool,
+    alert_picker_here: bool,
     rich_style: RichStyle,
     focused_here: bool,
     wikilink_open: bool,
@@ -1309,11 +1369,157 @@ pub(crate) fn rich_block_widget(
         kind,
         &edit.text,
         ordered_num,
+        alert_join_prev,
+        alert_join_next,
+        alert_picker_here,
         font_style,
         field,
         lang,
         k,
     )
+}
+
+pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(doc) = s.active_document() else {
+        return;
+    };
+    if doc.mode != DocumentMode::Preview {
+        return;
+    }
+    let Some(block_id) = doc.alert_picker else {
+        return;
+    };
+    let Some(current_alert) = doc
+        .blocks
+        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+            EditorBlock::Rich { kind, .. } => kind.alert_kind(),
+            _ => None,
+        })
+        .flatten()
+    else {
+        return;
+    };
+
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let c = &k.c;
+    let hairline = crate::ui::control_border(k);
+
+    let mut list = col().w_full().padding(4.0).gap(2.0);
+    for opt in AlertKind::ALL {
+        let (_, _, title_fg) = alert_palette(opt, k);
+        let label = opt.label(lang);
+        let is_cur = opt == current_alert;
+        let target_kind = RichBlockKind::Quote {
+            heading: None,
+            alert: Some(opt),
+            continuation: false,
+        };
+        list = list.child(crate::ui::accessible_option_button(
+            crate::ui::scaled_row_height(
+                row()
+                    .key(format!("alert-picker-{}", opt.css_slug()))
+                    .w_full(),
+                k,
+                28.0,
+                3.0,
+            )
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if is_cur {
+                c.layer_02
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(icon(alert_icon(opt), 14.0).color(title_fg).a11y_hidden())
+            .child(
+                text(label)
+                    .font(k.ty.ui_compact)
+                    .color(c.text_base)
+                    .a11y_hidden(),
+            ),
+            label,
+            is_cur,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.convert_rich_block_or_alert_group(block_id, target_kind);
+                    doc.alert_picker = None;
+                    s.clear_overlay_focus(OverlayKind::AlertPicker);
+                    tx.focus(format!("rich-block-{block_id}"), false);
+                }
+            },
+        ));
+    }
+
+    list = list.child(el().w_full().h(1.0).my(2.0).fill(hairline));
+    let plain_quote_kind = RichBlockKind::Quote {
+        heading: None,
+        alert: None,
+        continuation: false,
+    };
+    list = list.child(crate::ui::accessible_option_button(
+        crate::ui::scaled_row_height(row().key("alert-picker-quote").w_full(), k, 28.0, 3.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(rune::Color::TRANSPARENT)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                text("❝")
+                    .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 14.0))
+                    .color(c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(t.convert_quote)
+                    .font(k.ty.ui_compact)
+                    .color(c.text_base)
+                    .a11y_hidden(),
+            ),
+        t.convert_quote,
+        false,
+        true,
+        k,
+        move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.convert_rich_block_or_alert_group(block_id, plain_quote_kind);
+                doc.alert_picker = None;
+                s.clear_overlay_focus(OverlayKind::AlertPicker);
+                tx.focus(format!("rich-block-{block_id}"), false);
+            }
+        },
+    ));
+
+    let menu_w = crate::ui::scaled_width(k, 168.0);
+    let menu = col()
+        .key("alert-picker-menu")
+        .w(menu_w)
+        .radius(9.0)
+        .clip_rounded(9.0)
+        .fill(c.bg_base)
+        .border(1.0, hairline)
+        .child(list);
+
+    let anchored = k
+        .elevate(menu, &k.elevation.overlay)
+        .anchored_fit(
+            format!("alert-header-{block_id}"),
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        )
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| {
+            s.dismiss_alert_picker(tx);
+        });
+    overlays.push(anchored);
 }
 
 pub(crate) fn compute_target_slot(
@@ -4050,6 +4256,25 @@ pub(crate) fn markdown_document_with_options(
                     .code_lang_picker
                     .as_ref()
                     .is_some_and(|p| p.block_id == block_id);
+                let alert_picker_here = doc.alert_picker == Some(block_id);
+                let (alert_join_prev, alert_join_next) = match doc.blocks.kind_tag_at(idx) {
+                    Some(BlockKindTag::Rich(cur_kind)) if cur_kind.alert_kind().is_some() => {
+                        let cur_alert = cur_kind.alert_kind();
+                        let join_prev = cur_kind.is_alert_continuation()
+                            && idx > 0
+                            && matches!(
+                                doc.blocks.kind_tag_at(idx - 1),
+                                Some(BlockKindTag::Rich(pk)) if pk.alert_kind() == cur_alert
+                            );
+                        let join_next = matches!(
+                            doc.blocks.kind_tag_at(idx + 1),
+                            Some(BlockKindTag::Rich(nk))
+                                if nk.is_alert_continuation() && nk.alert_kind() == cur_alert
+                        );
+                        (join_prev, join_next)
+                    }
+                    _ => (false, false),
+                };
                 let menu_open_here = doc.block_menu == Some(idx);
                 let dragging_this = doc.block_drag.as_ref().is_some_and(|d| d.from == idx);
                 let dragging_moved =
@@ -4280,7 +4505,10 @@ pub(crate) fn markdown_document_with_options(
                             | (u32::from(focus_dimmed) << 15)
                             | (u32::from(read_only) << 16)
                             | (u32::from(wikilink_open_here) << 17)
-                            | (u32::from(slash_open_here) << 18);
+                            | (u32::from(slash_open_here) << 18)
+                            | (u32::from(alert_picker_here) << 19)
+                            | (u32::from(alert_join_prev) << 20)
+                            | (u32::from(alert_join_next) << 21);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
@@ -4334,6 +4562,9 @@ pub(crate) fn markdown_document_with_options(
                                         edit,
                                         &doc.blocks,
                                         ordered_num,
+                                        alert_join_prev,
+                                        alert_join_next,
+                                        alert_picker_here,
                                         rich_style,
                                         focused_here,
                                         wikilink_open_here,
@@ -4791,6 +5022,7 @@ pub(crate) fn preview_content_with_options(
                                 || doc.block_drag.is_some()
                                 || doc.block_menu.is_some()
                                 || doc.code_lang_picker.is_some()
+                                || doc.alert_picker.is_some()
                                 || doc.link_popover.is_some()
                                 || doc.active_code_block.is_some()
                             {
@@ -4828,6 +5060,7 @@ pub(crate) fn preview_content_with_options(
                         || doc.block_drag.is_some()
                         || doc.block_menu.is_some()
                         || doc.code_lang_picker.is_some()
+                        || doc.alert_picker.is_some()
                         || doc.link_popover.is_some()
                         || doc.active_code_block.is_some()
                         || doc.active_frontmatter_block.is_some()

@@ -2338,6 +2338,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::wikilink::wikilink_autocomplete_overlay(s, &k, &mut overlays);
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
+    alert_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
     file_tree_context_menu_overlay(s, &k, &mut overlays);
     files_menu_overlay(s, &k, &mut overlays);

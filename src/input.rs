@@ -252,6 +252,7 @@ fn is_inline_link_editor_focused(s: &State, tx: &Tx) -> bool {
     if doc.find_replace_input_focused()
         || doc.link_popover.is_some()
         || doc.code_lang_picker.is_some()
+        || doc.alert_picker.is_some()
     {
         return true;
     }
