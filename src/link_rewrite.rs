@@ -464,20 +464,25 @@ fn build_workspace_note(root: &Path, path: PathBuf, canonical_path: PathBuf) -> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| relative_path.clone());
     let stem = strip_markdown_ext(&file_name);
+    let stem_lower = stem.to_lowercase();
+    let relative_stem_lower = relative_stem.to_lowercase();
+    let relative_path_lower = relative_path.to_lowercase();
     WorkspaceNote {
         path,
         canonical_path,
         relative_path,
         stem,
         relative_stem,
+        stem_lower,
+        relative_stem_lower,
+        relative_path_lower,
     }
 }
 
 fn sort_workspace_notes(notes: &mut [WorkspaceNote]) {
     notes.sort_by(|a, b| {
-        a.relative_path
-            .to_lowercase()
-            .cmp(&b.relative_path.to_lowercase())
+        a.relative_path_lower
+            .cmp(&b.relative_path_lower)
             .then_with(|| a.relative_path.cmp(&b.relative_path))
     });
 }
