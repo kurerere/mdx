@@ -19,6 +19,7 @@ mod http_redirect;
 mod i18n;
 mod image_loader;
 mod input;
+mod link_rewrite;
 mod math;
 mod mermaid;
 mod palette;
@@ -31,6 +32,7 @@ mod session;
 mod settings;
 mod shortcuts;
 mod slash;
+mod spellcheck;
 mod table;
 mod templates;
 #[cfg(test)]

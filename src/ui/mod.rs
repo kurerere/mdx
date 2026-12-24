@@ -6,12 +6,16 @@ pub(crate) mod preview;
 pub(crate) mod titlebar;
 
 pub(crate) use a11y::*;
+pub(crate) use titlebar::scaled_dialog_width;
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
 use crate::document::*;
 use crate::error::ErrorBannerItem;
-use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
+use crate::format::{
+    copy_image_into_dir, format_toolbar_overlay, is_image_path, markdown_image_for_path,
+    resolve_attachment_dir,
+};
 use crate::i18n::{
     Language, app_error_message, error_save_config, strings, warning_corrupt_config,
     warning_unreadable_config,
@@ -248,8 +252,9 @@ pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &
     header.child(left).child(controls)
 }
 
+#[cfg(test)]
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
-pub(crate) const GUTTER_WIDTH: f32 = 76.0;
+pub(crate) const GUTTER_WIDTH: f32 = 100.0;
 
 pub(crate) fn gutter_width(k: &Kit) -> f32 {
     (GUTTER_WIDTH + (k.text_size(36.0) - 36.0).max(0.0)).round()
@@ -299,6 +304,123 @@ pub(crate) const SPLIT_HANDLE_WIDTH: f32 = 24.0;
 pub(crate) const SPLIT_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 pub(crate) const SPLIT_KEY_STEP_PX: f32 = 24.0;
 pub(crate) const SPLIT_KEY_STEP_LARGE_PX: f32 = 64.0;
+pub(crate) const DUAL_PANE_HEADER_HEIGHT: f32 = 34.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectiveViewState {
+    Preview,
+    Source,
+    SplitActive,
+    SplitPaused,
+}
+
+impl EffectiveViewState {
+    #[inline]
+    pub(crate) const fn from_mode(mode: DocumentMode, split_active: bool) -> Self {
+        match mode {
+            DocumentMode::Preview => Self::Preview,
+            DocumentMode::Source => Self::Source,
+            DocumentMode::Split if split_active => Self::SplitActive,
+            DocumentMode::Split => Self::SplitPaused,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn uses_source_buffer(self) -> bool {
+        match self {
+            Self::Preview => DocumentMode::Preview.uses_source_buffer(),
+            Self::Source => DocumentMode::Source.uses_source_buffer(),
+            Self::SplitActive | Self::SplitPaused => DocumentMode::Split.uses_source_buffer(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_split_active(self) -> bool {
+        matches!(self, Self::SplitActive)
+    }
+
+    #[inline]
+    pub(crate) const fn is_split_paused(self) -> bool {
+        matches!(self, Self::SplitPaused)
+    }
+}
+
+pub(crate) fn split_fallback_notice(
+    sidebar_open: bool,
+    pane_w: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let mut actions = row().gap(6.0).center_y();
+    if sidebar_open {
+        actions = actions.child(
+            Button::new(t.split_paused_close_sidebar)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, _: &mut Tx| {
+                    if s.sidebar_open {
+                        s.toggle_sidebar();
+                    }
+                })
+                .build(k)
+                .key("split-fallback-close-sidebar"),
+        );
+    }
+    actions = actions.child(
+        Button::new(t.preview)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                crate::input::toggle_document_mode(s, tx);
+            })
+            .build(k)
+            .key("split-fallback-preview"),
+    );
+
+    let message = row()
+        .gap(8.0)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            icon(&SPLIT_VIEW_ICON, 14.0)
+                .color(c.warning.fg)
+                .a11y_hidden(),
+        )
+        .child(
+            text(t.split_paused_notice)
+                .font(k.ty.small)
+                .color(c.warning.fg)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    let stack_actions = pane_w < 460.0 || (sidebar_open && pane_w < 520.0);
+    let body = if stack_actions {
+        col().w_full().gap(6.0).child(message).child(actions)
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(message)
+            .child(actions)
+    };
+
+    status_region(
+        body.key("split-fallback-notice")
+            .label(t.split_paused_notice)
+            .px(12.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(c.warning.bg)
+            .border(1.0, k.alpha(c.warning.fg, 0.22)),
+    )
+}
 
 pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
     let available = (pane_w - SPLIT_HANDLE_WIDTH).max(0.0);
@@ -315,6 +437,7 @@ pub(crate) fn split_resize_handle(
     split_ratio: f32,
     pane_w: f32,
     dragging: bool,
+    target: SplitDragTarget,
     motion_spring: Spring,
     reduced_motion: bool,
     lang: Language,
@@ -377,7 +500,11 @@ pub(crate) fn split_resize_handle(
             if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
                 return false;
             }
-            let (cur_w, _) = clamp_split_pane_widths(s.split_ratio, pane_w);
+            let current_ratio = match target {
+                SplitDragTarget::SingleDoc => s.split_ratio,
+                SplitDragTarget::DualPane => s.doc_split_ratio,
+            };
+            let (cur_w, _) = clamp_split_pane_widths(current_ratio, pane_w);
             let next_ratio = match &ev.key {
                 Key::Left => {
                     let step = if ev.mods.shift {
@@ -407,16 +534,30 @@ pub(crate) fn split_resize_handle(
                 return false;
             };
             s.split_drag = None;
-            s.split_ratio = crate::settings::sanitize_split_ratio(next_ratio);
-            s.persist_config();
+            let sanitized = crate::settings::sanitize_split_ratio(next_ratio);
+            match target {
+                SplitDragTarget::SingleDoc => {
+                    s.split_ratio = sanitized;
+                    s.persist_config();
+                }
+                SplitDragTarget::DualPane => {
+                    s.doc_split_ratio = sanitized;
+                    s.mark_session_manifest_dirty();
+                }
+            }
             tx.instant();
             true
         })
         .on_drag(move |s: &mut State, d, tx| match d.phase {
             Phase::Down => {
-                let (start_source_w, _) = clamp_split_pane_widths(s.split_ratio, pane_w);
+                let current_ratio = match target {
+                    SplitDragTarget::SingleDoc => s.split_ratio,
+                    SplitDragTarget::DualPane => s.doc_split_ratio,
+                };
+                let (start_source_w, _) = clamp_split_pane_widths(current_ratio, pane_w);
                 s.split_drag = Some(SplitDragState {
-                    start_ratio: s.split_ratio,
+                    target,
+                    start_ratio: current_ratio,
                     start_source_w,
                 });
             }
@@ -427,8 +568,12 @@ pub(crate) fn split_resize_handle(
                 };
                 let next_w = (drag.start_source_w + d.dx).clamp(min_w, max_source);
                 let next_ratio = crate::settings::sanitize_split_ratio(next_w / available);
-                if (next_ratio - s.split_ratio).abs() > 0.001 {
-                    s.split_ratio = next_ratio;
+                let ratio_slot = match drag.target {
+                    SplitDragTarget::SingleDoc => &mut s.split_ratio,
+                    SplitDragTarget::DualPane => &mut s.doc_split_ratio,
+                };
+                if (next_ratio - *ratio_slot).abs() > 0.001 {
+                    *ratio_slot = next_ratio;
                     tx.instant();
                 } else {
                     tx.live_only();
@@ -439,17 +584,31 @@ pub(crate) fn split_resize_handle(
                     return;
                 };
                 if d.cancelled() {
-                    s.split_ratio = drag.start_ratio;
+                    match drag.target {
+                        SplitDragTarget::SingleDoc => s.split_ratio = drag.start_ratio,
+                        SplitDragTarget::DualPane => s.doc_split_ratio = drag.start_ratio,
+                    }
                     tx.instant();
                 } else {
-                    s.persist_config();
+                    match drag.target {
+                        SplitDragTarget::SingleDoc => s.persist_config(),
+                        SplitDragTarget::DualPane => s.mark_session_manifest_dirty(),
+                    }
                 }
             }
         })
-        .on_double_press(|s: &mut State| {
+        .on_double_press(move |s: &mut State| {
             s.split_drag = None;
-            s.split_ratio = crate::settings::SPLIT_RATIO_DEFAULT;
-            s.persist_config();
+            match target {
+                SplitDragTarget::SingleDoc => {
+                    s.split_ratio = crate::settings::SPLIT_RATIO_DEFAULT;
+                    s.persist_config();
+                }
+                SplitDragTarget::DualPane => {
+                    s.doc_split_ratio = crate::settings::SPLIT_RATIO_DEFAULT;
+                    s.mark_session_manifest_dirty();
+                }
+            }
         })
         .child(idle_rule)
         .child(indicator);
@@ -476,6 +635,15 @@ pub(crate) static MORE_HORIZONTAL_ICON: Icon = Icon {
         r#"<circle cx="3.5" cy="8" r="1.25" fill="currentColor"/>"#,
         r#"<circle cx="8" cy="8" r="1.25" fill="currentColor"/>"#,
         r#"<circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>"#,
+    ),
+};
+
+pub(crate) static COMMAND_PALETTE_ICON: Icon = Icon {
+    name: "mdx-command-palette",
+    view: 24.0,
+    body: concat!(
+        r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="currentColor" stroke-width="1.8"/>"#,
+        r#"<path d="M8 9.5L11 12L8 14.5M12.5 14.5H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
     ),
 };
 
@@ -510,6 +678,27 @@ pub(crate) static OUTLINE_ICON: Icon = Icon {
     name: "mdx-outline",
     view: 24.0,
     body: r#"<path d="M4 6.5H20M4 12H15M4 17.5H18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static BACKLINKS_ICON: Icon = Icon {
+    name: "mdx-backlinks",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.23" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07l1.42-1.42" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
+pub(crate) static TAG_ICON: Icon = Icon {
+    name: "mdx-tag",
+    view: 24.0,
+    body: r#"<path d="M4.5 9h15M4.5 15h15M10 4.5 8 19.5M16 4.5l-2 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static SORT_ICON: Icon = Icon {
+    name: "mdx-sort",
+    view: 24.0,
+    body: r#"<path d="M8 5v14M5 16l3 3 3-3M14 7h6M14 12h4M14 17h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 pub(crate) static TEMPLATE_ICON: Icon = Icon {
@@ -606,6 +795,7 @@ pub(crate) fn quantize_width_bucket(width: f32, min_width: f32, max_width: f32) 
     (min_width + steps * PREVIEW_WIDTH_BUCKET).clamp(min_width, max_width)
 }
 
+#[cfg(test)]
 pub(crate) fn quantize_preview_width(prose_w: f32) -> f32 {
     quantize_width_bucket(prose_w, 200.0, PROSE_MAX_WIDTH)
 }
@@ -648,6 +838,224 @@ pub(crate) fn markdown_style_fluid_for_width(k: &Kit, prose_max_w: f32) -> Markd
         .code_margin(12.0, 22.0)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dual_pane_header(
+    tab: &Tab,
+    pane: ActivePane,
+    is_focused: bool,
+    pad_left: f32,
+    pad_right: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let tab_id = tab.id;
+    let pane_tag = pane.key_tag();
+    let title = tab.title(lang);
+    let dirty = tab.as_document().is_some_and(OpenDocument::is_dirty);
+    let doc_mode = tab.as_document().map(|d| d.mode);
+    let bg = if is_focused {
+        k.alpha(c.border_focus, if k.dark { 0.10 } else { 0.06 })
+    } else {
+        c.surface_base
+    };
+    let indicator_color = if is_focused {
+        c.border_focus
+    } else {
+        k.alpha(c.text_muted, 0.35)
+    };
+    let title_color = if is_focused {
+        c.text_base
+    } else {
+        c.text_muted
+    };
+
+    let mut title_row = row().grow(1.0).min_w(0.0).gap(6.0).center().child(
+        text(title)
+            .font(scaled_text_style(
+                k,
+                12.0,
+                if is_focused { 600.0 } else { 500.0 },
+                16.0,
+            ))
+            .color(title_color)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if dirty {
+        title_row = title_row.child(el().w(6.0).h(6.0).radius(999.0).fill(c.border_focus));
+    }
+    if is_focused {
+        title_row = title_row.child(
+            row()
+                .key(format!("dual-pane-focus-badge-{pane_tag}"))
+                .px(6.0)
+                .py(1.0)
+                .radius(999.0)
+                .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
+                .child(
+                    text(t.focused_pane_badge)
+                        .font(scaled_text_style(k, 10.0, 600.0, 14.0))
+                        .color(c.border_focus),
+                ),
+        );
+    }
+
+    let mut bar = row()
+        .key(format!("dual-pane-header-{pane_tag}"))
+        .w_full()
+        .h(DUAL_PANE_HEADER_HEIGHT)
+        .pl(pad_left)
+        .pr(pad_right)
+        .gap(8.0)
+        .center()
+        .fill(bg)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State, _tx: &mut Tx| {
+            s.focus_pane(pane);
+        })
+        .child(
+            el().key(format!("dual-pane-indicator-{pane_tag}"))
+                .w(6.0)
+                .h(6.0)
+                .radius(999.0)
+                .fill(indicator_color),
+        )
+        .child(title_row);
+
+    if let Some(mode) = doc_mode {
+        let is_source = mode == DocumentMode::Source;
+        let mode_icon = if is_source {
+            &PREVIEW_EYE_ICON
+        } else {
+            &SOURCE_CODE_ICON
+        };
+        let mode_label = if is_source { t.preview } else { t.source };
+        let mode_btn = IconButton::new(mode_icon)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(mode_label)
+            .on_press(move |s: &mut State| {
+                s.focus_pane(pane);
+                if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
+                    if doc.mode == DocumentMode::Source {
+                        doc.switch_to_preview();
+                    } else {
+                        doc.switch_to_source();
+                    }
+                }
+            })
+            .build(k)
+            .key(format!("dual-pane-mode-{pane_tag}-{tab_id}"));
+        bar = bar.child(focusable_button_ring(mode_btn, k));
+    }
+
+    let close_label = match pane {
+        ActivePane::Primary => t.close_pane,
+        ActivePane::Secondary => t.close_secondary_pane,
+    };
+    let close_btn = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .label(close_label)
+        .on_press(move |s: &mut State| {
+            let _ = match pane {
+                ActivePane::Primary => s.close_primary_pane(),
+                ActivePane::Secondary => s.close_secondary_pane(),
+            };
+        })
+        .build(k)
+        .key(format!("dual-pane-close-{pane_tag}"));
+    bar = bar.child(focusable_button_ring(close_btn, k));
+
+    col()
+        .w_full()
+        .child(el().w_full().h(2.0).fill(if is_focused {
+            c.border_focus
+        } else {
+            Color::TRANSPARENT
+        }))
+        .child(bar)
+        .child(horizontal_rule(k))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dual_pane_slot_view(
+    s: &State,
+    tab: &Tab,
+    pane: ActivePane,
+    slot_w: f32,
+    pane_content_h: f32,
+    pad_left: f32,
+    pad_right: f32,
+    layout_spec: PreviewLayoutSpec,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+    drawer_spring: Spring,
+    reduced_motion: bool,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let is_focused = s.focused_pane == pane;
+    let pane_tag = pane.key_tag();
+    let pane_wikilink = if is_focused { wikilink_popup } else { None };
+    let pane_layout = PreviewLayoutSpec {
+        wikilink_popup: pane_wikilink,
+        ..layout_spec
+    };
+    let content = if let Some(document) = tab.as_document() {
+        match document.mode {
+            DocumentMode::Source => source_content_with_key(
+                document,
+                tab.id,
+                lang,
+                k,
+                pane_content_h,
+                pane_layout.focus_mode,
+                pane_layout.typewriter_mode,
+                drawer_spring,
+                reduced_motion,
+                format!("dual-{pane_tag}-source"),
+                Some(pane),
+                pane_wikilink,
+            ),
+            DocumentMode::Preview | DocumentMode::Split => preview_content_with_options(
+                document,
+                tab.id,
+                lang,
+                k,
+                slot_w,
+                pane_layout,
+                drawer_spring,
+                format!("dual-{pane_tag}-preview"),
+                !is_focused,
+                Some(pane),
+            ),
+        }
+    } else {
+        el().key(format!("dual-{pane_tag}-empty"))
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.focus_pane(pane);
+            })
+            .child(empty_state(s, k, reduced_motion))
+    };
+
+    col()
+        .key(format!("dual-pane-slot-{pane_tag}"))
+        .w(slot_w)
+        .min_w(0.0)
+        .h_full()
+        .clip_soft(0.0)
+        .child(dual_pane_header(
+            tab, pane, is_focused, pad_left, pad_right, lang, k,
+        ))
+        .child(content)
+}
+
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
     let [body_w, body_h] = cx.layout_size("document-body").unwrap_or([
         DEFAULT_WINDOW_WIDTH,
@@ -670,12 +1078,22 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     };
     let pane_w = (body_w - slot_w).max(OUTLINE_MIN_CONTENT_WIDTH);
     let height = (body_h - 66.0).max(160.0);
-    let split_active = s
-        .active_document()
-        .is_some_and(|d| d.mode == DocumentMode::Split)
+    let dual_pane_configured = s.has_secondary_pane();
+    let dual_pane_active = dual_pane_configured && pane_w >= SPLIT_MIN_TOTAL_WIDTH;
+    let split_active = !dual_pane_configured
+        && s.active_document()
+            .is_some_and(|d| d.mode == DocumentMode::Split)
         && pane_w >= SPLIT_MIN_TOTAL_WIDTH;
+    let view_state = s
+        .active_document()
+        .map(|d| EffectiveViewState::from_mode(d.mode, split_active));
     let (split_source_w, split_preview_w) = if split_active {
         clamp_split_pane_widths(s.split_ratio, pane_w)
+    } else {
+        (0.0, 0.0)
+    };
+    let (dual_primary_w, dual_secondary_w) = if dual_pane_active {
+        clamp_split_pane_widths(s.doc_split_ratio, pane_w)
     } else {
         (0.0, 0.0)
     };
@@ -720,7 +1138,75 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         viewport_h: body_h,
         wikilink_popup,
     };
-    let main_pane = if let Some(document) = s.active_document() {
+    let main_pane = if dual_pane_active && let Some(secondary_tab) = s.secondary_tab() {
+        let primary_tab = s.primary_tab();
+        let pane_content_h = (height - DUAL_PANE_HEADER_HEIGHT).max(160.0);
+        let primary_pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
+        row()
+            .key("dual-split-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(dual_pane_slot_view(
+                s,
+                primary_tab,
+                ActivePane::Primary,
+                dual_primary_w,
+                pane_content_h,
+                primary_pad_left,
+                10.0,
+                layout_spec,
+                wikilink_popup,
+                drawer_spring,
+                cx.is_reduced_motion(),
+                lang,
+                k,
+            ))
+            .child(split_resize_handle(
+                s.doc_split_ratio,
+                pane_w,
+                dragging_split,
+                SplitDragTarget::DualPane,
+                drawer_spring,
+                cx.is_reduced_motion(),
+                lang,
+                k,
+            ))
+            .child(dual_pane_slot_view(
+                s,
+                secondary_tab,
+                ActivePane::Secondary,
+                dual_secondary_w,
+                pane_content_h,
+                12.0,
+                52.0,
+                layout_spec,
+                wikilink_popup,
+                drawer_spring,
+                cx.is_reduced_motion(),
+                lang,
+                k,
+            ))
+    } else if dual_pane_configured {
+        let focused_tab = s.active_tab();
+        let pane_content_h = (height - DUAL_PANE_HEADER_HEIGHT).max(160.0);
+        let pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
+        dual_pane_slot_view(
+            s,
+            focused_tab,
+            s.focused_pane,
+            pane_w,
+            pane_content_h,
+            pad_left,
+            52.0,
+            layout_spec,
+            wikilink_popup,
+            drawer_spring,
+            cx.is_reduced_motion(),
+            lang,
+            k,
+        )
+    } else if let Some(document) = s.active_document() {
         match document.mode {
             DocumentMode::Preview => preview_content(
                 document,
@@ -733,9 +1219,11 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             ),
             DocumentMode::Source => source_content(
                 document,
+                tab_id,
                 lang,
                 k,
                 height,
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -754,13 +1242,16 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                         .min_w(0.0)
                         .child(source_content_with_key(
                             document,
+                            tab_id,
                             lang,
                             k,
                             height,
+                            s.focus_mode,
                             s.typewriter_mode,
                             drawer_spring,
                             cx.is_reduced_motion(),
                             "split-source-pane",
+                            None,
                             wikilink_popup,
                         )),
                 )
@@ -768,6 +1259,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                     s.split_ratio,
                     pane_w,
                     dragging_split,
+                    SplitDragTarget::SingleDoc,
                     drawer_spring,
                     cx.is_reduced_motion(),
                     lang,
@@ -789,17 +1281,21 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             drawer_spring,
                             "split-preview-pane",
                             true,
+                            None,
                         )),
                 ),
-            DocumentMode::Split => source_content(
+            DocumentMode::Split => source_content_with_notice(
                 document,
+                tab_id,
                 lang,
                 k,
-                height,
+                (height - 56.0).max(120.0),
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
                 wikilink_popup,
+                Some(split_fallback_notice(s.sidebar_open, pane_w, lang, k)),
             ),
         }
     } else {
@@ -841,18 +1337,20 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         ));
     }
     body = body.child(outline_toggle(s, lang, k));
-    if let Some(document) = s.active_document() {
+    if let Some(document) = s.active_document()
+        && let Some(view_state) = view_state
+    {
         body = body
-            .child(mode_toggle(s, document, lang, k))
+            .child(mode_toggle(s, view_state, lang, k))
             .child(document_action_rail(
                 s,
                 document,
-                split_active,
+                view_state,
                 lang,
                 k,
                 cx.is_reduced_motion(),
             ))
-            .child(word_count_pill(document, lang, k));
+            .child(document_status_cluster(s, document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(
                 document, pane_w, lang, k,
@@ -1382,6 +1880,81 @@ pub(crate) fn export_notice_bar(
     status_region(bar)
 }
 
+pub(crate) fn link_rewrite_notice_bar(
+    notice: &crate::link_rewrite::LinkRewriteNotice,
+    lang: Language,
+    k: &Kit,
+    reduced_motion: bool,
+) -> El {
+    let t = strings(lang);
+    let mut lead = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
+    if matches!(
+        notice.kind,
+        crate::link_rewrite::LinkRewriteNoticeKind::InProgress
+            | crate::link_rewrite::LinkRewriteNoticeKind::Undoing
+    ) {
+        lead = lead.child(
+            Loader::new()
+                .size(13.0)
+                .color(k.c.icon_muted)
+                .paused(reduced_motion)
+                .build(k)
+                .key("link-rewrite-notice-loader")
+                .a11y_hidden(),
+        );
+    }
+    lead = lead.child(
+        text(notice.message.clone())
+            .font(k.ty.small)
+            .color(k.c.text_base)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    let mut actions = row().gap(6.0).center_y();
+    if matches!(
+        notice.kind,
+        crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
+    ) {
+        actions = actions.child(
+            Button::new(t.link_rewrite_undo)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.undo_last_link_rewrite(tx);
+                })
+                .build(k)
+                .key("link-rewrite-notice-undo"),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(t.dismiss_notice)
+            .on_press(|s: &mut State| {
+                s.link_rewrite_notice = None;
+            })
+            .build(k)
+            .key("link-rewrite-notice-close"),
+    );
+    let bar = row()
+        .key("link-rewrite-notice-bar")
+        .label(notice.message.clone())
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(k.c.layer_02)
+        .child(lead)
+        .child(actions);
+    status_region(bar)
+}
+
 pub(crate) fn config_alert_bar(
     alert: &ConfigAlert,
     details_expanded: bool,
@@ -1593,7 +2166,41 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
     let doc_path = s
         .active_document()
         .and_then(|d| d.path().map(ToOwned::to_owned));
-    let md = images
+    let resolved_paths: Vec<PathBuf> = if s.attachments.copy_dropped_images {
+        if let Some(doc_path) = doc_path.as_deref() {
+            let target_dir =
+                resolve_attachment_dir(doc_path, s.folder_tree.root.as_deref(), &s.attachments);
+            images
+                .iter()
+                .map(|p| copy_image_into_dir(p, &target_dir).unwrap_or_else(|_| p.clone()))
+                .collect()
+        } else {
+            let staged_dir = s
+                .active_document()
+                .and_then(|d| d.staged_assets_dirs.first().cloned())
+                .or_else(|| {
+                    tempfile::Builder::new()
+                        .prefix("mdx-staged-")
+                        .tempdir()
+                        .ok()
+                        .map(std::sync::Arc::new)
+                });
+            if let Some(dir) = staged_dir {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.record_staged_assets_dir(dir.clone());
+                }
+                images
+                    .iter()
+                    .map(|p| copy_image_into_dir(p, dir.path()).unwrap_or_else(|_| p.clone()))
+                    .collect()
+            } else {
+                images.to_vec()
+            }
+        }
+    } else {
+        images.to_vec()
+    };
+    let md = resolved_paths
         .iter()
         .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
         .collect::<Vec<_>>()
@@ -1632,6 +2239,7 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
                     }
                     EditorBlock::Code { .. }
                     | EditorBlock::Rule { .. }
+                    | EditorBlock::Toc { .. }
                     | EditorBlock::Html { .. }
                     | EditorBlock::Frontmatter { .. }
                     | EditorBlock::MathBlock { .. }
@@ -1795,6 +2403,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
     let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
+    cx.help_look(rune::HelpLook::system(k.dark).on_focus(true));
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
     let mut root = col()
@@ -1817,6 +2426,16 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(notice) = &s.export_notice {
         root = root
             .child(export_notice_bar(
+                notice,
+                s.appearance.language,
+                &k,
+                cx.is_reduced_motion(),
+            ))
+            .child(horizontal_rule(&k));
+    }
+    if let Some(notice) = &s.link_rewrite_notice {
+        root = root
+            .child(link_rewrite_notice_bar(
                 notice,
                 s.appearance.language,
                 &k,
@@ -1864,7 +2483,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::wikilink::wikilink_autocomplete_overlay(s, &k, &mut overlays);
     block_menu_overlay(s, &k, &mut overlays);
     code_lang_picker_overlay(s, &k, &mut overlays);
+    alert_picker_overlay(s, &k, &mut overlays);
     tab_context_menu_overlay(s, &k, &mut overlays);
+    spellcheck_context_menu_overlay(s, &k, &mut overlays);
     file_tree_context_menu_overlay(s, &k, &mut overlays);
     files_menu_overlay(s, &k, &mut overlays);
     let viewport = cx
@@ -1898,4 +2519,72 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(base, overlays).on_paste_content(|s: &mut State, content, tx| {
         s.paste_into_preview_selection(content, tx);
     })
+}
+
+fn spellcheck_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(menu_state) = &s.spellcheck_menu else {
+        return;
+    };
+    let t = strings(s.appearance.language);
+    let mut menu = rune_kit::Menu::new("spellcheck-context")
+        .label(t.spellcheck_context_menu)
+        .at(menu_state.x, menu_state.y)
+        .min_width(196.0)
+        .open(true)
+        .modal_secondary_repost(true)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.dismiss_spellcheck_menu(tx);
+        });
+
+    if menu_state.loading_suggestions {
+        menu = menu.item(
+            rune_kit::MenuItem::new(t.spellcheck_loading_suggestions)
+                .key("spell-ctx-loading")
+                .disabled(true),
+        );
+    } else if menu_state.suggestions.is_empty() {
+        menu = menu.item(
+            rune_kit::MenuItem::new(t.spellcheck_no_suggestions)
+                .key("spell-ctx-empty")
+                .disabled(true),
+        );
+    } else {
+        for (idx, suggestion) in menu_state
+            .suggestions
+            .iter()
+            .take(crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS)
+            .enumerate()
+        {
+            let replacement = suggestion.clone();
+            menu = menu.item(
+                rune_kit::MenuItem::new(suggestion.clone())
+                    .key(format!("spell-ctx-suggestion-{idx}"))
+                    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.apply_spellcheck_suggestion(&replacement, tx);
+                    }),
+            );
+        }
+    }
+
+    let word_for_dict = menu_state.word.clone();
+    let word_for_ignore = menu_state.word.clone();
+    let _ = menu
+        .separator()
+        .item(
+            rune_kit::MenuItem::new(t.spellcheck_add_to_dictionary)
+                .key("spell-ctx-add-dict")
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.add_custom_dictionary_word(&word_for_dict);
+                    s.dismiss_spellcheck_menu(tx);
+                }),
+        )
+        .item(
+            rune_kit::MenuItem::new(t.spellcheck_ignore_in_document)
+                .key("spell-ctx-ignore-doc")
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.ignore_word_in_active_document(&word_for_ignore);
+                    s.dismiss_spellcheck_menu(tx);
+                }),
+        )
+        .build(k, overlays);
 }
