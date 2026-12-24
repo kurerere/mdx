@@ -1,4 +1,6 @@
-use rune::{AutoComplete, Current, Cursor, El, HasPopup, IntoPressHandler, Tx, row, text};
+use rune::{
+    AutoComplete, Current, Cursor, El, HasPopup, IntoPressHandler, Orientation, Tx, el, row, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 pub(crate) fn status_region(el: El) -> El {
@@ -271,12 +273,60 @@ pub(crate) fn accessible_listbox_option<M>(
     k.focus_ring(option, 2.0, 2.0)
 }
 
+pub(crate) fn accessible_toolbar(el: El, label: impl Into<String>, orientation: Orientation) -> El {
+    el.role("toolbar").label(label).orientation(orientation)
+}
+
+pub(crate) fn accessible_tree(el: El, label: impl Into<String>) -> El {
+    el.role("tree").label(label)
+}
+
+pub(crate) fn accessible_separator(
+    el: El,
+    label: impl Into<String>,
+    orientation: Orientation,
+    value: f64,
+    min: f64,
+    max: f64,
+    value_text: impl Into<String>,
+) -> El {
+    el.role("separator")
+        .orientation(orientation)
+        .label(label)
+        .range_value(value, min, max)
+        .a11y_value(value_text)
+        .focusable(true)
+}
+
 pub(crate) fn accessible_scroll_region(el: El, label: impl Into<String>, k: &Kit) -> El {
-    k.focus_ring(el.label(label).focusable(true), 2.0, 2.0)
+    k.focus_ring(el.role("region").label(label).focusable(true), 2.0, 2.0)
 }
 
 pub(crate) fn focus_after_action(tx: &mut Tx, target_key: impl Into<String>) {
     tx.focus(target_key.into(), true);
+}
+
+pub(crate) fn exit_block_editor_focus(tx: &mut Tx, target_key: impl Into<String>) {
+    focus_after_action(tx, target_key);
+}
+
+pub(crate) fn block_copy_with_status(
+    copy_button: El,
+    status_key: impl Into<String>,
+    copied: bool,
+    copied_label: impl Into<String>,
+) -> El {
+    let mut live = el()
+        .key(status_key.into())
+        .size(0.0, 0.0)
+        .pin(Some(0.0), Some(0.0), None, None);
+    if copied {
+        live = live.label(copied_label);
+    }
+    row()
+        .center_y()
+        .child(copy_button)
+        .child(status_region(live))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -779,7 +829,7 @@ mod tests {
         );
         rt.frame(1.0 / 60.0);
 
-        // 1. accessible_scroll_region sets focusable(true) and descriptive label.
+        // 1. accessible_scroll_region sets role("region"), focusable(true), and descriptive label.
         let scroll_info = rt
             .elements()
             .into_iter()
@@ -788,6 +838,7 @@ mod tests {
         assert!(scroll_info.focusable);
         let tree = rt.accessibility_json();
         let scroll_node = find_node(&tree, "test-scroll-region").expect("scroll a11y node");
+        assert_eq!(scroll_node["role"], "region");
         assert_eq!(scroll_node["name"], "Diff preview");
         assert!(find_node(&tree, "test-copy-btn-status").is_none());
 
@@ -827,5 +878,239 @@ mod tests {
             .find(|e| e.focused)
             .and_then(|e| e.key);
         assert_eq!(focused_restored.as_deref(), Some("swap-primary"));
+    }
+
+    #[test]
+    fn shared_toolbar_tree_and_separator_helpers_emit_expected_semantics() {
+        #[derive(Default)]
+        struct LayoutState;
+
+        fn layout_view(_s: &LayoutState, _cx: &mut Cx<LayoutState>) -> El {
+            let k = crate::kit(false);
+            col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(
+                    accessible_toolbar(
+                        row().key("test-toolbar"),
+                        "Text formatting",
+                        Orientation::Horizontal,
+                    )
+                    .child(accessible_button(
+                        row().key("toolbar-btn").child(text("Bold").a11y_hidden()),
+                        "Bold",
+                        true,
+                        &k,
+                        |_: &mut LayoutState| {},
+                    )),
+                )
+                .child(
+                    accessible_tree(col().key("test-tree"), "Files").child(accessible_tree_row(
+                        row()
+                            .key("test-tree-item")
+                            .child(text("README.md").a11y_hidden()),
+                        "README.md",
+                        TreeRowA11y {
+                            depth: 0,
+                            expanded: None,
+                            loading: false,
+                            selected: true,
+                            enabled: true,
+                            focusable_when_disabled: false,
+                        },
+                        &k,
+                        |_: &mut LayoutState| {},
+                    )),
+                )
+                .child(accessible_separator(
+                    el().key("test-separator").size(8.0, 120.0),
+                    "Resize outline",
+                    Orientation::Vertical,
+                    240.0,
+                    160.0,
+                    480.0,
+                    "240 px",
+                ))
+        }
+
+        let mut rt = Runtime::new(
+            LayoutState,
+            layout_view,
+            (640.0, 480.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let sep_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("test-separator"))
+            .expect("separator element");
+        assert!(sep_info.focusable);
+
+        let tree = rt.accessibility_json();
+
+        let toolbar = find_node(&tree, "test-toolbar").expect("toolbar node");
+        assert_eq!(toolbar["role"], "toolbar");
+        assert_eq!(toolbar["name"], "Text formatting");
+        assert_eq!(toolbar["orientation"], "horizontal");
+
+        let tree_node = find_node(&tree, "test-tree").expect("tree node");
+        assert_eq!(tree_node["role"], "tree");
+        assert_eq!(tree_node["name"], "Files");
+
+        let sep = find_node(&tree, "test-separator").expect("separator node");
+        assert_eq!(sep["role"], "splitter");
+        assert_eq!(sep["name"], "Resize outline");
+        assert_eq!(sep["orientation"], "vertical");
+        assert_eq!(sep["range"][0], 240.0);
+        assert_eq!(sep["range"][1], 160.0);
+        assert_eq!(sep["range"][2], 480.0);
+        assert_eq!(sep["value"], "240 px");
+    }
+
+    #[test]
+    fn block_exit_focus_and_copy_status_helpers_work() {
+        #[derive(Default)]
+        struct BlockHelperState {
+            editing: bool,
+            copied: bool,
+            focus_visible_on_card: Option<bool>,
+        }
+
+        fn block_helper_view(s: &BlockHelperState, _cx: &mut Cx<BlockHelperState>) -> El {
+            let k = crate::kit(false);
+            let copy_btn = Button::new(if s.copied { "Copied" } else { "Copy" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|state: &mut BlockHelperState, tx: &mut Tx| {
+                    tx.copy("fn main() {}");
+                    state.copied = true;
+                })
+                .build(&k)
+                .key("block-copy-btn");
+
+            let body = if s.editing {
+                Button::new("Done")
+                    .on_press(|state: &mut BlockHelperState, tx: &mut Tx| {
+                        state.editing = false;
+                        exit_block_editor_focus(tx, "parent-block-card");
+                    })
+                    .build(&k)
+                    .key("editor-done-btn")
+            } else {
+                accessible_interactive_card(
+                    col()
+                        .key("parent-block-card")
+                        .size(160.0, 40.0)
+                        .on_focus_change(|state: &mut BlockHelperState, focused, tx| {
+                            if focused {
+                                state.focus_visible_on_card = Some(tx.focus_visible());
+                            }
+                        })
+                        .on_press(|state: &mut BlockHelperState| {
+                            state.editing = true;
+                        })
+                        .child(text("Block body")),
+                    "Edit block",
+                    &k,
+                )
+            };
+
+            col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .key("copy-wrapper")
+                        .self_start()
+                        .child(block_copy_with_status(
+                            copy_btn,
+                            "block-copy-status",
+                            s.copied,
+                            "Copied",
+                        )),
+                )
+                .child(body)
+        }
+
+        let mut rt = Runtime::new(
+            BlockHelperState {
+                editing: true,
+                copied: false,
+                focus_visible_on_card: None,
+            },
+            block_helper_view,
+            (640.0, 480.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        // 1. Live status region is mounted before copy and does not widen the copy wrapper.
+        let btn_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("block-copy-btn"))
+            .expect("copy button")
+            .rect;
+        let wrapper_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("copy-wrapper"))
+            .expect("copy wrapper")
+            .rect;
+        assert!(
+            (wrapper_rect[2] - btn_rect[2]).abs() < 0.5
+                && (wrapper_rect[3] - btn_rect[3]).abs() < 0.5,
+            "block_copy_with_status must not widen or heighten the copy button: btn={btn_rect:?} wrapper={wrapper_rect:?}"
+        );
+
+        let tree_before = rt.accessibility_json();
+        let status_before = find_node(&tree_before, "block-copy-status")
+            .expect("status live region should exist before copy");
+        assert_eq!(status_before["role"], "status");
+        assert_ne!(status_before["name"], "Copied");
+
+        // 2. Activating copy populates role="status" with Copied while keeping focus on the button.
+        rt.update(|_, tx| tx.focus("block-copy-btn", true));
+        rt.frame(1.0 / 60.0);
+        rt.click("block-copy-btn");
+        rt.frame(1.0 / 60.0);
+
+        let tree_after = rt.accessibility_json();
+        let status_after =
+            find_node(&tree_after, "block-copy-status").expect("status live region after copy");
+        assert_eq!(status_after["role"], "status");
+        assert_eq!(status_after["name"], "Copied");
+        let focused_after_copy = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(focused_after_copy.as_deref(), Some("block-copy-btn"));
+
+        // 3. exit_block_editor_focus returns keyboard focus with visible focus ring to parent card.
+        rt.click("editor-done-btn");
+        rt.frame(1.0 / 60.0);
+        let focused_after_exit = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(focused_after_exit.as_deref(), Some("parent-block-card"));
+        assert_eq!(
+            rt.state.focus_visible_on_card,
+            Some(true),
+            "exit_block_editor_focus must restore keyboard focus ring visibility"
+        );
     }
 }
