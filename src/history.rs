@@ -599,7 +599,7 @@ impl DocumentHistory {
                         + table.row_ids.len() * std::mem::size_of::<u64>()
                         + table.alignments.len() * std::mem::size_of::<crate::table::TableAlign>()
                 }
-                EditorBlock::Rule { .. } => 0,
+                EditorBlock::Rule { .. } | EditorBlock::Toc { .. } => 0,
                 EditorBlock::Html { raw, .. } => raw.len(),
                 EditorBlock::Image {
                     alt, url, title, ..

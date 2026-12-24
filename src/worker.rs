@@ -241,7 +241,6 @@ impl<P: WorkerPolicy> SingleThreadWorker<P> {
             self.flush_handle().flush();
         }
     }
-    #[cfg(test)]
     pub(crate) fn has_worker(&self) -> bool {
         self.worker.is_some()
     }
