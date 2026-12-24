@@ -1963,17 +1963,36 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             bar_h
         };
         let left = (caret[0] - bar_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
-        let above_y = caret[1] - 42.0;
-        let below_y = caret[1] + caret[3] + 6.0;
-        let prefer_above = caret[1] >= 88.0 && !(doc.format_block_picker && caret[1] < 320.0);
-        let raw_top = if prefer_above { above_y } else { below_y };
-        let max_top = (win_h - est_h - 12.0).max(46.0);
-        let top = raw_top.clamp(46.0, max_top);
+        let top = format_toolbar_top(
+            caret,
+            bar_h,
+            est_h,
+            win_h,
+            k.text_scale(),
+            doc.format_block_picker,
+        );
         overlays.push(stack.pin(Some(left), Some(top), None, None));
     } else {
         let anchored = stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
         overlays.push(anchored);
     }
+}
+
+pub(crate) fn format_toolbar_top(
+    caret: [f32; 4],
+    bar_h: f32,
+    est_h: f32,
+    win_h: f32,
+    text_scale: f32,
+    format_block_picker: bool,
+) -> f32 {
+    let top_clamp = crate::app::scaled_titlebar_height(text_scale) + 8.0;
+    let above_y = caret[1] - (bar_h + 6.0);
+    let below_y = caret[1] + caret[3] + 6.0;
+    let prefer_above = above_y >= top_clamp && !(format_block_picker && caret[1] < 320.0);
+    let raw_top = if prefer_above { above_y } else { below_y };
+    let max_top = (win_h - est_h - 12.0).max(top_clamp);
+    raw_top.clamp(top_clamp, max_top)
 }
 
 #[cfg(test)]
@@ -2480,6 +2499,42 @@ mod tests {
         );
         assert!(!apply_auto_pair_backspace(&mut edit));
         assert_eq!(edit.text, "()");
+    }
+
+    #[test]
+    fn format_toolbar_top_clears_caret_and_scaled_titlebar_at_100_and_200_percent() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let k = crate::ui::kit_with_scale(false, scale);
+            let bar_h = crate::ui::scaled_height(&k, 26.0) + 12.0;
+            let top_clamp = crate::app::scaled_titlebar_height(scale) + 8.0;
+
+            // Caret with ample room above: toolbar sits above caret with 6px clearance.
+            let caret_mid = [120.0, 300.0, 2.0, 24.0 * scale];
+            let top_above = format_toolbar_top(caret_mid, bar_h, bar_h, 800.0, scale, false);
+            assert!(
+                top_above >= top_clamp - 0.01,
+                "scale={scale}: top {top_above} must stay >= top_clamp {top_clamp}"
+            );
+            assert!(
+                top_above + bar_h <= caret_mid[1] - 5.5,
+                "scale={scale}: toolbar bottom {} must stay above caret top {}",
+                top_above + bar_h,
+                caret_mid[1]
+            );
+
+            // Caret close to top: space above is too small, so toolbar flips below caret.
+            let caret_near_top = [120.0, top_clamp + bar_h * 0.5, 2.0, 24.0 * scale];
+            let top_below = format_toolbar_top(caret_near_top, bar_h, bar_h, 800.0, scale, false);
+            assert!(
+                top_below >= top_clamp - 0.01,
+                "scale={scale}: top {top_below} must stay >= top_clamp {top_clamp}"
+            );
+            assert!(
+                top_below >= caret_near_top[1] + caret_near_top[3] + 5.5,
+                "scale={scale}: toolbar top {top_below} must clear caret bottom {}",
+                caret_near_top[1] + caret_near_top[3]
+            );
+        }
     }
 
     fn type_char_with_auto_pair(edit: &mut TextEdit, ch: char) -> AutoPairOutcome {
