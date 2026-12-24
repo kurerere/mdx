@@ -789,66 +789,65 @@ struct HtmlQuoteFrame {
     nested_divs: usize,
 }
 
-pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorBlock> {
-    let tokens = tokenize_html(html);
-    let mut blocks: Vec<EditorBlock> = Vec::new();
-    let mut alloc_id = || {
-        let id = *next_id;
-        *next_id += 1;
+struct HtmlBlockState<'a> {
+    next_id: &'a mut u64,
+    blocks: Vec<EditorBlock>,
+    list_stack: Vec<HtmlListKind>,
+    quote_stack: Vec<HtmlQuoteFrame>,
+    active_heading: Option<u8>,
+    in_li: bool,
+    li_task: Option<bool>,
+    inline: InlineBuilder,
+}
+
+impl<'a> HtmlBlockState<'a> {
+    fn new(next_id: &'a mut u64) -> Self {
+        Self {
+            next_id,
+            blocks: Vec::new(),
+            list_stack: Vec::new(),
+            quote_stack: Vec::new(),
+            active_heading: None,
+            in_li: false,
+            li_task: None,
+            inline: InlineBuilder::default(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = *self.next_id;
+        *self.next_id += 1;
         id
-    };
+    }
 
-    let mut list_stack: Vec<HtmlListKind> = Vec::new();
-    let mut quote_stack: Vec<HtmlQuoteFrame> = Vec::new();
-    let mut skip_alert_title_depth = 0usize;
-    let mut active_heading: Option<u8> = None;
-    let mut in_li = false;
-    let mut li_task: Option<bool> = None;
-    let mut inline = InlineBuilder::default();
-
-    let mut in_pre = false;
-    let mut pre_lang: Option<String> = None;
-    let mut pre_buf = String::new();
-
-    let mut in_table = false;
-    let mut table_depth = 0usize;
-    let mut table_rows: Vec<Vec<TextEdit>> = Vec::new();
-    let mut cur_row: Vec<TextEdit> = Vec::new();
-    let mut in_cell = false;
-    let mut cell_inline = InlineBuilder::default();
-
-    let flush_inline = |inline: &mut InlineBuilder,
-                        blocks: &mut Vec<EditorBlock>,
-                        list_stack: &[HtmlListKind],
-                        quote_stack: &mut [HtmlQuoteFrame],
-                        active_heading: Option<u8>,
-                        in_li: bool,
-                        li_task: Option<bool>,
-                        alloc_id: &mut dyn FnMut() -> u64| {
-        if inline.is_empty() {
+    fn flush_inline(&mut self) {
+        if self.inline.is_empty() {
             return;
         }
-        let mut edit = std::mem::take(inline).finish();
+        let mut edit = std::mem::take(&mut self.inline).finish();
         if edit.text.is_empty() {
             return;
         }
-        let kind = if in_li && let Some(&list_kind) = list_stack.last() {
-            let level = (list_stack.len().saturating_sub(1)).min(MAX_LIST_LEVEL as usize) as u8;
-            if let Some(checked) = li_task {
+        let kind = if self.in_li
+            && let Some(&list_kind) = self.list_stack.last()
+        {
+            let level =
+                (self.list_stack.len().saturating_sub(1)).min(MAX_LIST_LEVEL as usize) as u8;
+            if let Some(checked) = self.li_task {
                 RichBlockKind::Task { level, checked }
             } else {
                 match list_kind {
                     HtmlListKind::Ordered => RichBlockKind::Numbered {
                         level,
-                        heading: active_heading,
+                        heading: self.active_heading,
                     },
                     HtmlListKind::Unordered => RichBlockKind::Bullet {
                         level,
-                        heading: active_heading,
+                        heading: self.active_heading,
                     },
                 }
             }
-        } else if let Some(frame) = quote_stack.last_mut() {
+        } else if let Some(frame) = self.quote_stack.last_mut() {
             if frame.alert.is_none()
                 && !frame.emitted
                 && let Some(detected) = strip_leading_alert_marker(&mut edit)
@@ -861,21 +860,35 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
             let continuation = frame.alert.is_some() && frame.emitted;
             frame.emitted = true;
             RichBlockKind::Quote {
-                heading: active_heading,
+                heading: self.active_heading,
                 alert: frame.alert,
                 continuation,
             }
-        } else if let Some(h) = active_heading {
+        } else if let Some(h) = self.active_heading {
             RichBlockKind::Heading(h)
         } else {
             RichBlockKind::Paragraph
         };
-        blocks.push(EditorBlock::Rich {
-            id: alloc_id(),
-            kind,
-            edit,
-        });
-    };
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Rich { id, kind, edit });
+    }
+}
+
+pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorBlock> {
+    let tokens = tokenize_html(html);
+    let mut state = HtmlBlockState::new(next_id);
+    let mut skip_alert_title_depth = 0usize;
+
+    let mut in_pre = false;
+    let mut pre_lang: Option<String> = None;
+    let mut pre_buf = String::new();
+
+    let mut in_table = false;
+    let mut table_depth = 0usize;
+    let mut table_rows: Vec<Vec<TextEdit>> = Vec::new();
+    let mut cur_row: Vec<TextEdit> = Vec::new();
+    let mut in_cell = false;
+    let mut cell_inline = InlineBuilder::default();
 
     for tok in tokens {
         if in_table {
@@ -923,8 +936,9 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                             if let Some(table) =
                                 TableEditState::from_grid(std::mem::take(&mut table_rows))
                             {
-                                blocks.push(EditorBlock::Table {
-                                    id: alloc_id(),
+                                let id = state.alloc_id();
+                                state.blocks.push(EditorBlock::Table {
+                                    id,
                                     table: Box::new(table),
                                 });
                             }
@@ -973,8 +987,9 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                     let len = edit.text.len();
                     edit.anchor = len;
                     edit.focus = len;
-                    blocks.push(EditorBlock::Code {
-                        id: alloc_id(),
+                    let id = state.alloc_id();
+                    state.blocks.push(EditorBlock::Code {
+                        id,
                         language: lang,
                         fence: FenceKind::Fenced {
                             marker: '`',
@@ -1013,43 +1028,25 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                 self_closing,
             } => {
                 if let Some(h) = heading_level_from_tag(&name) {
-                    flush_inline(
-                        &mut inline,
-                        &mut blocks,
-                        &list_stack,
-                        &mut quote_stack,
-                        active_heading,
-                        in_li,
-                        li_task,
-                        &mut alloc_id,
-                    );
-                    active_heading = Some(h);
+                    state.flush_inline();
+                    state.active_heading = Some(h);
                 } else {
                     match name.as_str() {
                         "div" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             if !self_closing {
-                                if quote_stack.last().is_some_and(|f| f.alert.is_some())
+                                if state.quote_stack.last().is_some_and(|f| f.alert.is_some())
                                     && is_alert_title_tag(&attrs)
                                 {
                                     skip_alert_title_depth = 1;
                                 } else if let Some(alert) = detect_alert_kind_from_attrs(&attrs) {
-                                    quote_stack.push(HtmlQuoteFrame {
+                                    state.quote_stack.push(HtmlQuoteFrame {
                                         is_div: true,
                                         alert: Some(alert),
                                         emitted: false,
                                         nested_divs: 0,
                                     });
-                                } else if let Some(frame) = quote_stack.last_mut()
+                                } else if let Some(frame) = state.quote_stack.last_mut()
                                     && frame.is_div
                                 {
                                     frame.nested_divs += 1;
@@ -1057,36 +1054,18 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                             }
                         }
                         "p" | "section" | "article" | "header" | "footer" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             if !self_closing
-                                && quote_stack.last().is_some_and(|f| f.alert.is_some())
+                                && state.quote_stack.last().is_some_and(|f| f.alert.is_some())
                                 && is_alert_title_tag(&attrs)
                             {
                                 skip_alert_title_depth = 1;
                             }
                         }
                         "blockquote" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             if !self_closing {
-                                quote_stack.push(HtmlQuoteFrame {
+                                state.quote_stack.push(HtmlQuoteFrame {
                                     is_div: false,
                                     alert: detect_alert_kind_from_attrs(&attrs),
                                     emitted: false,
@@ -1095,97 +1074,44 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                             }
                         }
                         "ul" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             if !self_closing {
-                                list_stack.push(HtmlListKind::Unordered);
+                                state.list_stack.push(HtmlListKind::Unordered);
                             }
                         }
                         "ol" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             if !self_closing {
-                                list_stack.push(HtmlListKind::Ordered);
+                                state.list_stack.push(HtmlListKind::Ordered);
                             }
                         }
                         "li" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
-                            in_li = true;
-                            li_task = None;
-                            active_heading = None;
+                            state.flush_inline();
+                            state.in_li = true;
+                            state.li_task = None;
+                            state.active_heading = None;
                         }
                         "input"
-                            if in_li
-                                && inline.is_empty()
+                            if state.in_li
+                                && state.inline.is_empty()
                                 && attr_value(&attrs, "type")
                                     .is_some_and(|t| t.eq_ignore_ascii_case("checkbox")) =>
                         {
-                            li_task = Some(has_attr(&attrs, "checked"));
+                            state.li_task = Some(has_attr(&attrs, "checked"));
                         }
                         "pre" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             in_pre = true;
                             pre_lang = extract_code_lang_from_attrs(&attrs);
                             pre_buf.clear();
                         }
                         "hr" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
-                            blocks.push(EditorBlock::Rule { id: alloc_id() });
+                            state.flush_inline();
+                            let id = state.alloc_id();
+                            state.blocks.push(EditorBlock::Rule { id });
                         }
                         "table" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                             in_table = true;
                             table_depth = 1;
                             table_rows.clear();
@@ -1200,142 +1126,83 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                                 let title = attr_value(&attrs, "title")
                                     .filter(|t| !t.is_empty())
                                     .map(ToOwned::to_owned);
-                                if inline.is_empty() && !in_li && quote_stack.is_empty() {
-                                    blocks.push(EditorBlock::Image {
-                                        id: alloc_id(),
+                                if state.inline.is_empty()
+                                    && !state.in_li
+                                    && state.quote_stack.is_empty()
+                                {
+                                    let id = state.alloc_id();
+                                    state.blocks.push(EditorBlock::Image {
+                                        id,
                                         alt,
                                         url: safe_src.to_owned(),
                                         title,
                                     });
                                 } else {
                                     let md = format!("![{alt}]({safe_src})");
-                                    inline.push_text(&md);
+                                    state.inline.push_text(&md);
                                 }
                             }
                         }
                         _ => {
-                            push_inline_open_tag(&mut inline, &name, &attrs, false);
+                            push_inline_open_tag(&mut state.inline, &name, &attrs, false);
                         }
                     }
                 }
             }
             HtmlToken::CloseTag(name) => {
                 if heading_level_from_tag(&name).is_some() {
-                    flush_inline(
-                        &mut inline,
-                        &mut blocks,
-                        &list_stack,
-                        &mut quote_stack,
-                        active_heading,
-                        in_li,
-                        li_task,
-                        &mut alloc_id,
-                    );
-                    active_heading = None;
+                    state.flush_inline();
+                    state.active_heading = None;
                 } else {
                     match name.as_str() {
                         "div" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
-                            if let Some(frame) = quote_stack.last_mut()
+                            state.flush_inline();
+                            if let Some(frame) = state.quote_stack.last_mut()
                                 && frame.is_div
                             {
                                 if frame.nested_divs > 0 {
                                     frame.nested_divs -= 1;
                                 } else {
-                                    quote_stack.pop();
+                                    state.quote_stack.pop();
                                 }
                             }
                         }
                         "p" | "section" | "article" | "header" | "footer" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
+                            state.flush_inline();
                         }
                         "blockquote" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
-                            if quote_stack.last().is_some_and(|f| !f.is_div) {
-                                quote_stack.pop();
+                            state.flush_inline();
+                            if state.quote_stack.last().is_some_and(|f| !f.is_div) {
+                                state.quote_stack.pop();
                             }
                         }
                         "li" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
-                            in_li = false;
-                            li_task = None;
-                            active_heading = None;
+                            state.flush_inline();
+                            state.in_li = false;
+                            state.li_task = None;
+                            state.active_heading = None;
                         }
                         "ul" | "ol" => {
-                            flush_inline(
-                                &mut inline,
-                                &mut blocks,
-                                &list_stack,
-                                &mut quote_stack,
-                                active_heading,
-                                in_li,
-                                li_task,
-                                &mut alloc_id,
-                            );
-                            list_stack.pop();
-                            in_li = !list_stack.is_empty();
-                            li_task = None;
+                            state.flush_inline();
+                            state.list_stack.pop();
+                            state.in_li = !state.list_stack.is_empty();
+                            state.li_task = None;
                         }
                         _ => {
-                            push_inline_close_tag(&mut inline, &name);
+                            push_inline_close_tag(&mut state.inline, &name);
                         }
                     }
                 }
             }
             HtmlToken::Text(t) => {
-                inline.push_text(&t);
+                state.inline.push_text(&t);
             }
         }
     }
 
-    flush_inline(
-        &mut inline,
-        &mut blocks,
-        &list_stack,
-        &mut quote_stack,
-        active_heading,
-        in_li,
-        li_task,
-        &mut alloc_id,
-    );
+    state.flush_inline();
 
-    blocks
+    state.blocks
 }
 
 #[cfg(test)]
@@ -1530,5 +1397,166 @@ mod tests {
             }
             other => panic!("expected two alert blocks from marker blockquote, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_html_to_blocks_headings_paragraphs_quotes_and_trailing_text() {
+        let html = concat!(
+            "<h1>Title</h1>",
+            "<p>First paragraph</p>",
+            "<div>Second block</div>",
+            "<blockquote><p>Quoted text</p><h3>Quoted heading</h3></blockquote>",
+            "Trailing bare text",
+        );
+        let mut next_id = 10;
+        let blocks = parse_html_to_blocks(html, &mut next_id);
+
+        assert_eq!(blocks.len(), 6);
+        assert_eq!(next_id, 16);
+
+        assert!(matches!(
+            &blocks[0],
+            EditorBlock::Rich {
+                id: 10,
+                kind: RichBlockKind::Heading(1),
+                edit,
+            } if edit.text == "Title"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            EditorBlock::Rich {
+                id: 11,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text == "First paragraph"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Rich {
+                id: 12,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text == "Second block"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            EditorBlock::Rich {
+                id: 13,
+                kind: RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                },
+                edit,
+            } if edit.text == "Quoted text"
+        ));
+        assert!(matches!(
+            &blocks[4],
+            EditorBlock::Rich {
+                id: 14,
+                kind: RichBlockKind::Quote {
+                    heading: Some(3),
+                    alert: None,
+                    continuation: false,
+                },
+                edit,
+            } if edit.text == "Quoted heading"
+        ));
+        assert!(matches!(
+            &blocks[5],
+            EditorBlock::Rich {
+                id: 15,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text == "Trailing bare text"
+        ));
+    }
+
+    #[test]
+    fn parse_html_to_blocks_nested_lists_and_tasks() {
+        let html = concat!(
+            "<ul>",
+            "<li>Parent bullet",
+            "<ol><li>Nested numbered</li></ol>",
+            "</li>",
+            "<li><input type=\"checkbox\">Open task</li>",
+            "<li><input type=\"checkbox\" checked>Done task</li>",
+            "</ul>",
+        );
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks(html, &mut next_id);
+
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(next_id, 5);
+
+        assert!(matches!(
+            &blocks[0],
+            EditorBlock::Rich {
+                id: 1,
+                kind: RichBlockKind::Bullet { level: 0, heading: None },
+                edit,
+            } if edit.text == "Parent bullet"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            EditorBlock::Rich {
+                id: 2,
+                kind: RichBlockKind::Numbered { level: 1, heading: None },
+                edit,
+            } if edit.text == "Nested numbered"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Rich {
+                id: 3,
+                kind: RichBlockKind::Task { level: 0, checked: false },
+                edit,
+            } if edit.text == "Open task"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            EditorBlock::Rich {
+                id: 4,
+                kind: RichBlockKind::Task { level: 0, checked: true },
+                edit,
+            } if edit.text == "Done task"
+        ));
+    }
+
+    #[test]
+    fn parse_html_to_blocks_code_rule_table_and_empty_blocks_skip_ids() {
+        let html = concat!(
+            "<p>   </p>",
+            "<div></div>",
+            "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>",
+            "<hr>",
+            "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        let mut next_id = 100;
+        let blocks = parse_html_to_blocks(html, &mut next_id);
+
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(next_id, 103);
+
+        assert!(matches!(
+            &blocks[0],
+            EditorBlock::Code {
+                id: 100,
+                language: Some(lang),
+                edit,
+                ..
+            } if lang == "rust" && edit.text == "fn main() {}"
+        ));
+        assert!(matches!(&blocks[1], EditorBlock::Rule { id: 101 }));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Table { id: 102, table }
+                if table.headers.len() == 2
+                    && table.headers[0].text == "A"
+                    && table.headers[1].text == "B"
+                    && table.rows.len() == 1
+                    && table.rows[0][0].text == "1"
+                    && table.rows[0][1].text == "2"
+        ));
     }
 }

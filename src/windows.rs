@@ -711,9 +711,10 @@ pub(crate) fn detach_tab_to_new_window(
         (px, py)
     });
 
+    let title = State::window_title_for_tab(&tab, s.appearance.language);
     s.other_windows
         .insert(new_key.clone(), WindowSlot::with_tabs(vec![tab], 0));
-    let spec = build_secondary_window_spec(new_key.clone(), size, position);
+    let spec = build_secondary_window_spec(new_key.clone(), title, size, position);
     let handle = tx.open_shared_window(spec);
     let focus_seq = s.next_focus_seq;
     s.next_focus_seq += 1;
@@ -770,10 +771,11 @@ pub(crate) fn handle_tab_tear_out(s: &mut State, tear: TabTearOut, tx: &mut Tx) 
 
 pub(crate) fn build_secondary_window_spec(
     key: String,
+    title: String,
     size: (f32, f32),
     position: Option<(i32, i32)>,
 ) -> SharedWindowSpec<State> {
-    let spec = SharedWindowSpec::new(key, "mdx", size, crate::ui::view)
+    let spec = SharedWindowSpec::new(key, title, size, crate::ui::view)
         .min_size(MIN_WINDOW_SIZE)
         .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
         .poll(poll_app)
@@ -796,6 +798,7 @@ pub(crate) fn handle_window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
         let key = tx.window_key().unwrap_or(PRIMARY_WINDOW_KEY).to_owned();
         s.note_window_focus(&key);
         s.check_focused_window_freshness(&key, tx);
+        tx.set_title(s.window_title());
     }
 }
 

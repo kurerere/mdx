@@ -567,10 +567,14 @@ pub(crate) fn render_markdown_to_html_document(
     let mut body_html = String::new();
     html::push_html(&mut body_html, accessible_events.into_iter());
 
-    let outline_html = if options.include_outline && !headings.is_empty() {
-        render_outline_nav(&headings, options.lang)
+    let (skip_link_html, outline_html) = if options.include_outline && !headings.is_empty() {
+        let skip_label = escape_html(strings(options.lang).export_skip_to_content);
+        (
+            format!("    <a class=\"mdx-skip-link\" href=\"#mdx-content\">{skip_label}</a>\n"),
+            render_outline_nav(&headings, options.lang),
+        )
     } else {
-        String::new()
+        (String::new(), String::new())
     };
 
     let html_lang = match options.lang {
@@ -602,12 +606,15 @@ pub(crate) fn render_markdown_to_html_document(
             "  <style>\n{css}\n  </style>\n",
             "</head>\n",
             "<body>\n",
-            "  <main class=\"mdx-document\">\n",
+            "  <div class=\"mdx-document\">\n",
+            "{skip_link}",
             "{outline}",
-            "    <article class=\"mdx-prose\">\n",
+            "    <main id=\"mdx-content\" class=\"mdx-prose\">\n",
+            "      <article>\n",
             "{body}",
-            "    </article>\n",
-            "  </main>\n",
+            "      </article>\n",
+            "    </main>\n",
+            "  </div>\n",
             "{print_script}",
             "</body>\n",
             "</html>\n",
@@ -617,6 +624,7 @@ pub(crate) fn render_markdown_to_html_document(
         csp = csp,
         title = escaped_title,
         css = css,
+        skip_link = skip_link_html,
         outline = outline_html,
         body = body_html,
         print_script = print_script,
@@ -976,23 +984,28 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
+                let code_region_label = escape_html(strings(lang).export_code_region_label);
                 let open_html = match kind {
                     CodeBlockKind::Fenced(info) => {
-                        let lang = info
+                        let code_lang = info
                             .trim()
                             .split([' ', '\t', ','])
                             .next()
                             .unwrap_or_default();
-                        if lang.is_empty() {
-                            "<pre tabindex=\"0\"><code>".to_owned()
-                        } else {
+                        if code_lang.is_empty() {
                             format!(
-                                "<pre tabindex=\"0\"><code class=\"language-{}\">",
-                                escape_html(lang)
+                                "<pre tabindex=\"0\" role=\"region\" aria-label=\"{code_region_label}\"><code>"
+                            )
+                        } else {
+                            let escaped_lang = escape_html(code_lang);
+                            format!(
+                                "<pre tabindex=\"0\" role=\"region\" aria-label=\"{code_region_label}: {escaped_lang}\"><code class=\"language-{escaped_lang}\">"
                             )
                         }
                     }
-                    CodeBlockKind::Indented => "<pre tabindex=\"0\"><code>".to_owned(),
+                    CodeBlockKind::Indented => format!(
+                        "<pre tabindex=\"0\" role=\"region\" aria-label=\"{code_region_label}\"><code>"
+                    ),
                 };
                 out.push(Event::Html(CowStr::from(open_html)));
             }
@@ -1145,6 +1158,39 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       margin: 0 auto;
       padding: 48px 24px 72px;
     }}
+    .mdx-skip-link {{
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }}
+    .mdx-skip-link:focus-visible {{
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 100;
+      width: auto;
+      height: auto;
+      margin: 0;
+      overflow: visible;
+      clip: auto;
+      white-space: normal;
+      padding: 8px 14px;
+      background: var(--mdx-surface);
+      color: var(--mdx-fg);
+      border: 1px solid var(--mdx-border);
+      border-radius: 6px;
+      text-decoration: none;
+      font-size: 0.875rem;
+      font-weight: 600;
+      outline: 2px solid var(--mdx-link);
+      outline-offset: 2px;
+    }}
     .mdx-outline {{
       margin: 0 0 28px;
       padding: 14px 18px;
@@ -1176,12 +1222,20 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     .mdx-outline li.mdx-outline-l5 {{ padding-left: 56px; }}
     .mdx-outline li.mdx-outline-l6 {{ padding-left: 70px; }}
     .mdx-outline a {{
+      display: block;
+      min-height: 24px;
+      padding: 3px 0;
       color: var(--mdx-fg);
       text-decoration: none;
     }}
     .mdx-outline a:hover {{
       color: var(--mdx-link);
       text-decoration: underline;
+    }}
+    .mdx-outline a:focus-visible {{
+      outline: 2px solid var(--mdx-link);
+      outline-offset: 2px;
+      border-radius: 4px;
     }}
     .mdx-prose h1, .mdx-prose h2, .mdx-prose h3,
     .mdx-prose h4, .mdx-prose h5, .mdx-prose h6 {{
@@ -1363,6 +1417,9 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       .mdx-document {{
         max-width: none;
         padding: 0;
+      }}
+      .mdx-skip-link {{
+        display: none;
       }}
       .mdx-outline {{
         break-inside: avoid;
@@ -2033,11 +2090,9 @@ mod tests {
             assert!(rendered.html.contains("<thead>"));
             assert!(rendered.html.contains("<th>Feature</th>"));
             assert!(rendered.html.contains("<td>HTML</td>"));
-            assert!(
-                rendered
-                    .html
-                    .contains("<pre tabindex=\"0\"><code class=\"language-rust\">")
-            );
+            assert!(rendered.html.contains(
+                "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: rust\"><code class=\"language-rust\">"
+            ));
             // Must be completely offline with no external stylesheet or font URLs.
             assert!(!rendered.html.contains("http://"));
             assert!(!rendered.html.contains("https://"));
@@ -2134,19 +2189,139 @@ mod tests {
         let rendered = render_markdown_to_html_document(md, &opts);
 
         assert!(rendered.html.contains(
-            "<pre tabindex=\"0\"><code class=\"language-rust\">let html = \"&lt;pre&gt;raw&lt;/pre&gt;\";\n</code></pre>"
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: rust\"><code class=\"language-rust\">let html = \"&lt;pre&gt;raw&lt;/pre&gt;\";\n</code></pre>"
         ));
-        assert!(
-            rendered
-                .html
-                .contains("<pre tabindex=\"0\"><code>plain fenced\n</code></pre>")
-        );
         assert!(rendered.html.contains(
-            "<pre tabindex=\"0\"><code>indented &lt;pre&gt;block&lt;/pre&gt;\n</code></pre>"
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block\"><code>plain fenced\n</code></pre>"
+        ));
+        assert!(rendered.html.contains(
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block\"><code>indented &lt;pre&gt;block&lt;/pre&gt;\n</code></pre>"
         ));
         assert!(rendered.html.contains(
             ".mdx-prose pre:focus-visible {\n      outline: 2px solid var(--mdx-link);\n      outline-offset: 2px;\n    }"
         ));
+    }
+
+    #[test]
+    fn code_blocks_localize_region_labels_and_escape_language_attribute() {
+        let md = concat!(
+            "```rust\"onclick=\"alert(1)\nlet x = 1;\n```\n\n",
+            "```\nplain\n```\n",
+        );
+
+        let en = render_markdown_to_html_document(
+            md,
+            &HtmlExportOptions::new("Code EN", false, Language::En, None, None),
+        );
+        assert!(en.html.contains(
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: rust&quot;onclick=&quot;alert(1)\"><code class=\"language-rust&quot;onclick=&quot;alert(1)\">"
+        ));
+        assert!(
+            en.html
+                .contains("<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block\"><code>plain\n</code></pre>")
+        );
+
+        let zh = render_markdown_to_html_document(
+            md,
+            &HtmlExportOptions::new("Code ZH", false, Language::Zh, None, None),
+        );
+        let zh_label = strings(Language::Zh).export_code_region_label;
+        assert!(zh.html.contains(&format!(
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"{zh_label}: rust&quot;onclick=&quot;alert(1)\">"
+        )));
+        assert!(zh.html.contains(&format!(
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"{zh_label}\"><code>plain\n</code></pre>"
+        )));
+    }
+
+    #[test]
+    fn exported_html_separates_outline_nav_from_main_with_conditional_skip_link() {
+        let md = "# Intro\n\n## Details\n\nBody paragraph.\n";
+
+        let en = render_markdown_to_html_document(
+            md,
+            &HtmlExportOptions::new("Doc", false, Language::En, None, None),
+        );
+        assert!(en.html.contains("<div class=\"mdx-document\">"));
+        assert!(!en.html.contains("<main class=\"mdx-document\">"));
+        let skip_idx = en
+            .html
+            .find("<a class=\"mdx-skip-link\" href=\"#mdx-content\">Skip to content</a>")
+            .expect("skip link present when outline is rendered");
+        let nav_idx = en
+            .html
+            .find("<nav class=\"mdx-outline\"")
+            .expect("outline nav present");
+        let nav_end_idx = en.html.find("</nav>").expect("outline nav closed");
+        let main_idx = en
+            .html
+            .find("<main id=\"mdx-content\" class=\"mdx-prose\">")
+            .expect("main landmark present");
+        let article_idx = en.html.find("<article>").expect("article present");
+        assert!(skip_idx < nav_idx);
+        assert!(nav_end_idx < main_idx);
+        assert!(main_idx < article_idx);
+        assert!(en.html.contains(".mdx-skip-link:focus-visible {"));
+        assert!(
+            en.html
+                .contains(".mdx-skip-link {\n        display: none;\n      }")
+        );
+
+        let zh = render_markdown_to_html_document(
+            md,
+            &HtmlExportOptions::new("文档", false, Language::Zh, None, None),
+        );
+        let zh_skip = strings(Language::Zh).export_skip_to_content;
+        assert!(zh.html.contains(&format!(
+            "<a class=\"mdx-skip-link\" href=\"#mdx-content\">{zh_skip}</a>"
+        )));
+
+        let mut no_outline_opts = HtmlExportOptions::new("Doc", false, Language::En, None, None);
+        no_outline_opts.include_outline = false;
+        let without_outline = render_markdown_to_html_document(md, &no_outline_opts);
+        assert!(!without_outline.html.contains("<a class=\"mdx-skip-link\""));
+        assert!(
+            without_outline
+                .html
+                .contains("<main id=\"mdx-content\" class=\"mdx-prose\">")
+        );
+
+        let no_headings = render_markdown_to_html_document(
+            "Plain paragraph without headings.\n",
+            &HtmlExportOptions::new("Plain", false, Language::En, None, None),
+        );
+        assert!(!no_headings.html.contains("<a class=\"mdx-skip-link\""));
+        assert!(
+            no_headings
+                .html
+                .contains("<main id=\"mdx-content\" class=\"mdx-prose\">")
+        );
+    }
+
+    #[test]
+    fn outline_links_meet_24px_minimum_target_size_and_focus_style() {
+        let md = "# Heading One\n\n## Heading Two\n";
+        let rendered = render_markdown_to_html_document(
+            md,
+            &HtmlExportOptions::new("Targets", false, Language::En, None, None),
+        );
+
+        assert!(rendered.html.contains(concat!(
+            "    .mdx-outline a {\n",
+            "      display: block;\n",
+            "      min-height: 24px;\n",
+            "      padding: 3px 0;\n",
+            "      color: var(--mdx-fg);\n",
+            "      text-decoration: none;\n",
+            "    }"
+        )));
+        assert!(rendered.html.contains(concat!(
+            "    .mdx-outline a:focus-visible {\n",
+            "      outline: 2px solid var(--mdx-link);\n",
+            "      outline-offset: 2px;\n",
+            "      border-radius: 4px;\n",
+            "    }"
+        )));
     }
 
     #[test]
@@ -2741,11 +2916,9 @@ mod tests {
         assert!(rendered.html.contains(
             "<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Trusted checkbox\"/>"
         ));
-        assert!(
-            rendered
-                .html
-                .contains("<pre tabindex=\"0\"><code class=\"language-rust\">")
-        );
+        assert!(rendered.html.contains(
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: rust\"><code class=\"language-rust\">"
+        ));
     }
 
     #[test]

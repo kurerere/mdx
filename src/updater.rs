@@ -2353,7 +2353,7 @@ fn apply_update_and_relaunch(
         swap_macos_app_bundle(&bundle_dir, staged_binary)?;
         let _ = fs::remove_dir_all(staging_dir);
         let _ = std::process::Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
+            .args(["--force", "--sign", "-"])
             .arg(&bundle_dir)
             .status();
         return spawn_updated_executable(target_exe);
@@ -2365,7 +2365,7 @@ fn apply_update_and_relaunch(
     #[cfg(target_os = "macos")]
     if let Some(bundle_dir) = crate::default_editor::macos_app_bundle_dir(target_exe) {
         let _ = std::process::Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
+            .args(["--force", "--sign", "-"])
             .arg(&bundle_dir)
             .status();
     }
