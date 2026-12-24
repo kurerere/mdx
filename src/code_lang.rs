@@ -748,6 +748,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
 
     let t = strings(s.appearance.language);
     let c = &k.c;
+    let surface = crate::ui::surface::surface_tokens(k);
     let hairline = crate::ui::control_border(k);
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
     let search_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
@@ -921,13 +922,11 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .padding(6.0)
         .gap(6.0)
         .radius(10.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
+        .fill(surface.card)
         .child(search)
         .child(scroll_list);
 
-    let anchored = k
-        .elevate(menu, &k.elevation.overlay)
+    let anchored = crate::ui::surface::apply_floating_shadows(menu, surface)
         .anchored_fit(
             format!("code-lang-{block_id}"),
             Side::Bottom,

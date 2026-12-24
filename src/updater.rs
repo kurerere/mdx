@@ -11,9 +11,7 @@ use rune::{
     AppHandle, Color, Curve, Easing, El, Family, LineCap, MotionIntent, ScrollSpec, Shape, Spring,
     SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
 };
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, MarkdownStyle, ScrollBar,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, ScrollBar};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -2937,7 +2935,8 @@ fn render_release_notes(
     content_width: f32,
     max_height: f32,
 ) -> El {
-    let inner_width = (content_width - 24.0).max(180.0);
+    let surface = crate::ui::surface::surface_tokens(k);
+    let inner_width = (content_width - 28.0).max(180.0);
     let md = Markdown::new(notes)
         .selectable(true)
         .wrap_anywhere(true)
@@ -2952,10 +2951,9 @@ fn render_release_notes(
             .key(format!("{key}-scroll"))
             .w_full()
             .max_h(max_height)
-            .padding(12.0)
-            .radius(8.0)
-            .fill(k.c.layer_02)
-            .border(0.5, k.c.border_muted)
+            .padding(14.0)
+            .radius(10.0)
+            .fill(surface.recessed)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -2964,48 +2962,36 @@ fn render_release_notes(
         k,
     );
 
-    col()
-        .key(key)
-        .w_full()
-        .px(16.0)
-        .pb(12.0)
-        .child(ScrollBar::scroll_bar_styled(
-            scroller,
-            subtle_scrollbar_style(k),
-        ))
+    col().key(key).w_full().child(ScrollBar::scroll_bar_styled(
+        scroller,
+        subtle_scrollbar_style(k),
+    ))
 }
 
 pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<El>) {
     let lang = s.appearance.language;
     let t = strings(lang);
+    let surface = crate::ui::surface::surface_tokens(k);
+    let btn_kit =
+        crate::ui::surface::dialog_button_kit(k, crate::ui::surface::CONFIRM_BUTTON_PAD_X);
+    let ghost_kit =
+        crate::ui::surface::dialog_button_kit(k, crate::ui::surface::CONFIRM_GHOST_BUTTON_PAD_X);
 
     let Some(dialog_kind) = s.updater.dialog else {
         if let Some(changelog) = &s.updater.changelog {
             let dialog_w = crate::ui::scaled_dialog_width(k, 480.0, viewport);
             let notes_max_h = 320.0_f32.min((viewport[1] - 200.0).max(140.0));
-            let mut dialog = Dialog::new(
-                "changelog",
-                changelog_updated_title(lang, &changelog.version),
-            )
-            .open(true)
-            .width(dialog_w)
-            .fit()
-            .close_label(t.changelog_dismiss)
-            .on_close_tx(|s: &mut State, tx: &mut Tx| {
-                s.updater.changelog = None;
-                s.restore_overlay_focus(crate::app::OverlayKind::UpdaterChangelog, None, tx);
-            });
-
-            if let Some(from) = &changelog.from_version
-                && !from.trim().is_empty()
-                && !versions_match(from, &changelog.version)
-            {
-                dialog = dialog.description(format!(
-                    "v{} → v{}",
-                    normalize_version(from),
-                    normalize_version(&changelog.version)
-                ));
-            }
+            let subtitle = changelog
+                .from_version
+                .as_ref()
+                .filter(|from| !from.trim().is_empty() && !versions_match(from, &changelog.version))
+                .map(|from| {
+                    format!(
+                        "v{} → v{}",
+                        normalize_version(from),
+                        normalize_version(&changelog.version)
+                    )
+                });
 
             let body = if !changelog.notes.trim().is_empty() {
                 render_release_notes(
@@ -3013,41 +2999,32 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                     "changelog-notes",
                     t.release_notes_label,
                     k,
-                    dialog_w - 32.0,
+                    dialog_w - 48.0,
                     notes_max_h,
                 )
             } else {
-                col()
-                    .key("changelog-notes")
-                    .w_full()
-                    .px(16.0)
-                    .pb(12.0)
-                    .child(
-                        text(t.changelog_empty)
-                            .font(k.ty.ui.lh(19.0))
-                            .color(k.c.text_muted)
-                            .w_full(),
-                    )
+                col().key("changelog-notes").w_full().child(
+                    text(t.changelog_empty)
+                        .font(crate::ui::surface::confirm_body_style(k))
+                        .color(k.c.text_muted)
+                        .w_full(),
+                )
             };
 
-            let mut footer = row().w_full().flex_wrap().justify_end().gap(8.0).center_y();
             let release_url = changelog.html_url.trim().to_owned();
-            if !release_url.is_empty() {
-                footer = footer.child(
-                    Button::new(t.changelog_view_release)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |_: &mut State, tx: &mut Tx| {
-                            let _ = tx.open_url(&release_url);
-                        })
-                        .build(k)
-                        .key("changelog-open-release"),
-                );
-            }
-            footer = footer.child(
-                Button::new(t.changelog_dismiss)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
+            let leading = (!release_url.is_empty()).then(|| {
+                Button::new(t.changelog_view_release)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Large)
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url(&release_url);
+                    })
+                    .build(&ghost_kit)
+                    .ml(-crate::ui::surface::CONFIRM_GHOST_BUTTON_PAD_X)
+                    .key("changelog-open-release")
+            });
+            let dismiss_btn =
+                crate::ui::surface::primary_button(t.changelog_dismiss, &btn_kit, surface)
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         s.updater.close_changelog(tx);
                         s.restore_overlay_focus(
@@ -3056,11 +3033,28 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                             tx,
                         );
                     })
-                    .build(k)
-                    .key("changelog-dismiss"),
-            );
+                    .build(&btn_kit)
+                    .key("changelog-dismiss")
+                    .autofocus();
 
-            dialog.child(body).footer(footer).build(k, overlays);
+            crate::ui::surface::build_standard_modal(
+                "changelog",
+                changelog_updated_title(lang, &changelog.version),
+                subtitle,
+                480.0,
+                t.changelog_dismiss,
+                false,
+                Some(body),
+                leading,
+                vec![dismiss_btn],
+                k,
+                viewport,
+                overlays,
+                |s: &mut State, tx: &mut Tx| {
+                    s.updater.changelog = None;
+                    s.restore_overlay_focus(crate::app::OverlayKind::UpdaterChangelog, None, tx);
+                },
+            );
         }
         return;
     };
@@ -3073,49 +3067,41 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
     match dialog_kind {
         UpdateDialogKind::ConfirmUpdate => {
             let dialog_w = crate::ui::scaled_dialog_width(k, 420.0, viewport);
-            let mut dialog = Dialog::new("update", t.update_available_title)
-                .open(true)
-                .width(dialog_w)
-                .fit()
-                .description(format!("v{current} → v{}", release.version))
-                .close_label(t.update_later)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx));
-
-            if !release.notes.trim().is_empty() {
-                dialog = dialog.child(render_release_notes(
+            let body = (!release.notes.trim().is_empty()).then(|| {
+                render_release_notes(
                     &release.notes,
                     "update-notes",
                     t.release_notes_label,
                     k,
-                    (dialog_w - 32.0).max(120.0),
+                    (dialog_w - 48.0).max(120.0),
                     180.0,
-                ));
-            }
-
-            let footer = row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new(t.update_later)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
-                        .build(k)
-                        .key("update-confirm-later"),
                 )
-                .child(
-                    Button::new(t.update_now)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.start_updater_download(tx))
-                        .build(k)
-                        .key("update-confirm-start"),
-                );
+            });
+            let later_btn = crate::ui::surface::secondary_button(t.update_later, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
+                .build(&btn_kit)
+                .key("update-confirm-later");
+            let start_btn = crate::ui::surface::primary_button(t.update_now, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| s.start_updater_download(tx))
+                .build(&btn_kit)
+                .key("update-confirm-start")
+                .autofocus();
 
-            dialog.footer(footer).build(k, overlays);
+            crate::ui::surface::build_standard_modal(
+                "update",
+                t.update_available_title,
+                Some(format!("v{current} → v{}", release.version)),
+                420.0,
+                t.update_later,
+                false,
+                body,
+                None,
+                vec![later_btn, start_btn],
+                k,
+                viewport,
+                overlays,
+                |s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx),
+            );
         }
         UpdateDialogKind::Downloading => {
             let dialog_w = crate::ui::scaled_dialog_width(k, 412.0, viewport);
@@ -3128,7 +3114,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             let pct = (s.updater.display_progress * 100.0)
                 .round()
                 .clamp(0.0, 100.0) as u32;
-            let track_width = (dialog_w - 32.0).max(120.0);
+            let track_width = (dialog_w - 48.0).max(120.0);
             let fill_width = (track_width * s.updater.display_progress.clamp(0.0, 1.0))
                 .max(6.0)
                 .min(track_width);
@@ -3146,15 +3132,13 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
             let progress_label = crate::i18n::update_progress_label(lang, pct, &size_label);
             let progress_body = col()
                 .w_full()
-                .px(16.0)
-                .pb(16.0)
                 .gap(10.0)
                 .child(
                     row()
                         .w(track_width)
                         .h(6.0)
                         .radius(3.0)
-                        .fill(k.c.layer_03)
+                        .fill(surface.recessed)
                         .clip_rounded(3.0)
                         .child(crate::ui::accessible_progressbar(
                             el().key("update-dialog-progress-bar")
@@ -3184,113 +3168,95 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                         ),
                 ));
 
-            let footer = row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new(t.update_cancel)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.cancel_updater_download(tx))
-                        .build(k)
-                        .key("update-download-cancel"),
-                )
-                .child(
-                    Button::new(t.update_hide)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
-                        .build(k)
-                        .key("update-download-hide"),
-                );
+            let cancel_btn =
+                crate::ui::surface::secondary_button(t.update_cancel, &btn_kit, surface)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.cancel_updater_download(tx))
+                    .build(&btn_kit)
+                    .key("update-download-cancel");
+            let hide_btn = crate::ui::surface::primary_button(t.update_hide, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
+                .build(&btn_kit)
+                .key("update-download-hide")
+                .autofocus();
 
-            Dialog::new("update", t.update_downloading_title)
-                .open(true)
-                .width(dialog_w)
-                .fit()
-                .description(format!("v{}", release.version))
-                .close_label(t.update_hide)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
-                .child(progress_body)
-                .footer(footer)
-                .build(k, overlays);
+            crate::ui::surface::build_standard_modal(
+                "update",
+                t.update_downloading_title,
+                Some(format!("v{}", release.version)),
+                412.0,
+                t.update_hide,
+                false,
+                Some(progress_body),
+                None,
+                vec![cancel_btn, hide_btn],
+                k,
+                viewport,
+                overlays,
+                |s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx),
+            );
         }
         UpdateDialogKind::ConfirmRestart => {
-            let dialog_w = crate::ui::scaled_dialog_width(k, 412.0, viewport);
             let restarting = matches!(s.updater.phase, UpdatePhase::Restarting { .. });
             let description = if restarting {
                 update_restarting_prompt(lang, &release.version)
             } else {
                 update_restart_prompt(lang, &release.version)
             };
-            let mut dialog = Dialog::new("update", t.update_ready_title)
-                .open(true)
-                .width(dialog_w)
-                .fit()
-                .description(description)
-                .close_label(t.update_later)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx));
-
-            if !restarting && s.has_unsaved_documents_any_window() {
-                dialog = dialog.child(
-                    col()
+            let body = (!restarting && s.has_unsaved_documents_any_window()).then(|| {
+                crate::ui::alert_banner(
+                    row()
+                        .key("update-unsaved-warning")
+                        .label(t.update_unsaved_warning)
                         .w_full()
-                        .px(16.0)
-                        .pb(14.0)
-                        .child(crate::ui::alert_banner(
-                            row()
-                                .key("update-unsaved-warning")
-                                .label(t.update_unsaved_warning)
-                                .w_full()
-                                .px(12.0)
-                                .py(10.0)
-                                .radius(8.0)
-                                .fill(k.c.warning.bg)
-                                .border(0.5, k.c.warning.border)
-                                .child(
-                                    text(t.update_unsaved_warning)
-                                        .font(k.ty.ui_compact.lh(18.0))
-                                        .color(k.c.warning.fg)
-                                        .wrap()
-                                        .w_full(),
-                                ),
-                        )),
-                );
-            }
-
-            let footer = row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new(t.update_later)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .disabled(restarting)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
-                        .build(k)
-                        .key("update-restart-later"),
+                        .px(12.0)
+                        .py(10.0)
+                        .radius(8.0)
+                        .fill(crate::ui::surface::warning_soft_fill(k, surface.card))
+                        .child(
+                            text(t.update_unsaved_warning)
+                                .font(k.ty.ui_compact.lh(18.0))
+                                .color(k.c.warning.fg)
+                                .wrap()
+                                .w_full(),
+                        ),
                 )
-                .child(
-                    Button::new(if restarting {
-                        t.update_restarting
-                    } else {
-                        t.update_restart_now
-                    })
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .disabled(restarting)
-                    .on_press(request_restart_for_update)
-                    .build(k)
-                    .key("update-confirm-restart"),
-                );
+            });
 
-            dialog.footer(footer).build(k, overlays);
+            let later_btn = crate::ui::surface::secondary_button(t.update_later, &btn_kit, surface)
+                .disabled(restarting)
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
+                .build(&btn_kit)
+                .key("update-restart-later");
+            let restart_btn = crate::ui::surface::primary_button(
+                if restarting {
+                    t.update_restarting
+                } else {
+                    t.update_restart_now
+                },
+                &btn_kit,
+                surface,
+            )
+            .disabled(restarting)
+            .on_press(request_restart_for_update)
+            .build(&btn_kit)
+            .key("update-confirm-restart")
+            .autofocus();
+
+            crate::ui::surface::build_standard_modal(
+                "update",
+                t.update_ready_title,
+                Some(description),
+                412.0,
+                t.update_later,
+                restarting,
+                body,
+                None,
+                vec![later_btn, restart_btn],
+                k,
+                viewport,
+                overlays,
+                |s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx),
+            );
         }
         UpdateDialogKind::Error => {
             let (err_msg, err_detail) = match &s.updater.phase {
@@ -3310,8 +3276,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 .padding(12.0)
                 .gap(8.0)
                 .radius(8.0)
-                .fill(k.c.danger.bg)
-                .border(0.5, k.c.danger.border)
+                .fill(crate::ui::surface::danger_soft_fill(k, surface.card))
                 .child(
                     text(err_msg)
                         .font(k.ty.ui_compact.lh(18.0))
@@ -3372,56 +3337,41 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 }
             }
 
-            let body = col()
-                .w_full()
-                .px(16.0)
-                .pb(14.0)
-                .child(crate::ui::alert_banner(alert_col));
+            let body = crate::ui::alert_banner(alert_col);
+            let open_btn = Button::new(t.update_open_release)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Large)
+                .on_press(move |_: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url(&release_url);
+                })
+                .build(&ghost_kit)
+                .ml(-crate::ui::surface::CONFIRM_GHOST_BUTTON_PAD_X)
+                .key("update-error-open");
+            let close_btn = crate::ui::surface::secondary_button(t.update_later, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
+                .build(&btn_kit)
+                .key("update-error-close");
+            let retry_btn = crate::ui::surface::primary_button(t.update_retry, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| s.start_updater_download(tx))
+                .build(&btn_kit)
+                .key("update-error-retry")
+                .autofocus();
 
-            let dialog_w = crate::ui::scaled_dialog_width(k, 440.0, viewport);
-            let footer = row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new(t.update_open_release)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |_: &mut State, tx: &mut Tx| {
-                            let _ = tx.open_url(&release_url);
-                        })
-                        .build(k)
-                        .key("update-error-open"),
-                )
-                .child(
-                    Button::new(t.update_later)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
-                        .build(k)
-                        .key("update-error-close"),
-                )
-                .child(
-                    Button::new(t.update_retry)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.start_updater_download(tx))
-                        .build(k)
-                        .key("update-error-retry"),
-                );
-
-            Dialog::new("update", t.update_failed_title)
-                .open(true)
-                .width(dialog_w)
-                .fit()
-                .description(format!("v{}", release.version))
-                .close_label(t.update_later)
-                .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx))
-                .child(body)
-                .footer(footer)
-                .build(k, overlays);
+            crate::ui::surface::build_standard_modal(
+                "update",
+                t.update_failed_title,
+                Some(format!("v{}", release.version)),
+                440.0,
+                t.update_later,
+                false,
+                Some(body),
+                Some(open_btn),
+                vec![close_btn, retry_btn],
+                k,
+                viewport,
+                overlays,
+                |s: &mut State, tx: &mut Tx| s.close_updater_dialog(tx),
+            );
         }
     }
 }

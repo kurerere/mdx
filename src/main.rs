@@ -62,7 +62,7 @@ pub(crate) use hit_test::hit_test_rich_edit;
 pub(crate) use tests::TEST_SAMPLE;
 #[cfg(test)]
 pub(crate) use ui::kit;
-pub(crate) use ui::{APP_ICON_DARK_PNG, APP_ICON_LIGHT_PNG, horizontal_rule, vertical_rule, view};
+pub(crate) use ui::{APP_ICON_DARK_PNG, APP_ICON_LIGHT_PNG, view};
 
 fn is_headless_cli() -> bool {
     std::env::args().skip(1).any(|arg| {

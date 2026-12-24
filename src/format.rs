@@ -1575,8 +1575,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     let rich_kind = snapshot.rich_kind;
     let anchor_key = target_widget_key(&doc.blocks, block_id, table_cell);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
-    let divider_color = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.10 });
+    let surface = crate::ui::surface::surface_tokens(k);
 
     let mut bar = crate::ui::accessible_toolbar(
         row().key("format-toolbar").padding(4.0).gap(2.0).center_y(),
@@ -1652,7 +1651,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         );
         bar = bar
             .child(type_btn)
-            .child(el().w(1.0).h(16.0).mx(2.0).fill(divider_color));
+            .child(el().w(1.0).h(16.0).mx(2.0).fill(surface.subtle_divider));
     }
 
     let items = [
@@ -1756,15 +1755,14 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         bar = bar.child(btn);
     }
 
-    let toolbar_card = row()
-        .radius(9.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
-        .child(bar);
+    let toolbar_card = row().radius(10.0).fill(surface.card).child(bar);
 
     let mut stack = col()
         .gap(6.0)
-        .child(k.elevate(toolbar_card, &k.elevation.overlay));
+        .child(crate::ui::surface::apply_floating_shadows(
+            toolbar_card,
+            surface,
+        ));
 
     if doc.format_block_picker && rich_kind.is_some() {
         let mut picker_list = col().w_full().padding(4.0).gap(2.0);
@@ -1830,12 +1828,11 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .role("menu")
             .label(t.change_block_type)
             .w(picker_w)
-            .radius(9.0)
-            .clip_rounded(9.0)
-            .fill(c.bg_base)
-            .border(1.0, hairline)
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .fill(surface.card)
             .child(picker_scroll);
-        stack = stack.child(k.elevate(picker, &k.elevation.overlay));
+        stack = stack.child(crate::ui::surface::apply_floating_shadows(picker, surface));
     }
 
     let [win_w, win_h] = cx
@@ -1902,16 +1899,16 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
 
         let apply_btn = crate::ui::accessible_button(
             crate::ui::scaled_row_height(row().key("link-apply"), k, 26.0, 3.0)
-                .px(9.0)
+                .px(10.0)
                 .center()
                 .radius(6.0)
-                .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
-                .hover(c.hover)
-                .press(c.pressed)
+                .fill(surface.primary_bg)
+                .hover(k.on(c.contrast_hover, surface.primary_bg))
+                .press(k.on(c.contrast_pressed, surface.primary_bg))
                 .child(
                     text(t.apply)
                         .font(crate::ui::scaled_text_style(k, 12.0, 600.0, 14.0))
-                        .color(c.text_base)
+                        .color(surface.primary_fg)
                         .a11y_hidden(),
                 ),
             t.apply,
@@ -1937,7 +1934,10 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .center()
             .radius(6.0);
         if can_open {
-            open_row = open_row.hover(c.hover).press(c.pressed);
+            open_row = open_row
+                .fill(crate::ui::surface::secondary_fill(k, surface.card))
+                .hover(c.hover)
+                .press(c.pressed);
         }
         let open_btn = crate::ui::accessible_button(
             open_row.child(
@@ -1998,9 +1998,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             .max_w(max_overlay_w)
             .padding(6.0)
             .gap(4.0)
-            .radius(9.0)
-            .fill(c.bg_base)
-            .border(1.0, hairline)
+            .radius(10.0)
+            .fill(surface.card)
             .child(controls_row);
 
         if let Some(err) = link_error
@@ -2027,7 +2026,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             ));
         }
 
-        stack = stack.child(k.elevate(pop_card, &k.elevation.overlay));
+        stack = stack.child(crate::ui::surface::apply_floating_shadows(
+            pop_card, surface,
+        ));
     }
 
     if let Some(caret) = cx.caret(&anchor_key)

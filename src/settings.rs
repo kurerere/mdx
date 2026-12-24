@@ -15,11 +15,11 @@ use rune::{
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{
-    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
-    IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Loader, Placement, ScrollBar,
-    glyphs,
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, IconButton,
+    IconButtonVariant, Keybind, KeybindVariant, Kit, Loader, Placement, ScrollBar, glyphs,
 };
 
+use crate::State;
 use crate::default_editor::{DefaultEditorError, DefaultEditorStatus};
 use crate::folder_tree::SidebarMode;
 use crate::i18n::{
@@ -29,8 +29,8 @@ use crate::i18n::{
     theme_preset_name,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
+use crate::ui::{subtle_horizontal_rule, subtle_vertical_rule, surface};
 use crate::worker::{SingleThreadWorker, WorkerFlushHandle, WorkerPolicy};
-use crate::{State, horizontal_rule, vertical_rule};
 
 pub const BUNDLED_BASE_LATIN_FONT: &str = "Inter";
 pub const BUNDLED_CODE_FONT: &str = "Geist Mono";
@@ -1685,16 +1685,12 @@ fn theme_card(
     let active_preset = appearance.active_preset(system_dark);
     let selected = !is_system && active_preset == preset;
     let system_active = is_system && active_preset == preset;
-    let (border_width, border_color) = if selected {
-        (2.0, k.c.border_focus)
-    } else {
-        (1.0, k.c.border_base)
-    };
+    let surface = surface::surface_tokens(k);
 
     let preview_kit =
         crate::ui::kit_with_preset(preset, sanitize_text_scale(appearance.text_scale));
     let preview_hairline =
-        preview_kit.alpha(preview_kit.c.text_base, if card_dark { 0.16 } else { 0.09 });
+        preview_kit.alpha(preview_kit.c.text_base, if card_dark { 0.14 } else { 0.08 });
     let code_bg = preview_kit.alpha(
         preview_kit.c.text_base,
         if card_dark { 0.08 } else { 0.035 },
@@ -1825,17 +1821,19 @@ fn theme_card(
         );
     }
 
-    let card = col()
+    let mut card = col()
         .key(key)
         .grow(1.0)
         .min_w(0.0)
         .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(border_width, border_color)
+        .fill(surface.recessed)
         .hover(k.c.hover)
         .press(k.c.pressed)
         .child(card_header)
         .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
+    if selected {
+        card = card.border(2.0, k.c.border_focus);
+    }
     crate::ui::accessible_option_button(card, title, selected, true, k, move |s: &mut State| {
         s.appearance.select_preset(preset);
         s.persist_config();
@@ -1881,6 +1879,25 @@ fn settings_row(key: &'static str, narrow: bool, label: El, control: El) -> El {
     }
 }
 
+fn compact_choice_button(
+    label: impl Into<String>,
+    selected: bool,
+    btn_kit: &Kit,
+    surface: surface::SurfaceTokens,
+) -> Button {
+    if selected {
+        Button::new(label)
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .skin(surface::primary_skin(btn_kit, surface))
+    } else {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .skin(surface::secondary_skin(btn_kit, surface.card))
+    }
+}
+
 pub fn settings_dialog(
     s: &State,
     k: &Kit,
@@ -1895,6 +1912,8 @@ pub fn settings_dialog(
 
     let lang = s.appearance.language;
     let t = strings(lang);
+    let surface = surface::surface_tokens(k);
+    let btn_kit = surface::compact_button_kit(k, 24.0, 10.0);
     let mut code_picker_overlays = Vec::new();
     let mut base_picker_overlays = Vec::new();
 
@@ -1940,13 +1959,14 @@ pub fn settings_dialog(
         .child(
             IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .label(t.close_settings)
                 .on_press(|s: &mut State, tx: &mut Tx| s.close_settings(tx))
                 .build(k)
                 .key("settings-close"),
         );
 
+    let nav_active_bg = surface::secondary_fill(k, surface.recessed);
     let nav_item = |key: &'static str, active: bool, glyph: &'static Icon, label: &'static str| {
         let mut item = row()
             .key(key)
@@ -1957,7 +1977,7 @@ pub fn settings_dialog(
             .gap(8.0)
             .radius(8.0)
             .fill(if active {
-                k.c.layer_02
+                nav_active_bg
             } else {
                 Color::TRANSPARENT
             })
@@ -2055,6 +2075,7 @@ pub fn settings_dialog(
             .px(10.0)
             .py(8.0)
             .gap(4.0)
+            .fill(surface.recessed)
             .child(nav_appearance)
             .child(nav_general)
             .child(nav_shortcuts)
@@ -2071,6 +2092,7 @@ pub fn settings_dialog(
             .px(10.0)
             .py(12.0)
             .gap(4.0)
+            .fill(surface.recessed)
             .child(nav_appearance)
             .child(nav_general)
             .child(nav_shortcuts)
@@ -2082,27 +2104,25 @@ pub fn settings_dialog(
             let is_system = s.appearance.theme == Theme::System;
 
             let system_toggle = crate::ui::with_pressed_state(
-                Button::new(t.follow_system)
-                    .variant(if is_system {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State| {
-                        s.appearance.theme = if s.appearance.theme == Theme::System {
-                            if system_dark {
-                                Theme::Dark
-                            } else {
-                                Theme::Light
-                            }
+                if is_system {
+                    surface::compact_primary_button(t.follow_system, &btn_kit, surface)
+                } else {
+                    surface::compact_secondary_button(t.follow_system, &btn_kit, surface.card)
+                }
+                .on_press(move |s: &mut State| {
+                    s.appearance.theme = if s.appearance.theme == Theme::System {
+                        if system_dark {
+                            Theme::Dark
                         } else {
-                            Theme::System
-                        };
-                        s.persist_config();
-                    })
-                    .build(k)
-                    .key("theme-system"),
+                            Theme::Light
+                        }
+                    } else {
+                        Theme::System
+                    };
+                    s.persist_config();
+                })
+                .build(&btn_kit)
+                .key("theme-system"),
                 is_system,
             );
 
@@ -2183,36 +2203,32 @@ pub fn settings_dialog(
                 );
 
             let lang_zh = crate::ui::with_selected_state(
-                Button::new(t.lang_zh)
-                    .variant(if lang == Language::Zh {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| {
-                        s.appearance.language = Language::Zh;
-                        s.persist_config();
-                    })
-                    .build(k)
-                    .key("lang-zh"),
+                if lang == Language::Zh {
+                    surface::compact_primary_button(t.lang_zh, &btn_kit, surface)
+                } else {
+                    surface::compact_secondary_button(t.lang_zh, &btn_kit, surface.card)
+                }
+                .on_press(|s: &mut State| {
+                    s.appearance.language = Language::Zh;
+                    s.persist_config();
+                })
+                .build(&btn_kit)
+                .key("lang-zh"),
                 lang == Language::Zh,
             );
 
             let lang_en = crate::ui::with_selected_state(
-                Button::new(t.lang_en)
-                    .variant(if lang == Language::En {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| {
-                        s.appearance.language = Language::En;
-                        s.persist_config();
-                    })
-                    .build(k)
-                    .key("lang-en"),
+                if lang == Language::En {
+                    surface::compact_primary_button(t.lang_en, &btn_kit, surface)
+                } else {
+                    surface::compact_secondary_button(t.lang_en, &btn_kit, surface.card)
+                }
+                .on_press(|s: &mut State| {
+                    s.appearance.language = Language::En;
+                    s.persist_config();
+                })
+                .build(&btn_kit)
+                .key("lang-en"),
                 lang == Language::En,
             );
 
@@ -2280,36 +2296,32 @@ pub fn settings_dialog(
             let can_zoom_in = cur_scale < TEXT_SCALE_MAX - 1e-4;
             let is_default_scale = (cur_scale - TEXT_SCALE_DEFAULT).abs() < 1e-4;
 
-            let zoom_out_btn = Button::new("-")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            let zoom_out_btn = surface::compact_secondary_button("-", &btn_kit, surface.card)
                 .disabled(!can_zoom_out)
                 .on_press(|s: &mut State| {
                     s.zoom_out();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .label(t.shortcut_zoom_out)
                 .key("text-scale-decrease");
 
-            let zoom_in_btn = Button::new("+")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            let zoom_in_btn = surface::compact_secondary_button("+", &btn_kit, surface.card)
                 .disabled(!can_zoom_in)
                 .on_press(|s: &mut State| {
                     s.zoom_in();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .label(t.shortcut_zoom_in)
                 .key("text-scale-increase");
 
             let zoom_reset_btn = Button::new(t.shortcut_reset)
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(is_default_scale)
                 .on_press(|s: &mut State| {
                     s.zoom_reset();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .label(t.shortcut_zoom_reset)
                 .key("text-scale-reset");
 
@@ -2323,23 +2335,22 @@ pub fn settings_dialog(
             );
 
             let has_export_css = s.appearance.export_css_path.is_some();
-            let export_css_choose_btn = Button::new(t.export_css_choose)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    crate::app::request_pick_export_css(s, tx);
-                })
-                .build(k)
-                .key("export-css-choose");
+            let export_css_choose_btn =
+                surface::compact_secondary_button(t.export_css_choose, &btn_kit, surface.card)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        crate::app::request_pick_export_css(s, tx);
+                    })
+                    .build(&btn_kit)
+                    .key("export-css-choose");
             let export_css_clear_btn = Button::new(t.export_css_clear)
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(!has_export_css)
                 .on_press(|s: &mut State| {
                     s.appearance.export_css_path = None;
                     s.persist_config();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("export-css-clear");
             let export_css_path_display = s
                 .appearance
@@ -2405,18 +2416,20 @@ pub fn settings_dialog(
             for &preset in ProseWidth::ALL {
                 let selected = current_prose_width == preset;
                 let btn = crate::ui::with_selected_state(
-                    Button::new(preset.label(lang))
-                        .variant(if selected {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.set_prose_width(preset);
-                        })
-                        .build(k)
-                        .key(format!("prose-width-{}", preset.id())),
+                    if selected {
+                        surface::compact_primary_button(preset.label(lang), &btn_kit, surface)
+                    } else {
+                        surface::compact_secondary_button(
+                            preset.label(lang),
+                            &btn_kit,
+                            surface.card,
+                        )
+                    }
+                    .on_press(move |s: &mut State| {
+                        s.set_prose_width(preset);
+                    })
+                    .build(&btn_kit)
+                    .key(format!("prose-width-{}", preset.id())),
                     selected,
                 );
                 prose_width_buttons = prose_width_buttons.child(btn);
@@ -2428,36 +2441,32 @@ pub fn settings_dialog(
             let can_lh_up = cur_lh < LINE_HEIGHT_MAX - 1e-4;
             let is_default_lh = (cur_lh - LINE_HEIGHT_DEFAULT).abs() < 1e-4;
 
-            let lh_down_btn = Button::new("-")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            let lh_down_btn = surface::compact_secondary_button("-", &btn_kit, surface.card)
                 .disabled(!can_lh_down)
                 .on_press(|s: &mut State| {
                     s.step_line_height_down();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .label(t.line_height_decrease)
                 .key("line-height-decrease");
 
-            let lh_up_btn = Button::new("+")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            let lh_up_btn = surface::compact_secondary_button("+", &btn_kit, surface.card)
                 .disabled(!can_lh_up)
                 .on_press(|s: &mut State| {
                     s.step_line_height_up();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .label(t.line_height_increase)
                 .key("line-height-increase");
 
             let lh_reset_btn = Button::new(t.shortcut_reset)
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(is_default_lh)
                 .on_press(|s: &mut State| {
                     s.reset_line_height();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .label(t.line_height_reset)
                 .key("line-height-reset");
 
@@ -2472,21 +2481,15 @@ pub fn settings_dialog(
 
             let focus_mode_enabled = s.focus_mode;
             let focus_mode_toggle = crate::ui::with_pressed_state(
-                Button::new(if focus_mode_enabled {
-                    t.toggle_on
+                if focus_mode_enabled {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if focus_mode_enabled {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State| {
                     s.toggle_focus_mode();
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("focus-mode-toggle")
                 .label(t.focus_mode),
                 focus_mode_enabled,
@@ -2494,21 +2497,15 @@ pub fn settings_dialog(
 
             let typewriter_mode_enabled = s.typewriter_mode;
             let typewriter_mode_toggle = crate::ui::with_pressed_state(
-                Button::new(if typewriter_mode_enabled {
-                    t.toggle_on
+                if typewriter_mode_enabled {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if typewriter_mode_enabled {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.toggle_typewriter_mode(tx);
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("typewriter-mode-toggle")
                 .label(t.typewriter_mode),
                 typewriter_mode_enabled,
@@ -2536,7 +2533,7 @@ pub fn settings_dialog(
                         )
                         .child(theme_cards),
                 )
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(settings_row(
                     "setting-text-scale",
                     is_narrow,
@@ -2550,7 +2547,7 @@ pub fn settings_dialog(
                         .child(zoom_in_btn)
                         .child(zoom_reset_btn),
                 ))
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(settings_row(
                     "setting-language",
                     is_narrow,
@@ -2562,9 +2559,9 @@ pub fn settings_dialog(
                         .child(lang_zh)
                         .child(lang_en),
                 ))
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(font_section)
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(settings_row(
                     "setting-prose-width",
                     is_narrow,
@@ -2588,7 +2585,7 @@ pub fn settings_dialog(
                         .child(lh_up_btn)
                         .child(lh_reset_btn),
                 ))
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(settings_row(
                     "setting-focus-mode",
                     is_narrow,
@@ -2603,7 +2600,7 @@ pub fn settings_dialog(
                         .color(k.c.text_base),
                     typewriter_mode_toggle,
                 ))
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(
                     col()
                         .key("setting-export-css")
@@ -2629,11 +2626,9 @@ pub fn settings_dialog(
         }
         SettingsSection::General => {
             let default_control = if dialog.default_editor.setting {
-                Button::new(t.setting_default_md_editor)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Small)
+                surface::compact_primary_button(t.setting_default_md_editor, &btn_kit, surface)
                     .disabled(true)
-                    .build(k)
+                    .build(&btn_kit)
                     .key("set-default-md-editor")
             } else {
                 match dialog.default_editor.status {
@@ -2651,12 +2646,12 @@ pub fn settings_dialog(
                                 .font(k.ty.ui_compact)
                                 .color(k.c.text_muted),
                         ),
-                    Some(DefaultEditorStatus::NotDefault) => Button::new(t.set_default_md_editor)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.set_as_default_md_editor())
-                        .build(k)
-                        .key("set-default-md-editor"),
+                    Some(DefaultEditorStatus::NotDefault) => {
+                        surface::compact_primary_button(t.set_default_md_editor, &btn_kit, surface)
+                            .on_press(|s: &mut State| s.set_as_default_md_editor())
+                            .build(&btn_kit)
+                            .key("set-default-md-editor")
+                    }
                     Some(DefaultEditorStatus::Unsupported) => text(t.default_md_editor_unsupported)
                         .key("default-md-editor-status")
                         .font(k.ty.ui_compact)
@@ -2686,6 +2681,10 @@ pub fn settings_dialog(
                             .key("default-md-editor-feedback")
                             .label(message.clone())
                             .w_full()
+                            .px(10.0)
+                            .py(8.0)
+                            .radius(8.0)
+                            .fill(surface::danger_soft_fill(k, surface.card))
                             .gap(6.0)
                             .child(
                                 text(message)
@@ -2755,21 +2754,15 @@ pub fn settings_dialog(
             }
             let auto_save_enabled = s.auto_save_enabled;
             let auto_save_toggle = crate::ui::with_pressed_state(
-                Button::new(if auto_save_enabled {
-                    t.toggle_on
+                if auto_save_enabled {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if auto_save_enabled {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State| {
                     s.set_auto_save_enabled(!s.auto_save_enabled);
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("auto-save-toggle")
                 .label(t.auto_save),
                 auto_save_enabled,
@@ -2781,18 +2774,12 @@ pub fn settings_dialog(
                 let selected = current_interval == secs;
                 let label = crate::i18n::auto_save_interval_label(lang, secs);
                 let btn = crate::ui::with_selected_state(
-                    Button::new(label)
-                        .variant(if selected {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
+                    compact_choice_button(label, selected, &btn_kit, surface)
                         .disabled(!auto_save_enabled)
                         .on_press(move |s: &mut State| {
                             s.set_auto_save_interval_secs(secs);
                         })
-                        .build(k)
+                        .build(&btn_kit)
                         .key(format!("auto-save-interval-{secs}")),
                     selected,
                 );
@@ -2801,21 +2788,15 @@ pub fn settings_dialog(
 
             let restore_session = s.restore_session_on_startup;
             let restore_session_toggle = crate::ui::with_pressed_state(
-                Button::new(if restore_session {
-                    t.toggle_on
+                if restore_session {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if restore_session {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State| {
                     s.set_restore_session_on_startup(!s.restore_session_on_startup);
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("restore-session-toggle")
                 .label(t.restore_session),
                 restore_session,
@@ -2823,39 +2804,31 @@ pub fn settings_dialog(
 
             let auto_pair = s.auto_pair_enabled;
             let auto_pair_toggle = crate::ui::with_pressed_state(
-                Button::new(if auto_pair { t.toggle_on } else { t.toggle_off })
-                    .variant(if auto_pair {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| {
-                        s.set_auto_pair_enabled(!s.auto_pair_enabled);
-                    })
-                    .build(k)
-                    .key("auto-pair-toggle")
-                    .label(t.auto_pair),
+                if auto_pair {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
+                } else {
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
+                .on_press(|s: &mut State| {
+                    s.set_auto_pair_enabled(!s.auto_pair_enabled);
+                })
+                .build(&btn_kit)
+                .key("auto-pair-toggle")
+                .label(t.auto_pair),
                 auto_pair,
             );
 
             let spellcheck_enabled = s.spellcheck_enabled;
             let spellcheck_toggle = crate::ui::with_pressed_state(
-                Button::new(if spellcheck_enabled {
-                    t.toggle_on
+                if spellcheck_enabled {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if spellcheck_enabled {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State| {
                     s.set_spellcheck_enabled(!s.spellcheck_enabled);
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("spellcheck-toggle")
                 .label(t.spellcheck),
                 spellcheck_enabled,
@@ -2869,18 +2842,12 @@ pub fn settings_dialog(
                 let lang_for_press = dict_lang.clone();
                 let btn_key = format!("spellcheck-lang-{dict_lang}");
                 let btn = crate::ui::with_pressed_state(
-                    Button::new(dict_lang)
-                        .variant(if selected {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
+                    compact_choice_button(dict_lang, selected, &btn_kit, surface)
                         .disabled(!spellcheck_enabled)
                         .on_press(move |s: &mut State| {
                             s.set_spellcheck_language(&lang_for_press);
                         })
-                        .build(k)
+                        .build(&btn_kit)
                         .key(btn_key),
                     selected,
                 );
@@ -2913,32 +2880,26 @@ pub fn settings_dialog(
                     }
                     false
                 });
-            let custom_input_box = el()
+            let mut custom_input_box = el()
                 .grow(1.0)
                 .px(8.0)
                 .py(5.0)
                 .radius(6.0)
-                .fill(k.c.bg_base)
-                .border(
-                    1.0,
-                    if dialog.custom_dict_input.focused {
-                        k.c.border_focus
-                    } else {
-                        k.c.border_base
-                    },
-                )
+                .fill(surface.recessed)
                 .child(custom_input_field);
+            if dialog.custom_dict_input.focused {
+                custom_input_box = custom_input_box.border(1.5, k.c.border_focus);
+            }
             let can_add_custom =
                 crate::spellcheck::normalize_custom_word(&dialog.custom_dict_input.text).is_some();
-            let add_custom_btn = Button::new(t.spellcheck_add_word)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .disabled(!can_add_custom)
-                .on_press(|s: &mut State| {
-                    s.submit_settings_custom_dictionary_word();
-                })
-                .build(k)
-                .key("custom-dict-add");
+            let add_custom_btn =
+                surface::compact_primary_button(t.spellcheck_add_word, &btn_kit, surface)
+                    .disabled(!can_add_custom)
+                    .on_press(|s: &mut State| {
+                        s.submit_settings_custom_dictionary_word();
+                    })
+                    .build(&btn_kit)
+                    .key("custom-dict-add");
 
             let custom_words_view = if s.custom_dictionary_words.is_empty() {
                 text(t.spellcheck_custom_empty)
@@ -2967,8 +2928,7 @@ pub fn settings_dialog(
                             .pr(2.0)
                             .py(2.0)
                             .radius(6.0)
-                            .fill(k.c.layer_02)
-                            .border(0.5, k.c.border_base)
+                            .fill(surface::secondary_fill(k, surface.card))
                             .child(text(word.clone()).font(k.ty.small).color(k.c.text_base))
                             .child(remove_btn),
                     );
@@ -3035,21 +2995,15 @@ pub fn settings_dialog(
 
             let auto_update_links = s.auto_update_links_on_rename;
             let auto_update_links_toggle = crate::ui::with_pressed_state(
-                Button::new(if auto_update_links {
-                    t.toggle_on
+                if auto_update_links {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if auto_update_links {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State| {
                     s.set_auto_update_links_on_rename(!s.auto_update_links_on_rename);
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("auto-update-links-toggle")
                 .label(t.auto_update_links),
                 auto_update_links,
@@ -3075,18 +3029,16 @@ pub fn settings_dialog(
             ] {
                 let selected = attachment_mode == mode;
                 let btn = crate::ui::with_selected_state(
-                    Button::new(label)
-                        .variant(if selected {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.set_attachment_folder_mode(mode);
-                        })
-                        .build(k)
-                        .key(key_name),
+                    if selected {
+                        surface::compact_primary_button(label, &btn_kit, surface)
+                    } else {
+                        surface::compact_secondary_button(label, &btn_kit, surface.card)
+                    }
+                    .on_press(move |s: &mut State| {
+                        s.set_attachment_folder_mode(mode);
+                    })
+                    .build(&btn_kit)
+                    .key(key_name),
                     selected,
                 );
                 attachment_mode_buttons = attachment_mode_buttons.child(btn);
@@ -3120,8 +3072,7 @@ pub fn settings_dialog(
 
             match attachment_mode {
                 AttachmentFolderMode::Subfolder => {
-                    let input_bg = k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.04 });
-                    let subfolder_input = crate::ui::scaled_row_height(
+                    let mut subfolder_input = crate::ui::scaled_row_height(
                         text_input(&dialog.attachment_subfolder_edit, k.ty.ui_compact)
                             .single_line()
                             .key("attachment-subfolder-input")
@@ -3133,15 +3084,7 @@ pub fn settings_dialog(
                     )
                     .px(8.0)
                     .radius(6.0)
-                    .fill(input_bg)
-                    .border(
-                        1.0,
-                        crate::ui::focus_border_color(
-                            dialog.attachment_subfolder_edit.focused,
-                            crate::ui::control_border(k),
-                            k,
-                        ),
-                    )
+                    .fill(surface.recessed)
                     .color(k.c.text_base)
                     .caret(k.c.text_base, k.selection())
                     .placeholder(DEFAULT_ATTACHMENT_SUBFOLDER, k.c.text_faint)
@@ -3187,6 +3130,9 @@ pub fn settings_dialog(
                         }
                         false
                     });
+                    if dialog.attachment_subfolder_edit.focused {
+                        subfolder_input = subfolder_input.border(1.5, k.c.border_focus);
+                    }
 
                     attachments_group = attachments_group.child(
                         col()
@@ -3211,22 +3157,24 @@ pub fn settings_dialog(
                 }
                 AttachmentFolderMode::CustomFolder => {
                     let has_custom_folder = s.attachments.custom_folder.is_some();
-                    let choose_btn = Button::new(t.attachment_custom_folder_choose)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            crate::app::request_pick_attachment_folder(s, tx);
-                        })
-                        .build(k)
-                        .key("attachment-custom-folder-choose");
+                    let choose_btn = surface::compact_secondary_button(
+                        t.attachment_custom_folder_choose,
+                        &btn_kit,
+                        surface.card,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        crate::app::request_pick_attachment_folder(s, tx);
+                    })
+                    .build(&btn_kit)
+                    .key("attachment-custom-folder-choose");
                     let clear_btn = Button::new(t.export_css_clear)
                         .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .disabled(!has_custom_folder)
                         .on_press(|s: &mut State| {
                             s.set_attachment_custom_folder(None);
                         })
-                        .build(k)
+                        .build(&btn_kit)
                         .key("attachment-custom-folder-clear");
                     let custom_folder_readout = match s
                         .attachments
@@ -3279,21 +3227,15 @@ pub fn settings_dialog(
 
             let copy_dropped = s.attachments.copy_dropped_images;
             let copy_dropped_toggle = crate::ui::with_pressed_state(
-                Button::new(if copy_dropped {
-                    t.toggle_on
+                if copy_dropped {
+                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
                 } else {
-                    t.toggle_off
-                })
-                .variant(if copy_dropped {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
+                }
                 .on_press(|s: &mut State| {
                     s.set_copy_dropped_images(!s.attachments.copy_dropped_images);
                 })
-                .build(k)
+                .build(&btn_kit)
                 .key("copy-dropped-images-toggle")
                 .label(t.copy_dropped_images),
                 copy_dropped,
@@ -3333,7 +3275,7 @@ pub fn settings_dialog(
                 .gap(20.0)
                 .child(text(t.general).font(heading_style).color(k.c.text_base))
                 .child(default_group)
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(
                     col()
                         .w_full()
@@ -3376,7 +3318,7 @@ pub fn settings_dialog(
                                 .child(interval_buttons),
                         ),
                 )
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(
                     col()
                         .w_full()
@@ -3398,14 +3340,14 @@ pub fn settings_dialog(
                                 .w_full(),
                         ),
                 )
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(settings_row(
                     "setting-auto-pair",
                     is_narrow,
                     text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
                     auto_pair_toggle,
                 ))
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(
                     col()
                         .w_full()
@@ -3427,27 +3369,26 @@ pub fn settings_dialog(
                                 .w_full(),
                         ),
                 )
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(attachments_group)
-                .child(horizontal_rule(k))
+                .child(subtle_horizontal_rule(k))
                 .child(spellcheck_group)
         }
         SettingsSection::Shortcuts => {
             let is_all_default = s.shortcuts.is_all_default();
-            let reset_all_btn = Button::new(t.shortcut_reset_all)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(is_all_default)
-                .on_press(|s: &mut State| {
-                    s.shortcuts.reset_all();
-                    if let Some(dialog) = &mut s.settings {
-                        dialog.recording_shortcut = None;
-                        dialog.shortcut_error = None;
-                    }
-                    s.persist_config();
-                })
-                .build(k)
-                .key("shortcuts-reset-all");
+            let reset_all_btn =
+                surface::compact_secondary_button(t.shortcut_reset_all, &btn_kit, surface.card)
+                    .disabled(is_all_default)
+                    .on_press(|s: &mut State| {
+                        s.shortcuts.reset_all();
+                        if let Some(dialog) = &mut s.settings {
+                            dialog.recording_shortcut = None;
+                            dialog.shortcut_error = None;
+                        }
+                        s.persist_config();
+                    })
+                    .build(&btn_kit)
+                    .key("shortcuts-reset-all");
 
             let mut page = col().w_full().px(content_px).py(22.0).gap(16.0).child(
                 col()
@@ -3469,13 +3410,13 @@ pub fn settings_dialog(
                     ),
             );
 
-            let hairline = crate::ui::control_border(k);
             let recording_bg = k.alpha(k.c.border_focus, if k.dark { 0.14 } else { 0.08 });
-            let idle_bg = k.alpha(k.c.text_base, if k.dark { 0.06 } else { 0.03 });
+            let idle_bg = surface::secondary_fill(k, surface.card);
+            let danger_bg = surface::danger_soft_fill(k, surface.card);
 
             for (group_idx, &(group, actions)) in ShortcutAction::GROUPS.iter().enumerate() {
                 if group_idx > 0 {
-                    page = page.child(horizontal_rule(k));
+                    page = page.child(subtle_horizontal_rule(k));
                 }
                 let mut group_col = col().w_full().gap(6.0).child(
                     text(group.label(lang))
@@ -3492,7 +3433,7 @@ pub fn settings_dialog(
                     if !is_default {
                         let reset_btn = Button::new(t.shortcut_reset)
                             .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .on_press(move |s: &mut State| {
                                 s.shortcuts.reset(action);
                                 if let Some(dialog) = &mut s.settings {
@@ -3503,7 +3444,7 @@ pub fn settings_dialog(
                                 }
                                 s.persist_config();
                             })
-                            .build(k)
+                            .build(&btn_kit)
                             .key(format!("shortcut-reset-{}", action.id()))
                             .label(shortcut_reset_label(lang, action.label(lang)));
                         right = right.child(reset_btn);
@@ -3511,7 +3452,7 @@ pub fn settings_dialog(
                     if is_bound {
                         let clear_btn = Button::new(t.shortcut_clear)
                             .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .on_press(move |s: &mut State| {
                                 s.shortcuts.set(action, None);
                                 if let Some(dialog) = &mut s.settings {
@@ -3522,7 +3463,7 @@ pub fn settings_dialog(
                                 }
                                 s.persist_config();
                             })
-                            .build(k)
+                            .build(&btn_kit)
                             .key(format!("shortcut-clear-{}", action.id()))
                             .label(shortcut_clear_label(lang, action.label(lang)));
                         right = right.child(clear_btn);
@@ -3551,27 +3492,24 @@ pub fn settings_dialog(
                         crate::i18n::shortcut_binding_label(lang, action.label(lang), &caps)
                     };
 
+                    let mut bind_surface = row()
+                        .key(format!("shortcut-bind-{}", action.id()))
+                        .min_h(k.text_size(28.0).round())
+                        .min_w(k.text_size(104.0).round())
+                        .px(10.0)
+                        .py(3.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(if is_recording { recording_bg } else { idle_bg })
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .child(bind_content);
+                    if is_recording {
+                        bind_surface = bind_surface.border(1.5, k.c.border_focus);
+                    }
+
                     let bind_btn = crate::ui::accessible_toggle_button(
-                        row()
-                            .key(format!("shortcut-bind-{}", action.id()))
-                            .min_h(k.text_size(28.0).round())
-                            .min_w(k.text_size(104.0).round())
-                            .px(10.0)
-                            .py(3.0)
-                            .center()
-                            .radius(6.0)
-                            .fill(if is_recording { recording_bg } else { idle_bg })
-                            .border(
-                                if is_recording { 1.5 } else { 1.0 },
-                                if is_recording {
-                                    k.c.border_focus
-                                } else {
-                                    hairline
-                                },
-                            )
-                            .hover(k.c.hover)
-                            .press(k.c.pressed)
-                            .child(bind_content),
+                        bind_surface,
                         bind_label,
                         is_recording,
                         true,
@@ -3613,47 +3551,44 @@ pub fn settings_dialog(
                             ShortcutRecordingError::Conflict { owner, chord, .. } => {
                                 let err_msg = shortcut_conflict_message(lang, owner.label(lang));
                                 let mut actions_row = row().center_y().gap(6.0);
-                                let replace_btn = Button::new(t.shortcut_conflict_replace)
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Small)
+                                let replace_btn = surface::compact_secondary_button(
+                                    t.shortcut_conflict_replace,
+                                    &btn_kit,
+                                    danger_bg,
+                                )
+                                .on_press(move |s: &mut State| {
+                                    s.shortcuts.set(owner, None);
+                                    s.shortcuts.set(action, Some(chord));
+                                    if let Some(dialog) = &mut s.settings {
+                                        dialog.recording_shortcut = None;
+                                        dialog.shortcut_error = None;
+                                    }
+                                    s.persist_config();
+                                })
+                                .build(&btn_kit)
+                                .key("shortcut-conflict-replace")
+                                .label(shortcut_conflict_replace_label(lang, owner.label(lang)));
+                                actions_row = actions_row.child(replace_btn);
+                                if is_bound {
+                                    let swap_btn = surface::compact_secondary_button(
+                                        t.shortcut_conflict_swap,
+                                        &btn_kit,
+                                        danger_bg,
+                                    )
                                     .on_press(move |s: &mut State| {
-                                        s.shortcuts.set(owner, None);
-                                        s.shortcuts.set(action, Some(chord));
+                                        if let Some(previous_chord) = s.shortcuts.chord(action) {
+                                            s.shortcuts.set(owner, Some(previous_chord));
+                                            s.shortcuts.set(action, Some(chord));
+                                        }
                                         if let Some(dialog) = &mut s.settings {
                                             dialog.recording_shortcut = None;
                                             dialog.shortcut_error = None;
                                         }
                                         s.persist_config();
                                     })
-                                    .build(k)
-                                    .key("shortcut-conflict-replace")
-                                    .label(shortcut_conflict_replace_label(
-                                        lang,
-                                        owner.label(lang),
-                                    ));
-                                actions_row = actions_row.child(replace_btn);
-                                if is_bound {
-                                    let swap_btn = Button::new(t.shortcut_conflict_swap)
-                                        .variant(ButtonVariant::Outline)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |s: &mut State| {
-                                            if let Some(previous_chord) = s.shortcuts.chord(action)
-                                            {
-                                                s.shortcuts.set(owner, Some(previous_chord));
-                                                s.shortcuts.set(action, Some(chord));
-                                            }
-                                            if let Some(dialog) = &mut s.settings {
-                                                dialog.recording_shortcut = None;
-                                                dialog.shortcut_error = None;
-                                            }
-                                            s.persist_config();
-                                        })
-                                        .build(k)
-                                        .key("shortcut-conflict-swap")
-                                        .label(shortcut_conflict_swap_label(
-                                            lang,
-                                            owner.label(lang),
-                                        ));
+                                    .build(&btn_kit)
+                                    .key("shortcut-conflict-swap")
+                                    .label(shortcut_conflict_swap_label(lang, owner.label(lang)));
                                     actions_row = actions_row.child(swap_btn);
                                 }
                                 crate::ui::alert_banner(
@@ -3663,8 +3598,8 @@ pub fn settings_dialog(
                                         .w_full()
                                         .px(10.0)
                                         .py(6.0)
-                                        .radius(6.0)
-                                        .fill(k.c.danger.bg)
+                                        .radius(8.0)
+                                        .fill(danger_bg)
                                         .center_y()
                                         .justify_between()
                                         .gap(8.0)
@@ -3689,8 +3624,8 @@ pub fn settings_dialog(
                                         .w_full()
                                         .px(10.0)
                                         .py(6.0)
-                                        .radius(6.0)
-                                        .fill(k.c.danger.bg)
+                                        .radius(8.0)
+                                        .fill(danger_bg)
                                         .child(
                                             text(err_msg)
                                                 .grow(1.0)
@@ -3740,7 +3675,7 @@ pub fn settings_dialog(
             .grow(1.0)
             .min_h(0.0)
             .child(sidebar)
-            .child(horizontal_rule(k))
+            .child(subtle_horizontal_rule(k))
             .child(content.scroll_bar(k))
     } else {
         row()
@@ -3748,7 +3683,7 @@ pub fn settings_dialog(
             .grow(1.0)
             .min_h(0.0)
             .child(sidebar)
-            .child(vertical_rule(k))
+            .child(subtle_vertical_rule(k))
             .child(content.scroll_bar(k))
     };
 
@@ -3756,21 +3691,24 @@ pub fn settings_dialog(
         .key("settings-panel")
         .w_full()
         .h_full()
-        .fill(k.c.bg_base)
-        .radius(12.0)
-        .clip_rounded(12.0)
+        .fill(surface.card)
+        .radius(surface::CONFIRM_DIALOG_RADIUS)
+        .clip_rounded(surface::CONFIRM_DIALOG_RADIUS)
         .child(header)
-        .child(horizontal_rule(k))
+        .child(subtle_horizontal_rule(k))
         .child(body);
 
-    Dialog::new("settings", t.settings)
-        .open(true)
-        .header(false)
-        .width(dialog_w)
-        .height(dialog_h)
-        .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_settings(tx))
-        .child(panel.grow(1.0).min_h(0.0))
-        .build(k, overlays);
+    surface::build_custom_modal(
+        "settings",
+        t.settings,
+        dialog_w,
+        Some(dialog_h),
+        None,
+        panel.grow(1.0).min_h(0.0),
+        k,
+        overlays,
+        |s: &mut State, tx: &mut Tx| s.close_settings(tx),
+    );
 
     promote_picker_modal(code_picker_overlays, close_code_font_picker, overlays);
     promote_picker_modal(base_picker_overlays, close_base_font_picker, overlays);

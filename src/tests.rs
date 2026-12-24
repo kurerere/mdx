@@ -1430,10 +1430,8 @@ mod suite {
                 "light card must use focus border when Light is selected"
             );
             assert!(
-                element_info(&rt, "theme-card-dark")
-                    .border_color
-                    .is_some_and(|c| colors_close(c, k_light.c.border_base)),
-                "dark card must use base border when Light is selected"
+                element_info(&rt, "theme-card-dark").border_color.is_none(),
+                "dark card must be borderless when Light is selected"
             );
 
             click(&mut rt, "theme-card-dark");
@@ -1448,10 +1446,8 @@ mod suite {
                 "dark card must use focus border when Dark is selected"
             );
             assert!(
-                element_info(&rt, "theme-card-light")
-                    .border_color
-                    .is_some_and(|c| colors_close(c, k_dark.c.border_base)),
-                "light card must use base border when Dark is selected"
+                element_info(&rt, "theme-card-light").border_color.is_none(),
+                "light card must be borderless when Dark is selected"
             );
 
             click(&mut rt, "theme-card-light");
@@ -1464,29 +1460,20 @@ mod suite {
                     .border_color
                     .is_some_and(|c| colors_close(c, k_explicit_light.c.border_focus))
             );
-            assert!(
-                element_info(&rt, "theme-card-dark")
-                    .border_color
-                    .is_some_and(|c| colors_close(c, k_explicit_light.c.border_base))
-            );
+            assert!(element_info(&rt, "theme-card-dark").border_color.is_none());
 
             click(&mut rt, "theme-system");
-            let k_sys = kit(system_dark);
             assert_eq!(rt.state.appearance.theme, Theme::System);
             assert!(rt.state.appearance.theme.is_dark(true));
             assert!(!rt.state.appearance.theme.is_dark(false));
             assert!(rt.find("theme-card-light-check").is_none());
             assert!(rt.find("theme-card-dark-check").is_none());
             assert!(
-                element_info(&rt, "theme-card-light")
-                    .border_color
-                    .is_some_and(|c| colors_close(c, k_sys.c.border_base)),
+                element_info(&rt, "theme-card-light").border_color.is_none(),
                 "light card must not show focus border in System mode"
             );
             assert!(
-                element_info(&rt, "theme-card-dark")
-                    .border_color
-                    .is_some_and(|c| colors_close(c, k_sys.c.border_base)),
+                element_info(&rt, "theme-card-dark").border_color.is_none(),
                 "dark card must not show focus border in System mode"
             );
 
@@ -30855,23 +30842,17 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         };
 
         let k = kit(false);
-        let surface = crate::ui::confirm_dialog::confirm_surface_tokens(&k);
+        let surface = crate::ui::surface::surface_tokens(&k);
         let cancel_fill = button_fill("unsaved-confirm-cancel");
         let reload_fill = button_fill("unsaved-confirm-reload");
         assert_eq!(
             cancel_fill,
-            Some(crate::ui::confirm_dialog::confirm_secondary_fill(
-                &k,
-                surface.card
-            )),
+            Some(crate::ui::surface::secondary_fill(&k, surface.card)),
             "Cancel in ReloadTab confirm dialog must use borderless secondary fill"
         );
         assert_eq!(
             reload_fill,
-            Some(crate::ui::confirm_dialog::confirm_danger_soft_fill(
-                &k,
-                surface.card
-            )),
+            Some(crate::ui::surface::danger_soft_fill(&k, surface.card)),
             "Reload in ReloadTab confirm dialog must use borderless soft danger fill"
         );
         assert_ne!(reload_fill, Some(surface.primary_bg));
@@ -52419,11 +52400,8 @@ let badident = wrngfn();
 
         for preset in crate::settings::ThemePreset::ALL {
             let k = crate::ui::kit_for_preset(preset);
-            let surface = crate::ui::confirm_dialog::confirm_surface_tokens(&k);
-            let expected_confirm_danger_bg = Some(
-                crate::ui::confirm_dialog::confirm_danger_soft_fill(&k, surface.card),
-            );
-            let expected_danger_bg = Some(k.c.danger.bg);
+            let surface = crate::ui::surface::surface_tokens(&k);
+            let expected_danger_bg = Some(crate::ui::surface::danger_soft_fill(&k, surface.card));
 
             rt.update(|s, _| {
                 s.appearance.select_preset(preset);
@@ -52440,7 +52418,7 @@ let badident = wrngfn();
             });
             let trash_fill = button_fill(&mut rt, "file-delete-confirm-accept");
             assert_eq!(
-                trash_fill, expected_confirm_danger_bg,
+                trash_fill, expected_danger_bg,
                 "Move to Trash must use borderless soft danger fill in {preset:?}"
             );
             assert_ne!(
@@ -52456,7 +52434,7 @@ let badident = wrngfn();
             });
             let perm_fill = button_fill(&mut rt, "file-delete-confirm-accept");
             assert_eq!(
-                perm_fill, expected_confirm_danger_bg,
+                perm_fill, expected_danger_bg,
                 "Delete Permanently must use borderless soft danger fill in {preset:?}"
             );
 
@@ -52477,12 +52455,12 @@ let badident = wrngfn();
             let overwrite_fill = button_fill(&mut rt, "save-conflict-overwrite");
             assert_eq!(
                 overwrite_fill, expected_danger_bg,
-                "Overwrite must use danger_button fill in {preset:?}"
+                "Overwrite must use borderless soft danger fill in {preset:?}"
             );
             assert_ne!(
                 overwrite_fill,
-                Some(k.c.bg_contrast),
-                "Overwrite must not use ButtonVariant::Contrast in {preset:?}"
+                Some(surface.primary_bg),
+                "Overwrite must not use primary contrast fill in {preset:?}"
             );
 
             rt.update(|s, _| {
@@ -55728,14 +55706,24 @@ Second body.
         };
         for preset in crate::settings::ThemePreset::ALL {
             let k = crate::ui::kit_for_preset(preset);
-            let surface = crate::ui::confirm_dialog::confirm_surface_tokens(&k);
-            let sec_skin = crate::ui::confirm_dialog::confirm_secondary_skin(&k, surface.card);
-            let d_soft = crate::ui::confirm_dialog::confirm_danger_soft_skin(&k, surface.card);
-            let d_ghost = crate::ui::confirm_dialog::confirm_danger_ghost_skin(&k);
+            let surface = crate::ui::surface::surface_tokens(&k);
+            let sec_skin = crate::ui::surface::secondary_skin(&k, surface.card);
+            let d_soft = crate::ui::surface::danger_soft_skin(&k, surface.card);
+            let d_ghost = crate::ui::surface::danger_ghost_skin(&k);
+            let warn_bg = crate::ui::surface::warning_soft_fill(&k, surface.card);
+            let err_bg = crate::ui::surface::error_banner_fill(&k);
+            let err_action = crate::ui::surface::error_banner_action_skin(&k, err_bg);
+            let empty_sec = crate::ui::surface::empty_secondary_fill(&k);
 
             assert!(contrast(k.c.text_base, surface.card) >= 4.5);
             assert!(contrast(k.c.text_muted, surface.card) >= 4.5);
             assert!(contrast(k.c.warning.fg, surface.card) >= 4.5);
+            assert!(contrast(k.c.text_base, surface.recessed) >= 4.5);
+            assert!(contrast(k.c.text_muted, surface.recessed) >= 4.5);
+            assert!(contrast(k.c.warning.fg, warn_bg) >= 4.5);
+            assert!(contrast(k.c.danger.fg, err_bg) >= 4.5);
+            assert!(contrast(err_action.ink, err_action.fill) >= 4.5);
+            assert!(contrast(k.c.text_base, empty_sec) >= 4.5);
             assert!(contrast(surface.primary_fg, surface.primary_bg) >= 4.5);
 
             assert!(sec_skin.ring.is_none());
@@ -55760,5 +55748,128 @@ Second body.
             let scrim_page = rune_kit::over(surface.scrim, k.c.page);
             assert!(contrast(surface.card, scrim_page) > 1.15);
         }
+    }
+
+    #[test]
+    fn global_borderless_modals_preserve_roles_focus_and_dismiss_behavior() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# Disk\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("conflict.md"),
+                Some(&disk),
+                "# Editor\n",
+            ));
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tree = rt.accessibility_json();
+        let conflict_node =
+            find_a11y_node(&tree, "save-conflict-dialog").expect("save-conflict-dialog a11y node");
+        assert_eq!(conflict_node["role"], "alert-dialog");
+        assert_eq!(focused_key(&rt).as_deref(), Some("save-conflict-cancel"));
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.save_conflict.is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.save_conflict.is_none());
+
+        rt.update(|s, _| {
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: vec![RecoveryConflict {
+                    window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                    tab_id: 1,
+                    path: PathBuf::from("conflict.md"),
+                    draft_id: "draft-1".to_owned(),
+                    recovered_contents: "# Recovered\n".to_owned(),
+                    disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                }],
+                confirming_discard: false,
+            });
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tree = rt.accessibility_json();
+        let recovery_node = find_a11y_node(&tree, "recovery-prompt-dialog")
+            .expect("recovery-prompt-dialog a11y node");
+        assert_eq!(recovery_node["role"], "dialog");
+        assert!(find_a11y_node(recovery_node, "close").is_some());
+        assert_eq!(focused_key(&rt).as_deref(), Some("recovery-prompt-accept"));
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recovery_prompt.is_none());
+
+        rt.update(|s, _| {
+            s.updater.set_available(crate::updater::ReleaseInfo {
+                version: "9.9.9".to_owned(),
+                tag: "v9.9.9".to_owned(),
+                notes: "## Highlights\n- Faster rendering".to_owned(),
+                html_url: "https://example.invalid/releases/v9.9.9".to_owned(),
+                asset_name: "mdx.exe".to_owned(),
+                download_url: "https://example.invalid/mdx.exe".to_owned(),
+                asset_size: Some(1024),
+                checksum_url: None,
+            });
+            s.updater.dialog = Some(crate::updater::UpdateDialogKind::ConfirmUpdate);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tree = rt.accessibility_json();
+        let update_node = find_a11y_node(&tree, "update-dialog").expect("update-dialog a11y node");
+        assert_eq!(update_node["role"], "dialog");
+        assert!(find_a11y_node(update_node, "close").is_some());
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.updater.dialog.is_none());
+
+        rt.update(|s, _| {
+            s.open_settings();
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tree = rt.accessibility_json();
+        let settings_node =
+            find_a11y_node(&tree, "settings-dialog").expect("settings-dialog a11y node");
+        assert_eq!(settings_node["role"], "dialog");
+        assert!(find_a11y_node(settings_node, "settings-close").is_some());
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.is_none());
+
+        rt.update(|s, _| {
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Commands,
+            ));
+            s.refresh_command_palette_cache();
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tree = rt.accessibility_json();
+        let palette_node = find_a11y_node(&tree, "command-palette-dialog")
+            .expect("command-palette-dialog a11y node");
+        assert_eq!(palette_node["role"], "dialog");
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.command_palette.is_none());
     }
 }

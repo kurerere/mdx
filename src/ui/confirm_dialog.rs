@@ -4,7 +4,10 @@ use crate::settings::ThemePreset;
 use crate::ui::scaled_dialog_width;
 use rune::{Color, El, Shadow, Span, TextStyle, Tx, col, el, rich, row, text};
 use rune_kit::headless::{AlertDialog, Dialog as HeadlessDialog};
-use rune_kit::{Button, ButtonMetrics, ButtonSkin, ButtonVariant, ControlSize, Kit};
+use rune_kit::{
+    Button, ButtonMetrics, ButtonSkin, ButtonVariant, ControlSize, IconButton, IconButtonVariant,
+    Kit,
+};
 
 pub(crate) const CONFIRM_DIALOG_WIDTH: f32 = 432.0;
 pub(crate) const CONFIRM_DIALOG_RADIUS: f32 = 12.0;
@@ -12,19 +15,25 @@ pub(crate) const CONFIRM_BUTTON_HEIGHT: f32 = 32.0;
 pub(crate) const CONFIRM_BUTTON_PAD_X: f32 = 16.0;
 pub(crate) const CONFIRM_GHOST_BUTTON_PAD_X: f32 = 10.0;
 pub(crate) const CONFIRM_BUTTON_RADIUS: f32 = 8.0;
+pub(crate) const COMPACT_BUTTON_RADIUS: f32 = 6.0;
 pub(crate) const CONFIRM_MAX_VISIBLE_FILES: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ConfirmSurfaceTokens {
+pub(crate) struct SurfaceTokens {
     pub(crate) card: Color,
     pub(crate) scrim: Color,
     pub(crate) primary_bg: Color,
     pub(crate) primary_fg: Color,
+    pub(crate) recessed: Color,
+    pub(crate) subtle_divider: Color,
     pub(crate) shadows: [Shadow; 3],
+    pub(crate) floating_shadows: [Shadow; 2],
 }
 
-pub(crate) fn confirm_surface_tokens(k: &Kit) -> ConfirmSurfaceTokens {
-    let hex = |s: &str| rune::color::hex(s).expect("valid confirm hex color");
+pub(crate) type ConfirmSurfaceTokens = SurfaceTokens;
+
+pub(crate) fn surface_tokens(k: &Kit) -> SurfaceTokens {
+    let hex = |s: &str| rune::color::hex(s).expect("valid surface hex color");
     let preset = ThemePreset::from_kit(k);
     let (card, primary_bg, primary_fg, scrim_alpha) = match preset {
         ThemePreset::Light => (hex("#ffffff"), hex("#171717"), hex("#ffffff"), 0.32),
@@ -34,6 +43,12 @@ pub(crate) fn confirm_surface_tokens(k: &Kit) -> ConfirmSurfaceTokens {
         ThemePreset::SolarizedLight => (k.c.page, k.c.text_base, k.c.page, 0.32),
         ThemePreset::SolarizedDark => (hex("#093b47"), k.c.text_base, k.c.page, 0.55),
     };
+    let recessed = if k.dark {
+        rune_kit::over(Color::BLACK.alpha(0.22), card)
+    } else {
+        rune_kit::over(k.alpha(k.c.text_base, 0.035), card)
+    };
+    let subtle_divider = k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.08 });
     let shadows = if k.dark {
         [
             Shadow {
@@ -89,16 +104,76 @@ pub(crate) fn confirm_surface_tokens(k: &Kit) -> ConfirmSurfaceTokens {
             },
         ]
     };
-    ConfirmSurfaceTokens {
+    let floating_shadows = if k.dark {
+        [
+            Shadow {
+                x: 0.0,
+                y: 12.0,
+                blur: 32.0,
+                spread: -6.0,
+                color: Color::BLACK.alpha(0.54),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 3.0,
+                blur: 10.0,
+                spread: -2.0,
+                color: Color::BLACK.alpha(0.32),
+                inset: false,
+            },
+        ]
+    } else {
+        [
+            Shadow {
+                x: 0.0,
+                y: 10.0,
+                blur: 28.0,
+                spread: -6.0,
+                color: Color::BLACK.alpha(0.13),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 8.0,
+                spread: -1.0,
+                color: Color::BLACK.alpha(0.07),
+                inset: false,
+            },
+        ]
+    };
+    SurfaceTokens {
         card,
         scrim: Color::BLACK.alpha(scrim_alpha),
         primary_bg,
         primary_fg,
+        recessed,
+        subtle_divider,
         shadows,
+        floating_shadows,
     }
 }
 
-pub(crate) fn confirm_button_kit(k: &Kit, pad_x: f32) -> Kit {
+pub(crate) fn confirm_surface_tokens(k: &Kit) -> ConfirmSurfaceTokens {
+    surface_tokens(k)
+}
+
+pub(crate) fn apply_modal_shadows(mut el: El, surface: SurfaceTokens) -> El {
+    for sh in surface.shadows {
+        el = el.box_shadow(sh);
+    }
+    el
+}
+
+pub(crate) fn apply_floating_shadows(mut el: El, surface: SurfaceTokens) -> El {
+    for sh in surface.floating_shadows {
+        el = el.box_shadow(sh);
+    }
+    el
+}
+
+pub(crate) fn dialog_button_kit(k: &Kit, pad_x: f32) -> Kit {
     let mut dk = k.clone();
     let mut table = ButtonMetrics::kit(&dk);
     table.large = ButtonMetrics {
@@ -111,7 +186,28 @@ pub(crate) fn confirm_button_kit(k: &Kit, pad_x: f32) -> Kit {
     dk
 }
 
-pub(crate) fn confirm_primary_skin(k: &Kit, surface: ConfirmSurfaceTokens) -> ButtonSkin {
+pub(crate) fn confirm_button_kit(k: &Kit, pad_x: f32) -> Kit {
+    dialog_button_kit(k, pad_x)
+}
+
+pub(crate) fn compact_button_kit(k: &Kit, base_height: f32, pad_x: f32) -> Kit {
+    let mut dk = k.clone();
+    let mut table = ButtonMetrics::kit(&dk);
+    let h = dk.text_size(base_height).round().max(24.0);
+    let m = ButtonMetrics {
+        height: h,
+        padding_x: pad_x,
+        radius: COMPACT_BUTTON_RADIUS,
+        icon: dk.text_size(13.0),
+    };
+    table.small = m;
+    table.regular = m;
+    table.large = m;
+    dk.metrics.button = Some(table);
+    dk
+}
+
+pub(crate) fn primary_skin(k: &Kit, surface: SurfaceTokens) -> ButtonSkin {
     ButtonSkin::for_variant(k, ButtonVariant::Contrast)
         .fill(surface.primary_bg)
         .ring(None)
@@ -123,13 +219,13 @@ pub(crate) fn confirm_primary_skin(k: &Kit, surface: ConfirmSurfaceTokens) -> Bu
         .shadows(Vec::new())
 }
 
-pub(crate) fn confirm_secondary_fill(k: &Kit, card: Color) -> Color {
+pub(crate) fn secondary_fill(k: &Kit, base: Color) -> Color {
     let alpha = if k.dark { 0.09 } else { 0.06 };
-    rune_kit::over(k.alpha(k.c.text_base, alpha), card)
+    rune_kit::over(k.alpha(k.c.text_base, alpha), base)
 }
 
-pub(crate) fn confirm_secondary_skin(k: &Kit, card: Color) -> ButtonSkin {
-    let fill = confirm_secondary_fill(k, card);
+pub(crate) fn secondary_skin(k: &Kit, base: Color) -> ButtonSkin {
+    let fill = secondary_fill(k, base);
     let (hover, pressed) = if k.dark {
         (k.alpha(k.c.text_base, 0.06), k.alpha(k.c.text_base, 0.11))
     } else {
@@ -146,17 +242,38 @@ pub(crate) fn confirm_secondary_skin(k: &Kit, card: Color) -> ButtonSkin {
         .shadows(Vec::new())
 }
 
-pub(crate) fn confirm_danger_soft_fill(k: &Kit, card: Color) -> Color {
+pub(crate) fn danger_soft_fill(k: &Kit, base: Color) -> Color {
     if k.dark {
         rune::oklch(0.28, 0.055, 22.0)
     } else {
-        rune_kit::over(k.alpha(k.c.danger.fg, 0.09), card)
+        rune_kit::over(k.alpha(k.c.danger.fg, 0.09), base)
     }
 }
 
-pub(crate) fn confirm_danger_soft_skin(k: &Kit, card: Color) -> ButtonSkin {
+pub(crate) fn warning_soft_fill(k: &Kit, base: Color) -> Color {
+    if k.dark {
+        rune::oklch(0.28, 0.045, 78.0)
+    } else {
+        rune_kit::over(k.alpha(k.c.warning.fg, 0.09), base)
+    }
+}
+
+pub(crate) fn error_banner_fill(k: &Kit) -> Color {
+    if k.dark {
+        rune::oklch(0.26, 0.05, 22.0)
+    } else {
+        rune_kit::over(k.alpha(k.c.danger.fg, 0.07), k.c.page)
+    }
+}
+
+pub(crate) fn empty_secondary_fill(k: &Kit) -> Color {
+    let alpha = if k.dark { 0.08 } else { 0.055 };
+    rune_kit::over(k.alpha(k.c.text_base, alpha), k.c.page)
+}
+
+pub(crate) fn danger_soft_skin(k: &Kit, base: Color) -> ButtonSkin {
     let fg = k.c.danger.fg;
-    let fill = confirm_danger_soft_fill(k, card);
+    let fill = danger_soft_fill(k, base);
     let (hover, pressed) = if k.dark {
         (k.alpha(fg, 0.09), k.alpha(fg, 0.15))
     } else {
@@ -173,7 +290,7 @@ pub(crate) fn confirm_danger_soft_skin(k: &Kit, card: Color) -> ButtonSkin {
         .shadows(Vec::new())
 }
 
-pub(crate) fn confirm_danger_ghost_skin(k: &Kit) -> ButtonSkin {
+pub(crate) fn danger_ghost_skin(k: &Kit) -> ButtonSkin {
     let fg = k.c.danger.fg;
     let (hover, pressed) = if k.dark {
         let base = rune::color::hex("#521c1e").expect("valid danger dark ghost");
@@ -192,15 +309,63 @@ pub(crate) fn confirm_danger_ghost_skin(k: &Kit) -> ButtonSkin {
         .shadows(Vec::new())
 }
 
+pub(crate) fn error_banner_action_skin(k: &Kit, banner_bg: Color) -> ButtonSkin {
+    let fg = k.c.danger.fg;
+    let (fill, hover, pressed) = if k.dark {
+        (
+            rune_kit::over(k.alpha(fg, 0.14), banner_bg),
+            k.alpha(fg, 0.10),
+            k.alpha(fg, 0.16),
+        )
+    } else {
+        (
+            rune_kit::over(k.alpha(fg, 0.10), banner_bg),
+            k.alpha(fg, 0.07),
+            k.alpha(fg, 0.12),
+        )
+    };
+    ButtonSkin::for_variant(k, ButtonVariant::Danger)
+        .fill(fill)
+        .ring(None)
+        .ink(fg)
+        .icon(fg)
+        .hover(hover)
+        .pressed(pressed)
+        .sheen(None)
+        .shadows(Vec::new())
+}
+
+pub(crate) fn primary_button(label: &'static str, k: &Kit, surface: SurfaceTokens) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Large)
+        .skin(primary_skin(k, surface))
+}
+
 pub(crate) fn confirm_primary_button(
     label: &'static str,
     k: &Kit,
     surface: ConfirmSurfaceTokens,
 ) -> Button {
+    primary_button(label, k, surface)
+}
+
+pub(crate) fn compact_primary_button(
+    label: &'static str,
+    k: &Kit,
+    surface: SurfaceTokens,
+) -> Button {
     Button::new(label)
         .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Regular)
+        .skin(primary_skin(k, surface))
+}
+
+pub(crate) fn secondary_button(label: &'static str, k: &Kit, surface: SurfaceTokens) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Large)
-        .skin(confirm_primary_skin(k, surface))
+        .skin(secondary_skin(k, surface.card))
 }
 
 pub(crate) fn confirm_secondary_button(
@@ -208,10 +373,21 @@ pub(crate) fn confirm_secondary_button(
     k: &Kit,
     surface: ConfirmSurfaceTokens,
 ) -> Button {
+    secondary_button(label, k, surface)
+}
+
+pub(crate) fn compact_secondary_button(label: &'static str, k: &Kit, base: Color) -> Button {
     Button::new(label)
         .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .skin(secondary_skin(k, base))
+}
+
+pub(crate) fn danger_soft_button(label: &'static str, k: &Kit, surface: SurfaceTokens) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Large)
-        .skin(confirm_secondary_skin(k, surface.card))
+        .skin(danger_soft_skin(k, surface.card))
 }
 
 pub(crate) fn confirm_danger_soft_button(
@@ -219,17 +395,25 @@ pub(crate) fn confirm_danger_soft_button(
     k: &Kit,
     surface: ConfirmSurfaceTokens,
 ) -> Button {
-    Button::new(label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Large)
-        .skin(confirm_danger_soft_skin(k, surface.card))
+    danger_soft_button(label, k, surface)
 }
 
-pub(crate) fn confirm_danger_ghost_button(label: &'static str, k: &Kit) -> Button {
+pub(crate) fn danger_ghost_button(label: &'static str, k: &Kit) -> Button {
     Button::new(label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Large)
-        .skin(confirm_danger_ghost_skin(k))
+        .skin(danger_ghost_skin(k))
+}
+
+pub(crate) fn confirm_danger_ghost_button(label: &'static str, k: &Kit) -> Button {
+    danger_ghost_button(label, k)
+}
+
+pub(crate) fn error_banner_action_button(label: &'static str, k: &Kit, banner_bg: Color) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Small)
+        .skin(error_banner_action_skin(k, banner_bg))
 }
 
 pub(crate) fn confirm_body_style(k: &Kit) -> TextStyle {
@@ -312,6 +496,105 @@ pub(crate) fn compact_file_list(key_prefix: &str, names: &[String], lang: Langua
     list
 }
 
+fn modal_actions_row(leading_action: Option<El>, trailing_actions: Vec<El>) -> El {
+    let mut trailing = row().gap(8.0).center_y().flex_wrap().justify_end();
+    for action in trailing_actions {
+        trailing = trailing.child(action);
+    }
+    if let Some(leading) = leading_action {
+        row()
+            .key("footer-actions")
+            .w_full()
+            .center_y()
+            .justify_between()
+            .flex_wrap()
+            .gap(12.0)
+            .child(leading)
+            .child(trailing.shrink().min_w(0.0))
+    } else {
+        row()
+            .key("footer-actions")
+            .w_full()
+            .center_y()
+            .justify_end()
+            .child(trailing.w_full())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_alert_modal(
+    key: &'static str,
+    title: impl Into<String>,
+    a11y_description: String,
+    base_width: f32,
+    header_desc: Option<El>,
+    body: Option<El>,
+    leading_action: Option<El>,
+    trailing_actions: Vec<El>,
+    k: &Kit,
+    viewport: [f32; 2],
+    overlays: &mut Vec<El>,
+    on_close: impl Fn(&mut State, &mut Tx) + 'static,
+) {
+    let title = title.into();
+    let surface = surface_tokens(k);
+    let title_key = format!("{key}-title");
+    let desc_key = format!("{key}-desc");
+
+    let title_style = k.text(TextStyle::new(16.0, 600.0).lh(22.0));
+    let title_el = text(title.clone())
+        .key(title_key.clone())
+        .font(title_style)
+        .color(k.c.text_base)
+        .wrap()
+        .w_full();
+
+    let mut header_col = col().w_full().gap(8.0).child(title_el);
+    if let Some(desc_el) = header_desc {
+        header_col = header_col.child(col().key(desc_key.clone()).w_full().child(desc_el));
+    }
+
+    let pad_x = if viewport[0] < 400.0 { 16.0 } else { 24.0 };
+    let mut content = col()
+        .key("content")
+        .w_full()
+        .px(pad_x)
+        .pt(24.0)
+        .pb(22.0)
+        .gap(if body.is_some() { 18.0 } else { 24.0 })
+        .child(header_col);
+    if let Some(body_el) = body {
+        content = content.child(body_el);
+    }
+    content = content.child(modal_actions_row(leading_action, trailing_actions));
+
+    let panel_el = apply_modal_shadows(
+        col()
+            .child(HeadlessDialog::focus_shield())
+            .child(content)
+            .w_full()
+            .max_w(scaled_dialog_width(k, base_width, viewport))
+            .shrink()
+            .min_h(0.0)
+            .radius(CONFIRM_DIALOG_RADIUS)
+            .fill(surface.card)
+            .token_motion(k.motion.overlay),
+        surface,
+    );
+
+    AlertDialog::new(key)
+        .open(true)
+        .label(title)
+        .labelled_by(title_key)
+        .described_by(desc_key)
+        .description(a11y_description)
+        .scrim(el().fill(surface.scrim).token_motion(k.motion.overlay))
+        .layer_box(col().padding(16.0).center())
+        .content(panel_el)
+        .on_close_tx(on_close)
+        .build(overlays);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_confirm_dialog(
     key: &'static str,
@@ -325,82 +608,162 @@ pub(crate) fn build_confirm_dialog(
     overlays: &mut Vec<El>,
     on_close: impl Fn(&mut State, &mut Tx) + 'static,
 ) {
+    build_alert_modal(
+        key,
+        title,
+        a11y_description,
+        CONFIRM_DIALOG_WIDTH,
+        Some(body),
+        None,
+        leading_action,
+        trailing_actions,
+        k,
+        viewport,
+        overlays,
+        on_close,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_standard_modal(
+    key: &'static str,
+    title: impl Into<String>,
+    subtitle: Option<String>,
+    base_width: f32,
+    close_label: &'static str,
+    close_disabled: bool,
+    body: Option<El>,
+    leading_action: Option<El>,
+    trailing_actions: Vec<El>,
+    k: &Kit,
+    viewport: [f32; 2],
+    overlays: &mut Vec<El>,
+    on_close: impl Fn(&mut State, &mut Tx) + Clone + 'static,
+) {
     let title = title.into();
-    let surface = confirm_surface_tokens(k);
+    let surface = surface_tokens(k);
     let title_key = format!("{key}-title");
     let desc_key = format!("{key}-desc");
 
     let title_style = k.text(TextStyle::new(16.0, 600.0).lh(22.0));
-    let title_el = text(title.clone())
-        .key(title_key.clone())
-        .font(title_style)
-        .color(k.c.text_base)
-        .wrap()
-        .w_full();
-
-    let desc_container = col().key(desc_key.clone()).w_full().child(body);
-
-    let text_col = col()
-        .w_full()
-        .gap(8.0)
-        .child(title_el)
-        .child(desc_container);
-
-    let mut trailing = row().gap(8.0).center_y();
-    for action in trailing_actions {
-        trailing = trailing.child(action);
+    let mut title_col = col().grow(1.0).min_w(0.0).gap(4.0).child(
+        text(title.clone())
+            .key(title_key.clone())
+            .font(title_style)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full(),
+    );
+    if let Some(sub) = subtitle.clone() {
+        title_col = title_col.child(
+            text(sub)
+                .key(desc_key.clone())
+                .font(confirm_body_style(k))
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
     }
 
-    let actions = if let Some(leading) = leading_action {
-        row()
-            .key("footer-actions")
-            .w_full()
-            .center_y()
-            .justify_between()
-            .gap(12.0)
-            .child(leading)
-            .child(trailing)
-    } else {
-        row()
-            .key("footer-actions")
-            .w_full()
-            .center_y()
-            .justify_end()
-            .child(trailing)
-    };
+    let on_close_btn = on_close.clone();
+    let close_btn = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label(close_label)
+        .disabled(close_disabled)
+        .on_press(move |s: &mut State, tx: &mut Tx| on_close_btn(s, tx))
+        .build(k)
+        .key("close");
 
-    let mut panel_el = col()
-        .child(HeadlessDialog::focus_shield())
-        .child(
-            col()
-                .key("content")
-                .w_full()
-                .px(24.0)
-                .pt(24.0)
-                .pb(22.0)
-                .gap(24.0)
-                .child(text_col)
-                .child(actions),
-        )
+    let header = row()
+        .key("header")
         .w_full()
-        .max_w(scaled_dialog_width(k, CONFIRM_DIALOG_WIDTH, viewport))
+        .gap(12.0)
+        .items_start()
+        .child(title_col)
+        .child(close_btn);
+
+    let pad_x = if viewport[0] < 400.0 { 16.0 } else { 24.0 };
+    let mut content = col()
+        .key("content")
+        .w_full()
+        .px(pad_x)
+        .pt(22.0)
+        .pb(20.0)
+        .gap(18.0)
+        .child(header);
+    if let Some(body_el) = body {
+        content = content.child(body_el);
+    }
+    if leading_action.is_some() || !trailing_actions.is_empty() {
+        content = content.child(modal_actions_row(leading_action, trailing_actions));
+    }
+
+    let panel_el = apply_modal_shadows(
+        col()
+            .child(HeadlessDialog::focus_shield())
+            .child(content)
+            .w_full()
+            .max_w(scaled_dialog_width(k, base_width, viewport))
+            .shrink()
+            .min_h(0.0)
+            .radius(CONFIRM_DIALOG_RADIUS)
+            .fill(surface.card)
+            .token_motion(k.motion.overlay),
+        surface,
+    );
+
+    let mut dlg = HeadlessDialog::new(key)
+        .open(true)
+        .modal(true)
+        .click_outside(!close_disabled)
+        .close_disabled(close_disabled)
+        .label(title)
+        .labelled_by(title_key)
+        .scrim(el().fill(surface.scrim).token_motion(k.motion.overlay))
+        .layer_box(col().padding(16.0).center())
+        .content(panel_el)
+        .on_close_tx(on_close);
+    if let Some(sub) = subtitle {
+        dlg = dlg.described_by(desc_key).description(sub);
+    }
+    dlg.build(overlays);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_custom_modal(
+    key: &'static str,
+    label: impl Into<String>,
+    width: f32,
+    height: Option<f32>,
+    layer_box: Option<El>,
+    content: El,
+    k: &Kit,
+    overlays: &mut Vec<El>,
+    on_close: impl Fn(&mut State, &mut Tx) + 'static,
+) {
+    let surface = surface_tokens(k);
+    let mut shell = col()
+        .child(HeadlessDialog::focus_shield())
+        .child(content)
+        .w_full()
+        .max_w(width)
         .shrink()
         .min_h(0.0)
         .radius(CONFIRM_DIALOG_RADIUS)
         .fill(surface.card)
         .token_motion(k.motion.overlay);
-    for sh in surface.shadows {
-        panel_el = panel_el.box_shadow(sh);
+    if let Some(h) = height {
+        shell = shell.h(h);
     }
-
-    AlertDialog::new(key)
+    let panel_el = apply_modal_shadows(shell, surface);
+    HeadlessDialog::new(key)
         .open(true)
-        .label(title)
-        .labelled_by(title_key)
-        .described_by(desc_key)
-        .description(a11y_description)
+        .modal(true)
+        .click_outside(true)
+        .label(label)
         .scrim(el().fill(surface.scrim).token_motion(k.motion.overlay))
-        .layer_box(col().padding(16.0).center())
+        .layer_box(layer_box.unwrap_or_else(|| col().padding(16.0).center()))
         .content(panel_el)
         .on_close_tx(on_close)
         .build(overlays);

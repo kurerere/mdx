@@ -18,8 +18,7 @@ use rune_kit::shell::{
     WindowTitlebar,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Loader, Menu,
-    MenuItem, ScrollBar, glyphs,
+    ControlSize, IconButton, IconButtonVariant, Kit, Loader, Menu, MenuItem, ScrollBar, glyphs,
 };
 
 pub(crate) fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f32 {
@@ -234,8 +233,9 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     let added_bg = diff_colors.added_bg;
     let removed_fg = diff_colors.removed_fg;
     let removed_bg = diff_colors.removed_bg;
-    let surface_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
-    let header_bg = if k.dark { k.c.layer_02 } else { k.c.layer_01 };
+    let surface = surface::surface_tokens(k);
+    let surface_bg = surface.recessed;
+    let header_bg = surface::secondary_fill(k, surface.recessed);
     let mono_style = rune::TextStyle {
         size: k.text_size(12.0),
         line_height: k.text_size(18.0),
@@ -279,40 +279,43 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         }
     }
 
+    let toggle_kit = surface::compact_button_kit(k, 26.0, 10.0);
+    let unified_btn = if view_mode == SaveConflictDiffView::Unified {
+        surface::compact_primary_button(t.save_conflict_diff_unified, &toggle_kit, surface)
+    } else {
+        surface::compact_secondary_button(t.save_conflict_diff_unified, &toggle_kit, surface.card)
+    };
+    let side_btn = if view_mode == SaveConflictDiffView::SideBySide {
+        surface::compact_primary_button(t.save_conflict_diff_side_by_side, &toggle_kit, surface)
+    } else {
+        surface::compact_secondary_button(
+            t.save_conflict_diff_side_by_side,
+            &toggle_kit,
+            surface.card,
+        )
+    };
     let mode_toggle = row()
         .gap(4.0)
         .center_y()
         .child(with_pressed_state(
-            Button::new(t.save_conflict_diff_unified)
-                .variant(if view_mode == SaveConflictDiffView::Unified {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+            unified_btn
                 .on_press(|s: &mut State, _tx: &mut Tx| {
                     if let Some(c) = &mut s.save_conflict {
                         c.view_mode = SaveConflictDiffView::Unified;
                     }
                 })
-                .build(k)
+                .build(&toggle_kit)
                 .key("save-conflict-view-unified"),
             view_mode == SaveConflictDiffView::Unified,
         ))
         .child(with_pressed_state(
-            Button::new(t.save_conflict_diff_side_by_side)
-                .variant(if view_mode == SaveConflictDiffView::SideBySide {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
+            side_btn
                 .on_press(|s: &mut State, _tx: &mut Tx| {
                     if let Some(c) = &mut s.save_conflict {
                         c.view_mode = SaveConflictDiffView::SideBySide;
                     }
                 })
-                .build(k)
+                .build(&toggle_kit)
                 .key("save-conflict-view-side-by-side"),
             view_mode == SaveConflictDiffView::SideBySide,
         ));
@@ -550,7 +553,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 row()
                     .w_full()
                     .child(left)
-                    .child(vertical_rule(k))
+                    .child(subtle_vertical_rule(k))
                     .child(right),
             );
         }
@@ -560,9 +563,8 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     let mut diff_frame = col()
         .w_full()
         .fill(surface_bg)
-        .radius(8.0)
-        .clip_rounded(8.0)
-        .border(1.0, k.c.border_muted);
+        .radius(10.0)
+        .clip_rounded(10.0);
 
     if view_mode == SaveConflictDiffView::SideBySide && diff.fallback.is_none() {
         diff_frame = diff_frame
@@ -571,22 +573,22 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                     .w_full()
                     .fill(header_bg)
                     .child(
-                        row().grow(1.0).min_w(0.0).px(10.0).py(5.0).child(
+                        row().grow(1.0).min_w(0.0).px(10.0).py(6.0).child(
                             text(t.save_conflict_diff_disk)
                                 .font(meta_style)
                                 .color(k.c.text_muted),
                         ),
                     )
-                    .child(vertical_rule(k))
+                    .child(subtle_vertical_rule(k))
                     .child(
-                        row().grow(1.0).min_w(0.0).px(10.0).py(5.0).child(
+                        row().grow(1.0).min_w(0.0).px(10.0).py(6.0).child(
                             text(t.save_conflict_diff_memory)
                                 .font(meta_style)
                                 .color(k.c.text_muted),
                         ),
                     ),
             )
-            .child(horizontal_rule(k));
+            .child(subtle_horizontal_rule(k));
     } else if diff.fallback.is_none() {
         diff_frame = diff_frame
             .child(
@@ -594,7 +596,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                     .w_full()
                     .fill(header_bg)
                     .px(10.0)
-                    .py(5.0)
+                    .py(6.0)
                     .gap(12.0)
                     .child(
                         text(format!("- {}", t.save_conflict_diff_disk))
@@ -607,7 +609,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                             .color(added_fg),
                     ),
             )
-            .child(horizontal_rule(k));
+            .child(subtle_horizontal_rule(k));
     }
 
     diff_frame = diff_frame.child(accessible_scroll_region(
@@ -620,72 +622,75 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         k,
     ));
 
-    let body = col()
-        .w_full()
-        .px(20.0)
-        .gap(8.0)
-        .child(toolbar)
-        .child(diff_frame);
+    let body = col().w_full().gap(10.0).child(toolbar).child(diff_frame);
 
-    let footer = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new(t.unsaved_cancel)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.close_save_conflict(tx);
-                })
-                .build(k)
-                .key("save-conflict-cancel"),
-        )
-        .child(
-            Button::new(t.save_conflict_save_as)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.resolve_save_conflict_save_as(tx);
-                })
-                .build(k)
-                .key("save-conflict-save-as"),
-        )
-        .child(
-            Button::new(t.save_conflict_reload)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.resolve_save_conflict_reload(tx);
-                })
-                .build(k)
-                .key("save-conflict-reload"),
-        )
-        .child(
-            danger_button(t.save_conflict_overwrite, k)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.resolve_save_conflict_overwrite(tx);
-                })
-                .build(k)
-                .key("save-conflict-overwrite"),
-        );
+    let btn_kit = surface::dialog_button_kit(k, surface::CONFIRM_BUTTON_PAD_X);
+    let cancel_btn = surface::secondary_button(t.unsaved_cancel, &btn_kit, surface)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.close_save_conflict(tx);
+        })
+        .build(&btn_kit)
+        .key("save-conflict-cancel")
+        .autofocus();
+    let save_as_btn = surface::secondary_button(t.save_conflict_save_as, &btn_kit, surface)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.resolve_save_conflict_save_as(tx);
+        })
+        .build(&btn_kit)
+        .key("save-conflict-save-as");
+    let reload_btn = surface::secondary_button(t.save_conflict_reload, &btn_kit, surface)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.resolve_save_conflict_reload(tx);
+        })
+        .build(&btn_kit)
+        .key("save-conflict-reload");
+    let overwrite_btn = surface::danger_soft_button(t.save_conflict_overwrite, &btn_kit, surface)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.resolve_save_conflict_overwrite(tx);
+        })
+        .build(&btn_kit)
+        .key("save-conflict-overwrite");
 
     let base_width = match view_mode {
         SaveConflictDiffView::Unified => 740.0,
         SaveConflictDiffView::SideBySide => 880.0,
     };
 
-    Dialog::new("save-conflict", t.save_conflict_title)
-        .open(true)
-        .width(scaled_dialog_width(k, base_width, viewport))
-        .fit()
-        .description(desc)
-        .close_label(t.unsaved_cancel)
-        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+    let desc_el = match lang {
+        Language::Zh => surface::inline_emphasis_text(
+            "",
+            &name,
+            " 在磁盘上已被其他程序修改。直接覆盖会丢失磁盘上的最新更改，请选择覆盖、从磁盘重新加载或另存为新文件。",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+        Language::En => surface::inline_emphasis_text(
+            "",
+            &name,
+            " has been modified on disk by another program. Overwriting will replace those changes. Choose to overwrite, reload from disk, or save to a different file.",
+            k.c.text_muted,
+            k.c.text_base,
+            k,
+        ),
+    };
+
+    surface::build_alert_modal(
+        "save-conflict",
+        t.save_conflict_title,
+        desc,
+        base_width,
+        Some(desc_el),
+        Some(body),
+        None,
+        vec![cancel_btn, save_as_btn, reload_btn, overwrite_btn],
+        k,
+        viewport,
+        overlays,
+        |s: &mut State, tx: &mut Tx| {
             s.close_save_conflict(tx);
-        })
-        .child(body)
-        .footer(footer)
-        .build(k, overlays);
+        },
+    );
 }
 
 pub(crate) fn recovery_prompt_dialog(
@@ -743,12 +748,13 @@ pub(crate) fn recovery_prompt_dialog(
         items.push((name, false));
     }
 
-    let mut body = col().w_full().px(20.0).pb(12.0).gap(8.0);
+    let surface = surface::surface_tokens(k);
+    let mut body = col().w_full().gap(10.0);
     let mut has_body = false;
     if !items.is_empty() {
         has_body = true;
         let list_max_h = (viewport[1] * 0.28).clamp(84.0, 180.0);
-        let surface_bg = if k.dark { k.c.layer_02 } else { k.c.bg_base };
+        let surface_bg = surface.recessed;
         let item_style = scaled_text_style(k, 13.0, 500.0, 18.0);
         let tag_style = scaled_text_style(k, 11.0, 500.0, 14.0);
         let mut list = col().w_full().py(4.0);
@@ -758,16 +764,16 @@ pub(crate) fn recovery_prompt_dialog(
             } else {
                 t.recovery_status_recovered
             };
-            let (tag_fg, tag_bg, tag_border) = if is_conflict {
-                (k.c.danger.fg, k.c.danger.bg, k.c.danger.border)
+            let (tag_fg, tag_bg) = if is_conflict {
+                (k.c.danger.fg, surface::danger_soft_fill(k, surface_bg))
             } else {
-                (k.c.text_muted, k.c.layer_01, k.c.border_muted)
+                (k.c.text_muted, surface::secondary_fill(k, surface_bg))
             };
             let item_row = row()
                 .key(format!("recovery-prompt-item-{idx}"))
                 .w_full()
-                .px(10.0)
-                .py(6.0)
+                .px(12.0)
+                .py(7.0)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -780,15 +786,14 @@ pub(crate) fn recovery_prompt_dialog(
                 )
                 .child(
                     row()
-                        .px(6.0)
+                        .px(7.0)
                         .py(2.0)
-                        .radius(4.0)
+                        .radius(5.0)
                         .fill(tag_bg)
-                        .border(0.5, tag_border)
                         .child(text(status_label).font(tag_style).color(tag_fg)),
                 );
             if idx > 0 {
-                list = list.child(horizontal_rule(k));
+                list = list.child(subtle_horizontal_rule(k));
             }
             list = list.child(item_row);
         }
@@ -803,9 +808,8 @@ pub(crate) fn recovery_prompt_dialog(
         let list_frame = col()
             .w_full()
             .fill(surface_bg)
-            .radius(8.0)
-            .clip_rounded(8.0)
-            .border(1.0, k.c.border_muted)
+            .radius(10.0)
+            .clip_rounded(10.0)
             .child(scroller);
         body = body.child(list_frame);
     }
@@ -816,11 +820,10 @@ pub(crate) fn recovery_prompt_dialog(
             row()
                 .key("recovery-prompt-discard-warning")
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(k.c.danger.bg)
-                .border(1.0, k.c.danger.border)
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(surface::danger_soft_fill(k, surface.card))
                 .child(
                     text(confirm_discard_warning)
                         .font(k.ty.small)
@@ -832,65 +835,58 @@ pub(crate) fn recovery_prompt_dialog(
         ));
     }
 
-    let footer = if prompt.confirming_discard {
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new(t.unsaved_cancel)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.cancel_discard_recovery_prompt(tx);
-                    })
-                    .build(k)
-                    .key("recovery-prompt-cancel-discard"),
-            )
-            .child(
-                danger_button(confirm_discard_label, k)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.discard_recovery_prompt(tx);
-                    })
-                    .build(k)
-                    .key("recovery-prompt-confirm-discard"),
-            )
+    let btn_kit = surface::dialog_button_kit(k, surface::CONFIRM_BUTTON_PAD_X);
+    let trailing_actions = if prompt.confirming_discard {
+        vec![
+            surface::secondary_button(t.unsaved_cancel, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.cancel_discard_recovery_prompt(tx);
+                })
+                .build(&btn_kit)
+                .key("recovery-prompt-cancel-discard")
+                .autofocus(),
+            surface::danger_soft_button(confirm_discard_label, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.discard_recovery_prompt(tx);
+                })
+                .build(&btn_kit)
+                .key("recovery-prompt-confirm-discard"),
+        ]
     } else {
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                danger_button(discard_label, k)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.begin_discard_recovery_prompt(tx);
-                    })
-                    .build(k)
-                    .key("recovery-prompt-discard"),
-            )
-            .child(
-                Button::new(accept_label)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.accept_recovery_prompt(tx);
-                    })
-                    .build(k)
-                    .key("recovery-prompt-accept"),
-            )
+        vec![
+            surface::danger_soft_button(discard_label, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.begin_discard_recovery_prompt(tx);
+                })
+                .build(&btn_kit)
+                .key("recovery-prompt-discard"),
+            surface::primary_button(accept_label, &btn_kit, surface)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.accept_recovery_prompt(tx);
+                })
+                .build(&btn_kit)
+                .key("recovery-prompt-accept")
+                .autofocus(),
+        ]
     };
 
-    let mut dialog = Dialog::new("recovery-prompt", t.recovery_prompt_title)
-        .open(true)
-        .width(scaled_dialog_width(k, 440.0, viewport))
-        .fit()
-        .description(desc)
-        .close_label(t.recovery_close)
-        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+    surface::build_standard_modal(
+        "recovery-prompt",
+        t.recovery_prompt_title,
+        Some(desc),
+        440.0,
+        t.recovery_close,
+        false,
+        has_body.then_some(body),
+        None,
+        trailing_actions,
+        k,
+        viewport,
+        overlays,
+        |s: &mut State, tx: &mut Tx| {
             s.dismiss_recovery_prompt(tx);
-        });
-    if has_body {
-        dialog = dialog.child(body);
-    }
-    dialog.footer(footer).build(k, overlays);
+        },
+    );
 }
 
 fn parent_segments_reversed(path: &Path) -> Vec<String> {

@@ -5,14 +5,14 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use rune::{El, Key, Orientation, ScrollSpec, TextEdit, Tx, col, icon, row, text, text_input};
-use rune_kit::{Dialog, Keybind, KeybindVariant, Kit, ScrollBar, glyphs};
+use rune_kit::{Keybind, KeybindVariant, Kit, ScrollBar, glyphs};
 
 use crate::app::{OverlayKind, State, file_name, load_file};
 use crate::folder_tree::MAX_INDEXED_FILES;
 use crate::i18n::{self, Language, strings};
 use crate::settings::{ProseWidth, Theme, ThemePreset};
 use crate::shortcuts::ShortcutAction;
-use crate::ui::{horizontal_rule, scaled_row_height};
+use crate::ui::{scaled_row_height, subtle_horizontal_rule, surface};
 
 pub(crate) const MAX_VISIBLE_RESULTS: usize = 50;
 
@@ -1134,9 +1134,10 @@ pub(crate) fn command_palette_overlay(
     };
 
     let dialog_w = 560.0_f32.min((viewport[0] - 32.0).max(320.0));
-    let hairline = crate::ui::control_border(k);
+    let surface = surface::surface_tokens(k);
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
     let badge_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.05 });
+    let mode_active_bg = if k.dark { active_bg } else { surface.card };
     let open_badge = crate::ui::accent_badge_palette(k);
 
     let dialog_title = match mode {
@@ -1263,7 +1264,7 @@ pub(crate) fn command_palette_overlay(
             .radius(5.0)
             .center()
             .fill(if active {
-                active_bg
+                mode_active_bg
             } else {
                 rune::Color::TRANSPARENT
             })
@@ -1324,7 +1325,7 @@ pub(crate) fn command_palette_overlay(
         .gap(2.0)
         .padding(2.0)
         .radius(7.0)
-        .fill(badge_bg)
+        .fill(surface.recessed)
         .center_y()
         .child(mode_pill(
             CommandPaletteMode::Files,
@@ -1589,12 +1590,11 @@ pub(crate) fn command_palette_overlay(
     let mut panel = col()
         .key("command-palette-panel")
         .w_full()
-        .fill(c.bg_base)
-        .radius(12.0)
-        .clip_rounded(12.0)
-        .border(1.0, hairline)
+        .fill(surface.card)
+        .radius(surface::CONFIRM_DIALOG_RADIUS)
+        .clip_rounded(surface::CONFIRM_DIALOG_RADIUS)
         .child(header)
-        .child(horizontal_rule(k));
+        .child(subtle_horizontal_rule(k));
 
     if mode == CommandPaletteMode::Files && s.folder_tree.is_file_index_loading() {
         panel = panel
@@ -1605,14 +1605,14 @@ pub(crate) fn command_palette_overlay(
                     .w_full()
                     .px(12.0)
                     .py(5.0)
-                    .fill(badge_bg)
+                    .fill(surface.recessed)
                     .child(
                         text(t.palette_indexing)
                             .font(k.ty.small)
                             .color(c.text_muted),
                     ),
             ))
-            .child(horizontal_rule(k));
+            .child(subtle_horizontal_rule(k));
     } else if mode == CommandPaletteMode::Files && s.folder_tree.is_file_index_truncated() {
         let truncated_msg = i18n::palette_truncated_notice(lang, MAX_INDEXED_FILES);
         panel = panel
@@ -1623,17 +1623,18 @@ pub(crate) fn command_palette_overlay(
                     .w_full()
                     .px(12.0)
                     .py(5.0)
-                    .fill(badge_bg)
+                    .fill(surface.recessed)
                     .child(text(truncated_msg).font(k.ty.small).color(c.text_muted)),
             ))
-            .child(horizontal_rule(k));
+            .child(subtle_horizontal_rule(k));
     }
 
     let result_count = i18n::palette_result_count(lang, mode, items.len());
     let footer = row()
         .w_full()
         .px(12.0)
-        .py(6.0)
+        .py(7.0)
+        .fill(surface.recessed)
         .center_y()
         .justify_between()
         .gap(8.0)
@@ -1661,19 +1662,22 @@ pub(crate) fn command_palette_overlay(
 
     panel = panel
         .child(scroll_list)
-        .child(horizontal_rule(k))
+        .child(subtle_horizontal_rule(k))
         .child(footer);
 
-    Dialog::new("command-palette", dialog_title)
-        .open(true)
-        .header(false)
-        .width(dialog_w)
-        .fit()
-        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+    surface::build_custom_modal(
+        "command-palette",
+        dialog_title,
+        dialog_w,
+        None,
+        None,
+        panel,
+        k,
+        overlays,
+        |s: &mut State, tx: &mut Tx| {
             s.dismiss_command_palette(tx);
-        })
-        .child(panel)
-        .build(k, overlays);
+        },
+    );
 }
 
 #[cfg(test)]

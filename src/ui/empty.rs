@@ -9,13 +9,6 @@ use crate::ui::*;
 use rune::{Color, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, Loader, ScrollBar, glyphs};
 
-pub(crate) fn empty_surface_tokens(k: &Kit) -> (Color, Color, Color) {
-    let hairline = control_border(k);
-    let btn_bg = if k.dark { k.c.layer_01 } else { k.c.bg_base };
-    let hover_border = control_border_strong(k);
-    (hairline, btn_bg, hover_border)
-}
-
 pub(crate) struct EmptyPrimaryTokens {
     pub(crate) fill: Color,
     pub(crate) hover: Color,
@@ -28,46 +21,33 @@ pub(crate) struct EmptyPrimaryTokens {
 }
 
 pub(crate) fn empty_primary_tokens(k: &Kit) -> EmptyPrimaryTokens {
-    if k.dark {
-        EmptyPrimaryTokens {
-            fill: rune::oklch(0.875, 0.005, 265.0),
-            hover: k.alpha(k.c.white, 0.35),
-            pressed: k.alpha(k.c.black, 0.10),
-            ink: k.c.page,
-            icon: k.c.page,
-            kbd_fill: k.alpha(k.c.black, 0.08),
-            kbd_border: k.alpha(k.c.black, 0.14),
-            kbd_ink: k.alpha(k.c.page, 0.92),
-        }
-    } else {
-        EmptyPrimaryTokens {
-            fill: k.c.bg_contrast,
-            hover: k.alpha(k.c.white, 0.10),
-            pressed: k.alpha(k.c.black, 0.20),
-            ink: k.c.text_contrast,
-            icon: k.c.text_contrast,
-            kbd_fill: k.alpha(k.c.white, 0.12),
-            kbd_border: k.alpha(k.c.white, 0.16),
-            kbd_ink: k.alpha(k.c.text_contrast, 0.88),
-        }
+    let surface = surface::surface_tokens(k);
+    EmptyPrimaryTokens {
+        fill: surface.primary_bg,
+        hover: k.on(k.c.contrast_hover, surface.primary_bg),
+        pressed: k.on(k.c.contrast_pressed, surface.primary_bg),
+        ink: surface.primary_fg,
+        icon: surface.primary_fg,
+        kbd_fill: k.alpha(surface.primary_fg, if k.dark { 0.12 } else { 0.14 }),
+        kbd_border: Color::TRANSPARENT,
+        kbd_ink: k.alpha(surface.primary_fg, 0.92),
     }
 }
 
 pub(crate) fn empty_shortcut_badge(
     shortcut: String,
     fill: Color,
-    border: Color,
+    _border: Color,
     ink: Color,
     k: &Kit,
 ) -> El {
     row()
         .min_h(k.text_size(20.0).round())
-        .px(5.0)
+        .px(6.0)
         .py(2.0)
         .center()
         .radius(4.0)
         .fill(fill)
-        .border(0.5, border)
         .a11y_hidden()
         .child(
             text(shortcut)
@@ -85,7 +65,7 @@ pub(crate) fn empty_secondary_button<M>(
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     let c = &k.c;
-    let (hairline, soft_surface, hover_border) = empty_surface_tokens(k);
+    let soft_surface = surface::empty_secondary_fill(k);
     let mut btn = row()
         .key(key.to_owned())
         .w_full()
@@ -97,11 +77,8 @@ pub(crate) fn empty_secondary_button<M>(
         .gap(8.0)
         .radius(8.0)
         .fill(soft_surface)
-        .border(1.0, hairline)
         .hover(c.hover)
         .press(c.pressed)
-        .hover_border(hover_border)
-        .press_border(hover_border)
         .child(
             row()
                 .center_y()
@@ -117,12 +94,11 @@ pub(crate) fn empty_secondary_button<M>(
                 ),
         );
     if let Some(sc) = shortcut_text {
-        let kbd_fill = k.alpha(c.text_base, if k.dark { 0.07 } else { 0.045 });
-        let kbd_border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
+        let kbd_fill = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.06 });
         btn = btn.shortcut_hint(sc.clone()).child(empty_shortcut_badge(
             sc,
             kbd_fill,
-            kbd_border,
+            Color::TRANSPARENT,
             c.text_muted,
             k,
         ));
@@ -435,7 +411,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         .pt(24.0)
         .pb(28.0)
         .gap(16.0)
-        .child(horizontal_rule(k));
+        .child(subtle_horizontal_rule(k));
 
     if !s.recent.is_empty() {
         secondary_sections = secondary_sections.child(empty_recent_section(
@@ -483,7 +459,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         ));
     }
 
-    let chip_fill = k.alpha(c.text_base, if k.dark { 0.055 } else { 0.032 });
+    let chip_fill = surface::empty_secondary_fill(k);
     let mut template_grid = col().w_full().gap(6.0);
     for pair in StarterTemplate::ALL.chunks(2) {
         let mut grid_row = row().w_full().gap(6.0);
@@ -503,13 +479,10 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
             .px(10.0)
             .center_y()
             .gap(7.0)
-            .radius(7.0)
+            .radius(8.0)
             .fill(chip_fill)
-            .border(1.0, c.border_muted)
             .hover(c.hover)
             .press(c.pressed)
-            .hover_border(c.border_base)
-            .press_border(c.border_base)
             .help(desc)
             .child(
                 icon(&glyphs::FILE_TEXT, 13.0)

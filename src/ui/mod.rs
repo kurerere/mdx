@@ -1,6 +1,7 @@
 pub(crate) mod a11y;
 pub(crate) mod code_block;
 pub(crate) mod confirm_dialog;
+pub(crate) use confirm_dialog as surface;
 pub(crate) mod empty;
 pub(crate) mod outline;
 pub(crate) mod preview;
@@ -36,7 +37,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, DialogMetrics, IconButton, IconButtonVariant, Kit, Loader,
-    MarkdownStyle, TextAreaMetrics, glyphs,
+    MarkdownStyle, MenuMetrics, PopoverMetrics, TextAreaMetrics, glyphs,
 };
 use std::path::PathBuf;
 
@@ -79,6 +80,7 @@ pub(crate) fn control_border(k: &Kit) -> Color {
     k.alpha(k.c.text_base, alpha)
 }
 
+#[cfg(test)]
 pub(crate) fn control_border_strong(k: &Kit) -> Color {
     use crate::settings::ThemePreset;
     let alpha = match ThemePreset::from_kit(k) {
@@ -749,28 +751,20 @@ pub(crate) fn horizontal_rule(k: &Kit) -> El {
     el().h(1.0).w_full().fill(k.c.border_muted)
 }
 
-pub(crate) fn focusable_button_ring(el: El, k: &Kit) -> El {
-    k.focus_ring(el, 2.0, 2.0)
+pub(crate) fn subtle_vertical_rule(k: &Kit) -> El {
+    el().w(1.0)
+        .h_full()
+        .fill(surface::surface_tokens(k).subtle_divider)
 }
 
-pub(crate) fn danger_button(label: &'static str, k: &Kit) -> Button {
-    let danger_fg = k.c.danger.fg;
-    let danger_bg = k.c.danger.bg;
-    let danger_border = k.c.danger.border;
-    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
-    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
-    Button::new(label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .skin_with(move |skin| {
-            skin.fill(danger_bg)
-                .ring(Some((1.0, danger_border)))
-                .ink(danger_fg)
-                .icon(danger_fg)
-                .hover(danger_hover)
-                .pressed(danger_pressed)
-                .shadows(Vec::new())
-        })
+pub(crate) fn subtle_horizontal_rule(k: &Kit) -> El {
+    el().h(1.0)
+        .w_full()
+        .fill(surface::surface_tokens(k).subtle_divider)
+}
+
+pub(crate) fn focusable_button_ring(el: El, k: &Kit) -> El {
+    k.focus_ring(el, 2.0, 2.0)
 }
 
 pub(crate) fn focus_border_color(focused: bool, hairline: Color, k: &Kit) -> Color {
@@ -1440,17 +1434,17 @@ pub(crate) fn error_banner_item(
         format!("error-bar-detail-text-{index}")
     };
 
+    let banner_bg = surface::error_banner_fill(k);
+    let action_kit = surface::compact_button_kit(k, 24.0, 10.0);
     let mut actions = row().gap(6.0).center_y();
     let mut has_actions = false;
 
     if item.error.can_retry() {
         has_actions = true;
         actions = actions.child(
-            Button::new(t.error_retry)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            surface::error_banner_action_button(t.error_retry, &action_kit, banner_bg)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.retry_error_banner(id, tx))
-                .build(k)
+                .build(&action_kit)
                 .key(retry_key),
         );
     }
@@ -1458,24 +1452,20 @@ pub(crate) fn error_banner_item(
         has_actions = true;
         let uri = crate::export::file_path_to_uri(fallback_path);
         actions = actions.child(
-            Button::new(t.open_print_html)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            surface::error_banner_action_button(t.open_print_html, &action_kit, banner_bg)
                 .on_press(move |_s: &mut State, tx: &mut Tx| {
                     let _ = tx.open_url(&uri);
                 })
-                .build(k)
+                .build(&action_kit)
                 .key(open_fallback_key),
         );
     }
     if item.error.save_as_tab_id().is_some() {
         has_actions = true;
         actions = actions.child(
-            Button::new(t.error_save_as)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            surface::error_banner_action_button(t.error_save_as, &action_kit, banner_bg)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.save_as_from_error_banner(id, tx))
-                .build(k)
+                .build(&action_kit)
                 .key(save_as_key),
         );
     }
@@ -1536,7 +1526,7 @@ pub(crate) fn error_banner_item(
         .pr(6.0)
         .py(6.0)
         .gap(6.0)
-        .fill(k.c.danger.bg)
+        .fill(banner_bg)
         .child(
             row()
                 .w_full()
@@ -1554,7 +1544,7 @@ pub(crate) fn error_banner_item(
                 .child(
                     IconButton::new(k.glyph.close)
                         .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .label(t.dismiss_error)
                         .on_press(move |s: &mut State| {
                             s.errors.dismiss(id);
@@ -2118,9 +2108,33 @@ pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: 
     k.c.warning.fg = palette.warning_fg;
     k.c.warning.border = palette.warning_border;
     k.c.warning.icon = palette.warning_fg;
+    let surface = surface::surface_tokens(&k);
+    k.c.surface_raised = surface.card;
+    k.c.surface_raised_base = surface.card;
+    k.c.bg_contrast = surface.primary_bg;
+    k.c.text_contrast = surface.primary_fg;
+    k.c.icon_contrast = surface.primary_fg;
+    k.c.scrim = surface.scrim;
+    k.elevation.overlay = surface.shadows.to_vec();
+    k.elevation.floating = surface.floating_shadows.to_vec();
+    k.elevation.md = surface.floating_shadows.to_vec();
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
+        fill: Some(surface.card),
+        border_width: 0.0,
         ..DialogMetrics::kit(&k)
+    });
+    k.metrics.menu = Some(MenuMetrics {
+        fill: Some(surface.card),
+        border_width: 0.0,
+        standard_inner_border: 0.0,
+        padding: 4.0,
+        standard_padding: 4.0,
+        ..MenuMetrics::kit(&k)
+    });
+    k.metrics.popover = Some(PopoverMetrics {
+        border_width: 0.0,
+        ..PopoverMetrics::kit(&k)
     });
     k.metrics.text_area = Some(TextAreaMetrics {
         style: k.ty.mono,

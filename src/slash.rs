@@ -1,4 +1,4 @@
-use rune::{Align, El, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
+use rune::{Align, El, Icon, ScrollSpec, Side, Tx, col, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::State;
@@ -261,7 +261,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let lang = s.appearance.language;
     let t = strings(lang);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
+    let surface = crate::ui::surface::surface_tokens(k);
     let commands = filter_commands(&query);
     let commands_len = commands.len();
     let selected = if commands.is_empty() {
@@ -370,8 +370,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             .key("slash-menu")
             .w(crate::ui::scaled_width(k, 244.0))
             .radius(10.0)
-            .fill(c.bg_base)
-            .border(1.0, hairline)
+            .fill(surface.card)
             .clip_rounded(10.0)
             .child(scroll_list),
         t.slash_menu_label,
@@ -388,7 +387,7 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 .child(text(count_msg).font(k.ty.small).color(c.text_faint)),
         ));
     }
-    let menu = k.elevate(menu, &k.elevation.overlay).anchored_fit(
+    let menu = crate::ui::surface::apply_floating_shadows(menu, surface).anchored_fit(
         format!("rich-block-{focused_id}"),
         Side::Bottom,
         Align::Start,
@@ -503,7 +502,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let lang = s.appearance.language;
     let t = strings(lang);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.16 } else { 0.10 });
+    let surface = crate::ui::surface::surface_tokens(k);
 
     type BlockActionCallback = Box<dyn Fn(&mut State, &mut rune::Tx) + 'static>;
     let action_row = |key: &'static str,
@@ -599,7 +598,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         }
         items = items
             .child(col().w_full().gap(2.0).child(grid_row_1).child(grid_row_2))
-            .child(el().w_full().h(1.0).my(2.0).fill(hairline));
+            .child(crate::ui::subtle_horizontal_rule(k).my(2.0));
     }
 
     if idx > 0 {
@@ -712,7 +711,7 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         }),
     ));
     items = items
-        .child(el().w_full().h(1.0).my(2.0).fill(hairline))
+        .child(crate::ui::subtle_horizontal_rule(k).my(2.0))
         .child(action_row(
             "block-menu-delete",
             t.delete,
@@ -754,11 +753,9 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .w(menu_w)
         .radius(10.0)
         .clip_rounded(10.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
+        .fill(surface.card)
         .child(items);
-    let menu = k
-        .elevate(menu, &k.elevation.overlay)
+    let menu = crate::ui::surface::apply_floating_shadows(menu, surface)
         .anchored_fit(
             format!("block-drag-{block_id}"),
             Side::Bottom,
