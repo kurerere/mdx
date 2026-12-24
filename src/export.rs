@@ -476,18 +476,33 @@ struct ActiveHeading<'a> {
     plain_text: String,
 }
 
+struct ActiveTocParagraph<'a> {
+    start: usize,
+    events: Vec<Event<'a>>,
+    plain_text: String,
+    is_plain: bool,
+}
+
+enum ExportSegment<'a> {
+    Events(Vec<Event<'a>>),
+    Toc,
+}
+
 pub(crate) fn render_markdown_to_html_document(
     markdown: &str,
     options: &HtmlExportOptions,
 ) -> RenderedHtml {
-    let parser = Parser::new_ext(markdown, markdown_options());
+    let parser = Parser::new_ext(markdown, markdown_options()).into_offset_iter();
+    let mut segments: Vec<ExportSegment<'_>> = Vec::new();
     let mut processed_events: Vec<Event<'_>> = Vec::new();
     let mut headings: Vec<OutlineHeading> = Vec::new();
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
 
     let mut active_heading: Option<ActiveHeading<'_>> = None;
+    let mut active_toc_para: Option<ActiveTocParagraph<'_>> = None;
+    let mut container_depth = 0usize;
 
-    for event in parser {
+    for (event, range) in parser {
         if let Some(mut active) = active_heading.take() {
             match event {
                 Event::End(TagEnd::Heading(end_level)) if end_level == active.level => {
@@ -532,26 +547,82 @@ pub(crate) fn render_markdown_to_html_document(
             continue;
         }
 
-        if let Event::Start(Tag::Heading {
-            level,
-            classes,
-            attrs,
-            ..
-        }) = event
-        {
-            active_heading = Some(ActiveHeading {
+        if let Some(mut para) = active_toc_para.take() {
+            match event {
+                Event::End(TagEnd::Paragraph) => {
+                    let is_toc = para.is_plain
+                        && para.plain_text.trim().eq_ignore_ascii_case("[TOC]")
+                        && markdown
+                            .get(para.start..range.end)
+                            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("[TOC]"));
+                    if is_toc {
+                        if !processed_events.is_empty() {
+                            segments
+                                .push(ExportSegment::Events(std::mem::take(&mut processed_events)));
+                        }
+                        segments.push(ExportSegment::Toc);
+                    } else {
+                        processed_events.push(Event::Start(Tag::Paragraph));
+                        processed_events.extend(para.events);
+                        processed_events.push(Event::End(TagEnd::Paragraph));
+                    }
+                }
+                other => {
+                    match &other {
+                        Event::Text(t)
+                            if para.is_plain && para.plain_text.len() + t.len() <= 64 =>
+                        {
+                            para.plain_text.push_str(t);
+                        }
+                        _ => {
+                            para.is_plain = false;
+                        }
+                    }
+                    para.events.push(other);
+                    active_toc_para = Some(para);
+                }
+            }
+            continue;
+        }
+
+        match event {
+            Event::Start(Tag::Heading {
                 level,
                 classes,
                 attrs,
-                inner_events: Vec::new(),
-                plain_text: String::new(),
-            });
-        } else {
-            processed_events.push(event);
+                ..
+            }) => {
+                active_heading = Some(ActiveHeading {
+                    level,
+                    classes,
+                    attrs,
+                    inner_events: Vec::new(),
+                    plain_text: String::new(),
+                });
+            }
+            Event::Start(Tag::Paragraph) if container_depth == 0 => {
+                active_toc_para = Some(ActiveTocParagraph {
+                    start: range.start,
+                    events: Vec::new(),
+                    plain_text: String::new(),
+                    is_plain: true,
+                });
+            }
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => {
+                container_depth += 1;
+                processed_events.push(event);
+            }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => {
+                container_depth = container_depth.saturating_sub(1);
+                processed_events.push(event);
+            }
+            other => {
+                processed_events.push(other);
+            }
         }
     }
 
-    // Flush any unclosed heading defensively.
+    // Flush any unclosed heading or paragraph defensively.
     if let Some(active) = active_heading {
         processed_events.push(Event::Start(Tag::Heading {
             level: active.level,
@@ -561,18 +632,32 @@ pub(crate) fn render_markdown_to_html_document(
         }));
         processed_events.extend(active.inner_events);
     }
+    if let Some(para) = active_toc_para {
+        processed_events.push(Event::Start(Tag::Paragraph));
+        processed_events.extend(para.events);
+    }
+    if !processed_events.is_empty() {
+        segments.push(ExportSegment::Events(processed_events));
+    }
 
-    let sanitized_events = sanitize_export_events(
-        processed_events,
-        ImageUrlPolicy::StandaloneExport {
-            base_dir: options.base_dir.as_deref(),
-        },
-    );
-    let accessible_events =
-        enhance_export_accessibility(sanitized_events, options.lang, options.preset);
-
+    let inline_toc_html = render_inline_toc_nav(&headings, options.lang);
+    let image_policy = ImageUrlPolicy::StandaloneExport {
+        base_dir: options.base_dir.as_deref(),
+    };
     let mut body_html = String::new();
-    html::push_html(&mut body_html, accessible_events.into_iter());
+    for segment in segments {
+        match segment {
+            ExportSegment::Events(events) => {
+                let sanitized_events = sanitize_export_events(events, image_policy);
+                let accessible_events =
+                    enhance_export_accessibility(sanitized_events, options.lang, options.preset);
+                html::push_html(&mut body_html, accessible_events.into_iter());
+            }
+            ExportSegment::Toc => {
+                body_html.push_str(&inline_toc_html);
+            }
+        }
+    }
 
     let (skip_link_html, outline_html) = if options.include_outline && !headings.is_empty() {
         let skip_label = escape_html(strings(options.lang).export_skip_to_content);
@@ -1574,6 +1659,30 @@ fn render_outline_nav(headings: &[OutlineHeading], lang: Language) -> String {
     out
 }
 
+fn render_inline_toc_nav(headings: &[OutlineHeading], lang: Language) -> String {
+    if headings.is_empty() {
+        return String::new();
+    }
+    let t = strings(lang);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<nav class=\"toc\" aria-label=\"{}\">\n",
+        escape_html(t.slash_toc)
+    ));
+    out.push_str("  <ul>\n");
+    for h in headings {
+        let level = h.level.clamp(1, 6);
+        out.push_str(&format!(
+            "    <li class=\"toc-l{level}\"><a href=\"#{id}\">{text}</a></li>\n",
+            id = escape_html(&h.id),
+            text = escape_html(&h.text),
+        ));
+    }
+    out.push_str("  </ul>\n");
+    out.push_str("</nav>\n");
+    out
+}
+
 fn build_export_css(options: &HtmlExportOptions) -> String {
     let prose_w = PROSE_MAX_WIDTH as u32;
     let tokens = options.preset.export_tokens();
@@ -1756,6 +1865,36 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       outline: 2px solid var(--mdx-link);
       outline-offset: 2px;
       border-radius: 4px;
+    }}
+    .mdx-prose .toc {{
+      margin: 16px 0;
+      padding: 14px 18px;
+      background: var(--mdx-surface);
+      border: 1px solid var(--mdx-border);
+      border-radius: 10px;
+    }}
+    .mdx-prose .toc ul {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }}
+    .mdx-prose .toc li {{
+      margin: 3px 0;
+      font-size: 0.875rem;
+      line-height: 1.45;
+    }}
+    .mdx-prose .toc li.toc-l2 {{ padding-left: 14px; }}
+    .mdx-prose .toc li.toc-l3 {{ padding-left: 28px; }}
+    .mdx-prose .toc li.toc-l4 {{ padding-left: 42px; }}
+    .mdx-prose .toc li.toc-l5 {{ padding-left: 56px; }}
+    .mdx-prose .toc li.toc-l6 {{ padding-left: 70px; }}
+    .mdx-prose .toc a {{
+      color: var(--mdx-fg);
+      text-decoration: none;
+    }}
+    .mdx-prose .toc a:hover {{
+      color: var(--mdx-link);
+      text-decoration: underline;
     }}
     .mdx-prose h1, .mdx-prose h2, .mdx-prose h3,
     .mdx-prose h4, .mdx-prose h5, .mdx-prose h6 {{
@@ -1982,7 +2121,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       .mdx-skip-link {{
         display: none;
       }}
-      .mdx-outline {{
+      .mdx-outline, .mdx-prose .toc {{
         break-inside: avoid;
         page-break-inside: avoid;
       }}
@@ -4004,6 +4143,62 @@ mod tests {
         let zh = render_markdown_to_html_fragment_with_lang(md, Language::Zh);
         assert!(zh.contains("<div class=\"mdx-alert mdx-alert-note\" role=\"note\">"));
         assert!(zh.contains("<span>注意</span></p>"));
+    }
+
+    #[test]
+    fn html_export_substitutes_inline_toc_with_nav_and_preserves_literal_references() {
+        let md = concat!(
+            "[TOC]\n\n",
+            "# First Section\n\n",
+            "## Nested Topic\n\n",
+            "Inline [TOC] stays text.\n\n",
+            "`[TOC]`\n\n",
+            "```md\n[TOC]\n```\n\n",
+            "[toc]\n",
+        );
+        let mut opts = HtmlExportOptions::new("TOC Export", false, Language::En, None, None);
+        opts.include_outline = false;
+        let rendered = render_markdown_to_html_document(md, &opts);
+        assert_eq!(
+            rendered.html.matches("<nav class=\"toc\"").count(),
+            2,
+            "both standalone [TOC] and [toc] paragraphs should render <nav class=\"toc\">"
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<nav class=\"toc\" aria-label=\"Table of Contents\">")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<li class=\"toc-l1\"><a href=\"#first-section\">First Section</a></li>")
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<li class=\"toc-l2\"><a href=\"#nested-topic\">Nested Topic</a></li>")
+        );
+        assert!(rendered.html.contains("<p>Inline [TOC] stays text.</p>"));
+        assert!(rendered.html.contains("<code>[TOC]</code>"));
+        assert!(rendered.html.contains(".mdx-prose .toc {"));
+        assert!(!rendered.html.contains("<p>[TOC]</p>"));
+        assert!(!rendered.html.contains("<p>[toc]</p>"));
+    }
+
+    #[test]
+    fn html_export_omits_inline_toc_cleanly_when_document_has_no_headings() {
+        let md = "[TOC]\n\nJust a paragraph without headings.\n";
+        let mut opts = HtmlExportOptions::new("No Headings", false, Language::En, None, None);
+        opts.include_outline = false;
+        let rendered = render_markdown_to_html_document(md, &opts);
+        assert!(!rendered.html.contains("<nav class=\"toc\""));
+        assert!(!rendered.html.contains("<p>[TOC]</p>"));
+        assert!(
+            rendered
+                .html
+                .contains("<p>Just a paragraph without headings.</p>")
+        );
     }
 
     #[test]
