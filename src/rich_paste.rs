@@ -1,17 +1,146 @@
+use std::borrow::Cow;
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use rune::{ClipboardContent, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 use crate::blocks::FenceKind;
 use crate::doc_store::BlockStore;
-use crate::rich_md::{EditorBlock, RichBlockKind, new_rich_edit, parse_inline_markdown};
+use crate::rich_md::{
+    AlertKind, EditorBlock, RichBlockKind, is_html_br, markdown_options, new_rich_edit,
+};
 use crate::selection::sanitize_html_link_href;
 use crate::table::{TableEditState, new_cell_edit, parse_gfm_table};
 
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut chunk_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&text[chunk_start..i]);
+            out.push('\n');
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[chunk_start..]);
+    Cow::Owned(out)
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(m) if m != ch => return false,
+            Some(_) => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn has_inline_markdown_marks(text: &str) -> bool {
+    if !text
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'`' | b'[' | b'<'))
+    {
+        return false;
+    }
+
+    enum OpenInline {
+        Mark(usize),
+        Image { start: usize, url_len: usize },
+    }
+
+    let mut text_len = 0usize;
+    let mut img_depth = 0usize;
+    let mut stack: Vec<OpenInline> = Vec::new();
+
+    for event in Parser::new_ext(text, markdown_options()) {
+        match event {
+            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. }) => {
+                stack.push(OpenInline::Mark(text_len));
+            }
+            Event::End(
+                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link,
+            ) => {
+                if let Some(OpenInline::Mark(start)) = stack.pop()
+                    && start < text_len
+                {
+                    return true;
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                img_depth += 1;
+                stack.push(OpenInline::Image {
+                    start: text_len,
+                    url_len: dest_url.len(),
+                });
+            }
+            Event::End(TagEnd::Image) => {
+                img_depth = img_depth.saturating_sub(1);
+                if let Some(OpenInline::Image { start, url_len }) = stack.pop() {
+                    let alt_len = text_len.saturating_sub(start);
+                    text_len = start + 2 + alt_len + 2 + url_len + 1;
+                }
+            }
+            Event::Text(t) => text_len += t.len(),
+            Event::Code(code) => {
+                text_len += code.len();
+                if img_depth == 0 && !code.is_empty() {
+                    return true;
+                }
+            }
+            Event::InlineMath(tex) => text_len += 2 + tex.len(),
+            Event::DisplayMath(tex) => text_len += 4 + tex.len(),
+            Event::FootnoteReference(label) => text_len += 3 + label.len(),
+            Event::SoftBreak | Event::HardBreak if text_len > 0 => text_len += 1,
+            Event::InlineHtml(html) => {
+                if is_html_br(&html) {
+                    if text_len > 0 {
+                        text_len += 1;
+                    }
+                } else {
+                    text_len += html.len();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn looks_like_markdown(text: &str) -> bool {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(text);
+    looks_like_markdown_normalized(&normalized)
+}
+
+fn looks_like_markdown_normalized(normalized: &str) -> bool {
     if normalized.trim().is_empty() {
         return false;
     }
-    if parse_gfm_table(&normalized).is_some() {
+    if parse_gfm_table(normalized).is_some() {
         return true;
     }
     for line in normalized.lines() {
@@ -59,12 +188,7 @@ pub(crate) fn looks_like_markdown(text: &str) -> bool {
             return true;
         }
         // Thematic break (`---`, `***`, `___`)
-        let no_spaces: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        if no_spaces.len() >= 3
-            && (no_spaces.bytes().all(|b| b == b'-')
-                || no_spaces.bytes().all(|b| b == b'*')
-                || no_spaces.bytes().all(|b| b == b'_'))
-        {
+        if is_thematic_break(trimmed) {
             return true;
         }
     }
@@ -75,18 +199,17 @@ pub(crate) fn looks_like_markdown(text: &str) -> bool {
     }
 
     // Inline formatting marks (bold, italic, code, strike, links)
-    let inline = parse_inline_markdown(&normalized);
-    !inline.marks().is_empty()
+    has_inline_markdown_marks(normalized)
 }
 
 pub(crate) fn parse_clipboard_blocks(
     content: &ClipboardContent,
     next_id: &mut u64,
 ) -> Vec<EditorBlock> {
-    let normalized = content.text().replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(content.text());
     if let Some(html) = content.html()
         && !html.trim().is_empty()
-        && !looks_like_markdown(&normalized)
+        && !looks_like_markdown_normalized(&normalized)
     {
         let blocks = parse_html_to_blocks(html, next_id);
         if !blocks.is_empty() {
@@ -96,11 +219,11 @@ pub(crate) fn parse_clipboard_blocks(
     if normalized.is_empty() {
         return Vec::new();
     }
-    BlockStore::from_markdown(normalized, next_id).into_blocks()
+    BlockStore::from_markdown(normalized.into_owned(), next_id).into_blocks()
 }
 
 pub(crate) fn parse_clipboard_table_grid(content: &ClipboardContent) -> Option<Vec<Vec<TextEdit>>> {
-    let normalized = content.text().replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(content.text());
 
     // 1. GFM Markdown table
     if let Some(table) = parse_gfm_table(&normalized) {
@@ -121,7 +244,7 @@ pub(crate) fn parse_clipboard_table_grid(content: &ClipboardContent) -> Option<V
     }
 
     // 3. Tab-separated or multi-line plain text
-    let trimmed_trailing_nl = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let trimmed_trailing_nl = normalized.strip_suffix('\n').unwrap_or(normalized.as_ref());
     if !trimmed_trailing_nl.is_empty()
         && (trimmed_trailing_nl.contains('\t') || trimmed_trailing_nl.contains('\n'))
     {
@@ -147,7 +270,7 @@ pub(crate) fn parse_clipboard_table_grid(content: &ClipboardContent) -> Option<V
     // 4. Single-cell HTML inline or Markdown inline
     if let Some(html) = content.html()
         && !html.trim().is_empty()
-        && !looks_like_markdown(&normalized)
+        && !looks_like_markdown_normalized(&normalized)
         && let Some(edit) = parse_html_inline(html)
     {
         return Some(vec![vec![edit]]);
@@ -176,6 +299,8 @@ enum HtmlToken {
 }
 
 fn decode_html_entities(input: &str) -> String {
+    const MAX_ENTITY_LEN: usize = 12;
+
     if !input.contains('&') {
         return input.to_owned();
     }
@@ -183,32 +308,32 @@ fn decode_html_entities(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi_rel) = input[i + 1..].find(';')
-            && semi_rel <= 12
-        {
-            let entity = &input[i + 1..i + 1 + semi_rel];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some(' '),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
+        if bytes[i] == b'&' {
+            let search_end = (i + 1 + MAX_ENTITY_LEN + 1).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
                 }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                i += semi_rel + 2;
-                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap_or('\0');
@@ -311,6 +436,7 @@ fn is_void_tag(name: &str) -> bool {
 fn tokenize_html(html: &str) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let bytes = html.as_bytes();
+    let last_gt = bytes.iter().rposition(|&b| b == b'>');
     let mut i = 0;
     let mut skip_until_close: Option<&'static str> = None;
 
@@ -346,6 +472,13 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken> {
                 if let Some(end_rel) = html[i + 2..].find('>') {
                     i += 2 + end_rel + 1;
                     continue;
+                }
+                break;
+            }
+            if last_gt.is_none_or(|gt| i >= gt) {
+                let decoded = decode_html_entities(&html[i..]);
+                if !decoded.is_empty() {
+                    tokens.push(HtmlToken::Text(decoded));
                 }
                 break;
             }
@@ -440,6 +573,8 @@ fn find_tag_end(html: &str, start: usize) -> Option<usize> {
             }
         } else if b == b'"' || b == b'\'' {
             in_quote = Some(b);
+        } else if b == b'<' {
+            return None;
         } else if b == b'>' {
             return Some(i - start);
         }
@@ -713,21 +848,171 @@ fn heading_level_from_tag(name: &str) -> Option<u8> {
     }
 }
 
+fn detect_alert_kind_from_attrs(attrs: &[(String, String)]) -> Option<AlertKind> {
+    let class_attr = attr_value(attrs, "class")?;
+    for token in class_attr.split_ascii_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let slug = lower
+            .strip_prefix("markdown-alert-")
+            .or_else(|| lower.strip_prefix("mdx-alert-"));
+        if let Some(slug) = slug
+            && let Some(alert) = AlertKind::from_marker(slug)
+        {
+            return Some(alert);
+        }
+    }
+    None
+}
+
+fn is_alert_title_tag(attrs: &[(String, String)]) -> bool {
+    let Some(class_attr) = attr_value(attrs, "class") else {
+        return false;
+    };
+    class_attr.split_ascii_whitespace().any(|tok| {
+        tok.eq_ignore_ascii_case("markdown-alert-title")
+            || tok.eq_ignore_ascii_case("mdx-alert-title")
+    })
+}
+
+fn strip_leading_alert_marker(edit: &mut TextEdit) -> Option<AlertKind> {
+    let leading_ws = edit
+        .text
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    let rest = &edit.text[leading_ws..];
+    let after_open = rest.strip_prefix("[!")?;
+    let close_idx = after_open.find(']')?;
+    let marker = &after_open[..close_idx];
+    let alert = AlertKind::from_marker(marker)?;
+    let mut strip_len = leading_ws + 2 + close_idx + 1;
+    let tail = &edit.text[strip_len..];
+    if tail.is_empty() {
+        // Exact `[!TYPE]` line.
+    } else if tail.starts_with("\r\n") {
+        strip_len += 2;
+    } else if tail.starts_with('\n') || tail.starts_with(' ') || tail.starts_with('\t') {
+        strip_len += 1;
+    } else {
+        return None;
+    }
+    let remaining = edit.text[strip_len..].to_owned();
+    let mut shifted_marks = Vec::new();
+    for m in edit.marks() {
+        if m.end <= strip_len {
+            continue;
+        }
+        let start = m.start.saturating_sub(strip_len);
+        let end = m.end.saturating_sub(strip_len);
+        if start < end && end <= remaining.len() {
+            shifted_marks.push(MarkRange {
+                start,
+                end,
+                mark: m.mark.clone(),
+            });
+        }
+    }
+    *edit = new_rich_edit(remaining, shifted_marks);
+    Some(alert)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HtmlQuoteFrame {
+    is_div: bool,
+    alert: Option<AlertKind>,
+    emitted: bool,
+    nested_divs: usize,
+}
+
+struct HtmlBlockState<'a> {
+    next_id: &'a mut u64,
+    blocks: Vec<EditorBlock>,
+    list_stack: Vec<HtmlListKind>,
+    quote_stack: Vec<HtmlQuoteFrame>,
+    active_heading: Option<u8>,
+    in_li: bool,
+    li_task: Option<bool>,
+    inline: InlineBuilder,
+}
+
+impl<'a> HtmlBlockState<'a> {
+    fn new(next_id: &'a mut u64) -> Self {
+        Self {
+            next_id,
+            blocks: Vec::new(),
+            list_stack: Vec::new(),
+            quote_stack: Vec::new(),
+            active_heading: None,
+            in_li: false,
+            li_task: None,
+            inline: InlineBuilder::default(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        id
+    }
+
+    fn flush_inline(&mut self) {
+        if self.inline.is_empty() {
+            return;
+        }
+        let mut edit = std::mem::take(&mut self.inline).finish();
+        if edit.text.is_empty() {
+            return;
+        }
+        let kind = if self.in_li
+            && let Some(&list_kind) = self.list_stack.last()
+        {
+            let level =
+                (self.list_stack.len().saturating_sub(1)).min(MAX_LIST_LEVEL as usize) as u8;
+            if let Some(checked) = self.li_task {
+                RichBlockKind::Task { level, checked }
+            } else {
+                match list_kind {
+                    HtmlListKind::Ordered => RichBlockKind::Numbered {
+                        level,
+                        heading: self.active_heading,
+                    },
+                    HtmlListKind::Unordered => RichBlockKind::Bullet {
+                        level,
+                        heading: self.active_heading,
+                    },
+                }
+            }
+        } else if let Some(frame) = self.quote_stack.last_mut() {
+            if frame.alert.is_none()
+                && !frame.emitted
+                && let Some(detected) = strip_leading_alert_marker(&mut edit)
+            {
+                frame.alert = Some(detected);
+                if edit.text.trim().is_empty() {
+                    return;
+                }
+            }
+            let continuation = frame.alert.is_some() && frame.emitted;
+            frame.emitted = true;
+            RichBlockKind::Quote {
+                heading: self.active_heading,
+                alert: frame.alert,
+                continuation,
+            }
+        } else if let Some(h) = self.active_heading {
+            RichBlockKind::Heading(h)
+        } else {
+            RichBlockKind::Paragraph
+        };
+        let id = self.alloc_id();
+        self.blocks.push(EditorBlock::Rich { id, kind, edit });
+    }
+}
+
 pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorBlock> {
     let tokens = tokenize_html(html);
-    let mut blocks: Vec<EditorBlock> = Vec::new();
-    let mut alloc_id = || {
-        let id = *next_id;
-        *next_id += 1;
-        id
-    };
-
-    let mut list_stack: Vec<HtmlListKind> = Vec::new();
-    let mut quote_depth = 0usize;
-    let mut active_heading: Option<u8> = None;
-    let mut in_li = false;
-    let mut li_task: Option<bool> = None;
-    let mut inline = InlineBuilder::default();
+    let mut state = HtmlBlockState::new(next_id);
+    let mut skip_alert_title_depth = 0usize;
 
     let mut in_pre = false;
     let mut pre_lang: Option<String> = None;
@@ -739,56 +1024,6 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
     let mut cur_row: Vec<TextEdit> = Vec::new();
     let mut in_cell = false;
     let mut cell_inline = InlineBuilder::default();
-
-    let current_rich_kind = |list_stack: &[HtmlListKind],
-                             quote_depth: usize,
-                             active_heading: Option<u8>,
-                             in_li: bool,
-                             li_task: Option<bool>|
-     -> RichBlockKind {
-        if in_li && let Some(&list_kind) = list_stack.last() {
-            let level = (list_stack.len().saturating_sub(1)).min(MAX_LIST_LEVEL as usize) as u8;
-            if let Some(checked) = li_task {
-                return RichBlockKind::Task { level, checked };
-            }
-            return match list_kind {
-                HtmlListKind::Ordered => RichBlockKind::Numbered {
-                    level,
-                    heading: active_heading,
-                },
-                HtmlListKind::Unordered => RichBlockKind::Bullet {
-                    level,
-                    heading: active_heading,
-                },
-            };
-        }
-        if quote_depth > 0 {
-            return RichBlockKind::Quote {
-                heading: active_heading,
-                alert: None,
-            };
-        }
-        if let Some(h) = active_heading {
-            return RichBlockKind::Heading(h);
-        }
-        RichBlockKind::Paragraph
-    };
-
-    let flush_inline = |inline: &mut InlineBuilder,
-                        blocks: &mut Vec<EditorBlock>,
-                        kind: RichBlockKind,
-                        alloc_id: &mut dyn FnMut() -> u64| {
-        if !inline.is_empty() {
-            let edit = std::mem::take(inline).finish();
-            if !edit.text.is_empty() {
-                blocks.push(EditorBlock::Rich {
-                    id: alloc_id(),
-                    kind,
-                    edit,
-                });
-            }
-        }
-    };
 
     for tok in tokens {
         if in_table {
@@ -836,8 +1071,9 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                             if let Some(table) =
                                 TableEditState::from_grid(std::mem::take(&mut table_rows))
                             {
-                                blocks.push(EditorBlock::Table {
-                                    id: alloc_id(),
+                                let id = state.alloc_id();
+                                state.blocks.push(EditorBlock::Table {
+                                    id,
                                     table: Box::new(table),
                                 });
                             }
@@ -878,16 +1114,17 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                     }
                 }
                 HtmlToken::CloseTag(name) if name == "pre" => {
-                    let body = pre_buf.replace("\r\n", "\n").replace('\r', "\n");
-                    let body = body.strip_suffix('\n').unwrap_or(&body).to_owned();
+                    let body = normalize_line_endings(&pre_buf);
+                    let body = body.strip_suffix('\n').unwrap_or(body.as_ref()).to_owned();
                     let lang = pre_lang.take();
                     let info = lang.clone().unwrap_or_default();
                     let mut edit = TextEdit::new(body);
                     let len = edit.text.len();
                     edit.anchor = len;
                     edit.focus = len;
-                    blocks.push(EditorBlock::Code {
-                        id: alloc_id(),
+                    let id = state.alloc_id();
+                    state.blocks.push(EditorBlock::Code {
+                        id,
                         language: lang,
                         fence: FenceKind::Fenced {
                             marker: '`',
@@ -906,6 +1143,19 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
             continue;
         }
 
+        if skip_alert_title_depth > 0 {
+            match tok {
+                HtmlToken::OpenTag { self_closing, .. } if !self_closing => {
+                    skip_alert_title_depth += 1;
+                }
+                HtmlToken::CloseTag(_) => {
+                    skip_alert_title_depth = skip_alert_title_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         match tok {
             HtmlToken::OpenTag {
                 name,
@@ -913,115 +1163,90 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                 self_closing,
             } => {
                 if let Some(h) = heading_level_from_tag(&name) {
-                    let kind =
-                        current_rich_kind(&list_stack, quote_depth, active_heading, in_li, li_task);
-                    flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                    active_heading = Some(h);
+                    state.flush_inline();
+                    state.active_heading = Some(h);
                 } else {
                     match name.as_str() {
-                        "p" | "div" | "section" | "article" | "header" | "footer" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                        "div" => {
+                            state.flush_inline();
+                            if !self_closing {
+                                if state.quote_stack.last().is_some_and(|f| f.alert.is_some())
+                                    && is_alert_title_tag(&attrs)
+                                {
+                                    skip_alert_title_depth = 1;
+                                } else if let Some(alert) = detect_alert_kind_from_attrs(&attrs) {
+                                    state.quote_stack.push(HtmlQuoteFrame {
+                                        is_div: true,
+                                        alert: Some(alert),
+                                        emitted: false,
+                                        nested_divs: 0,
+                                    });
+                                } else if let Some(frame) = state.quote_stack.last_mut()
+                                    && frame.is_div
+                                {
+                                    frame.nested_divs += 1;
+                                }
+                            }
+                        }
+                        "p" | "section" | "article" | "header" | "footer" => {
+                            state.flush_inline();
+                            if !self_closing
+                                && state.quote_stack.last().is_some_and(|f| f.alert.is_some())
+                                && is_alert_title_tag(&attrs)
+                            {
+                                skip_alert_title_depth = 1;
+                            }
                         }
                         "blockquote" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                            state.flush_inline();
                             if !self_closing {
-                                quote_depth += 1;
+                                state.quote_stack.push(HtmlQuoteFrame {
+                                    is_div: false,
+                                    alert: detect_alert_kind_from_attrs(&attrs),
+                                    emitted: false,
+                                    nested_divs: 0,
+                                });
                             }
                         }
                         "ul" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                            state.flush_inline();
                             if !self_closing {
-                                list_stack.push(HtmlListKind::Unordered);
+                                state.list_stack.push(HtmlListKind::Unordered);
                             }
                         }
                         "ol" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                            state.flush_inline();
                             if !self_closing {
-                                list_stack.push(HtmlListKind::Ordered);
+                                state.list_stack.push(HtmlListKind::Ordered);
                             }
                         }
                         "li" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                            in_li = true;
-                            li_task = None;
-                            active_heading = None;
+                            state.flush_inline();
+                            state.in_li = true;
+                            state.li_task = None;
+                            state.active_heading = None;
                         }
                         "input"
-                            if in_li
-                                && inline.is_empty()
+                            if state.in_li
+                                && state.inline.is_empty()
                                 && attr_value(&attrs, "type")
                                     .is_some_and(|t| t.eq_ignore_ascii_case("checkbox")) =>
                         {
-                            li_task = Some(has_attr(&attrs, "checked"));
+                            state.li_task = Some(has_attr(&attrs, "checked"));
                         }
                         "pre" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                            state.flush_inline();
                             in_pre = true;
                             pre_lang = extract_code_lang_from_attrs(&attrs);
                             pre_buf.clear();
                         }
                         "hr" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                            blocks.push(EditorBlock::Rule { id: alloc_id() });
+                            state.flush_inline();
+                            let id = state.alloc_id();
+                            state.blocks.push(EditorBlock::Rule { id });
                         }
                         "table" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                            state.flush_inline();
                             in_table = true;
                             table_depth = 1;
                             table_rows.clear();
@@ -1036,96 +1261,83 @@ pub(crate) fn parse_html_to_blocks(html: &str, next_id: &mut u64) -> Vec<EditorB
                                 let title = attr_value(&attrs, "title")
                                     .filter(|t| !t.is_empty())
                                     .map(ToOwned::to_owned);
-                                if inline.is_empty() && !in_li && quote_depth == 0 {
-                                    blocks.push(EditorBlock::Image {
-                                        id: alloc_id(),
+                                if state.inline.is_empty()
+                                    && !state.in_li
+                                    && state.quote_stack.is_empty()
+                                {
+                                    let id = state.alloc_id();
+                                    state.blocks.push(EditorBlock::Image {
+                                        id,
                                         alt,
                                         url: safe_src.to_owned(),
                                         title,
                                     });
                                 } else {
                                     let md = format!("![{alt}]({safe_src})");
-                                    inline.push_text(&md);
+                                    state.inline.push_text(&md);
                                 }
                             }
                         }
                         _ => {
-                            push_inline_open_tag(&mut inline, &name, &attrs, false);
+                            push_inline_open_tag(&mut state.inline, &name, &attrs, false);
                         }
                     }
                 }
             }
             HtmlToken::CloseTag(name) => {
                 if heading_level_from_tag(&name).is_some() {
-                    let kind =
-                        current_rich_kind(&list_stack, quote_depth, active_heading, in_li, li_task);
-                    flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                    active_heading = None;
+                    state.flush_inline();
+                    state.active_heading = None;
                 } else {
                     match name.as_str() {
-                        "p" | "div" | "section" | "article" | "header" | "footer" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+                        "div" => {
+                            state.flush_inline();
+                            if let Some(frame) = state.quote_stack.last_mut()
+                                && frame.is_div
+                            {
+                                if frame.nested_divs > 0 {
+                                    frame.nested_divs -= 1;
+                                } else {
+                                    state.quote_stack.pop();
+                                }
+                            }
+                        }
+                        "p" | "section" | "article" | "header" | "footer" => {
+                            state.flush_inline();
                         }
                         "blockquote" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                            quote_depth = quote_depth.saturating_sub(1);
+                            state.flush_inline();
+                            if state.quote_stack.last().is_some_and(|f| !f.is_div) {
+                                state.quote_stack.pop();
+                            }
                         }
                         "li" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                            in_li = false;
-                            li_task = None;
-                            active_heading = None;
+                            state.flush_inline();
+                            state.in_li = false;
+                            state.li_task = None;
+                            state.active_heading = None;
                         }
                         "ul" | "ol" => {
-                            let kind = current_rich_kind(
-                                &list_stack,
-                                quote_depth,
-                                active_heading,
-                                in_li,
-                                li_task,
-                            );
-                            flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
-                            list_stack.pop();
-                            in_li = !list_stack.is_empty();
-                            li_task = None;
+                            state.flush_inline();
+                            state.list_stack.pop();
+                            state.in_li = !state.list_stack.is_empty();
+                            state.li_task = None;
                         }
                         _ => {
-                            push_inline_close_tag(&mut inline, &name);
+                            push_inline_close_tag(&mut state.inline, &name);
                         }
                     }
                 }
             }
             HtmlToken::Text(t) => {
-                inline.push_text(&t);
+                state.inline.push_text(&t);
             }
         }
     }
 
-    let kind = current_rich_kind(&list_stack, quote_depth, active_heading, in_li, li_task);
-    flush_inline(&mut inline, &mut blocks, kind, &mut alloc_id);
+    state.flush_inline();
 
-    blocks
+    state.blocks
 }
 
 #[cfg(test)]
@@ -1198,5 +1410,534 @@ mod tests {
             links,
             vec!["/docs/guide", "./page.md", "https://example.com"]
         );
+    }
+
+    #[test]
+    fn decode_html_entities_respects_length_boundary_and_utf8() {
+        assert_eq!(
+            decode_html_entities("&amp;&lt;&gt;&quot;&apos;&nbsp;"),
+            "&<>\"' "
+        );
+        // 12-byte entity bodies (semi_rel == 12) are decoded; 13-byte bodies are left literal.
+        assert_eq!(decode_html_entities("&#00000000065;"), "A"); // 12 bytes between & and ;
+        assert_eq!(decode_html_entities("&#000000000065;"), "&#000000000065;"); // 13 bytes
+        assert_eq!(decode_html_entities("&#x0000000041;"), "A"); // 12 bytes between & and ;
+        assert_eq!(decode_html_entities("&#X0000000041;"), "A"); // 12 bytes between & and ;
+        assert_eq!(decode_html_entities("&#x00000000041;"), "&#x00000000041;"); // 13 bytes
+
+        // Unknown, empty, and unescaped '&' near multibyte UTF-8 remain literal.
+        assert_eq!(
+            decode_html_entities("&unknown; &; a & b"),
+            "&unknown; &; a & b"
+        );
+        assert_eq!(decode_html_entities("&é😀;&amp;"), "&é😀;&");
+        assert_eq!(decode_html_entities("a&b&c&d;"), "a&b&c&d;");
+    }
+
+    #[test]
+    fn tokenize_html_preserves_quoted_lt_and_handles_stray_lt() {
+        // Quoted '<' in attributes must not terminate tag scanning.
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks(
+            r#"<p><a title="a < b" href="https://example.com">double</a> <a title='c < d' href="https://example.org">single</a></p>"#,
+            &mut next_id,
+        );
+        assert_eq!(blocks.len(), 1);
+        let EditorBlock::Rich { edit, .. } = &blocks[0] else {
+            panic!("expected rich block");
+        };
+        assert_eq!(edit.text, "double single");
+        let urls: Vec<&str> = edit
+            .marks()
+            .iter()
+            .filter_map(|m| match &m.mark {
+                Mark::Link(u) => Some(u.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(urls, vec!["https://example.com", "https://example.org"]);
+
+        // Unquoted stray '<' before a closing tag stays text and does not swallow the closing tag.
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks("<p>a < b</p><p>after</p>", &mut next_id);
+        assert_eq!(blocks.len(), 2);
+        let EditorBlock::Rich { edit: first, .. } = &blocks[0] else {
+            panic!("expected first rich block");
+        };
+        let EditorBlock::Rich { edit: second, .. } = &blocks[1] else {
+            panic!("expected second rich block");
+        };
+        assert_eq!(first.text, "a < b");
+        assert_eq!(second.text, "after");
+
+        // Stray '<' at or after the last '>' emits the remaining text in a single chunk.
+        let tokens = tokenize_html("<p>ok</p><a <b &amp; c");
+        assert!(matches!(tokens.last(), Some(HtmlToken::Text(t)) if t == "<a <b & c"));
+
+        // No '>' at all emits everything as a single text token.
+        let tokens = tokenize_html("<a <b <c");
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], HtmlToken::Text(t) if t == "<a <b <c"));
+
+        // Unclosed comments and doctypes still terminate without leaking into text.
+        let comment_tokens = tokenize_html("hello <!-- unclosed comment");
+        assert_eq!(comment_tokens.len(), 1);
+        assert!(matches!(&comment_tokens[0], HtmlToken::Text(t) if t == "hello "));
+
+        let doctype_tokens = tokenize_html("hello <!DOCTYPE unclosed");
+        assert_eq!(doctype_tokens.len(), 1);
+        assert!(matches!(&doctype_tokens[0], HtmlToken::Text(t) if t == "hello "));
+    }
+
+    #[test]
+    fn normalize_line_endings_borrows_lf_only_and_normalizes_cr() {
+        assert!(matches!(
+            normalize_line_endings("plain\nline two\n"),
+            Cow::Borrowed("plain\nline two\n")
+        ));
+        assert_eq!(
+            normalize_line_endings("a\r\nb\rc\nd\r\r\n").as_ref(),
+            "a\nb\nc\nd\n\n"
+        );
+        assert_eq!(normalize_line_endings("é\r\n😀\r").as_ref(), "é\n😀\n");
+    }
+
+    #[test]
+    fn is_thematic_break_matches_markdown_rules() {
+        for valid in [
+            "---",
+            "***",
+            "___",
+            "- - -",
+            " *  *  * ",
+            "____",
+            "\t-\t-\t-",
+        ] {
+            assert!(is_thematic_break(valid), "expected break for {valid:?}");
+        }
+        for invalid in ["", "--", "**", "__", "-*-", "---a", "a---", "hello world"] {
+            assert!(
+                !is_thematic_break(invalid),
+                "expected non-break for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_inline_markdown_marks_matches_parse_inline_markdown_parity() {
+        let cases = [
+            "plain text without markdown",
+            "multi-line\nplain text\nwith & and ; and numbers 123",
+            "hello **bold** world",
+            "hello __bold__ world",
+            "hello *italic* world",
+            "hello _italic_ world",
+            "hello ~~strike~~ world",
+            "hello `code` world",
+            "hello [link](https://example.com) world",
+            "autolink <https://example.com> here",
+            "email <user@example.com> here",
+            "wikilink [[Target Page]] here",
+            "bare url https://example.com/path?a=1&b=2",
+            "bare email user@example.com",
+            "image ![alt](https://example.com/a.png) only",
+            "image with code alt ![`code`](https://example.com/a.png)",
+            "ref image with code alt ![`code`][img]\n\n[img]: https://example.com/a.png",
+            "linked image [![alt](https://example.com/a.png)](https://example.com)",
+            "empty marks **** and ~~~~ and [](https://example.com)",
+            "math $x + y$ and footnote [^1]",
+            "unmatched * and _ and ~ and ` and [ and <",
+            "escaped \\*not italic\\* and \\`not code\\`",
+            "line one\nline two with `inline` at end",
+            "a < b && c > d",
+            "<span>inline html</span>",
+        ];
+
+        for case in cases {
+            let expected = !crate::rich_md::parse_inline_markdown(case)
+                .marks()
+                .is_empty();
+            let actual = has_inline_markdown_marks(case);
+            assert_eq!(
+                actual, expected,
+                "has_inline_markdown_marks mismatch for {case:?}"
+            );
+        }
+
+        // Verify looks_like_markdown end-to-end on block & inline inputs.
+        assert!(looks_like_markdown("# Heading"));
+        assert!(looks_like_markdown("a\r\n---\r\nb"));
+        assert!(looks_like_markdown("![alt](img.png)"));
+        assert!(looks_like_markdown("see [[WikiPage]]"));
+        assert!(looks_like_markdown("visit <https://example.com>"));
+        assert!(!looks_like_markdown("Just plain text\r\nwith two lines."));
+        assert!(!looks_like_markdown(
+            "ref image ![`code`][img]\n\n[img]: https://example.com/a.png"
+        ));
+    }
+
+    #[test]
+    fn rich_paste_linear_time_regression_large_pathological_inputs() {
+        // 1. Many unescaped '&' characters without ';'
+        let amps = "&".repeat(50_000);
+        let decoded = decode_html_entities(&amps);
+        assert_eq!(decoded.len(), 50_000);
+        assert_eq!(decoded, amps);
+
+        // 2. Many unclosed '<' characters without '>'
+        let lts_no_gt = "<a".repeat(25_000);
+        let tokens = tokenize_html(&lts_no_gt);
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], HtmlToken::Text(t) if t.len() == 50_000));
+
+        // 3. Many unclosed '<' characters followed by a single '>' at EOF
+        let mut lts_with_gt = "<a".repeat(25_000);
+        lts_with_gt.push('>');
+        let tokens = tokenize_html(&lts_with_gt);
+        assert!(!tokens.is_empty());
+
+        // 4. Multi-line plain text + HTML clipboard payload
+        let plain = "Plain line with query?a=1&b=2 and value\r\n".repeat(1_000);
+        let html = format!("<p>{}</p>", "hello &amp; world ".repeat(1_000));
+        let content = ClipboardContent::new(plain).with_html(html);
+        let mut next_id = 1;
+        let blocks = parse_clipboard_blocks(&content, &mut next_id);
+        assert_eq!(blocks.len(), 1);
+        let EditorBlock::Rich { edit, .. } = &blocks[0] else {
+            panic!("expected rich block");
+        };
+        assert!(edit.text.starts_with("hello & world"));
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with -- --ignored --nocapture"]
+    fn benchmark_rich_paste_linear_scaling() {
+        use std::time::Instant;
+
+        let measure = |n: usize| {
+            let amps = "&".repeat(n);
+            let t0 = Instant::now();
+            let d = decode_html_entities(&amps);
+            let dt_amp = t0.elapsed();
+            assert_eq!(d.len(), n);
+
+            let mut lts = "<a".repeat(n / 2);
+            lts.push('>');
+            let t1 = Instant::now();
+            let toks = tokenize_html(&lts);
+            let dt_lt = t1.elapsed();
+            assert!(!toks.is_empty());
+
+            let plain = "Plain clipboard line with a=1&b=2\r\n".repeat(n / 20);
+            let t2 = Instant::now();
+            let is_md = looks_like_markdown(&plain);
+            let dt_md = t2.elapsed();
+            assert!(!is_md);
+
+            (dt_amp, dt_lt, dt_md)
+        };
+
+        let (amp_small, lt_small, md_small) = measure(20_000);
+        let (amp_large, lt_large, md_large) = measure(80_000);
+        eprintln!(
+            "rich_paste scaling (20k -> 80k): entities {:?} -> {:?}, tokenize {:?} -> {:?}, looks_like_markdown {:?} -> {:?}",
+            amp_small, amp_large, lt_small, lt_large, md_small, md_large
+        );
+        // 4x input should stay well under 16x (quadratic) — allow generous headroom for CI jitter.
+        assert!(
+            amp_large.as_secs_f64() < amp_small.as_secs_f64().max(0.001) * 12.0,
+            "decode_html_entities scaled super-linearly: {amp_small:?} -> {amp_large:?}"
+        );
+        assert!(
+            lt_large.as_secs_f64() < lt_small.as_secs_f64().max(0.001) * 12.0,
+            "tokenize_html scaled super-linearly: {lt_small:?} -> {lt_large:?}"
+        );
+        assert!(
+            md_large.as_secs_f64() < md_small.as_secs_f64().max(0.001) * 12.0,
+            "looks_like_markdown scaled super-linearly: {md_small:?} -> {md_large:?}"
+        );
+    }
+
+    #[test]
+    fn parse_html_preserves_github_mdx_and_marker_gfm_alerts() {
+        // 1. GitHub rendered alert HTML
+        let gh_html = concat!(
+            "<div class=\"markdown-alert markdown-alert-warning\">",
+            "<p class=\"markdown-alert-title\"><svg><path d=\"M0 0\"></path></svg>Warning</p>",
+            "<p>First warning paragraph.</p>",
+            "<p>Second warning paragraph.</p>",
+            "</div>",
+        );
+        let mut next_id = 1u64;
+        let gh_blocks = parse_html_to_blocks(gh_html, &mut next_id);
+        assert_eq!(gh_blocks.len(), 2);
+        match (&gh_blocks[0], &gh_blocks[1]) {
+            (
+                EditorBlock::Rich {
+                    kind: k0, edit: e0, ..
+                },
+                EditorBlock::Rich {
+                    kind: k1, edit: e1, ..
+                },
+            ) => {
+                assert_eq!(
+                    *k0,
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(AlertKind::Warning),
+                        continuation: false,
+                    }
+                );
+                assert_eq!(e0.text, "First warning paragraph.");
+                assert_eq!(
+                    *k1,
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(AlertKind::Warning),
+                        continuation: true,
+                    }
+                );
+                assert_eq!(e1.text, "Second warning paragraph.");
+            }
+            other => panic!("expected two alert blocks from GitHub HTML, got {other:?}"),
+        }
+
+        // 2. mdx exported alert HTML
+        let mdx_html = concat!(
+            "<div class=\"mdx-alert mdx-alert-tip\" role=\"note\">",
+            "<p class=\"mdx-alert-title\"><svg class=\"mdx-alert-icon\"></svg>Tip</p>",
+            "<p>Helpful advice.</p>",
+            "<p>Extra detail.</p>",
+            "</div>",
+        );
+        let mdx_blocks = parse_html_to_blocks(mdx_html, &mut next_id);
+        assert_eq!(mdx_blocks.len(), 2);
+        match (&mdx_blocks[0], &mdx_blocks[1]) {
+            (
+                EditorBlock::Rich {
+                    kind: k0, edit: e0, ..
+                },
+                EditorBlock::Rich {
+                    kind: k1, edit: e1, ..
+                },
+            ) => {
+                assert_eq!(
+                    *k0,
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(AlertKind::Tip),
+                        continuation: false,
+                    }
+                );
+                assert_eq!(e0.text, "Helpful advice.");
+                assert_eq!(
+                    *k1,
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(AlertKind::Tip),
+                        continuation: true,
+                    }
+                );
+                assert_eq!(e1.text, "Extra detail.");
+            }
+            other => panic!("expected two alert blocks from mdx HTML, got {other:?}"),
+        }
+
+        // 3. Plain blockquote carrying a leading [!TYPE] marker
+        let marker_html =
+            "<blockquote><p>[!IMPORTANT] Key detail.</p><p>Follow up.</p></blockquote>";
+        let marker_blocks = parse_html_to_blocks(marker_html, &mut next_id);
+        assert_eq!(marker_blocks.len(), 2);
+        match (&marker_blocks[0], &marker_blocks[1]) {
+            (
+                EditorBlock::Rich {
+                    kind: k0, edit: e0, ..
+                },
+                EditorBlock::Rich {
+                    kind: k1, edit: e1, ..
+                },
+            ) => {
+                assert_eq!(
+                    *k0,
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(AlertKind::Important),
+                        continuation: false,
+                    }
+                );
+                assert_eq!(e0.text, "Key detail.");
+                assert_eq!(
+                    *k1,
+                    RichBlockKind::Quote {
+                        heading: None,
+                        alert: Some(AlertKind::Important),
+                        continuation: true,
+                    }
+                );
+                assert_eq!(e1.text, "Follow up.");
+            }
+            other => panic!("expected two alert blocks from marker blockquote, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_html_to_blocks_headings_paragraphs_quotes_and_trailing_text() {
+        let html = concat!(
+            "<h1>Title</h1>",
+            "<p>First paragraph</p>",
+            "<div>Second block</div>",
+            "<blockquote><p>Quoted text</p><h3>Quoted heading</h3></blockquote>",
+            "Trailing bare text",
+        );
+        let mut next_id = 10;
+        let blocks = parse_html_to_blocks(html, &mut next_id);
+
+        assert_eq!(blocks.len(), 6);
+        assert_eq!(next_id, 16);
+
+        assert!(matches!(
+            &blocks[0],
+            EditorBlock::Rich {
+                id: 10,
+                kind: RichBlockKind::Heading(1),
+                edit,
+            } if edit.text == "Title"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            EditorBlock::Rich {
+                id: 11,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text == "First paragraph"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Rich {
+                id: 12,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text == "Second block"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            EditorBlock::Rich {
+                id: 13,
+                kind: RichBlockKind::Quote {
+                    heading: None,
+                    alert: None,
+                    continuation: false,
+                },
+                edit,
+            } if edit.text == "Quoted text"
+        ));
+        assert!(matches!(
+            &blocks[4],
+            EditorBlock::Rich {
+                id: 14,
+                kind: RichBlockKind::Quote {
+                    heading: Some(3),
+                    alert: None,
+                    continuation: false,
+                },
+                edit,
+            } if edit.text == "Quoted heading"
+        ));
+        assert!(matches!(
+            &blocks[5],
+            EditorBlock::Rich {
+                id: 15,
+                kind: RichBlockKind::Paragraph,
+                edit,
+            } if edit.text == "Trailing bare text"
+        ));
+    }
+
+    #[test]
+    fn parse_html_to_blocks_nested_lists_and_tasks() {
+        let html = concat!(
+            "<ul>",
+            "<li>Parent bullet",
+            "<ol><li>Nested numbered</li></ol>",
+            "</li>",
+            "<li><input type=\"checkbox\">Open task</li>",
+            "<li><input type=\"checkbox\" checked>Done task</li>",
+            "</ul>",
+        );
+        let mut next_id = 1;
+        let blocks = parse_html_to_blocks(html, &mut next_id);
+
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(next_id, 5);
+
+        assert!(matches!(
+            &blocks[0],
+            EditorBlock::Rich {
+                id: 1,
+                kind: RichBlockKind::Bullet { level: 0, heading: None },
+                edit,
+            } if edit.text == "Parent bullet"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            EditorBlock::Rich {
+                id: 2,
+                kind: RichBlockKind::Numbered { level: 1, heading: None },
+                edit,
+            } if edit.text == "Nested numbered"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Rich {
+                id: 3,
+                kind: RichBlockKind::Task { level: 0, checked: false },
+                edit,
+            } if edit.text == "Open task"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            EditorBlock::Rich {
+                id: 4,
+                kind: RichBlockKind::Task { level: 0, checked: true },
+                edit,
+            } if edit.text == "Done task"
+        ));
+    }
+
+    #[test]
+    fn parse_html_to_blocks_code_rule_table_and_empty_blocks_skip_ids() {
+        let html = concat!(
+            "<p>   </p>",
+            "<div></div>",
+            "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>",
+            "<hr>",
+            "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        let mut next_id = 100;
+        let blocks = parse_html_to_blocks(html, &mut next_id);
+
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(next_id, 103);
+
+        assert!(matches!(
+            &blocks[0],
+            EditorBlock::Code {
+                id: 100,
+                language: Some(lang),
+                edit,
+                ..
+            } if lang == "rust" && edit.text == "fn main() {}"
+        ));
+        assert!(matches!(&blocks[1], EditorBlock::Rule { id: 101 }));
+        assert!(matches!(
+            &blocks[2],
+            EditorBlock::Table { id: 102, table }
+                if table.headers.len() == 2
+                    && table.headers[0].text == "A"
+                    && table.headers[1].text == "B"
+                    && table.rows.len() == 1
+                    && table.rows[0][0].text == "1"
+                    && table.rows[0][1].text == "2"
+        ));
     }
 }

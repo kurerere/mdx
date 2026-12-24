@@ -413,6 +413,7 @@ pub(crate) fn estimate_block_content_height_with_layout(
             total_row_height as f32 + table.rows.len() as f32 + 2.0
         }
         EditorBlock::Rule { .. } => 21.0,
+        EditorBlock::Toc { .. } => 84.0 * scale,
         EditorBlock::Html { raw, .. } => raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0,
         EditorBlock::Frontmatter { edit, .. } => {
             estimate_frontmatter_content_height(edit.text.lines().count().max(1), scale)
@@ -497,7 +498,9 @@ pub(crate) fn estimate_rich_content_height_with_layout(
     };
     let avail_w = (prose_w - indent).max(120.0);
     let lines = estimate_wrapped_lines(text, font_size, avail_w);
-    let extra = if kind.alert_kind().is_some() {
+    let extra = if kind.is_alert_continuation() {
+        14.0
+    } else if kind.alert_kind().is_some() {
         26.0 + 20.0 * scale
     } else if kind.is_quote() {
         2.0
@@ -675,6 +678,7 @@ enum RawBlockSummary {
     },
     Table,
     Rule,
+    Toc,
     Html,
     Frontmatter {
         line_count: usize,
@@ -708,6 +712,7 @@ impl RawBlockMeta {
             RawBlockSummary::Code { .. } => BlockKindTag::Code,
             RawBlockSummary::Table => BlockKindTag::Table,
             RawBlockSummary::Rule => BlockKindTag::Rule,
+            RawBlockSummary::Toc => BlockKindTag::Toc,
             RawBlockSummary::Html => BlockKindTag::Html,
             RawBlockSummary::Frontmatter { .. } => BlockKindTag::Frontmatter,
             RawBlockSummary::MathBlock { .. } => BlockKindTag::MathBlock,
@@ -729,6 +734,7 @@ impl RawBlockMeta {
             RawBlockSummary::Code { .. }
             | RawBlockSummary::Table
             | RawBlockSummary::Rule
+            | RawBlockSummary::Toc
             | RawBlockSummary::Html
             | RawBlockSummary::Frontmatter { .. }
             | RawBlockSummary::MathBlock { .. } => 0,
@@ -901,6 +907,7 @@ impl BlockSlot {
                                 .unwrap_or(meta.content_height * scale)
                         }
                         RawBlockSummary::Rule => 21.0,
+                        RawBlockSummary::Toc => 84.0 * scale,
                         RawBlockSummary::Html => {
                             let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
                             raw.lines().count().max(1) as f32 * (22.0 * scale) + 12.0
@@ -958,7 +965,7 @@ impl BlockSlot {
                     let raw = raw_source.get(meta.source_range.clone()).unwrap_or("");
                     count_raw_table_stats(raw)
                 }
-                RawBlockSummary::Rule => DocumentTextStats::default(),
+                RawBlockSummary::Rule | RawBlockSummary::Toc => DocumentTextStats::default(),
                 RawBlockSummary::Html => {
                     count_text_stats(raw_source.get(meta.source_range.clone()).unwrap_or(""))
                 }
@@ -994,7 +1001,7 @@ impl BlockSlot {
                     }
                     total
                 }
-                EditorBlock::Rule { .. } => DocumentTextStats::default(),
+                EditorBlock::Rule { .. } | EditorBlock::Toc { .. } => DocumentTextStats::default(),
                 EditorBlock::Html { raw, .. } => count_text_stats(raw),
                 EditorBlock::Image { alt, .. } => count_text_stats(alt),
             },
@@ -1065,7 +1072,7 @@ impl CachedSearchText {
             EditorBlock::FootnoteDef { mut edit, .. } => {
                 Some(Self::FootnoteDef(std::mem::take(&mut edit.text)))
             }
-            EditorBlock::Rule { .. } | EditorBlock::Image { .. } => None,
+            EditorBlock::Rule { .. } | EditorBlock::Toc { .. } | EditorBlock::Image { .. } => None,
         }
     }
 
@@ -1314,7 +1321,7 @@ impl<'a> SearchableBlock<'a> {
                 id: *id,
                 text: &edit.text,
             }),
-            EditorBlock::Rule { .. } | EditorBlock::Image { .. } => None,
+            EditorBlock::Rule { .. } | EditorBlock::Toc { .. } | EditorBlock::Image { .. } => None,
         }
     }
 }
@@ -1348,6 +1355,10 @@ struct FootnoteIndex {
     block_def_label: HashMap<u64, String>,
     block_ref_labels: HashMap<u64, Vec<String>>,
     rev: u64,
+    #[cfg(test)]
+    rebuilds: Cell<usize>,
+    #[cfg(test)]
+    slot_scans: Cell<usize>,
 }
 
 impl FootnoteIndex {
@@ -1371,26 +1382,18 @@ impl FootnoteIndex {
     }
 
     fn insert_slot(&mut self, slot: &BlockSlot, raw_source: &str) {
+        #[cfg(test)]
+        self.slot_scans.set(self.slot_scans.get() + 1);
         let id = slot.id();
         let (def_label, ref_labels) = extract_slot_footnote_info(slot, raw_source);
         self.set_block_entry(id, def_label, ref_labels);
     }
 
     fn remove_block(&mut self, block_id: u64) {
-        let mut membership_changed = false;
-        if let Some(old_def) = self.block_def_label.remove(&block_id)
-            && decrement_label_count(&mut self.defined_labels, &old_def)
-        {
-            membership_changed = true;
-        }
-        if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
-            for label in old_refs {
-                if decrement_label_count(&mut self.referenced_labels, &label) {
-                    membership_changed = true;
-                }
-            }
-        }
-        if membership_changed {
+        let mut toggled_defs = HashSet::new();
+        let mut toggled_refs = HashSet::new();
+        self.remove_block_tracking(block_id, &mut toggled_defs, &mut toggled_refs);
+        if !toggled_defs.is_empty() || !toggled_refs.is_empty() {
             self.rev = self.rev.wrapping_add(1);
         }
     }
@@ -1401,18 +1404,58 @@ impl FootnoteIndex {
         def_label: Option<String>,
         ref_labels: Vec<String>,
     ) {
-        let mut membership_changed = false;
+        let mut toggled_defs = HashSet::new();
+        let mut toggled_refs = HashSet::new();
+        self.set_block_entry_tracking(
+            block_id,
+            def_label,
+            ref_labels,
+            &mut toggled_defs,
+            &mut toggled_refs,
+        );
+        if !toggled_defs.is_empty() || !toggled_refs.is_empty() {
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
 
+    fn remove_block_tracking(
+        &mut self,
+        block_id: u64,
+        toggled_defs: &mut HashSet<String>,
+        toggled_refs: &mut HashSet<String>,
+    ) {
+        if let Some(old_def) = self.block_def_label.remove(&block_id)
+            && decrement_label_count(&mut self.defined_labels, &old_def)
+        {
+            toggle_label_presence(toggled_defs, &old_def);
+        }
+        if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
+            for label in old_refs {
+                if decrement_label_count(&mut self.referenced_labels, &label) {
+                    toggle_label_presence(toggled_refs, &label);
+                }
+            }
+        }
+    }
+
+    fn set_block_entry_tracking(
+        &mut self,
+        block_id: u64,
+        def_label: Option<String>,
+        ref_labels: Vec<String>,
+        toggled_defs: &mut HashSet<String>,
+        toggled_refs: &mut HashSet<String>,
+    ) {
         let def_unchanged = self.block_def_label.get(&block_id) == def_label.as_ref();
         if !def_unchanged {
             if let Some(old_def) = self.block_def_label.remove(&block_id)
                 && decrement_label_count(&mut self.defined_labels, &old_def)
             {
-                membership_changed = true;
+                toggle_label_presence(toggled_defs, &old_def);
             }
             if let Some(new_def) = def_label {
                 if increment_label_count(&mut self.defined_labels, &new_def) {
-                    membership_changed = true;
+                    toggle_label_presence(toggled_defs, &new_def);
                 }
                 self.block_def_label.insert(block_id, new_def);
             }
@@ -1426,21 +1469,46 @@ impl FootnoteIndex {
             if let Some(old_refs) = self.block_ref_labels.remove(&block_id) {
                 for label in old_refs {
                     if decrement_label_count(&mut self.referenced_labels, &label) {
-                        membership_changed = true;
+                        toggle_label_presence(toggled_refs, &label);
                     }
                 }
             }
             if !ref_labels.is_empty() {
                 for label in &ref_labels {
                     if increment_label_count(&mut self.referenced_labels, label) {
-                        membership_changed = true;
+                        toggle_label_presence(toggled_refs, label);
                     }
                 }
                 self.block_ref_labels.insert(block_id, ref_labels);
             }
         }
+    }
 
-        if membership_changed {
+    fn apply_delta<'a>(
+        &mut self,
+        removed_ids: &[u64],
+        updated_slots: impl IntoIterator<Item = &'a BlockSlot>,
+        raw_source: &str,
+    ) {
+        let mut toggled_defs = HashSet::new();
+        let mut toggled_refs = HashSet::new();
+        for &id in removed_ids {
+            self.remove_block_tracking(id, &mut toggled_defs, &mut toggled_refs);
+        }
+        for slot in updated_slots {
+            #[cfg(test)]
+            self.slot_scans.set(self.slot_scans.get() + 1);
+            let id = slot.id();
+            let (def_label, ref_labels) = extract_slot_footnote_info(slot, raw_source);
+            self.set_block_entry_tracking(
+                id,
+                def_label,
+                ref_labels,
+                &mut toggled_defs,
+                &mut toggled_refs,
+            );
+        }
+        if !toggled_defs.is_empty() || !toggled_refs.is_empty() {
             self.rev = self.rev.wrapping_add(1);
         }
     }
@@ -1465,7 +1533,19 @@ impl FootnoteIndex {
         } else {
             self.rev
         };
+        #[cfg(test)]
+        {
+            next.rebuilds.set(self.rebuilds.get() + 1);
+            next.slot_scans
+                .set(self.slot_scans.get() + next.slot_scans.get());
+        }
         *self = next;
+    }
+}
+
+fn toggle_label_presence(toggled: &mut HashSet<String>, label: &str) {
+    if !toggled.remove(label) {
+        toggled.insert(label.to_owned());
     }
 }
 
@@ -1497,6 +1577,8 @@ fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut out: Vec<String> = Vec::new();
+    let mut scanned_to_end = false;
+    let mut last_run_start_by_len: HashMap<usize, usize> = HashMap::new();
     let mut i = 0usize;
     while i < len {
         if bytes[i] == b'`' {
@@ -1505,6 +1587,13 @@ fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
                 i += 1;
             }
             let tick_len = i - tick_start;
+            if scanned_to_end
+                && !last_run_start_by_len
+                    .get(&tick_len)
+                    .is_some_and(|&last_start| last_start > tick_start)
+            {
+                continue;
+            }
             let mut search = i;
             let mut closed = None;
             while search < len {
@@ -1523,6 +1612,20 @@ fn scan_footnote_ref_labels_raw(raw: &str) -> Vec<String> {
             }
             if let Some(end) = closed {
                 i = end;
+            } else if !scanned_to_end {
+                scanned_to_end = true;
+                let mut scan = i;
+                while scan < len {
+                    if bytes[scan] == b'`' {
+                        let run_start = scan;
+                        while scan < len && bytes[scan] == b'`' {
+                            scan += 1;
+                        }
+                        last_run_start_by_len.insert(scan - run_start, run_start);
+                    } else {
+                        scan += 1;
+                    }
+                }
             }
             continue;
         }
@@ -1777,10 +1880,26 @@ impl MarkdownBlockSink for LazySlotSink<'_> {
         }));
     }
 
+    fn emit_toc(&mut self, block_start: usize, block_end: usize) {
+        self.para_display_math_range = None;
+        self.heading_range = None;
+        self.heading_buf.clear();
+        self.inline_span = None;
+        let id = self.alloc_id();
+        self.slots.push(BlockSlot::Raw(RawBlockMeta {
+            id,
+            summary: RawBlockSummary::Toc,
+            source_range: block_start..block_end,
+            block_range: block_start..block_end,
+            content_height: 84.0,
+        }));
+    }
+
     fn emit_empty_alert(&mut self, alert: AlertKind, block_start: usize, block_end: usize) {
         let kind = RichBlockKind::Quote {
             heading: None,
             alert: Some(alert),
+            continuation: false,
         };
         let content_height = estimate_rich_content_height(kind, "", 760.0, 1.0);
         let id = self.alloc_id();
@@ -2275,6 +2394,36 @@ impl BlockStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn footnote_index_rebuild_count(&self) -> usize {
+        self.footnote_index.rebuilds.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_footnote_index_rebuild_count(&self) {
+        self.footnote_index.rebuilds.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn footnote_index_slot_scan_count(&self) -> usize {
+        self.footnote_index.slot_scans.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_footnote_index_slot_scan_count(&self) {
+        self.footnote_index.slot_scans.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn footnote_index_matches_rebuild(&self) -> bool {
+        let mut rebuilt = FootnoteIndex::default();
+        rebuilt.rebuild(&self.slots, &self.raw_source);
+        self.footnote_index.defined_labels == rebuilt.defined_labels
+            && self.footnote_index.referenced_labels == rebuilt.referenced_labels
+            && self.footnote_index.block_def_label == rebuilt.block_def_label
+            && self.footnote_index.block_ref_labels == rebuilt.block_ref_labels
+    }
+
+    #[cfg(test)]
     pub(crate) fn search_cache_len(&self) -> usize {
         self.search_cache.borrow().len()
     }
@@ -2326,6 +2475,7 @@ impl BlockStore {
                     | EditorBlock::Code { id: bid, .. }
                     | EditorBlock::Table { id: bid, .. }
                     | EditorBlock::Rule { id: bid }
+                    | EditorBlock::Toc { id: bid }
                     | EditorBlock::Html { id: bid, .. }
                     | EditorBlock::Frontmatter { id: bid, .. }
                     | EditorBlock::MathBlock { id: bid, .. }
@@ -2415,9 +2565,10 @@ impl BlockStore {
                     let caret = offset.saturating_sub(meta.source_range.start);
                     Some(crate::history::FocusAnchor::FootnoteDef { block_id, caret })
                 }
-                RawBlockSummary::Rule | RawBlockSummary::Html | RawBlockSummary::Image { .. } => {
-                    None
-                }
+                RawBlockSummary::Rule
+                | RawBlockSummary::Toc
+                | RawBlockSummary::Html
+                | RawBlockSummary::Image { .. } => None,
             },
             BlockSlot::Edited(block) => match block.as_ref() {
                 EditorBlock::Rich { .. } => {
@@ -2440,9 +2591,10 @@ impl BlockStore {
                     cell: (0, 0),
                     caret: 0,
                 }),
-                EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {
-                    None
-                }
+                EditorBlock::Rule { .. }
+                | EditorBlock::Toc { .. }
+                | EditorBlock::Html { .. }
+                | EditorBlock::Image { .. } => None,
             },
         };
         Some((idx, block_id, anchor))
@@ -2491,6 +2643,19 @@ impl BlockStore {
         } else {
             self.footnote_index.remove_block(block_id);
         }
+    }
+
+    pub(crate) fn refresh_footnote_index_for_delta(
+        &mut self,
+        removed_ids: &[u64],
+        indices: impl IntoIterator<Item = usize>,
+    ) {
+        let slots = &self.slots;
+        self.footnote_index.apply_delta(
+            removed_ids,
+            indices.into_iter().filter_map(|idx| slots.get(idx)),
+            &self.raw_source,
+        );
     }
 
     pub(crate) fn refresh_footnote_index(&mut self) {
@@ -2566,6 +2731,57 @@ impl BlockStore {
 
     pub(crate) fn list_level_at(&self, idx: usize) -> Option<u8> {
         self.slots.get(idx).and_then(BlockSlot::list_level)
+    }
+
+    pub(crate) fn heading_level_at(&self, idx: usize) -> Option<u8> {
+        match self.kind_tag_at(idx)? {
+            BlockKindTag::Rich(kind) => kind.heading_level(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_foldable_at(&self, idx: usize) -> bool {
+        if self.heading_level_at(idx).is_some() {
+            return true;
+        }
+        if let Some(level) = self.list_level_at(idx) {
+            return self.list_level_at(idx + 1).is_some_and(|next| next > level);
+        }
+        false
+    }
+
+    pub(crate) fn fold_range_at(&self, idx: usize) -> Option<Range<usize>> {
+        if let Some(level) = self.heading_level_at(idx) {
+            let mut end = idx + 1;
+            while end < self.slots.len() {
+                if self
+                    .heading_level_at(end)
+                    .is_some_and(|next_lvl| next_lvl <= level)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            return Some((idx + 1)..end);
+        }
+        if let Some(level) = self.list_level_at(idx) {
+            let mut end = idx + 1;
+            while end < self.slots.len() {
+                if self
+                    .list_level_at(end)
+                    .is_none_or(|next_lvl| next_lvl <= level)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            return (end > idx + 1).then_some((idx + 1)..end);
+        }
+        None
+    }
+
+    pub(crate) fn folded_descendant_count_at(&self, idx: usize) -> usize {
+        self.fold_range_at(idx).map_or(0, |r| r.len())
     }
 
     pub(crate) fn heading_info_at(&self, idx: usize) -> Option<(u64, usize, &str)> {
@@ -3016,7 +3232,7 @@ impl BlockStore {
                 }
             }
             BlockSlot::Raw(meta) => {
-                if matches!(meta.summary, RawBlockSummary::Rule) {
+                if matches!(meta.summary, RawBlockSummary::Rule | RawBlockSummary::Toc) {
                     return;
                 }
                 if let Some(cached) = self.live_cache.borrow().entries.get(&meta.id) {
@@ -3259,14 +3475,14 @@ impl BlockStore {
         }
         self.id_to_index.remove(&old_id);
         self.focused_candidates.remove(&old_id);
-        self.footnote_index.remove_block(old_id);
         if block_has_focus(&block) {
             self.focused_candidates.insert(new_id);
         } else {
             self.focused_candidates.remove(&new_id);
         }
         let slot = BlockSlot::Edited(Box::new(block));
-        self.footnote_index.insert_slot(&slot, &self.raw_source);
+        self.footnote_index
+            .apply_delta(&[old_id], std::iter::once(&slot), &self.raw_source);
         self.slots[idx] = slot;
         self.id_to_index.insert(new_id, idx);
         self.touched = true;
@@ -3538,6 +3754,24 @@ impl BlockStore {
         (out, offset)
     }
 
+    pub(crate) fn source_offset_for_block(&self, target_idx: usize) -> Option<usize> {
+        if target_idx >= self.slots.len() {
+            return None;
+        }
+        if !self.touched {
+            if let Some(range) = self.untouched_raw_range_for_slot(target_idx) {
+                let start = range.start.min(self.raw_source.len());
+                return Some(self.raw_source.floor_char_boundary(start));
+            }
+            let offset = count_slots_markdown_offset_to(&self.raw_source, &self.slots, target_idx);
+            return offset.map(|start| {
+                let clamped = start.min(self.raw_source.len());
+                self.raw_source.floor_char_boundary(clamped)
+            });
+        }
+        count_slots_markdown_offset_to(&self.raw_source, &self.slots, target_idx)
+    }
+
     pub(crate) fn content_fingerprint_with_ending(&self, ending: LineEnding) -> ContentFingerprint {
         if !self.touched {
             return ContentFingerprint::of_str(&self.raw_source);
@@ -3585,12 +3819,32 @@ impl BlockStore {
                         } => (
                             RawFingerprintKind::Other {
                                 is_empty_paragraph: meta.source_range.is_empty(),
+                                alert: None,
+                                alert_continuation: false,
+                            },
+                            meta.block_range.clone(),
+                        ),
+                        RawBlockSummary::Rich {
+                            kind:
+                                RichBlockKind::Quote {
+                                    alert: Some(alert),
+                                    continuation,
+                                    ..
+                                },
+                            ..
+                        } => (
+                            RawFingerprintKind::Other {
+                                is_empty_paragraph: false,
+                                alert: Some(*alert),
+                                alert_continuation: *continuation,
                             },
                             meta.block_range.clone(),
                         ),
                         _ => (
                             RawFingerprintKind::Other {
                                 is_empty_paragraph: false,
+                                alert: None,
+                                alert_continuation: false,
                             },
                             meta.block_range.clone(),
                         ),
@@ -3625,10 +3879,20 @@ impl BlockStore {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RawFingerprintKind {
-    Bullet { level: u8 },
-    Task { level: u8 },
-    Numbered { level: u8 },
-    Other { is_empty_paragraph: bool },
+    Bullet {
+        level: u8,
+    },
+    Task {
+        level: u8,
+    },
+    Numbered {
+        level: u8,
+    },
+    Other {
+        is_empty_paragraph: bool,
+        alert: Option<AlertKind>,
+        alert_continuation: bool,
+    },
 }
 
 pub(crate) enum FingerprintSlot {
@@ -3739,6 +4003,7 @@ impl FingerprintSnapshot {
 
 trait MarkdownSlotSource {
     fn is_list(&self) -> bool;
+    fn alert_group_info(&self) -> (Option<AlertKind>, bool);
     fn is_empty_paragraph(&self) -> bool;
     fn write_markdown<W: fmt::Write>(
         &self,
@@ -3751,6 +4016,21 @@ trait MarkdownSlotSource {
 impl MarkdownSlotSource for BlockSlot {
     fn is_list(&self) -> bool {
         BlockSlot::is_list(self)
+    }
+
+    fn alert_group_info(&self) -> (Option<AlertKind>, bool) {
+        match self {
+            Self::Edited(block) => match block.as_ref() {
+                EditorBlock::Rich { kind, .. } => (kind.alert_kind(), kind.is_alert_continuation()),
+                _ => (None, false),
+            },
+            Self::Raw(meta) => match &meta.summary {
+                RawBlockSummary::Rich { kind, .. } => {
+                    (kind.alert_kind(), kind.is_alert_continuation())
+                }
+                _ => (None, false),
+            },
+        }
     }
 
     fn is_empty_paragraph(&self) -> bool {
@@ -3835,6 +4115,22 @@ impl MarkdownSlotSource for FingerprintSlot {
         }
     }
 
+    fn alert_group_info(&self) -> (Option<AlertKind>, bool) {
+        match self {
+            Self::Raw {
+                kind:
+                    RawFingerprintKind::Other {
+                        alert,
+                        alert_continuation,
+                        ..
+                    },
+                ..
+            } => (*alert, *alert_continuation),
+            Self::Raw { .. } => (None, false),
+            Self::Edited(block) => block.alert_group_info(),
+        }
+    }
+
     fn is_empty_paragraph(&self) -> bool {
         match self {
             Self::Edited(block) => block.is_empty_paragraph(),
@@ -3842,6 +4138,7 @@ impl MarkdownSlotSource for FingerprintSlot {
                 kind:
                     RawFingerprintKind::Other {
                         is_empty_paragraph: true,
+                        ..
                     },
                 ..
             } => true,
@@ -3914,13 +4211,18 @@ fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
 
     let mut ordered_counters = [0usize; 4];
     let mut prev_list = false;
+    let mut prev_alert: Option<AlertKind> = None;
     let mut tail_tracker = TailNewlineWriter::new(out);
     let mut tracked_range = None;
 
     for (idx, slot) in slots.iter().enumerate() {
         let cur_list = slot.is_list();
+        let (cur_alert, cur_continuation) = slot.alert_group_info();
+        let joins_alert = cur_continuation && cur_alert.is_some() && prev_alert == cur_alert;
         if idx > 0 {
-            if cur_list && prev_list {
+            if joins_alert {
+                tail_tracker.write_str("\n>\n")?;
+            } else if cur_list && prev_list {
                 tail_tracker.write_char('\n')?;
             } else {
                 tail_tracker.write_str("\n\n")?;
@@ -3928,11 +4230,18 @@ fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
         }
 
         let slot_start = tail_tracker.bytes_written;
+        if cur_continuation
+            && !joins_alert
+            && let Some(alert_kind) = cur_alert
+        {
+            writeln!(&mut tail_tracker, "> [!{}]", alert_kind.marker())?;
+        }
         slot.write_markdown(&mut tail_tracker, raw_source, &mut ordered_counters)?;
         if track_idx == Some(idx) {
             tracked_range = Some(slot_start..tail_tracker.bytes_written);
         }
         prev_list = cur_list;
+        prev_alert = cur_alert;
     }
 
     if !ref_defs.trim().is_empty() {
@@ -3945,6 +4254,68 @@ fn write_slots_markdown_tracking<W: fmt::Write, S: MarkdownSlotSource>(
         tail_tracker.write_char('\n')?;
     }
     Ok(tracked_range)
+}
+
+fn count_slots_markdown_offset_to<S: MarkdownSlotSource>(
+    raw_source: &str,
+    slots: &[S],
+    target_idx: usize,
+) -> Option<usize> {
+    if target_idx >= slots.len() {
+        return None;
+    }
+    if target_idx == 0 {
+        return Some(0);
+    }
+
+    let mut ordered_counters = [0usize; 4];
+    let mut prev_list = false;
+    let mut prev_alert: Option<AlertKind> = None;
+    let mut counter = ByteCountWriter { bytes_written: 0 };
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let cur_list = slot.is_list();
+        let (cur_alert, cur_continuation) = slot.alert_group_info();
+        let joins_alert = cur_continuation && cur_alert.is_some() && prev_alert == cur_alert;
+        if idx > 0 {
+            if joins_alert {
+                counter.bytes_written += 3;
+            } else if cur_list && prev_list {
+                counter.bytes_written += 1;
+            } else {
+                counter.bytes_written += 2;
+            }
+        }
+        if idx == target_idx {
+            return Some(counter.bytes_written);
+        }
+        if cur_continuation
+            && !joins_alert
+            && let Some(alert_kind) = cur_alert
+        {
+            let _ = writeln!(&mut counter, "> [!{}]", alert_kind.marker());
+        }
+        let _ = slot.write_markdown(&mut counter, raw_source, &mut ordered_counters);
+        prev_list = cur_list;
+        prev_alert = cur_alert;
+    }
+    None
+}
+
+struct ByteCountWriter {
+    bytes_written: usize,
+}
+
+impl fmt::Write for ByteCountWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.bytes_written += s.len();
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> fmt::Result {
+        self.bytes_written += c.len_utf8();
+        Ok(())
+    }
 }
 
 struct CrLfFmtWriter<'a, W: fmt::Write> {
@@ -4232,7 +4603,10 @@ fn block_has_focus(block: &EditorBlock) -> bool {
             table.headers.iter().any(|c| c.focused)
                 || table.rows.iter().any(|row| row.iter().any(|c| c.focused))
         }
-        EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => false,
+        EditorBlock::Rule { .. }
+        | EditorBlock::Toc { .. }
+        | EditorBlock::Html { .. }
+        | EditorBlock::Image { .. } => false,
     }
 }
 
@@ -4246,7 +4620,10 @@ fn clear_editor_block_focus(block: &mut EditorBlock) {
             edit.focused = false;
         }
         EditorBlock::Table { table, .. } => table.clear_focus(),
-        EditorBlock::Rule { .. } | EditorBlock::Html { .. } | EditorBlock::Image { .. } => {}
+        EditorBlock::Rule { .. }
+        | EditorBlock::Toc { .. }
+        | EditorBlock::Html { .. }
+        | EditorBlock::Image { .. } => {}
     }
 }
 
@@ -4363,9 +4740,10 @@ fn materialize_raw_block(
             } else if let RichBlockKind::Quote {
                 heading: None,
                 alert,
+                continuation,
             } = *kind
             {
-                let without_header = if alert.is_some() {
+                let without_header = if alert.is_some() && !continuation {
                     strip_alert_header_line(raw_slice)
                 } else {
                     raw_slice
@@ -4417,6 +4795,7 @@ fn materialize_raw_block(
             }
         }
         RawBlockSummary::Rule => EditorBlock::Rule { id: meta.id },
+        RawBlockSummary::Toc => EditorBlock::Toc { id: meta.id },
         RawBlockSummary::Html => EditorBlock::Html {
             id: meta.id,
             raw: raw_source
@@ -6297,6 +6676,7 @@ let count = 42;
             RichBlockKind::Quote {
                 heading: None,
                 alert: None,
+                continuation: false,
             },
             "Same body text",
             760.0,
@@ -6306,6 +6686,7 @@ let count = 42;
             RichBlockKind::Quote {
                 heading: None,
                 alert: Some(AlertKind::Note),
+                continuation: false,
             },
             "Same body text",
             760.0,
@@ -6341,6 +6722,7 @@ let count = 42;
                         RichBlockKind::Quote {
                             heading: None,
                             alert: expected_alert,
+                            continuation: false,
                         }
                     );
                     assert_eq!(edit.text, expected_text);
@@ -6505,6 +6887,232 @@ let count = 42;
                     .saturating_mul(80)
                     .max(std::time::Duration::from_millis(100)),
             "multi-line HTML parsing scaled super-linearly: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn scan_footnote_ref_labels_raw_preserves_commonmark_code_spans() {
+        assert_eq!(
+            scan_footnote_ref_labels_raw(
+                "Alpha `[^ignored]` and [^a] and `` `[^also_ignored]` `` [^b]"
+            ),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        // Unclosed triple backtick followed by valid double-backtick span and trailing unclosed single backtick.
+        assert_eq!(
+            scan_footnote_ref_labels_raw("``` `` ` [^hidden] `` ` [^shown]"),
+            vec!["shown".to_owned()]
+        );
+        // Unclosed single backtick does not swallow subsequent footnote ref or valid double-backtick span.
+        assert_eq!(
+            scan_footnote_ref_labels_raw("stray ` [^first] and ``[^code]`` and [^first]"),
+            vec!["first".to_owned()]
+        );
+    }
+
+    #[test]
+    fn scan_footnote_ref_labels_raw_scales_linearly_with_unclosed_backticks() {
+        fn build_unclosed_backticks_raw(distinct_runs: usize) -> String {
+            let mut s = String::new();
+            for len in 1..=distinct_runs {
+                for _ in 0..len {
+                    s.push('`');
+                }
+                s.push(' ');
+            }
+            // Also include a valid closed code span containing a footnote ref that must be skipped,
+            // followed by a real footnote ref.
+            let closed_len = distinct_runs + 1;
+            for _ in 0..closed_len {
+                s.push('`');
+            }
+            s.push_str(" [^ignored] ");
+            for _ in 0..closed_len {
+                s.push('`');
+            }
+            s.push_str(" [^1]");
+            s
+        }
+
+        let small = build_unclosed_backticks_raw(40);
+        let large = build_unclosed_backticks_raw(300);
+
+        // Warm up.
+        assert_eq!(scan_footnote_ref_labels_raw(&small), vec!["1".to_owned()]);
+
+        let t_small = std::time::Instant::now();
+        let small_labels = scan_footnote_ref_labels_raw(&small);
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        let large_labels = scan_footnote_ref_labels_raw(&large);
+        let large_elapsed = t_large.elapsed();
+
+        assert_eq!(small_labels, vec!["1".to_owned()]);
+        assert_eq!(large_labels, vec!["1".to_owned()]);
+
+        // `large` has ~45,000 bytes (300 distinct unclosed runs). Linear scanning completes in a few ms,
+        // whereas O(M * k) rescanning would take dramatically longer.
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(200)
+                    .max(std::time::Duration::from_millis(50)),
+            "scan_footnote_ref_labels_raw scaled super-linearly: small={small_elapsed:?} ({} B), large={large_elapsed:?} ({} B)",
+            small.len(),
+            large.len()
+        );
+    }
+
+    #[test]
+    fn source_offset_for_block_matches_to_markdown_with_target_offset() {
+        // 1. Untouched document with headings, lists, CRLF, and multi-byte UTF-8.
+        let mut id = 1u64;
+        let md = "# Héllo 🌍\r\n\r\nFirst paragraph with café.\r\n\r\n1. Item one\r\n2. Item two\r\n\r\n> Quote block\r\n\r\n```rust\nfn main() {}\n```\r\n";
+        let store = BlockStore::from_markdown(md.to_owned(), &mut id);
+        assert!(!store.is_touched());
+        for idx in 0..=store.len() + 1 {
+            let expected = store.to_markdown_with_target_offset(Some(idx), None).1;
+            assert_eq!(
+                store.source_offset_for_block(idx),
+                expected,
+                "untouched mismatch at idx={idx}"
+            );
+        }
+
+        // 2. Touched document after editing, inserting, and removing blocks.
+        let mut touched = store;
+        if let Some(EditorBlock::Rich { edit, .. }) = touched.materialize_mut(1) {
+            edit.text = "Edited paragraph with extra 日本語 content.".to_owned();
+        }
+        touched.mark_touched();
+        touched.insert_block(
+            2,
+            EditorBlock::Rich {
+                id,
+                kind: RichBlockKind::Paragraph,
+                edit: TextEdit::new("Inserted block"),
+            },
+        );
+        id += 1;
+        for idx in 0..=touched.len() + 1 {
+            let expected = touched.to_markdown_with_target_offset(Some(idx), None).1;
+            assert_eq!(
+                touched.source_offset_for_block(idx),
+                expected,
+                "touched mismatch at idx={idx}"
+            );
+        }
+
+        // 3. Single empty paragraph (both untouched and touched).
+        let empty_para = BlockStore::from_markdown(String::new(), &mut id);
+        for idx in 0..=2 {
+            assert_eq!(
+                empty_para.source_offset_for_block(idx),
+                empty_para.to_markdown_with_target_offset(Some(idx), None).1,
+                "empty paragraph untouched mismatch at idx={idx}"
+            );
+        }
+        let mut empty_para_touched = empty_para;
+        empty_para_touched.mark_touched();
+        for idx in 0..=2 {
+            assert_eq!(
+                empty_para_touched.source_offset_for_block(idx),
+                empty_para_touched
+                    .to_markdown_with_target_offset(Some(idx), None)
+                    .1,
+                "empty paragraph touched mismatch at idx={idx}"
+            );
+        }
+
+        // 4. Completely empty BlockStore.
+        let empty_store = BlockStore::empty();
+        assert_eq!(empty_store.source_offset_for_block(0), None);
+        assert_eq!(
+            empty_store.to_markdown_with_target_offset(Some(0), None).1,
+            None
+        );
+
+        // 5. Touched multi-paragraph GFM alert group (joined continuations and detached continuation).
+        let alert_md = "> [!NOTE]\n> First alert para.\n>\n> Second alert para.\n>\n> Third alert para.\n\nAfter alert.\n";
+        let mut alert_store = BlockStore::from_markdown(alert_md.to_owned(), &mut id);
+        if let Some(EditorBlock::Rich { edit, .. }) = alert_store.materialize_mut(1) {
+            edit.text = "Second alert para edited.".to_owned();
+        }
+        alert_store.mark_touched();
+        for idx in 0..=alert_store.len() + 1 {
+            let expected = alert_store
+                .to_markdown_with_target_offset(Some(idx), None)
+                .1;
+            assert_eq!(
+                alert_store.source_offset_for_block(idx),
+                expected,
+                "alert touched mismatch at idx={idx}"
+            );
+        }
+        let _ = id;
+    }
+
+    #[test]
+    fn lazy_store_multi_paragraph_alert_partial_edit_preserves_single_header() {
+        let md = concat!(
+            "> [!NOTE]\n",
+            "> First paragraph.\n",
+            ">\n",
+            "> Second paragraph.\n",
+            ">\n",
+            "> Third paragraph.\n",
+        );
+
+        let mut next_id = 1u64;
+        let mut store = BlockStore::from_markdown(md.to_owned(), &mut next_id);
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.to_markdown(), md);
+
+        // Edit only the middle paragraph while the first and third remain raw.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(1) {
+            edit.text = "Second paragraph edited.".to_owned();
+        }
+        store.touched = true;
+        assert!(matches!(store.slots[0], BlockSlot::Raw(_)));
+        assert!(matches!(store.slots[1], BlockSlot::Edited(_)));
+        assert!(matches!(store.slots[2], BlockSlot::Raw(_)));
+
+        let expected_after_mid = concat!(
+            "> [!NOTE]\n",
+            "> First paragraph.\n",
+            ">\n",
+            "> Second paragraph edited.\n",
+            ">\n",
+            "> Third paragraph.\n",
+        );
+        assert_eq!(store.to_markdown(), expected_after_mid);
+        assert_eq!(
+            store.to_markdown().matches("[!NOTE]").count(),
+            1,
+            "must not duplicate alert marker"
+        );
+        assert_eq!(
+            store.fingerprint_snapshot(LineEnding::Lf).compute(),
+            store.content_fingerprint_with_ending(LineEnding::Lf)
+        );
+
+        // Now edit the first paragraph while the third stays raw.
+        if let Some(EditorBlock::Rich { edit, .. }) = store.materialize_mut(0) {
+            edit.text = "First paragraph edited.".to_owned();
+        }
+        let expected_after_first = concat!(
+            "> [!NOTE]\n",
+            "> First paragraph edited.\n",
+            ">\n",
+            "> Second paragraph edited.\n",
+            ">\n",
+            "> Third paragraph.\n",
+        );
+        assert_eq!(store.to_markdown(), expected_after_first);
+        assert_eq!(
+            store.fingerprint_snapshot(LineEnding::Lf).compute(),
+            store.content_fingerprint_with_ending(LineEnding::Lf)
         );
     }
 }
