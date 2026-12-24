@@ -1995,7 +1995,11 @@ fn raw_block_text_input(
                     doc.blocks.clear_focus();
                     doc.bump_block_rev(block_id);
                 }
-                tx.blur();
+                let target_key = match kind {
+                    RawBlockEditorKind::Frontmatter => format!("frontmatter-edit-{block_id}"),
+                    RawBlockEditorKind::MathBlock => format!("math-card-{block_id}"),
+                };
+                exit_block_editor_focus(tx, target_key);
                 return true;
             }
             false
@@ -2067,7 +2071,7 @@ fn render_frontmatter_card(
                         doc.focused_block = None;
                         doc.blocks.clear_focus();
                         doc.bump_block_rev(block_id);
-                        tx.blur();
+                        exit_block_editor_focus(tx, format!("frontmatter-edit-{block_id}"));
                     } else {
                         doc.collapsed_frontmatter.retain(|id| *id != block_id);
                         doc.clear_editor_focus();
@@ -2089,28 +2093,33 @@ fn render_frontmatter_card(
     );
 
     let copy_label = if copied { t.copied } else { t.copy };
-    let copy_btn = ensure_min_target(
-        Button::new(copy_label)
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let copied_text = doc
-                        .blocks
-                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                            EditorBlock::Frontmatter { edit, .. } => Some(edit.text.clone()),
-                            _ => None,
-                        })
-                        .flatten();
-                    if let Some(text) = copied_text {
-                        tx.copy(&text);
-                        doc.copied_block = Some(block_id);
+    let copy_btn = block_copy_with_status(
+        ensure_min_target(
+            Button::new(copy_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let copied_text = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Frontmatter { edit, .. } => Some(edit.text.clone()),
+                                _ => None,
+                            })
+                            .flatten();
+                        if let Some(text) = copied_text {
+                            tx.copy(&text);
+                            doc.copied_block = Some(block_id);
+                        }
                     }
-                }
-            })
-            .build(k)
-            .press_on_return()
-            .key(format!("frontmatter-copy-{block_id}")),
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("frontmatter-copy-{block_id}")),
+        ),
+        format!("frontmatter-copy-status-{block_id}"),
+        copied,
+        t.copied,
     );
 
     let mut left = row()
@@ -2404,28 +2413,33 @@ fn render_math_block_card(
         .color(c.text_muted);
 
     let copy_label = if copied { t.copied } else { t.copy };
-    let copy_btn = ensure_min_target(
-        Button::new(copy_label)
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let copied_text = doc
-                        .blocks
-                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                            EditorBlock::MathBlock { edit, .. } => Some(edit.text.clone()),
-                            _ => None,
-                        })
-                        .flatten();
-                    if let Some(text) = copied_text {
-                        tx.copy(&text);
-                        doc.copied_block = Some(block_id);
+    let copy_btn = block_copy_with_status(
+        ensure_min_target(
+            Button::new(copy_label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let copied_text = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::MathBlock { edit, .. } => Some(edit.text.clone()),
+                                _ => None,
+                            })
+                            .flatten();
+                        if let Some(text) = copied_text {
+                            tx.copy(&text);
+                            doc.copied_block = Some(block_id);
+                        }
                     }
-                }
-            })
-            .build(k)
-            .press_on_return()
-            .key(format!("math-copy-{block_id}")),
+                })
+                .build(k)
+                .press_on_return()
+                .key(format!("math-copy-{block_id}")),
+        ),
+        format!("math-copy-status-{block_id}"),
+        copied,
+        t.copied,
     );
 
     if active {
@@ -2446,7 +2460,7 @@ fn render_math_block_card(
                         doc.blocks.clear_focus();
                         doc.bump_block_rev(block_id);
                     }
-                    tx.blur();
+                    exit_block_editor_focus(tx, format!("math-card-{block_id}"));
                 })
                 .build(k)
                 .press_on_return()
@@ -2669,7 +2683,7 @@ fn render_footnote_def_block(
                     if let Some(doc) = s.active_document_mut() {
                         doc.clear_editor_focus();
                     }
-                    tx.blur();
+                    exit_block_editor_focus(tx, format!("footnote-block-{block_id}"));
                     return true;
                 }
                 if let Some(doc) = s.active_document_mut()
@@ -2735,29 +2749,31 @@ fn render_footnote_def_block(
                 .color(c.text_faint)
         };
         k.focus_ring(
-            col()
-                .key(format!("footnote-block-{block_id}"))
-                .role("button")
-                .label(crate::i18n::footnote_ref_label(lang, label))
-                .w_full()
-                .min_h(font_style.line_height)
-                .cursor(Cursor::Text)
-                .focusable(true)
-                .press_on_return()
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.clear_editor_focus();
-                        if let Some(EditorBlock::FootnoteDef { edit, .. }) =
-                            doc.blocks.materialize_by_id_mut(block_id)
-                        {
-                            edit.focused = true;
+            ensure_min_target(
+                col()
+                    .key(format!("footnote-block-{block_id}"))
+                    .role("button")
+                    .label(crate::i18n::footnote_ref_label(lang, label))
+                    .w_full()
+                    .cursor(Cursor::Text)
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.clear_editor_focus();
+                            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                                doc.blocks.materialize_by_id_mut(block_id)
+                            {
+                                edit.focused = true;
+                            }
+                            doc.focused_block = Some(block_id);
+                            doc.bump_block_rev(block_id);
+                            tx.focus(format!("footnote-block-{block_id}"), false);
                         }
-                        doc.focused_block = Some(block_id);
-                        doc.bump_block_rev(block_id);
-                        tx.focus(format!("footnote-block-{block_id}"), false);
-                    }
-                })
-                .child(content),
+                    })
+                    .child(content),
+            )
+            .min_h(font_style.line_height.max(MIN_TARGET_SIZE)),
             2.0,
             2.0,
         )
@@ -2959,7 +2975,7 @@ fn image_editor_field(
         .on_input_key(move |s: &mut State, ev, tx| match ev.key {
             Key::Escape => {
                 commit_active_image_editor(s);
-                tx.blur();
+                exit_block_editor_focus(tx, format!("rich-image-{block_id}"));
                 true
             }
             Key::Tab => match (field, ev.mods.shift) {
@@ -2983,7 +2999,7 @@ fn image_editor_field(
         })
         .on_submit(move |s: &mut State, tx| {
             commit_active_image_editor(s);
-            tx.blur();
+            exit_block_editor_focus(tx, format!("rich-image-{block_id}"));
         })
 }
 
@@ -3273,7 +3289,7 @@ fn render_image_block(
             k,
             move |s: &mut State, tx: &mut Tx| {
                 commit_active_image_editor(s);
-                tx.blur();
+                exit_block_editor_focus(tx, format!("rich-image-{block_id}"));
             },
         );
 

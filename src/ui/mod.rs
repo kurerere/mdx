@@ -1693,6 +1693,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
     let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
+    cx.help_look(rune::HelpLook::system(k.dark).on_focus(true));
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
     let mut root = col()

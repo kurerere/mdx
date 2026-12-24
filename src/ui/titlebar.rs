@@ -1507,6 +1507,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
         .fill(fill)
         .border(1.0, border)
         .hover(c.hover)
+        .focusable(true)
         .hit()
         .child(
             text(compact)
@@ -1514,7 +1515,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
                 .color(c.text_muted)
                 .a11y_hidden(),
         );
-    status_region(pill)
+    status_region(k.focus_ring(pill, 2.0, 2.0))
 }
 
 struct RailButtonSpec {
