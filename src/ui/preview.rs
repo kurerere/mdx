@@ -91,11 +91,7 @@ fn record_rich_field_layout(
     rect: [f32; 4],
     tx: &mut Tx,
 ) {
-    if s.active_tab().id != doc_tab_id {
-        tx.live_only();
-        return;
-    }
-    if let Some(doc) = s.active_document_mut() {
+    if let Some(doc) = s.document_by_tab_id_mut(doc_tab_id) {
         let doc_rect = [rect[0], rect[1] - doc.canvas_y, rect[2], rect[3]];
         if doc.rich_field_doc_rects.get(&block_id).copied() != Some(doc_rect) {
             doc.rich_field_doc_rects.insert(block_id, doc_rect);
@@ -3675,6 +3671,7 @@ pub(crate) fn edit_visual_sig(edit: &TextEdit) -> EditVisualSig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn markdown_document_with_options(
     document: &OpenDocument,
     tab_id: u64,
@@ -3683,7 +3680,14 @@ pub(crate) fn markdown_document_with_options(
     prose_w: f32,
     layout: PreviewLayoutSpec,
     read_only: bool,
+    pane_slot: Option<ActivePane>,
 ) -> El {
+    let scope_key = |base: &str| -> String {
+        match pane_slot {
+            Some(pane) => format!("{}-{tab_id}-{base}", pane.key_tag()),
+            None => base.to_owned(),
+        }
+    };
     let t = strings(lang);
     let prose_width = layout.prose_width;
     let line_height = crate::settings::sanitize_line_height(layout.line_height);
@@ -3694,12 +3698,12 @@ pub(crate) fn markdown_document_with_options(
     if total_blocks == 0 {
         if read_only {
             return col()
-                .key("markdown-preview")
+                .key(scope_key("markdown-preview"))
                 .w_full()
                 .instant_changes()
                 .child(apply_optional_max_w(
                     col()
-                        .key("empty-doc-block-readonly")
+                        .key(scope_key("empty-doc-block-readonly"))
                         .w_full()
                         .self_center()
                         .min_h(220.0)
@@ -3713,14 +3717,14 @@ pub(crate) fn markdown_document_with_options(
                 ));
         }
         return col()
-            .key("markdown-preview")
+            .key(scope_key("markdown-preview"))
             .w_full()
             .instant_changes()
             .child(
                 accessible_button(
                     apply_optional_max_w(
                         col()
-                            .key("empty-doc-block")
+                            .key(scope_key("empty-doc-block"))
                             .w_full()
                             .self_center()
                             .pl(gutter_w)
@@ -3736,8 +3740,11 @@ pub(crate) fn markdown_document_with_options(
                     t.type_content,
                     true,
                     k,
-                    |s: &mut State, tx: &mut Tx| {
-                        if let Some(doc) = s.active_document_mut() {
+                    move |s: &mut State, tx: &mut Tx| {
+                        if let Some(pane) = pane_slot {
+                            s.focus_pane(pane);
+                        }
+                        if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
                             doc.append_new_block(tx);
                         }
                         s.sync_typewriter_scroll(tx);
@@ -3766,12 +3773,13 @@ pub(crate) fn markdown_document_with_options(
     };
 
     col()
-        .key("markdown-preview")
+        .key(scope_key("markdown-preview"))
         .w_full()
         .instant_changes()
         .growth(GrowthSpec::default())
         .virtual_overscan(0.60, 0.50)
         .virtual_rows_version((
+            pane_slot,
             tab_id,
             document.structure_rev,
             text_scale_bits,
@@ -3779,7 +3787,7 @@ pub(crate) fn markdown_document_with_options(
             line_height_bits,
         ))
         .virtual_row_heights(move |s: &State, i: usize| -> Option<f32> {
-            let doc = s.active_document()?;
+            let doc = s.document_by_tab_id(tab_id)?;
             if i == doc.blocks.len() {
                 return Some(96.0);
             }
@@ -3816,23 +3824,37 @@ pub(crate) fn markdown_document_with_options(
                 total_blocks + 1
             },
             48.0,
-            |s: &State, i: usize| -> Cow<'_, str> {
-                let Some(doc) = s.active_document() else {
-                    return Cow::Borrowed("empty-row");
+            move |s: &State, i: usize| -> Cow<'_, str> {
+                let Some(doc) = s.document_by_tab_id(tab_id) else {
+                    return match pane_slot {
+                        Some(pane) => Cow::Owned(format!("{}-{tab_id}-empty-row", pane.key_tag())),
+                        None => Cow::Borrowed("empty-row"),
+                    };
                 };
                 if let Some(k) = doc.cached_row_keys.get(i) {
-                    Cow::Borrowed(k.as_str())
+                    match pane_slot {
+                        Some(pane) => Cow::Owned(format!("{}-{tab_id}-{k}", pane.key_tag())),
+                        None => Cow::Borrowed(k.as_str()),
+                    }
                 } else if i == doc.blocks.len() {
-                    Cow::Borrowed("append-block-area")
+                    match pane_slot {
+                        Some(pane) => {
+                            Cow::Owned(format!("{}-{tab_id}-append-block-area", pane.key_tag()))
+                        }
+                        None => Cow::Borrowed("append-block-area"),
+                    }
                 } else {
-                    Cow::Borrowed("empty-row")
+                    match pane_slot {
+                        Some(pane) => Cow::Owned(format!("{}-{tab_id}-empty-row", pane.key_tag())),
+                        None => Cow::Borrowed("empty-row"),
+                    }
                 }
             },
             move |s: &State, idx: usize| -> El {
-                let Some(doc) = s.active_document() else {
+                let Some(doc) = s.document_by_tab_id(tab_id) else {
                     return el().key("empty-row");
                 };
-                let doc_tab_id = s.active_tab().id;
+                let doc_tab_id = tab_id;
                 let total = doc.blocks.len();
                 let drop_slot = doc
                     .block_drag
@@ -4373,10 +4395,16 @@ pub(crate) fn markdown_document_with_options(
                                 }
                             };
 
-                            let mut content = col()
-                                .key(format!("preview-block-{block_id}"))
-                                .w_full()
-                                .child(inner);
+                            let preview_block_key = match pane_slot {
+                                Some(pane) => {
+                                    format!(
+                                        "{}-{doc_tab_id}-preview-block-{block_id}",
+                                        pane.key_tag()
+                                    )
+                                }
+                                None => format!("preview-block-{block_id}"),
+                            };
+                            let mut content = col().key(preview_block_key).w_full().child(inner);
                             if block_selected {
                                 content = content.child(
                                     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -4403,12 +4431,9 @@ pub(crate) fn markdown_document_with_options(
                                         .w_full()
                                         .self_center()
                                         .on_layout_tx(move |s: &mut State, rect, tx| {
-                                            if s.active_tab().id != doc_tab_id {
-                                                tx.live_only();
-                                                return;
-                                            }
-                                            let changed =
-                                                s.active_document_mut().is_some_and(|doc| {
+                                            let changed = s
+                                                .document_by_tab_id_mut(doc_tab_id)
+                                                .is_some_and(|doc| {
                                                     let doc_y = rect[1] - doc.canvas_y;
                                                     let doc_y_changed =
                                                         doc.block_doc_y.get(&block_id).is_none_or(
@@ -4507,6 +4532,7 @@ pub(crate) fn preview_content(
         drawer_spring,
         "content-pane",
         false,
+        None,
     )
 }
 
@@ -4519,9 +4545,16 @@ pub(crate) fn preview_content_with_options(
     pane_w: f32,
     layout: PreviewLayoutSpec,
     drawer_spring: Spring,
-    pane_key: &'static str,
+    pane_key: impl Into<String>,
     read_only: bool,
+    pane_slot: Option<ActivePane>,
 ) -> El {
+    let scope_key = |base: &str| -> String {
+        match pane_slot {
+            Some(pane) => format!("{}-{tab_id}-{base}", pane.key_tag()),
+            None => base.to_owned(),
+        }
+    };
     let prose_width = layout.prose_width;
     let gutter_w = crate::ui::gutter_width(k);
     let (extra_right, prose_w) = if read_only {
@@ -4559,7 +4592,7 @@ pub(crate) fn preview_content_with_options(
     let press_hit_kit = k.clone();
     let hit_rich_style = rich_style_for_kit(k);
     col()
-        .key(pane_key)
+        .key(pane_key.into())
         .motion(drawer_spring)
         .grow(1.0)
         .min_w(0.0)
@@ -4567,7 +4600,7 @@ pub(crate) fn preview_content_with_options(
         .fill(k.c.page)
         .child(
             col()
-                .key("document-scroll")
+                .key(scope_key("document-scroll"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -5002,13 +5035,16 @@ pub(crate) fn preview_content_with_options(
                 })
                 .child(
                     col()
-                        .key("document-canvas")
+                        .key(scope_key("document-canvas"))
                         .w_full()
                         .pl(24.0)
                         .pr(24.0 + extra_right)
                         .py(vertical_pad)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.active_document_mut()
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if let Some(pane) = pane_slot {
+                                s.focus_pane(pane);
+                            }
+                            if let Some(doc) = s.document_by_tab_id_mut(tab_id)
                                 && doc.selection.is_some()
                             {
                                 doc.selection = None;
@@ -5018,10 +5054,6 @@ pub(crate) fn preview_content_with_options(
                             }
                         })
                         .on_layout_tx(move |s: &mut State, rect, tx| {
-                            if s.active_tab().id != tab_id {
-                                tx.live_only();
-                                return;
-                            }
                             let viewport_h =
                                 s.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
                             let preview_text_scale = s.effective_text_scale();
@@ -5029,7 +5061,7 @@ pub(crate) fn preview_content_with_options(
                             let mut synced_split = false;
                             let active_prose_width = s.appearance.prose_width;
                             let active_line_height = s.appearance.line_height;
-                            let changed = s.active_document_mut().is_some_and(|doc| {
+                            let changed = s.document_by_tab_id_mut(tab_id).is_some_and(|doc| {
                                 let scale_changed = doc.sync_layout_metrics(
                                     preview_text_scale,
                                     active_prose_width,
@@ -5039,7 +5071,7 @@ pub(crate) fn preview_content_with_options(
                                 if y_changed {
                                     doc.canvas_y = rect[1];
                                     doc.prune_offscreen_layout_caches(viewport_h);
-                                    if doc.mode == DocumentMode::Split {
+                                    if pane_slot.is_none() && doc.mode == DocumentMode::Split {
                                         synced_split = doc.sync_source_scroll_from_preview(now, tx);
                                     }
                                 }
@@ -5062,23 +5094,29 @@ pub(crate) fn preview_content_with_options(
                         .child({
                             let mut col_el = apply_optional_max_w(
                                 col()
-                                    .key("markdown-column")
+                                    .key(scope_key("markdown-column"))
                                     .w_full()
                                     .self_center()
                                     .motion(drawer_spring)
                                     .child(markdown_document_with_options(
                                         document, tab_id, lang, k, prose_w, layout, read_only,
+                                        pane_slot,
                                     )),
                                 column_max_w,
                             );
                             if read_only {
-                                col_el = col_el.child(
-                                    el().key("split-preview-readonly-shield")
-                                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                                        .hit()
-                                        .fill(Color::TRANSPARENT)
-                                        .a11y_hidden(),
-                                );
+                                let mut shield = el()
+                                    .key(scope_key("split-preview-readonly-shield"))
+                                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                    .hit()
+                                    .fill(Color::TRANSPARENT)
+                                    .a11y_hidden();
+                                if let Some(pane) = pane_slot {
+                                    shield = shield.on_press(move |s: &mut State, _tx: &mut Tx| {
+                                        s.focus_pane(pane);
+                                    });
+                                }
+                                col_el = col_el.child(shield);
                             }
                             col_el
                         }),
@@ -5090,6 +5128,7 @@ pub(crate) fn preview_content_with_options(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn source_content(
     document: &OpenDocument,
+    tab_id: u64,
     lang: Language,
     k: &Kit,
     height: f32,
@@ -5100,6 +5139,7 @@ pub(crate) fn source_content(
 ) -> El {
     source_content_with_key(
         document,
+        tab_id,
         lang,
         k,
         height,
@@ -5107,6 +5147,7 @@ pub(crate) fn source_content(
         drawer_spring,
         reduced_motion,
         "content-pane",
+        None,
         wikilink_popup,
     )
 }
@@ -5114,15 +5155,23 @@ pub(crate) fn source_content(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn source_content_with_key(
     document: &OpenDocument,
+    tab_id: u64,
     lang: Language,
     k: &Kit,
     height: f32,
     typewriter_mode: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
-    pane_key: &'static str,
+    pane_key: impl Into<String>,
+    pane_slot: Option<ActivePane>,
     wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
 ) -> El {
+    let scope_key = |base: &str| -> String {
+        match pane_slot {
+            Some(pane) => format!("{}-{tab_id}-{base}", pane.key_tag()),
+            None => base.to_owned(),
+        }
+    };
     let t = strings(lang);
     let c = &k.c;
     let metrics = k
@@ -5136,7 +5185,7 @@ pub(crate) fn source_content_with_key(
     let max_inner = (height - 2.0 * padding).max(line);
     let min_inner = (28.0 * line).max(min_height - 2.0 * padding).min(max_inner);
     let mut field = text_input(&document.edit, style)
-        .key("input")
+        .key(scope_key("input"))
         .color(c.text_base)
         .rich_style(rich_style_for_kit(k))
         .placeholder(t.markdown_placeholder, c.text_faint)
@@ -5144,33 +5193,48 @@ pub(crate) fn source_content_with_key(
         .label(t.markdown_source)
         .description_static(t.source_editor_a11y_description)
         .w_full()
-        .on_edit(|s: &mut State| {
+        .on_edit(move |s: &mut State| {
+            if let Some(pane) = pane_slot {
+                s.focus_pane(pane);
+            }
             let doc = s
-                .active_document_mut()
+                .document_by_tab_id_mut(tab_id)
                 .expect("source editor requires an open document");
             doc.ensure_source_snapshot();
             &mut doc.edit
         })
-        .on_focus_change(|s: &mut State, focused, tx| {
-            if let Some(doc) = s.active_document_mut() {
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            if focused && let Some(pane) = pane_slot {
+                s.focus_pane(pane);
+            }
+            if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
                 doc.edit.focused = focused;
             }
             if focused {
                 s.sync_typewriter_scroll(tx);
             }
         })
-        .on_input_change(|s: &mut State, tx| {
-            if let Some(document) = s.active_document_mut() {
+        .on_input_change(move |s: &mut State, tx| {
+            if let Some(pane) = pane_slot {
+                s.focus_pane(pane);
+            }
+            if let Some(document) = s.document_by_tab_id_mut(tab_id) {
                 document.commit_source_snapshot_with_tx(tx);
             }
             s.sync_typewriter_scroll(tx);
         })
-        .on_input_paste(|s: &mut State, content, tx| {
+        .on_input_paste(move |s: &mut State, content, tx| {
+            if let Some(pane) = pane_slot {
+                s.focus_pane(pane);
+            }
             let handled = handle_source_input_paste(s, content, tx);
             s.sync_typewriter_scroll(tx);
             handled
         })
-        .on_input_key(|s: &mut State, ev, tx| {
+        .on_input_key(move |s: &mut State, ev, tx| {
+            if let Some(pane) = pane_slot {
+                s.focus_pane(pane);
+            }
             let handled = handle_source_input_key(s, ev, tx);
             s.sync_typewriter_scroll(tx);
             handled
@@ -5198,18 +5262,19 @@ pub(crate) fn source_content_with_key(
     if !reduced_motion {
         field = field.animate_edit_layout();
     }
-    field = field.on_layout_tx(|s: &mut State, rect, tx| {
+    field = field.on_layout_tx(move |s: &mut State, rect, tx| {
         let now = tx.clock();
-        let synced = s.active_document_mut().is_some_and(|doc| {
-            if doc.mode != DocumentMode::Split {
-                return false;
-            }
-            let Some(origin_y) = doc.source_scroll_origin_y else {
-                return false;
-            };
-            let scroll_y = (origin_y - rect[1]).max(0.0);
-            doc.sync_preview_scroll_from_source(scroll_y, now, tx)
-        });
+        let synced = pane_slot.is_none()
+            && s.document_by_tab_id_mut(tab_id).is_some_and(|doc| {
+                if doc.mode != DocumentMode::Split {
+                    return false;
+                }
+                let Some(origin_y) = doc.source_scroll_origin_y else {
+                    return false;
+                };
+                let scroll_y = (origin_y - rect[1]).max(0.0);
+                doc.sync_preview_scroll_from_source(scroll_y, now, tx)
+            });
         if !synced {
             tx.live_only();
         }
@@ -5225,7 +5290,7 @@ pub(crate) fn source_content_with_key(
         field
     };
     let viewport = col()
-        .key("source-scroll")
+        .key(scope_key("source-scroll"))
         .w_full()
         .shrink()
         .min_h(min_inner)
@@ -5233,8 +5298,9 @@ pub(crate) fn source_content_with_key(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .on_layout_tx(|s: &mut State, rect, tx| {
-            if let Some(doc) = s.active_document_mut()
+        .on_layout_tx(move |s: &mut State, rect, tx| {
+            if pane_slot.is_none()
+                && let Some(doc) = s.document_by_tab_id_mut(tab_id)
                 && doc.mode == DocumentMode::Split
                 && doc
                     .source_scroll_origin_y
@@ -5248,7 +5314,7 @@ pub(crate) fn source_content_with_key(
     let scrolled = ScrollBar::scroll_bar(viewport, k);
     let field_metrics = k.metrics.field.unwrap_or_else(|| FieldMetrics::kit(k));
     let shell = col()
-        .key("source-editor")
+        .key(scope_key("source-editor"))
         .role("textbox")
         .description_static(t.source_editor_a11y_description)
         .w_full()
@@ -5266,8 +5332,9 @@ pub(crate) fn source_content_with_key(
     } else {
         k.elevate(shell, k.elevation.input())
     };
+    let top_pad = if pane_slot.is_some() { 12.0 } else { 48.0 };
     let mut pane = col()
-        .key(pane_key)
+        .key(pane_key.into())
         .motion(drawer_spring)
         .grow(1.0)
         .min_w(0.0)
@@ -5278,14 +5345,14 @@ pub(crate) fn source_content_with_key(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .pt(48.0)
+                .pt(top_pad)
                 .px(18.0)
                 .pb(18.0)
                 .child(shell),
         );
     if document.edit.focused {
         let hint_pill = row()
-            .key("source-editor-exit-hint-pill")
+            .key(scope_key("source-editor-exit-hint-pill"))
             .pin(Some(54.0), Some(15.0), None, None)
             .px(8.0)
             .py(4.0)
@@ -5295,7 +5362,7 @@ pub(crate) fn source_content_with_key(
             .border(1.0, control_border(k))
             .child(
                 text(t.source_editor_exit_hint)
-                    .key("source-editor-exit-hint")
+                    .key(scope_key("source-editor-exit-hint"))
                     .font(k.text(TextStyle::new(11.0, 400.0).lh(14.0)))
                     .color(c.text_muted),
             );

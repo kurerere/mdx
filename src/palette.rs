@@ -83,6 +83,8 @@ impl PaletteStateFingerprint {
 
         let mut tabs_hasher = FnvHasher::new();
         s.active.hash(&mut tabs_hasher);
+        s.secondary_tab_id.hash(&mut tabs_hasher);
+        s.focused_pane.hash(&mut tabs_hasher);
         s.tabs.len().hash(&mut tabs_hasher);
         for tab in &s.tabs {
             tab.id.hash(&mut tabs_hasher);
@@ -814,7 +816,7 @@ pub(crate) fn palette_items(
                             title,
                             subtitle,
                             is_dirty: doc.is_dirty(),
-                            is_active: tab_idx == s.active,
+                            is_active: tab_idx == s.focused_tab_index(),
                         })
                     }
                     FileCandidateRef::Recent(recent_idx) => {
@@ -850,13 +852,8 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
             s.command_palette = None;
             s.clear_overlay_focus(OverlayKind::CommandPalette);
             if tab_idx < s.tabs.len() {
-                s.tab_context_menu = None;
-                s.outline_drag = None;
-                s.outline_minimap_open = false;
-                s.commit_active_document_block();
-                s.active = tab_idx;
-                s.sync_active_document_text_scale();
-                s.sync_auto_folder_root();
+                let id = s.tabs[tab_idx].key_id();
+                s.select_tab_by_id(&id);
                 if let Some((target, keyboard)) = s.fallback_focus_target() {
                     s.focus_validated_target(target, keyboard, tx);
                 }

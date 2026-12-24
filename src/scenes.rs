@@ -70,6 +70,29 @@ fn load_scene_doc(s: &mut State) {
     s.next_tab_id = 2;
 }
 
+fn load_dual_pane_docs(s: &mut State) {
+    load_scene_doc(s);
+    let notes_md = concat!(
+        "# Architecture Notes\n\n",
+        "Side-by-side editing lets you compare two documents without leaving the window.\n\n",
+        "## Highlights\n\n",
+        "- Independent Preview and Source modes per pane\n",
+        "- Draggable split divider with minimum pane width clamping\n",
+        "- Flat tab strip with single-window session persistence\n\n",
+        "```rust\n",
+        "state.open_tab_to_side(tab_id);\n",
+        "state.swap_split_panes();\n",
+        "```\n",
+    )
+    .to_owned();
+    let mut secondary_doc = OpenDocument::file(notes_md, PathBuf::from("NOTES.md"));
+    secondary_doc.switch_to_source();
+    let secondary_id = s.next_tab_id;
+    s.next_tab_id += 1;
+    s.tabs.push(Tab::document(secondary_id, secondary_doc));
+    s.open_tab_to_side(secondary_id);
+}
+
 pub(crate) type SceneEntry = (&'static str, fn(&mut State));
 
 pub(crate) fn app_scenes() -> &'static [SceneEntry] {
@@ -95,6 +118,16 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             if let Some(doc) = s.active_document_mut() {
                 doc.switch_to_split();
             }
+        }),
+        ("dual-pane", |s| {
+            load_dual_pane_docs(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Light;
+        }),
+        ("dual-pane-dark", |s| {
+            load_dual_pane_docs(s);
+            s.appearance.language = Language::En;
+            s.appearance.theme = Theme::Dark;
         }),
         ("en", |s| {
             load_scene_doc(s);
