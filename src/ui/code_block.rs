@@ -93,19 +93,24 @@ pub(crate) fn wrap_code_frame(
     let collapsible = !is_mermaid && lines > COLLAPSE_LINE_COUNT;
 
     let copy_label = if copied { t.copied } else { t.copy };
-    let copy = Button::new(copy_label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if let Some(document) = s.active_document_mut()
-                && let Some(edit) = find_code_block_mut(&mut document.blocks, block_id)
-            {
-                tx.copy(&edit.text);
-                document.copied_block = Some(block_id);
-            }
-        })
-        .build(k)
-        .key(format!("copy-code-{index}"));
+    let copy = crate::ui::block_copy_with_status(
+        Button::new(copy_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(document) = s.active_document_mut()
+                    && let Some(edit) = find_code_block_mut(&mut document.blocks, block_id)
+                {
+                    tx.copy(&edit.text);
+                    document.copied_block = Some(block_id);
+                }
+            })
+            .build(k)
+            .key(format!("copy-code-{index}")),
+        format!("copy-code-status-{block_id}"),
+        copied,
+        t.copied,
+    );
 
     let mut controls = row().center_y().gap(4.0);
     if is_mermaid {
@@ -424,26 +429,32 @@ pub(crate) fn render_code_editor_card(
     let fill = palette.fill;
     let hairline = palette.hairline;
     let copy_label = if copied { t.copied } else { t.copy };
-    let copy_btn = Button::new(copy_label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if let Some(document) = s.active_document_mut()
-                && let Some(edit) = find_code_block_mut(&mut document.blocks, block_id)
-            {
-                tx.copy(&edit.text);
-                document.copied_block = Some(block_id);
-            }
-        })
-        .build(k)
-        .key(format!("copy-code-{code_index}"));
+    let copy_btn = crate::ui::block_copy_with_status(
+        Button::new(copy_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if let Some(document) = s.active_document_mut()
+                    && let Some(edit) = find_code_block_mut(&mut document.blocks, block_id)
+                {
+                    tx.copy(&edit.text);
+                    document.copied_block = Some(block_id);
+                }
+            })
+            .build(k)
+            .key(format!("copy-code-{code_index}")),
+        format!("copy-code-status-{block_id}"),
+        copied,
+        t.copied,
+    );
     let finish_btn = Button::new(t.done)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press(|s: &mut State| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.clear_editor_focus();
             }
+            crate::ui::exit_block_editor_focus(tx, format!("code-block-{block_id}"));
         })
         .build(k)
         .key("finish-code-edit");
@@ -490,12 +501,13 @@ pub(crate) fn render_code_editor_card(
                 doc.commit_edit_snapshot(block_id, None, true);
             }
         })
-        .on_submit(|s: &mut State, _| {
+        .on_submit(move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
                 doc.clear_editor_focus();
             }
+            crate::ui::exit_block_editor_focus(tx, format!("code-block-{block_id}"));
         })
-        .on_key(|s: &mut State, ev, tx| {
+        .on_key(move |s: &mut State, ev, tx| {
             if ev.key == Key::Escape {
                 if let Some(doc) = s.active_document_mut() {
                     if doc.code_lang_picker.is_some() {
@@ -504,7 +516,7 @@ pub(crate) fn render_code_editor_card(
                     }
                     doc.clear_editor_focus();
                 }
-                tx.blur();
+                crate::ui::exit_block_editor_focus(tx, format!("code-block-{block_id}"));
                 true
             } else {
                 false

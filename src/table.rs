@@ -1148,6 +1148,7 @@ impl TableEditState {
         let new_id = self.alloc_row_id();
         self.row_revs.insert(new_r, 0);
         self.row_ids.insert(new_r, new_id);
+        self.bump_row_revs_from(new_r + 1);
         let mut invalidate_cache = false;
         if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
             if cached.cell_widths.len() + 1 == self.total_rows()
@@ -1184,6 +1185,7 @@ impl TableEditState {
         if r < self.row_ids.len() {
             self.row_ids.remove(r);
         }
+        self.bump_row_revs_from(r);
         let pad = 2.0 * CELL_PAD_X + CELL_TEXT_SLACK;
         let mut invalidate_cache = false;
         if let Some(cached) = self.cached_metrics.borrow_mut().as_mut() {
@@ -1480,6 +1482,34 @@ fn focus_active_table_cell(
         let key = table.focus_cell(block_id, ar, ac);
         doc.bump_block_rev(block_id);
         tx.focus(key, false);
+    }
+}
+
+fn apply_table_toolbar_edit(
+    s: &mut State,
+    tx: &mut rune::Tx,
+    block_id: u64,
+    refresh_layout: bool,
+    mutate: impl FnOnce(&mut TableEditState, Language) -> Option<String>,
+) {
+    let lang = s.appearance.language;
+    if let Some(doc) = s.active_document_mut() {
+        let snap = doc.snapshot_block_for_history(block_id);
+        let next = find_table_mut(&mut doc.blocks, block_id).and_then(|t| mutate(t, lang));
+        if let Some(key) = next {
+            doc.focused_block = Some(block_id);
+            doc.focused_table_toolbar = None;
+            if refresh_layout {
+                doc.table_cell_doc_rects.remove(&block_id);
+            }
+            doc.bump_block_rev(block_id);
+            if refresh_layout {
+                doc.refresh_block_metadata();
+            }
+            doc.mark_blocks_modified();
+            doc.record_block_history(snap, false);
+            tx.focus(key, false);
+        }
     }
 }
 
@@ -2334,7 +2364,7 @@ pub(crate) fn render_table_block(
     let sel_bg = k.alpha(c.border_focus, if k.dark { 0.26 } else { 0.17 });
     let whole_selected = table_sel == crate::selection::TableVisualSelection::WholeBlock;
     let outer_border = if whole_selected {
-        k.alpha(c.border_focus, if k.dark { 0.65 } else { 0.55 })
+        crate::ui::active_focus_border(k)
     } else {
         hairline
     };
@@ -2449,7 +2479,7 @@ pub(crate) fn render_table_block(
     struct TableRowVersion {
         table_layout_sig: u64,
         row_rev: u64,
-        positional_r: Option<usize>,
+        positional_r: usize,
         active_col: Option<usize>,
         active_edit_sig: Option<crate::ui::preview::EditVisualSig>,
         row_sel_bounds: Option<(usize, usize)>,
@@ -2584,7 +2614,7 @@ pub(crate) fn render_table_block(
     let header_version = TableRowVersion {
         table_layout_sig,
         row_rev: table.row_rev(0),
-        positional_r: Some(0),
+        positional_r: 0,
         active_col: header_active_col,
         active_edit_sig: header_active_col
             .and_then(|c_idx| table.headers.get(c_idx))
@@ -2646,7 +2676,7 @@ pub(crate) fn render_table_block(
         let row_version = TableRowVersion {
             table_layout_sig,
             row_rev: table.row_rev(r),
-            positional_r: (!is_windowed).then_some(r),
+            positional_r: r,
             active_col,
             active_edit_sig: active_col
                 .and_then(|c_idx| row_cells.get(c_idx))
@@ -2942,21 +2972,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-add-row"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .map(|t| t.insert_row_below(block_id));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
+                    Some(t.insert_row_below(block_id))
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -2966,22 +2984,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-add-col"),
             k,
             move |s, tx| {
-                let lang = s.appearance.language;
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .map(|t| t.insert_col_right(block_id, lang));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, lang| {
+                    Some(t.insert_col_right(block_id, lang))
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -2991,21 +2996,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-del-row"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .and_then(|t| t.delete_active_row(block_id));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
+                    t.delete_active_row(block_id)
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -3015,21 +3008,9 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-del-col"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let next = find_table_mut(&mut doc.blocks, block_id)
-                        .and_then(|t| t.delete_active_col(block_id));
-                    if let Some(key) = next {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.table_cell_doc_rects.remove(&block_id);
-                        doc.bump_block_rev(block_id);
-                        doc.refresh_block_metadata();
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
+                    t.delete_active_col(block_id)
+                });
             },
         ))
         .child(table_toolbar_button(
@@ -3039,52 +3020,46 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             nav_for("table-align-col"),
             k,
             move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let snap = doc.snapshot_block_for_history(block_id);
-                    let refocus = find_table_mut(&mut doc.blocks, block_id).map(|t| {
-                        t.cycle_active_col_align();
-                        t.focus_cell(block_id, t.active_cell.0, t.active_cell.1)
-                    });
-                    if let Some(key) = refocus {
-                        doc.focused_block = Some(block_id);
-                        doc.focused_table_toolbar = None;
-                        doc.bump_block_rev(block_id);
-                        doc.mark_blocks_modified();
-                        doc.record_block_history(snap, false);
-                        tx.focus(key, false);
-                    }
-                }
+                apply_table_toolbar_edit(s, tx, block_id, false, |t, _| {
+                    t.cycle_active_col_align();
+                    Some(t.focus_cell(block_id, t.active_cell.0, t.active_cell.1))
+                });
             },
         ))
-        .child(table_toolbar_button(
-            "table-copy",
-            if copied { t.copied } else { t.copy },
-            true,
-            nav_for("table-copy"),
-            k,
-            move |s, tx| {
-                if let Some(doc) = s.active_document_mut() {
-                    let clip = doc
-                        .blocks
-                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
-                            EditorBlock::Table { table, .. } => {
-                                Some(crate::selection::table_slice_clipboard(
-                                    table,
-                                    0,
-                                    table.total_rows() - 1,
-                                    0,
-                                    table.col_count() - 1,
-                                ))
-                            }
-                            _ => None,
-                        })
-                        .flatten();
-                    if let Some(clip) = clip {
-                        tx.copy_rich(clip);
-                        doc.copied_block = Some(block_id);
+        .child(crate::ui::block_copy_with_status(
+            table_toolbar_button(
+                "table-copy",
+                if copied { t.copied } else { t.copy },
+                true,
+                nav_for("table-copy"),
+                k,
+                move |s, tx| {
+                    if let Some(doc) = s.active_document_mut() {
+                        let clip = doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                                EditorBlock::Table { table, .. } => {
+                                    Some(crate::selection::table_slice_clipboard(
+                                        table,
+                                        0,
+                                        table.total_rows() - 1,
+                                        0,
+                                        table.col_count() - 1,
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .flatten();
+                        if let Some(clip) = clip {
+                            tx.copy_rich(clip);
+                            doc.copied_block = Some(block_id);
+                        }
                     }
-                }
-            },
+                },
+            ),
+            format!("table-copy-status-{block_id}"),
+            copied,
+            t.copied,
         ))
         .child(el().w(1.0).h(14.0).fill(hairline).a11y_hidden())
         .child(
@@ -4606,7 +4581,8 @@ mod tests {
             "typing in 500x8 table must rebuild only the active row ({cols} cells)"
         );
 
-        // 3. Inserting a row at row 1 does NOT bump trailing row_revs or rebuild unchanged trailing rows.
+        // 3. Inserting a row at row 1 keeps trailing row_ids stable, bumps trailing row_revs,
+        //    and rebuilds only the shifted mounted window (O(window_rows * cols), not all rows).
         let (trailing_ids_before, trailing_revs_before): (Vec<u64>, Vec<u64>) = {
             let doc = rt.state.active_document().expect("active document");
             doc.blocks
@@ -4618,6 +4594,14 @@ mod tests {
                 })
                 .unwrap()
         };
+        let expected_revs_after_insert: Vec<u64> = trailing_revs_before
+            .iter()
+            .map(|rev| rev.wrapping_add(1))
+            .collect();
+        let expected_revs_after_delete: Vec<u64> = trailing_revs_before
+            .iter()
+            .map(|rev| rev.wrapping_add(2))
+            .collect();
         reset_test_counters();
         rt.update(|s, tx| {
             let doc = s.active_document_mut().expect("active document");
@@ -4631,8 +4615,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let insert_builds = render_cell_wrap_calls();
         assert!(
-            insert_builds <= 3 * cols,
-            "insert_row_below at row 1 must not rebuild trailing rows; got {insert_builds} cell builds"
+            insert_builds > 3 * cols && insert_builds <= (initial_mounted_rows + 2) * cols,
+            "insert_row_below at row 1 must rebuild shifted mounted window rows (O(window_rows * cols)); got {insert_builds} cell builds (mounted={initial_mounted_rows}, total_rows={data_rows})"
         );
         {
             let doc = rt.state.active_document().expect("active document");
@@ -4646,14 +4630,15 @@ mod tests {
                         );
                         assert_eq!(
                             &table.row_revs[3..],
-                            trailing_revs_before.as_slice(),
-                            "trailing row_revs must not be bumped by insert_row_below"
+                            expected_revs_after_insert.as_slice(),
+                            "trailing row_revs must be bumped by insert_row_below"
                         );
                     }
                 });
         }
 
-        // 4. Deleting active row at row 2 does NOT bump trailing row_revs or rebuild unchanged trailing rows.
+        // 4. Deleting active row at row 2 keeps trailing row_ids stable, bumps trailing row_revs,
+        //    and rebuilds only the shifted mounted window (O(window_rows * cols), not all rows).
         reset_test_counters();
         rt.update(|s, tx| {
             let doc = s.active_document_mut().expect("active document");
@@ -4669,8 +4654,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let delete_builds = render_cell_wrap_calls();
         assert!(
-            delete_builds <= 2 * cols,
-            "delete_active_row near top must not rebuild trailing rows; got {delete_builds} cell builds"
+            delete_builds > 2 * cols && delete_builds <= (initial_mounted_rows + 2) * cols,
+            "delete_active_row near top must rebuild shifted mounted window rows (O(window_rows * cols)); got {delete_builds} cell builds (mounted={initial_mounted_rows}, total_rows={data_rows})"
         );
         {
             let doc = rt.state.active_document().expect("active document");
@@ -4684,8 +4669,8 @@ mod tests {
                         );
                         assert_eq!(
                             &table.row_revs[2..],
-                            trailing_revs_before.as_slice(),
-                            "trailing row_revs must not be bumped by delete_active_row"
+                            expected_revs_after_delete.as_slice(),
+                            "trailing row_revs must be bumped by delete_active_row"
                         );
                     }
                 });
@@ -4996,5 +4981,387 @@ mod tests {
             full_w > 1100.0,
             "Full table expected > 1100 (uncapped), got {full_w}"
         );
+    }
+
+    #[test]
+    fn windowed_table_row_insert_and_delete_update_shifted_row_indices_and_labels() {
+        fn find_a11y_node<'a>(
+            node: &'a serde_json::Value,
+            key: &str,
+        ) -> Option<&'a serde_json::Value> {
+            if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+                return Some(node);
+            }
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    if let Some(found) = find_a11y_node(child, key) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        fn find_a11y_row_containing<'a>(
+            node: &'a serde_json::Value,
+            cell_key: &str,
+        ) -> Option<&'a serde_json::Value> {
+            if node.get("role").and_then(|v| v.as_str()) == Some("row")
+                && find_a11y_node(node, cell_key).is_some()
+            {
+                return Some(node);
+            }
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for child in children {
+                    if let Some(found) = find_a11y_row_containing(child, cell_key) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        let _fonts = isolate_test_fonts();
+        let data_rows = TABLE_VIRTUALIZE_MIN_BODY_ROWS + 20;
+        let mut md = String::from("| Name | Role | Team |\n|:--|:--|:--|\n");
+        for r in 0..data_rows {
+            md.push_str(&format!("| name-{r} | role-{r} | team-{r} |\n"));
+        }
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            md,
+            std::path::PathBuf::from("windowed_a11y.md"),
+        ));
+        let block_id = state
+            .active_document()
+            .unwrap()
+            .blocks
+            .id_at(0)
+            .expect("table block");
+        {
+            let doc = state.active_document_mut().unwrap();
+            doc.focused_block = Some(block_id);
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                table.focus_cell(block_id, 2, 0);
+            }
+        }
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &State, _cx| {
+                let k = crate::kit(false);
+                let rich = RichStyle::default();
+                let Some(doc) = s.active_document() else {
+                    return el();
+                };
+                let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                let focused = doc.focused_block == Some(block_id);
+                let mounted_window = doc.table_body_windows.get(&block_id).copied();
+                doc.blocks
+                    .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                        EditorBlock::Table { table, .. } => render_table_block(
+                            s.active_tab().id,
+                            block_id,
+                            block_rev,
+                            table,
+                            rich,
+                            focused,
+                            crate::selection::TableVisualSelection::None,
+                            &[],
+                            760.0,
+                            crate::settings::ProseWidth::Standard,
+                            Some(TableViewport {
+                                canvas_y: 48.0,
+                                viewport_h: 700.0,
+                                table_top_doc_y: 0.0,
+                                scale: 1.0,
+                                mounted_window,
+                            }),
+                            Language::En,
+                            &k,
+                        ),
+                        _ => el(),
+                    })
+                    .unwrap_or_else(el)
+            },
+            (900.0, 700.0),
+            rune::Env::default(),
+        );
+
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        let (row1_id, row3_id, row4_id, row1_rev_before) = {
+            let doc = rt.state.active_document().expect("active document");
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                    EditorBlock::Table { table, .. } => (
+                        table.row_id(1),
+                        table.row_id(3),
+                        table.row_id(4),
+                        table.row_rev(1),
+                    ),
+                    _ => panic!("expected table"),
+                })
+                .unwrap()
+        };
+
+        let row1_c0_key = format!("table-{block_id}-row-{row1_id}-cell-0");
+        let row3_c0_key = format!("table-{block_id}-row-{row3_id}-cell-0");
+        let row3_c1_key = format!("table-{block_id}-row-{row3_id}-cell-1");
+        let row4_c0_key = format!("table-{block_id}-row-{row4_id}-cell-0");
+
+        let find_el_label = |rt: &rune::Runtime<State>, key: &str| -> Option<String> {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.label)
+        };
+
+        // Baseline before row mutations.
+        let a11y_before = rt.accessibility_json();
+        assert_eq!(
+            find_a11y_node(&a11y_before, &row1_c0_key).unwrap()["rowIndex"],
+            2
+        );
+        assert_eq!(
+            find_a11y_row_containing(&a11y_before, &row1_c0_key).unwrap()["rowIndex"],
+            2
+        );
+        assert_eq!(
+            find_el_label(&rt, &row1_c0_key).as_deref(),
+            Some("Row 2, Name, column 1")
+        );
+        assert_eq!(
+            find_a11y_node(&a11y_before, &row3_c0_key).unwrap()["rowIndex"],
+            4
+        );
+        assert_eq!(
+            find_a11y_row_containing(&a11y_before, &row3_c0_key).unwrap()["rowIndex"],
+            4
+        );
+        assert_eq!(
+            find_el_label(&rt, &row3_c0_key).as_deref(),
+            Some("Row 4, Name, column 1")
+        );
+        assert_eq!(
+            find_a11y_node(&a11y_before, &row4_c0_key).unwrap()["rowIndex"],
+            5
+        );
+        assert_eq!(
+            find_el_label(&rt, &row4_c0_key).as_deref(),
+            Some("Row 5, Name, column 1")
+        );
+
+        // Insert a row below row 2: row 3 shifts to r=4 (1-based 5), row 4 shifts to r=5 (1-based 6).
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                let key = table.insert_row_below(block_id);
+                doc.focused_block = Some(block_id);
+                tx.focus(key, false);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let a11y_after_insert = rt.accessibility_json();
+        // Row above insertion stays unshifted and unbumped.
+        assert_eq!(
+            find_a11y_node(&a11y_after_insert, &row1_c0_key).unwrap()["rowIndex"],
+            2
+        );
+        assert_eq!(
+            find_el_label(&rt, &row1_c0_key).as_deref(),
+            Some("Row 2, Name, column 1")
+        );
+        {
+            let doc = rt.state.active_document().expect("active document");
+            doc.blocks
+                .with_block_by_id(block_id, doc.focused_block, |b| {
+                    if let EditorBlock::Table { table, .. } = b {
+                        assert_eq!(table.row_rev(1), row1_rev_before);
+                    }
+                });
+        }
+        // Shifted mounted rows expose updated rowIndex and cell labels.
+        let r3_after_insert = find_a11y_node(&a11y_after_insert, &row3_c0_key).unwrap();
+        assert_eq!(r3_after_insert["rowIndex"], 5);
+        assert_eq!(r3_after_insert["name"], "Row 5, Name, column 1");
+        assert_eq!(
+            find_a11y_row_containing(&a11y_after_insert, &row3_c0_key).unwrap()["rowIndex"],
+            5
+        );
+        assert_eq!(
+            find_el_label(&rt, &row3_c0_key).as_deref(),
+            Some("Row 5, Name, column 1")
+        );
+
+        let r4_after_insert = find_a11y_node(&a11y_after_insert, &row4_c0_key).unwrap();
+        assert_eq!(r4_after_insert["rowIndex"], 6);
+        assert_eq!(r4_after_insert["name"], "Row 6, Name, column 1");
+        assert_eq!(
+            find_a11y_row_containing(&a11y_after_insert, &row4_c0_key).unwrap()["rowIndex"],
+            6
+        );
+        assert_eq!(
+            find_el_label(&rt, &row4_c0_key).as_deref(),
+            Some("Row 6, Name, column 1")
+        );
+
+        // Delete active row (the newly inserted row at r=3): row 3 returns to r=3 (1-based 4),
+        // row 4 returns to r=4 (1-based 5).
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().expect("active document");
+            if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                let key = table
+                    .delete_active_row(block_id)
+                    .expect("delete active row");
+                doc.focused_block = Some(block_id);
+                tx.focus(key, false);
+            }
+            doc.bump_block_rev(block_id);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let a11y_after_delete = rt.accessibility_json();
+        // Row above deletion remains untouched.
+        assert_eq!(
+            find_a11y_node(&a11y_after_delete, &row1_c0_key).unwrap()["rowIndex"],
+            2
+        );
+        assert_eq!(
+            find_el_label(&rt, &row1_c0_key).as_deref(),
+            Some("Row 2, Name, column 1")
+        );
+        // Shifted mounted rows expose decremented rowIndex and cell labels.
+        let r3_c1_after_delete = find_a11y_node(&a11y_after_delete, &row3_c1_key).unwrap();
+        assert_eq!(r3_c1_after_delete["rowIndex"], 4);
+        assert_eq!(r3_c1_after_delete["name"], "Row 4, Role, column 2");
+        assert_eq!(
+            find_a11y_row_containing(&a11y_after_delete, &row3_c1_key).unwrap()["rowIndex"],
+            4
+        );
+        assert_eq!(
+            find_el_label(&rt, &row3_c1_key).as_deref(),
+            Some("Row 4, Role, column 2")
+        );
+
+        let r4_after_delete = find_a11y_node(&a11y_after_delete, &row4_c0_key).unwrap();
+        assert_eq!(r4_after_delete["rowIndex"], 5);
+        assert_eq!(r4_after_delete["name"], "Row 5, Name, column 1");
+        assert_eq!(
+            find_a11y_row_containing(&a11y_after_delete, &row4_c0_key).unwrap()["rowIndex"],
+            5
+        );
+        assert_eq!(
+            find_el_label(&rt, &row4_c0_key).as_deref(),
+            Some("Row 5, Name, column 1")
+        );
+    }
+
+    #[test]
+    fn row_mutations_at_last_row_and_header_preserve_row_revs_edge_cases() {
+        let mut table = build_mixed_table(50, 3);
+        let last_r = table.rows.len();
+        let _ = table.focus_cell(1, last_r, 0);
+        let revs_before = table.row_revs.clone();
+
+        // Inserting below the last body row bumps zero trailing rows.
+        let _ = table.insert_row_below(1);
+        assert_eq!(table.total_rows(), revs_before.len() + 1);
+        assert_eq!(&table.row_revs[..revs_before.len()], revs_before.as_slice());
+        assert_eq!(table.row_revs[revs_before.len()], 0);
+
+        // Deleting the last body row bumps zero trailing rows.
+        assert!(table.delete_active_row(1).is_some());
+        assert_eq!(table.row_revs, revs_before);
+
+        // Deleting from the header row returns None without mutating row_revs.
+        let _ = table.focus_cell(1, 0, 0);
+        assert!(table.delete_active_row(1).is_none());
+        assert_eq!(table.row_revs, revs_before);
+    }
+
+    #[test]
+    fn apply_table_toolbar_edit_handles_layout_refresh_and_noop_cases() {
+        let mut state = State::default();
+        state.open_document_in_tab(crate::document::OpenDocument::file(
+            "| H1 |\n|:--|\n| R1 |\n".into(),
+            std::path::PathBuf::from("toolbar-helper.md"),
+        ));
+        let block_id = state
+            .active_document()
+            .unwrap()
+            .blocks
+            .id_at(0)
+            .expect("table block");
+        let mut tx = rune::Tx::default();
+
+        // Seed cached cell rects and toolbar focus.
+        {
+            let doc = state.active_document_mut().unwrap();
+            let mut rects = crate::document::TableLayoutRects::default();
+            rects.record_cell(0, 0, [0.0, 0.0, 120.0, 28.0]);
+            doc.table_cell_doc_rects.insert(block_id, rects);
+            doc.focused_table_toolbar = Some(block_id);
+        }
+
+        // 1. No-op mutation (returning None) skips all side effects.
+        let rev_before = state
+            .active_document()
+            .unwrap()
+            .block_revs
+            .get(&block_id)
+            .copied()
+            .unwrap_or(0);
+        apply_table_toolbar_edit(&mut state, &mut tx, block_id, true, |t, _| {
+            t.delete_active_row(block_id)
+        });
+        {
+            let doc = state.active_document().unwrap();
+            assert_eq!(
+                doc.block_revs.get(&block_id).copied().unwrap_or(0),
+                rev_before
+            );
+            assert!(doc.table_cell_doc_rects.contains_key(&block_id));
+            assert_eq!(doc.focused_table_toolbar, Some(block_id));
+            assert!(!doc.is_dirty());
+            assert!(!doc.history.has_undo());
+        }
+
+        // 2. Non-layout edit (refresh_layout = false) preserves cached cell rects,
+        //    bumps block rev, clears toolbar focus, and records undoable history.
+        apply_table_toolbar_edit(&mut state, &mut tx, block_id, false, |t, _| {
+            t.cycle_active_col_align();
+            Some(t.focus_cell(block_id, t.active_cell.0, t.active_cell.1))
+        });
+        let rev_after_align = {
+            let doc = state.active_document().unwrap();
+            let rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+            assert!(rev > rev_before);
+            assert!(doc.table_cell_doc_rects.contains_key(&block_id));
+            assert_eq!(doc.focused_block, Some(block_id));
+            assert_eq!(doc.focused_table_toolbar, None);
+            assert!(doc.is_dirty());
+            assert!(doc.history.has_undo());
+            rev
+        };
+
+        // 3. Structural edit (refresh_layout = true) clears cached cell rects,
+        //    refreshes block metadata, and bumps block rev.
+        let height_before = state.active_document().unwrap().cached_row_heights[0];
+        apply_table_toolbar_edit(&mut state, &mut tx, block_id, true, |t, _| {
+            Some(t.insert_row_below(block_id))
+        });
+        {
+            let doc = state.active_document().unwrap();
+            assert!(doc.block_revs.get(&block_id).copied().unwrap_or(0) > rev_after_align);
+            assert!(!doc.table_cell_doc_rects.contains_key(&block_id));
+            assert!(doc.cached_row_heights[0] > height_before);
+            assert_eq!(doc.focused_block, Some(block_id));
+            assert_eq!(doc.focused_table_toolbar, None);
+        }
     }
 }
