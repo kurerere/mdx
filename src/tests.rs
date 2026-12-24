@@ -41006,6 +41006,264 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn files_sidebar_inline_edit_already_exists_recovery_for_create_and_rename() {
+        let dir = make_temp_test_dir("sidebar-inline-exists");
+        let existing_file = dir.join("existing.md");
+        let existing_dir = dir.join("existing-dir");
+        let rename_me = dir.join("rename-me.md");
+        std::fs::write(&existing_file, "# Existing\n").unwrap();
+        std::fs::create_dir(&existing_dir).unwrap();
+        std::fs::write(&rename_me, "# Rename Me\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // CreateFile: AlreadyExists keeps inline editor open with error and recovers on retry.
+        let mut committed = true;
+        let mut rev_before = 0;
+        rt.update(|s, tx| {
+            s.start_inline_create_file(dir.clone(), "files-new-file".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                rev_before = edit.rev;
+                edit.edit = rune::TextEdit::new("existing.md");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(!committed);
+        assert!(rt.state.errors.is_empty());
+        assert_eq!(
+            rt.state.folder_tree.pending_inline_create,
+            Some((dir.clone(), false))
+        );
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("CreateFile inline edit should stay open on AlreadyExists");
+            assert_eq!(
+                edit.error,
+                Some(crate::folder_tree::FileNameValidationError::AlreadyExists)
+            );
+            assert_eq!(edit.rev, rev_before.wrapping_add(1));
+        }
+
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("created.md");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(committed);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(rt.state.folder_tree.pending_inline_create.is_none());
+        let created_file = dir.join("created.md");
+        assert!(created_file.is_file());
+        assert_eq!(
+            open_document(&rt.state).path(),
+            Some(created_file.as_path())
+        );
+
+        // CreateFolder: AlreadyExists keeps inline editor open with error and recovers on retry.
+        rt.update(|s, tx| {
+            s.start_inline_create_folder(dir.clone(), "files-new-folder".to_owned(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                rev_before = edit.rev;
+                edit.edit = rune::TextEdit::new("existing-dir");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(!committed);
+        assert!(rt.state.errors.is_empty());
+        assert_eq!(
+            rt.state.folder_tree.pending_inline_create,
+            Some((dir.clone(), true))
+        );
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("CreateFolder inline edit should stay open on AlreadyExists");
+            assert_eq!(
+                edit.error,
+                Some(crate::folder_tree::FileNameValidationError::AlreadyExists)
+            );
+            assert_eq!(edit.rev, rev_before.wrapping_add(1));
+        }
+
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("created-dir");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(committed);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(rt.state.folder_tree.pending_inline_create.is_none());
+        assert!(dir.join("created-dir").is_dir());
+
+        // Rename: AlreadyExists keeps inline editor open with error and recovers on retry.
+        let rename_key = format!("tree-file-{}", rename_me.display());
+        rt.update(|s, tx| {
+            s.start_inline_rename(rename_me.clone(), false, rename_key.clone(), tx);
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                rev_before = edit.rev;
+                edit.edit = rune::TextEdit::new("existing.md");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(!committed);
+        assert!(rt.state.errors.is_empty());
+        {
+            let edit = rt
+                .state
+                .file_tree_inline_edit
+                .as_ref()
+                .expect("Rename inline edit should stay open on AlreadyExists");
+            assert_eq!(
+                edit.error,
+                Some(crate::folder_tree::FileNameValidationError::AlreadyExists)
+            );
+            assert_eq!(edit.rev, rev_before.wrapping_add(1));
+        }
+
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("renamed-ok.md");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(committed);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(dir.join("renamed-ok.md").is_file());
+        assert!(!rename_me.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_sidebar_inline_edit_reports_file_tree_op_errors_for_create_and_rename() {
+        let dir = make_temp_test_dir("sidebar-inline-fs-err");
+        let vanishing = dir.join("vanishing.md");
+        std::fs::write(&vanishing, "# Vanishing\n").unwrap();
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.open_folder(&dir);
+        });
+        rt.state.folder_scan_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_folder_scans();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Rename: missing source triggers AppError::FileTreeOp with Rename op and source path.
+        let rename_key = format!("tree-file-{}", vanishing.display());
+        rt.update(|s, tx| {
+            s.start_inline_rename(vanishing.clone(), false, rename_key.clone(), tx);
+        });
+        std::fs::remove_file(&vanishing).unwrap();
+
+        let mut committed = true;
+        rt.update(|s, tx| {
+            if let Some(edit) = &mut s.file_tree_inline_edit {
+                edit.edit = rune::TextEdit::new("still-here.md");
+            }
+            committed = s.commit_file_tree_inline_edit(tx);
+        });
+        assert!(!committed);
+        assert!(rt.state.file_tree_inline_edit.is_none());
+        assert!(rt.state.errors.items().iter().any(|item| matches!(
+            &item.error,
+            crate::error::AppError::FileTreeOp {
+                op: crate::folder_tree::FileTreeOpKind::Rename,
+                path,
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            } if path == &vanishing
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let ro_dir = dir.join("readonly");
+            std::fs::create_dir(&ro_dir).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let probe = ro_dir.join(".probe");
+            let ro_enforced = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .is_err();
+            if !ro_enforced {
+                let _ = std::fs::remove_file(&probe);
+            } else {
+                // CreateFile in read-only directory reports AppError::FileTreeOp and clears state.
+                rt.state.errors.clear();
+                let blocked_file = ro_dir.join("blocked.md");
+                rt.update(|s, tx| {
+                    s.start_inline_create_file(ro_dir.clone(), "tree-dir-ro".to_owned(), tx);
+                    if let Some(edit) = &mut s.file_tree_inline_edit {
+                        edit.edit = rune::TextEdit::new("blocked.md");
+                    }
+                    committed = s.commit_file_tree_inline_edit(tx);
+                });
+                assert!(!committed);
+                assert!(rt.state.file_tree_inline_edit.is_none());
+                assert!(rt.state.folder_tree.pending_inline_create.is_none());
+                assert!(rt.state.errors.items().iter().any(|item| matches!(
+                    &item.error,
+                    crate::error::AppError::FileTreeOp {
+                        op: crate::folder_tree::FileTreeOpKind::CreateFile,
+                        path,
+                        kind: std::io::ErrorKind::PermissionDenied,
+                        ..
+                    } if path == &blocked_file
+                )));
+
+                // CreateFolder in read-only directory reports AppError::FileTreeOp and clears state.
+                rt.state.errors.clear();
+                let blocked_folder = ro_dir.join("blocked-dir");
+                rt.update(|s, tx| {
+                    s.start_inline_create_folder(ro_dir.clone(), "tree-dir-ro".to_owned(), tx);
+                    if let Some(edit) = &mut s.file_tree_inline_edit {
+                        edit.edit = rune::TextEdit::new("blocked-dir");
+                    }
+                    committed = s.commit_file_tree_inline_edit(tx);
+                });
+                assert!(!committed);
+                assert!(rt.state.file_tree_inline_edit.is_none());
+                assert!(rt.state.folder_tree.pending_inline_create.is_none());
+                assert!(rt.state.errors.items().iter().any(|item| matches!(
+                    &item.error,
+                    crate::error::AppError::FileTreeOp {
+                        op: crate::folder_tree::FileTreeOpKind::CreateFolder,
+                        path,
+                        kind: std::io::ErrorKind::PermissionDenied,
+                        ..
+                    } if path == &blocked_folder
+                )));
+            }
+
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn files_sidebar_delete_confirmation_keyboard_gating_dirty_detach_and_duplicate() {
         let dir = make_temp_test_dir("sidebar-delete-dup");
         let clean_path = dir.join("clean.md");

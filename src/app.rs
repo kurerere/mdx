@@ -7793,6 +7793,59 @@ impl State {
         true
     }
 
+    fn set_file_tree_inline_edit_error(&mut self, err: FileNameValidationError, tx: &mut Tx) {
+        if let Some(st) = &mut self.file_tree_inline_edit {
+            st.error = Some(err);
+            st.rev = st.rev.wrapping_add(1);
+        }
+        tx.focus("files-inline-edit", false);
+    }
+
+    fn handle_file_tree_inline_edit_fs_error(
+        &mut self,
+        op: FileTreeOpKind,
+        path: PathBuf,
+        clear_pending_create: bool,
+        err: std::io::Error,
+        tx: &mut Tx,
+    ) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            self.set_file_tree_inline_edit_error(FileNameValidationError::AlreadyExists, tx);
+        } else {
+            self.file_tree_inline_edit = None;
+            if clear_pending_create {
+                self.folder_tree.set_pending_inline_create(None);
+            }
+            self.push_error(AppError::file_tree_op(
+                op,
+                path,
+                err.kind(),
+                err.to_string(),
+            ));
+        }
+    }
+
+    fn finish_file_tree_inline_create(
+        &mut self,
+        parent_dir: &Path,
+        created_path: &Path,
+        is_dir: bool,
+        tx: &mut Tx,
+    ) {
+        self.file_tree_inline_edit = None;
+        self.folder_tree.set_pending_inline_create(None);
+        self.refresh_directory_and_tree(parent_dir);
+        if !is_dir && is_markdown_file(created_path) {
+            load_file(self, created_path);
+        }
+        let focus_key = if is_dir {
+            format!("tree-dir-{}", created_path.to_string_lossy())
+        } else {
+            format!("tree-file-{}", created_path.to_string_lossy())
+        };
+        self.focus_validated_target(focus_key, true, tx);
+    }
+
     pub(crate) fn commit_file_tree_inline_edit(&mut self, tx: &mut Tx) -> bool {
         let Some(root) = self.folder_tree.root.clone() else {
             self.file_tree_inline_edit = None;
@@ -7818,42 +7871,27 @@ impl State {
                 ) {
                     Ok(valid_name) => match create_named_file(&parent_dir, &valid_name) {
                         Ok(created_path) => {
-                            self.file_tree_inline_edit = None;
-                            self.folder_tree.set_pending_inline_create(None);
-                            self.refresh_directory_and_tree(&parent_dir);
-                            if is_markdown_file(&created_path) {
-                                load_file(self, &created_path);
-                            }
-                            let focus_key = format!("tree-file-{}", created_path.to_string_lossy());
-                            self.focus_validated_target(focus_key, true, tx);
+                            self.finish_file_tree_inline_create(
+                                &parent_dir,
+                                &created_path,
+                                false,
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                if let Some(st) = &mut self.file_tree_inline_edit {
-                                    st.error = Some(FileNameValidationError::AlreadyExists);
-                                    st.rev = st.rev.wrapping_add(1);
-                                }
-                                tx.focus("files-inline-edit", false);
-                            } else {
-                                self.file_tree_inline_edit = None;
-                                self.folder_tree.set_pending_inline_create(None);
-                                self.push_error(AppError::file_tree_op(
-                                    FileTreeOpKind::CreateFile,
-                                    parent_dir.join(&valid_name),
-                                    e.kind(),
-                                    e.to_string(),
-                                ));
-                            }
+                            self.handle_file_tree_inline_edit_fs_error(
+                                FileTreeOpKind::CreateFile,
+                                parent_dir.join(&valid_name),
+                                true,
+                                e,
+                                tx,
+                            );
                             false
                         }
                     },
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -7868,39 +7906,27 @@ impl State {
                 ) {
                     Ok(valid_name) => match create_named_subfolder(&parent_dir, &valid_name) {
                         Ok(created_path) => {
-                            self.file_tree_inline_edit = None;
-                            self.folder_tree.set_pending_inline_create(None);
-                            self.refresh_directory_and_tree(&parent_dir);
-                            let focus_key = format!("tree-dir-{}", created_path.to_string_lossy());
-                            self.focus_validated_target(focus_key, true, tx);
+                            self.finish_file_tree_inline_create(
+                                &parent_dir,
+                                &created_path,
+                                true,
+                                tx,
+                            );
                             true
                         }
                         Err(e) => {
-                            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                if let Some(st) = &mut self.file_tree_inline_edit {
-                                    st.error = Some(FileNameValidationError::AlreadyExists);
-                                    st.rev = st.rev.wrapping_add(1);
-                                }
-                                tx.focus("files-inline-edit", false);
-                            } else {
-                                self.file_tree_inline_edit = None;
-                                self.folder_tree.set_pending_inline_create(None);
-                                self.push_error(AppError::file_tree_op(
-                                    FileTreeOpKind::CreateFolder,
-                                    parent_dir.join(&valid_name),
-                                    e.kind(),
-                                    e.to_string(),
-                                ));
-                            }
+                            self.handle_file_tree_inline_edit_fs_error(
+                                FileTreeOpKind::CreateFolder,
+                                parent_dir.join(&valid_name),
+                                true,
+                                e,
+                                tx,
+                            );
                             false
                         }
                     },
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
@@ -7950,31 +7976,19 @@ impl State {
                                 true
                             }
                             Err(e) => {
-                                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                                    if let Some(st) = &mut self.file_tree_inline_edit {
-                                        st.error = Some(FileNameValidationError::AlreadyExists);
-                                        st.rev = st.rev.wrapping_add(1);
-                                    }
-                                    tx.focus("files-inline-edit", false);
-                                } else {
-                                    self.file_tree_inline_edit = None;
-                                    self.push_error(AppError::file_tree_op(
-                                        FileTreeOpKind::Rename,
-                                        path,
-                                        e.kind(),
-                                        e.to_string(),
-                                    ));
-                                }
+                                self.handle_file_tree_inline_edit_fs_error(
+                                    FileTreeOpKind::Rename,
+                                    path,
+                                    false,
+                                    e,
+                                    tx,
+                                );
                                 false
                             }
                         }
                     }
                     Err(err) => {
-                        if let Some(st) = &mut self.file_tree_inline_edit {
-                            st.error = Some(err);
-                            st.rev = st.rev.wrapping_add(1);
-                        }
-                        tx.focus("files-inline-edit", false);
+                        self.set_file_tree_inline_edit_error(err, tx);
                         false
                     }
                 }
