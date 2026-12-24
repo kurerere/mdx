@@ -3462,16 +3462,23 @@ pub fn settings_dialog(
         }
     };
 
-    let mut content = col()
-        .key("settings-content")
-        .role("tabpanel")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(section_body);
+    let section_label = match dialog.section {
+        SettingsSection::Appearance => t.appearance,
+        SettingsSection::General => t.general,
+        SettingsSection::Shortcuts => t.shortcuts,
+    };
+    let mut content = crate::ui::accessible_tabpanel(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(section_body),
+        "settings-content",
+        section_label,
+    );
     content = if is_narrow {
         content.w_full()
     } else {

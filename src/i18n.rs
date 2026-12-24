@@ -214,6 +214,12 @@ pub struct Strings {
     pub backlinks_open_folder_hint: &'static str,
     pub no_matching_notes: &'static str,
     pub wikilink_autocomplete_label: &'static str,
+    pub slash_menu_label: &'static str,
+    pub code_lang_list_label: &'static str,
+    pub format_toolbar_label: &'static str,
+    pub block_menu_label: &'static str,
+    pub search_results_label: &'static str,
+    pub release_notes_label: &'static str,
     pub open_folder: &'static str,
     pub open_folder_title: &'static str,
     pub new_file_in_folder: &'static str,
@@ -658,6 +664,12 @@ pub static ZH: Strings = Strings {
     backlinks_open_folder_hint: "打开文件夹中的文档以查看反向链接",
     no_matching_notes: "无匹配笔记",
     wikilink_autocomplete_label: "笔记链接补全",
+    slash_menu_label: "斜杠命令",
+    code_lang_list_label: "代码语言",
+    format_toolbar_label: "文本格式",
+    block_menu_label: "块操作",
+    search_results_label: "搜索结果",
+    release_notes_label: "更新日志",
     open_folder: "打开文件夹",
     open_folder_title: "打开文件夹",
     new_file_in_folder: "新建 Markdown 文件",
@@ -1120,6 +1132,12 @@ pub static EN: Strings = Strings {
     backlinks_open_folder_hint: "Open a note in a folder to see backlinks",
     no_matching_notes: "No matching notes",
     wikilink_autocomplete_label: "Wiki-link note suggestions",
+    slash_menu_label: "Slash commands",
+    code_lang_list_label: "Code languages",
+    format_toolbar_label: "Text formatting",
+    block_menu_label: "Block actions",
+    search_results_label: "Search results",
+    release_notes_label: "Release notes",
     open_folder: "Open Folder",
     open_folder_title: "Open Folder",
     new_file_in_folder: "New Markdown File",
@@ -1608,6 +1626,19 @@ pub fn wikilink_result_count(lang: Language, count: usize) -> String {
     }
 }
 
+pub fn slash_result_count(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("{count} 个匹配命令"),
+        Language::En => {
+            if count == 1 {
+                "1 matching command".to_owned()
+            } else {
+                format!("{count} matching commands")
+            }
+        }
+    }
+}
+
 pub(crate) fn link_target_error_message(
     lang: Language,
     err: &crate::document::LinkTargetError,
@@ -1733,6 +1764,13 @@ pub fn split_ratio_value_text(lang: Language, source_pct: u32) -> String {
     match lang {
         Language::Zh => format!("源码 {source}%，预览 {preview}%"),
         Language::En => format!("{source}% source, {preview}% preview"),
+    }
+}
+
+pub fn outline_width_value_text(lang: Language, px: u32) -> String {
+    match lang {
+        Language::Zh => format!("{px} 像素"),
+        Language::En => format!("{px} px"),
     }
 }
 
