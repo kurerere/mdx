@@ -2322,6 +2322,7 @@ pub(crate) fn render_table_block(
     table_sel: crate::selection::TableVisualSelection,
     find_ranges: &[(usize, usize, usize, usize, bool)],
     prose_w: f32,
+    prose_width: crate::settings::ProseWidth,
     viewport: Option<TableViewport>,
     lang: Language,
     k: &Kit,
@@ -2344,8 +2345,8 @@ pub(crate) fn render_table_block(
     };
 
     let cols = table.col_count();
-    let quantized_prose_w = crate::ui::quantize_preview_width(prose_w);
-    let avail_w = (quantized_prose_w.min(760.0) - 2.0 * TABLE_BORDER).max(160.0);
+    let quantized_prose_w = crate::ui::quantize_preview_width_for(prose_w, prose_width);
+    let avail_w = (quantized_prose_w - 2.0 * TABLE_BORDER).max(160.0);
     let dividers_w = cols.saturating_sub(1) as f32 * DIVIDER_W;
     let avail_cells_w = (avail_w - dividers_w).max(MIN_COL_WIDTH);
     let col_widths = measure_table_columns(
@@ -2369,7 +2370,7 @@ pub(crate) fn render_table_block(
             vp.canvas_y + vp.table_top_doc_y,
             vp.viewport_h,
             vp.scale,
-            quantized_prose_w.min(760.0),
+            quantized_prose_w,
             vp.mounted_window,
         );
         (win.start_r, win.end_r)
@@ -2846,13 +2847,17 @@ pub(crate) fn render_table_block(
             false
         })
         .w_full()
-        .max_w(760.0)
         .self_center()
         .radius(8.0)
         .fill(outer_fill)
         .border(TABLE_BORDER, outer_border)
         .clip_rounded(8.0)
         .child(scroll_area);
+    let table_container = if let Some(max_w) = prose_width.max_width() {
+        table_container.max_w(max_w)
+    } else {
+        table_container
+    };
     k.focus_ring(table_container, 2.0, 2.0)
 }
 
@@ -3620,6 +3625,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            crate::settings::ProseWidth::Standard,
                             None,
                             Language::En,
                             &k,
@@ -4144,6 +4150,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            crate::settings::ProseWidth::Standard,
                             None,
                             Language::En,
                             &k,
@@ -4318,6 +4325,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            crate::settings::ProseWidth::Standard,
                             None,
                             Language::En,
                             &k,
@@ -4515,6 +4523,7 @@ mod tests {
                                 crate::selection::TableVisualSelection::None,
                                 &find_table,
                                 760.0,
+                                crate::settings::ProseWidth::Standard,
                                 Some(vp),
                                 Language::En,
                                 &k,
@@ -4876,6 +4885,7 @@ mod tests {
                             crate::selection::TableVisualSelection::None,
                             &[],
                             760.0,
+                            crate::settings::ProseWidth::Standard,
                             Some(TableViewport {
                                 canvas_y: 48.0,
                                 viewport_h: 400.0,
@@ -4901,6 +4911,90 @@ mod tests {
         assert!(
             rt.find(&format!("table-{block_id}-spacer-bottom"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn render_table_block_honors_prose_width_presets() {
+        let md = "| Column A | Column B | Column C | Column D | Column E | Column F |\n\
+                  | --- | --- | --- | --- | --- | --- |\n\
+                  | Alpha value | Beta value | Gamma value | Delta value | Epsilon value | Zeta value |\n";
+
+        let measure_width = |prose_width: crate::settings::ProseWidth| -> f32 {
+            let mut state = State::default();
+            state.appearance.prose_width = prose_width;
+            state.open_document_in_tab(crate::document::OpenDocument::file(
+                md.to_owned(),
+                std::path::PathBuf::from("wide_table.md"),
+            ));
+            let block_id = state
+                .active_document()
+                .and_then(|d| d.blocks.id_at(0))
+                .expect("table block");
+            let mut rt = rune::Runtime::new(
+                state,
+                |s: &State, _cx| {
+                    let k = crate::kit(false);
+                    let rich = RichStyle::default();
+                    let Some(doc) = s.active_document() else {
+                        return el();
+                    };
+                    let prose_width = s.appearance.prose_width;
+                    let prose_w = prose_width.max_width().unwrap_or(1200.0);
+                    let block_id = doc.blocks.id_at(0).unwrap_or(1);
+                    let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                    doc.blocks
+                        .with_block_by_id(block_id, doc.focused_block, |b| match b {
+                            EditorBlock::Table { table, .. } => render_table_block(
+                                s.active_tab().id,
+                                block_id,
+                                block_rev,
+                                table,
+                                rich,
+                                false,
+                                crate::selection::TableVisualSelection::None,
+                                &[],
+                                prose_w,
+                                prose_width,
+                                None,
+                                Language::En,
+                                &k,
+                            ),
+                            _ => el(),
+                        })
+                        .unwrap_or_else(el)
+                },
+                (1400.0, 400.0),
+                rune::Env::default(),
+            );
+            rt.frame(0.0);
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(format!("rich-table-{block_id}").as_str()))
+                .map(|e| e.rect[2])
+                .expect("rendered table container")
+        };
+
+        let narrow_w = measure_width(crate::settings::ProseWidth::Narrow);
+        let standard_w = measure_width(crate::settings::ProseWidth::Standard);
+        let wide_w = measure_width(crate::settings::ProseWidth::Wide);
+        let full_w = measure_width(crate::settings::ProseWidth::Full);
+
+        assert!(
+            (narrow_w - 640.0).abs() <= 2.0,
+            "Narrow table expected ~640, got {narrow_w}"
+        );
+        assert!(
+            (standard_w - 760.0).abs() <= 2.0,
+            "Standard table expected ~760, got {standard_w}"
+        );
+        assert!(
+            (wide_w - 960.0).abs() <= 2.0,
+            "Wide table expected ~960, got {wide_w}"
+        );
+        assert!(
+            full_w > 1100.0,
+            "Full table expected > 1100 (uncapped), got {full_w}"
         );
     }
 }

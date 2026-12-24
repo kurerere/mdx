@@ -409,6 +409,7 @@ pub(crate) fn render_code_editor_card(
     edit: &TextEdit,
     code_index: usize,
     prose_w: f32,
+    prose_width: crate::settings::ProseWidth,
     k: &Kit,
     copied: bool,
     picker_open: bool,
@@ -453,7 +454,8 @@ pub(crate) fn render_code_editor_card(
         k,
     );
     let lines = edit.text.split('\n').take(24).count().clamp(3, 24);
-    let editor_w = (prose_w.min(760.0) - 1.0).max(120.0);
+    let width_cap = prose_width.max_width().unwrap_or(prose_w);
+    let editor_w = (prose_w.min(width_cap) - 1.0).max(120.0);
     let editor = CodeEditor::new(edit)
         .language_opt(language.map(str::to_owned))
         .style(TextStyle {
@@ -514,7 +516,6 @@ pub(crate) fn render_code_editor_card(
     let mut card = col()
         .key(format!("code-block-{block_id}"))
         .w_full()
-        .max_w(760.0)
         .self_center()
         .fill(fill)
         .border(0.5, hairline)
@@ -522,9 +523,12 @@ pub(crate) fn render_code_editor_card(
         .clip_rounded(8.0)
         .child(header)
         .child(editor);
+    if let Some(max_w) = prose_width.max_width() {
+        card = card.max_w(max_w);
+    }
 
     if is_mermaid && !edit.text.trim().is_empty() {
-        let max_diagram_w = (prose_w.min(760.0) - 2.0).max(240.0);
+        let max_diagram_w = (prose_w.min(width_cap) - 2.0).max(240.0);
         let live_preview = mermaid::render_mermaid_memo(
             format!("mermaid-live-preview-{block_id}"),
             block_id,

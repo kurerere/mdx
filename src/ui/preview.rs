@@ -4018,7 +4018,7 @@ pub(crate) fn markdown_document_with_options(
                                     doc.canvas_y + table_top_doc_y,
                                     viewport_h,
                                     text_scale,
-                                    crate::ui::quantize_preview_width(prose_w).min(760.0),
+                                    quantize_preview_width_for(prose_w, prose_width),
                                     mounted_window,
                                 );
                                 let vp = table::TableViewport {
@@ -4180,6 +4180,7 @@ pub(crate) fn markdown_document_with_options(
                                             edit,
                                             c_idx,
                                             prose_w,
+                                            prose_width,
                                             &row_kit,
                                             copied_here,
                                             lang_picker_here,
@@ -4283,6 +4284,7 @@ pub(crate) fn markdown_document_with_options(
                                         table_sel,
                                         &find_table,
                                         prose_w,
+                                        prose_width,
                                         table_viewport,
                                         lang,
                                         &row_kit,

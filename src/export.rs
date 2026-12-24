@@ -17,8 +17,7 @@ use crate::i18n::{
 };
 use crate::rich_md::{AlertKind, markdown_options};
 use crate::selection::sanitize_html_link_href;
-use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ThemePreset};
-use crate::ui::PROSE_MAX_WIDTH;
+use crate::settings::{DEFAULT_BASE_FONT, DEFAULT_CODE_FONT, ProseWidth, ThemePreset};
 use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -113,6 +112,7 @@ pub(crate) struct HtmlExportOptions {
     pub(crate) dark: bool,
     pub(crate) preset: ThemePreset,
     pub(crate) lang: Language,
+    pub(crate) prose_width: ProseWidth,
     pub(crate) base_font: String,
     pub(crate) code_font: String,
     pub(crate) include_outline: bool,
@@ -153,6 +153,7 @@ impl HtmlExportOptions {
             dark,
             preset,
             lang,
+            prose_width: ProseWidth::Standard,
             base_font: base_font
                 .map(sanitize_css_font_family)
                 .filter(|s| !s.is_empty())
@@ -174,6 +175,11 @@ impl HtmlExportOptions {
     pub(crate) fn with_preset(mut self, preset: ThemePreset) -> Self {
         self.preset = preset;
         self.dark = preset.is_dark();
+        self
+    }
+
+    pub(crate) fn with_prose_width(mut self, prose_width: ProseWidth) -> Self {
+        self.prose_width = prose_width;
         self
     }
 
@@ -1036,7 +1042,10 @@ fn render_outline_nav(headings: &[OutlineHeading], lang: Language) -> String {
 }
 
 fn build_export_css(options: &HtmlExportOptions) -> String {
-    let prose_w = PROSE_MAX_WIDTH as u32;
+    let prose_max_width_css = match options.prose_width.max_width() {
+        Some(w) => format!("{}px", w as u32),
+        None => "none".to_owned(),
+    };
     let tokens = options.preset.export_tokens();
     let (bg, surface, fg, fg_muted, border, soft_fill, code_bg, inline_code_bg, link, quote_border) = (
         tokens.bg,
@@ -1135,7 +1144,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       -webkit-font-smoothing: antialiased;
     }}
     .mdx-document {{
-      max-width: {prose_w}px;
+      max-width: {prose_max_width_css};
       margin: 0 auto;
       padding: 48px 24px 72px;
     }}
@@ -1423,7 +1432,7 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
         alert_caution_bg = alert_caution_bg,
         base_font = options.base_font,
         code_font = options.code_font,
-        prose_w = prose_w,
+        prose_max_width_css = prose_max_width_css,
     );
     if let Some(custom_css) = options.custom_css.as_deref()
         && !custom_css.trim().is_empty()
@@ -2650,6 +2659,7 @@ mod tests {
                     ThemePreset::Light
                 },
                 lang,
+                prose_width: ProseWidth::Standard,
                 base_font: DEFAULT_BASE_FONT.to_owned(),
                 code_font: DEFAULT_CODE_FONT.to_owned(),
                 include_outline: false,
@@ -3234,6 +3244,40 @@ mod tests {
                 }
                 other => panic!("expected BrowserTimeout with fallback HTML, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn build_export_css_honors_all_prose_width_presets() {
+        let default_opts = HtmlExportOptions::new("Default", false, Language::En, None, None);
+        assert_eq!(default_opts.prose_width, ProseWidth::Standard);
+        let default_css = build_export_css(&default_opts);
+        assert!(
+            default_css.contains(".mdx-document {\n      max-width: 760px;"),
+            "default export options must emit 760px max-width"
+        );
+
+        let cases = [
+            (ProseWidth::Narrow, "max-width: 640px;"),
+            (ProseWidth::Standard, "max-width: 760px;"),
+            (ProseWidth::Wide, "max-width: 960px;"),
+            (ProseWidth::Full, "max-width: none;"),
+        ];
+        for (preset, expected_rule) in cases {
+            let opts = HtmlExportOptions::new("Width", false, Language::En, None, None)
+                .with_prose_width(preset);
+            let css = build_export_css(&opts);
+            let expected_block = format!(".mdx-document {{\n      {expected_rule}");
+            assert!(
+                css.contains(&expected_block),
+                "preset {preset:?} expected `{expected_block}` in export CSS"
+            );
+            assert!(
+                css.contains(
+                    "@media print {\n      html, body {\n        -webkit-print-color-adjust: exact;\n        print-color-adjust: exact;\n        background: var(--mdx-bg);\n        color: var(--mdx-fg);\n      }\n      .mdx-document {\n        max-width: none;\n        padding: 0;\n      }"
+                ),
+                "preset {preset:?} must keep @media print max-width: none intact"
+            );
         }
     }
 }

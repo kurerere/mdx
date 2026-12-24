@@ -183,6 +183,7 @@ pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &
     header.child(left).child(controls)
 }
 
+#[cfg(test)]
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
 pub(crate) const GUTTER_WIDTH: f32 = 76.0;
 
@@ -521,6 +522,7 @@ pub(crate) fn quantize_width_bucket(width: f32, min_width: f32, max_width: f32) 
     (min_width + steps * PREVIEW_WIDTH_BUCKET).clamp(min_width, max_width)
 }
 
+#[cfg(test)]
 pub(crate) fn quantize_preview_width(prose_w: f32) -> f32 {
     quantize_width_bucket(prose_w, 200.0, PROSE_MAX_WIDTH)
 }

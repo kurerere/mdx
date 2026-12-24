@@ -47699,4 +47699,185 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             crate::i18n::footnote_ref_label(Language::Zh, "note")
         );
     }
+
+    #[test]
+    fn prose_width_propagates_to_tables_code_editors_mermaid_and_exports() {
+        let mut md = String::from(
+            "| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 | Col 6 |\n\
+             | --- | --- | --- | --- | --- | --- |\n",
+        );
+        for i in 0..(crate::table::TABLE_VIRTUALIZE_MIN_BODY_ROWS + 10) {
+            md.push_str(&format!(
+                "| row-{i}-alpha | row-{i}-beta | row-{i}-gamma | row-{i}-delta | row-{i}-epsilon | row-{i}-zeta |\n"
+            ));
+        }
+        md.push_str(
+            "\n```rust\nfn wide_example_function(alpha: usize, beta: usize) -> usize { alpha + beta }\n```\n\n\
+             ```mermaid\ngraph LR\n  A[Start] --> B[Middle] --> C[End]\n```\n",
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((1400.0, 900.0), 1.0);
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("prose_width_all.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.001);
+
+        let (table_id, code_id, mermaid_id) = {
+            let doc = open_document(&rt.state);
+            let mut table_id = None;
+            let mut code_id = None;
+            let mut mermaid_id = None;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).expect("block id");
+                doc.blocks.with_block(i, doc.focused_block, |b| match b {
+                    EditorBlock::Table { .. } => table_id = Some(id),
+                    EditorBlock::Code { language, .. } => {
+                        if crate::mermaid::is_mermaid_language(language.as_deref()) {
+                            mermaid_id = Some(id);
+                        } else {
+                            code_id = Some(id);
+                        }
+                    }
+                    _ => {}
+                });
+            }
+            (
+                table_id.expect("table block"),
+                code_id.expect("code block"),
+                mermaid_id.expect("mermaid block"),
+            )
+        };
+
+        let rect_w = |rt: &rune::Runtime<State>, key: &str| -> f32 {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect[2])
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"))
+        };
+
+        for preset in settings::ProseWidth::ALL {
+            rt.update(|s, _| {
+                s.set_prose_width(*preset);
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                }
+            });
+            rt.frame(0.001);
+
+            let table_w = rect_w(&rt, &format!("rich-table-{table_id}"));
+            match preset {
+                settings::ProseWidth::Narrow => {
+                    assert!(
+                        (table_w - 640.0).abs() <= 2.0,
+                        "Narrow table expected ~640, got {table_w}"
+                    );
+                }
+                settings::ProseWidth::Standard => {
+                    assert!(
+                        (table_w - 760.0).abs() <= 2.0,
+                        "Standard table expected ~760, got {table_w}"
+                    );
+                }
+                settings::ProseWidth::Wide => {
+                    assert!(
+                        (table_w - 960.0).abs() <= 2.0,
+                        "Wide table expected ~960, got {table_w}"
+                    );
+                }
+                settings::ProseWidth::Full => {
+                    assert!(
+                        table_w > 1060.0,
+                        "Full table expected > 1060, got {table_w}"
+                    );
+                }
+            }
+
+            // Code block read-only vs active editor width must match with zero horizontal jump.
+            let code_readonly_w = rect_w(&rt, "code-frame-0");
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(code_id);
+                    doc.focused_block = Some(code_id);
+                }
+            });
+            rt.frame(0.001);
+            let code_editor_w = rect_w(&rt, &format!("code-block-{code_id}"));
+            assert!(
+                (code_readonly_w - code_editor_w).abs() <= 1.0,
+                "preset {preset:?}: code card width jumped on focus ({code_readonly_w} -> {code_editor_w})"
+            );
+
+            // Mermaid block read-only vs active editor width must match with zero horizontal jump.
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                }
+            });
+            rt.frame(0.001);
+            let mermaid_readonly_w = rect_w(&rt, "code-frame-1");
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                    doc.active_code_block = Some(mermaid_id);
+                    doc.focused_block = Some(mermaid_id);
+                }
+            });
+            rt.frame(0.001);
+            let mermaid_editor_w = rect_w(&rt, &format!("code-block-{mermaid_id}"));
+            assert!(
+                (mermaid_readonly_w - mermaid_editor_w).abs() <= 1.0,
+                "preset {preset:?}: mermaid card width jumped on focus ({mermaid_readonly_w} -> {mermaid_editor_w})"
+            );
+        }
+
+        // Verify enqueue_export_for_tab and enqueue_print_for_tab propagate ProseWidth.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (preset, expected_css) in [
+            (settings::ProseWidth::Wide, "max-width: 960px;"),
+            (settings::ProseWidth::Full, "max-width: none;"),
+        ] {
+            let export_path = dir.path().join(format!("export_{}.html", preset.id()));
+            let print_path = dir.path().join(format!("print_{}.html", preset.id()));
+            rt.update(|s, _| {
+                s.set_prose_width(preset);
+                assert!(crate::app::enqueue_export_for_tab(
+                    s,
+                    1,
+                    crate::export::ExportFormat::Html,
+                    export_path.clone(),
+                    None,
+                ));
+                assert!(crate::app::enqueue_print_for_tab(
+                    s,
+                    1,
+                    Some(print_path.clone()),
+                ));
+            });
+
+            rt.state.export_worker.flush();
+            rt.update(|s, tx| {
+                s.apply_completed_exports(tx);
+            });
+            let export_html =
+                std::fs::read_to_string(&export_path).expect("exported HTML should be written");
+            let print_html =
+                std::fs::read_to_string(&print_path).expect("print HTML should be written");
+            let expected_block = format!(".mdx-document {{\n      {expected_css}");
+            assert!(
+                export_html.contains(&expected_block),
+                "export HTML for {preset:?} missing `{expected_block}`"
+            );
+            assert!(
+                print_html.contains(&expected_block),
+                "print HTML for {preset:?} missing `{expected_block}`"
+            );
+        }
+    }
 }
