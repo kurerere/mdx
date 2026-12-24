@@ -46476,6 +46476,143 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    #[test]
+    fn backlinks_panel_virtualizes_large_list_and_memos_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let target_a = root.join("TargetA.md");
+        let target_b = root.join("TargetB.md");
+        std::fs::write(&target_a, "# Target A\n\nBody A.\n").unwrap();
+        std::fs::write(&target_b, "# Target B\n\nBody B.\n").unwrap();
+        let canon_a = std::fs::canonicalize(&target_a).unwrap_or_else(|_| target_a.clone());
+        let canon_b = std::fs::canonicalize(&target_b).unwrap_or_else(|_| target_b.clone());
+
+        let make_entries = |prefix: &str, count: usize| -> Vec<crate::wikilink::BacklinkEntry> {
+            (0..count)
+                .map(|i| crate::wikilink::BacklinkEntry {
+                    source_path: root.join(format!("{prefix}-{i:03}.md")),
+                    source_name: format!("{prefix}-{i:03}.md"),
+                    source_relative: format!("{prefix}-{i:03}.md"),
+                    line_number: i + 1,
+                    byte_offset: 0,
+                    snippet: format!("Reference {prefix} #{i:03}"),
+                })
+                .collect()
+        };
+
+        let entries_a = make_entries("Alpha", 500);
+        let entries_b = make_entries("Beta", 300);
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.link_index.root = Some(root.clone());
+            s.folder_tree.link_index.loaded = true;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.rev = 1;
+            s.folder_tree
+                .link_index
+                .backlinks
+                .insert(canon_a.clone(), entries_a);
+            s.folder_tree
+                .link_index
+                .backlinks
+                .insert(canon_b.clone(), entries_b);
+            s.tabs = vec![
+                Tab::document(
+                    1,
+                    OpenDocument::file("# Target A\n\nBody A.\n".to_owned(), target_a.clone()),
+                ),
+                Tab::document(
+                    2,
+                    OpenDocument::file("# Target B\n\nBody B.\n".to_owned(), target_b.clone()),
+                ),
+            ];
+            s.active = 0;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Backlinks;
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Virtualizes 500 backlinks so only visible + overscan rows mount.
+        let mounted_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("backlink-row-"))
+            })
+            .count();
+        assert!(
+            mounted_rows > 0 && mounted_rows < 500,
+            "backlinks panel should virtualize 500 rows, got {mounted_rows}"
+        );
+        assert!(rt.find("backlink-row-0").is_some());
+        assert!(rt.find("backlinks-count").is_some());
+
+        // 2. Unrelated editing frames rebuild zero backlink rows.
+        reset_backlinks_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.insert("\nMore prose.\n");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let edit_rebuilds = backlinks_panel_rebuild_count();
+        assert_eq!(
+            edit_rebuilds, 0,
+            "unrelated editing frame should rebuild 0 backlink rows, got {edit_rebuilds}"
+        );
+
+        // 3. Incrementing link_index.rev rebuilds only visible rows and updates content.
+        reset_backlinks_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(list) = s.folder_tree.link_index.backlinks.get_mut(&canon_a)
+                && let Some(first) = list.first_mut()
+            {
+                first.snippet = "Updated Alpha Snippet".to_owned();
+            }
+            s.folder_tree.link_index.rev = s.folder_tree.link_index.rev.wrapping_add(1);
+        });
+        rt.frame(1.0 / 60.0);
+        let rev_rebuilds = backlinks_panel_rebuild_count();
+        assert!(
+            rev_rebuilds > 0 && rev_rebuilds < 500,
+            "link_index.rev increment should rebuild only visible rows, got {rev_rebuilds}"
+        );
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Updated Alpha Snippet"),
+            "expected updated backlink snippet after link_index.rev increment"
+        );
+
+        // 4. Switching active tab rebuilds visible rows even without changing link_index.rev.
+        reset_backlinks_panel_rebuild_count();
+        rt.update(|s, _| {
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        let tab_rebuilds = backlinks_panel_rebuild_count();
+        assert!(
+            tab_rebuilds > 0 && tab_rebuilds < 300,
+            "switching active tab should rebuild only visible rows for new tab, got {tab_rebuilds}"
+        );
+        let a11y = rt.accessibility_json().to_string();
+        assert!(
+            a11y.contains("Reference Beta #000"),
+            "expected Beta backlinks after switching to TargetB tab"
+        );
+        assert!(
+            !a11y.contains("Updated Alpha Snippet"),
+            "did not expect Alpha backlinks after switching to TargetB tab"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wikilink_open_link_rejects_symlink_escape_without_creating_external_files() {

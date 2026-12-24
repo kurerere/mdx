@@ -1623,16 +1623,26 @@ fn search_panel_body(s: &State, lang: Language, k: &Kit) -> El {
 fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
+    let dark = k.dark;
+    let preset = crate::settings::ThemePreset::from_kit(k);
+    let text_scale_bits = k.text_scale().to_bits();
+    let tab_id = s.active_tab().id;
     let index = &s.folder_tree.link_index;
+    let link_index_rev = index.rev;
     let active_doc = s.active_document();
     let active_path = active_doc.and_then(OpenDocument::path);
     let active_canonical = active_doc.and_then(OpenDocument::canonical_path);
     let has_target = s.folder_tree.root.is_some() && active_path.is_some();
-    let entries = if has_target {
-        index.backlinks_for(active_path, active_canonical)
+    let target_key = if has_target {
+        index.resolve_backlinks_key(active_path, active_canonical)
     } else {
-        &[]
+        None
     };
+    let entries = target_key
+        .as_deref()
+        .and_then(|key| index.backlinks.get(key))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let header_title = active_path
         .map(file_name)
@@ -1678,104 +1688,190 @@ fn backlinks_panel_body(s: &State, lang: Language, k: &Kit) -> El {
         );
     }
 
-    let mut list = col().w_full().gap(4.0).padding(8.0).pb(48.0);
-    if !has_target {
-        list = list.child(crate::ui::status_region(
-            row()
-                .key("backlinks-empty-folder")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .child(
-                    text(t.backlinks_open_folder_hint)
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                ),
-        ));
+    let list = if !has_target {
+        col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(crate::ui::status_region(
+                row()
+                    .key("backlinks-empty-folder")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        text(t.backlinks_open_folder_hint)
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    ),
+            ))
     } else if index.loading && !index.loaded {
-        list = list.child(crate::ui::status_region(
-            row()
-                .key("backlinks-loading")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .child(
-                    text(t.backlinks_loading)
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                ),
-        ));
+        col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(crate::ui::status_region(
+                row()
+                    .key("backlinks-loading")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        text(t.backlinks_loading)
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    ),
+            ))
     } else if entries.is_empty() {
-        list = list.child(crate::ui::status_region(
-            row()
-                .key("backlinks-empty")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .child(text(t.no_backlinks).font(k.ty.small).color(c.text_faint)),
-        ));
-    } else {
-        for (idx, entry) in entries.iter().enumerate() {
-            let source_path = entry.source_path.clone();
-            let byte_offset = entry.byte_offset;
-            let meta = if entry.source_relative != entry.source_name {
-                format!("{} · L{}", entry.source_relative, entry.line_number)
-            } else {
-                format!("L{}", entry.line_number)
-            };
-            let a11y_label = format!(
-                "{} (L{}): {}",
-                entry.source_name, entry.line_number, entry.snippet
-            );
-            let card = col()
-                .key(format!("backlink-row-{idx}"))
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .gap(2.0)
-                .radius(6.0)
-                .hover(c.hover)
-                .press(c.pressed)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .a11y_hidden()
-                        .child(icon(&glyphs::FILE_TEXT, 12.0).color(c.icon_muted))
-                        .child(
-                            text(entry.source_name.clone())
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(text(meta).font(k.ty.small).color(c.text_faint).truncate()),
-                )
-                .child(
-                    text(entry.snippet.clone())
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate()
-                        .a11y_hidden(),
-                );
-            let item = crate::ui::accessible_option_button(
-                card,
-                a11y_label,
-                false,
-                true,
-                k,
-                move |s: &mut State, tx: &mut Tx| {
-                    load_file(s, &source_path);
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.jump_to_backlink_offset(byte_offset, tx);
+        col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .child(crate::ui::status_region(
+                row()
+                    .key("backlinks-empty")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(text(t.no_backlinks).font(k.ty.small).color(c.text_faint)),
+            ))
+    } else if let Some(target_key) = target_key {
+        let panel_kit = k.clone();
+        let row_height = k.text_size(46.0).round();
+        let key_for_id = target_key.clone();
+        col()
+            .key(format!("backlinks-list-{tab_id}"))
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .pb(48.0)
+            .growth(GrowthSpec::default())
+            .virtual_overscan(0.5, 0.5)
+            .virtual_rows_version((
+                tab_id,
+                target_key.clone(),
+                link_index_rev,
+                lang,
+                dark,
+                preset,
+                text_scale_bits,
+            ))
+            .virtual_rows(
+                entries.len(),
+                row_height,
+                move |s: &State, i: usize| -> Cow<'_, str> {
+                    let count = s
+                        .folder_tree
+                        .link_index
+                        .backlinks
+                        .get(&key_for_id)
+                        .map_or(0, Vec::len);
+                    if i < count {
+                        Cow::Owned(format!("backlink-row-{i}"))
+                    } else {
+                        Cow::Borrowed("empty-backlink-row")
                     }
                 },
-            );
-            list = list.child(item);
-        }
-    }
+                move |s: &State, idx: usize| -> El {
+                    let Some(entry) = s
+                        .folder_tree
+                        .link_index
+                        .backlinks
+                        .get(&target_key)
+                        .and_then(|entries| entries.get(idx))
+                    else {
+                        return el().key("empty-backlink-row");
+                    };
+                    let doc_tab_id = s.active_tab().id;
+                    let current_rev = s.folder_tree.link_index.rev;
+                    let row_key = format!("backlink-row-{idx}");
+                    memo(
+                        row_key,
+                        (
+                            doc_tab_id,
+                            &target_key,
+                            current_rev,
+                            lang,
+                            dark,
+                            preset,
+                            text_scale_bits,
+                        ),
+                        || {
+                            #[cfg(test)]
+                            BACKLINKS_PANEL_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
+                            let c = &panel_kit.c;
+                            let source_path = entry.source_path.clone();
+                            let byte_offset = entry.byte_offset;
+                            let meta = if entry.source_relative != entry.source_name {
+                                format!("{} · L{}", entry.source_relative, entry.line_number)
+                            } else {
+                                format!("L{}", entry.line_number)
+                            };
+                            let a11y_label = format!(
+                                "{} (L{}): {}",
+                                entry.source_name, entry.line_number, entry.snippet
+                            );
+                            let card = col()
+                                .w_full()
+                                .min_h(row_height)
+                                .px(8.0)
+                                .py(6.0)
+                                .gap(2.0)
+                                .radius(6.0)
+                                .hover(c.hover)
+                                .press(c.pressed)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .a11y_hidden()
+                                        .child(icon(&glyphs::FILE_TEXT, 12.0).color(c.icon_muted))
+                                        .child(
+                                            text(entry.source_name.clone())
+                                                .font(panel_kit.ty.ui_medium)
+                                                .color(c.text_base)
+                                                .truncate()
+                                                .grow(1.0)
+                                                .min_w(0.0),
+                                        )
+                                        .child(
+                                            text(meta)
+                                                .font(panel_kit.ty.small)
+                                                .color(c.text_faint)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    text(entry.snippet.clone())
+                                        .font(panel_kit.ty.small)
+                                        .color(c.text_muted)
+                                        .truncate()
+                                        .a11y_hidden(),
+                                );
+                            crate::ui::accessible_option_button(
+                                card,
+                                a11y_label,
+                                false,
+                                true,
+                                &panel_kit,
+                                move |s: &mut State, tx: &mut Tx| {
+                                    load_file(s, &source_path);
+                                    if let Some(doc) = s.active_document_mut() {
+                                        doc.jump_to_backlink_offset(byte_offset, tx);
+                                    }
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+    } else {
+        col().w_full().gap(4.0).padding(8.0).pb(48.0)
+    };
 
     crate::ui::accessible_tabpanel(
         col()
@@ -2230,6 +2326,7 @@ std::thread_local! {
     static MINIMAP_DASHES_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MINIMAP_ROWS_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OUTLINE_PANEL_ROWS_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BACKLINKS_PANEL_ROWS_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -2253,6 +2350,16 @@ pub(crate) fn reset_outline_panel_rebuild_count() {
 #[cfg(test)]
 pub(crate) fn outline_panel_rebuild_count() -> usize {
     OUTLINE_PANEL_ROWS_REBUILDS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_backlinks_panel_rebuild_count() {
+    BACKLINKS_PANEL_ROWS_REBUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn backlinks_panel_rebuild_count() -> usize {
+    BACKLINKS_PANEL_ROWS_REBUILDS.with(|c| c.get())
 }
 
 pub(crate) fn collapsed_minimap_dash_limit(heading_count: usize, body_h: f32) -> usize {
