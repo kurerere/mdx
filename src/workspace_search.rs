@@ -10,6 +10,7 @@ use rune::TextEdit;
 use crate::app::State;
 use crate::find_replace::{PreparedQuery, RegexError};
 use crate::folder_tree::{is_hidden_name, is_markdown_file};
+use crate::wikilink::{extract_tags_from_markdown, normalize_tag_name, tag_matches_filter};
 
 pub(crate) const WORKSPACE_SEARCH_DEBOUNCE_SECS: f64 = 0.15;
 pub(crate) const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -48,20 +49,6 @@ pub(crate) struct FlatSearchRow {
     pub(crate) kind: FlatSearchRowKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingSearchNavigation {
-    pub(crate) path: PathBuf,
-    pub(crate) canonical_path: Option<PathBuf>,
-    pub(crate) byte_offset: usize,
-    pub(crate) byte_end: usize,
-    pub(crate) line_number: usize,
-    pub(crate) match_idx: usize,
-    pub(crate) query: String,
-    pub(crate) case_sensitive: bool,
-    pub(crate) whole_word: bool,
-    pub(crate) use_regex: bool,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceSearchState {
     pub(crate) query: TextEdit,
@@ -82,7 +69,6 @@ pub(crate) struct WorkspaceSearchState {
     pub(crate) scanning: bool,
     pub(crate) results_rev: u64,
     pub(crate) searched_root: Option<PathBuf>,
-    pub(crate) pending_navigation: Option<PendingSearchNavigation>,
 }
 
 impl Default for WorkspaceSearchState {
@@ -106,7 +92,6 @@ impl Default for WorkspaceSearchState {
             scanning: false,
             results_rev: 0,
             searched_root: None,
-            pending_navigation: None,
         }
     }
 }
@@ -179,15 +164,16 @@ impl WorkspaceSearchState {
             } => {
                 self.files_scanned = self.files_scanned.max(files_scanned);
                 if !groups.is_empty() {
+                    let start_group_idx = self.groups.len();
+                    self.groups.reserve(groups.len());
                     for group in groups {
                         self.total_matches += group.matches.len();
                         self.total_files_matched += 1;
                         self.groups.push(group);
                     }
-                    self.rebuild_flat_rows();
-                } else {
-                    self.results_rev = self.results_rev.wrapping_add(1);
+                    self.append_flat_rows_for_groups(start_group_idx..self.groups.len());
                 }
+                self.results_rev = self.results_rev.wrapping_add(1);
             }
             WorkspaceSearchUpdateKind::Finished {
                 groups,
@@ -200,30 +186,52 @@ impl WorkspaceSearchState {
                 self.regex_error = regex_error;
                 self.scanning = false;
                 if !groups.is_empty() {
+                    let start_group_idx = self.groups.len();
+                    self.groups.reserve(groups.len());
                     for group in groups {
                         self.total_matches += group.matches.len();
                         self.total_files_matched += 1;
                         self.groups.push(group);
                     }
+                    self.append_flat_rows_for_groups(start_group_idx..self.groups.len());
                 }
-                self.rebuild_flat_rows();
+                self.results_rev = self.results_rev.wrapping_add(1);
             }
         }
         true
     }
 
     pub(crate) fn rebuild_flat_rows(&mut self) {
-        let mut rows = std::mem::take(&mut self.flat_rows);
-        rows.clear();
-        for (group_idx, group) in self.groups.iter().enumerate() {
+        self.flat_rows.clear();
+        self.append_flat_rows_for_groups(0..self.groups.len());
+        self.results_rev = self.results_rev.wrapping_add(1);
+    }
+
+    fn append_flat_rows_for_groups(&mut self, group_range: Range<usize>) {
+        if group_range.is_empty() {
+            return;
+        }
+        let incoming_rows: usize = self.groups[group_range.clone()]
+            .iter()
+            .map(|group| {
+                if self.collapsed_files.contains(&group.path) {
+                    1
+                } else {
+                    1 + group.matches.len()
+                }
+            })
+            .sum();
+        self.flat_rows.reserve(incoming_rows);
+        for group_idx in group_range {
+            let group = &self.groups[group_idx];
             let path_key = group.path.to_string_lossy();
-            rows.push(FlatSearchRow {
+            self.flat_rows.push(FlatSearchRow {
                 key: format!("search-file-{group_idx}-{path_key}"),
                 kind: FlatSearchRowKind::FileHeader { group_idx },
             });
             if !self.collapsed_files.contains(&group.path) {
                 for (match_idx, m) in group.matches.iter().enumerate() {
-                    rows.push(FlatSearchRow {
+                    self.flat_rows.push(FlatSearchRow {
                         key: format!(
                             "search-match-{group_idx}-{match_idx}-{}-{}",
                             m.line_number, m.byte_offset
@@ -236,8 +244,59 @@ impl WorkspaceSearchState {
                 }
             }
         }
-        self.flat_rows = rows;
-        self.results_rev = self.results_rev.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedWorkspaceQuery {
+    pub(crate) tag_filters: Vec<String>,
+    pub(crate) has_invalid_tag: bool,
+    pub(crate) text_query: String,
+}
+
+pub(crate) fn parse_workspace_search_query(raw: &str) -> ParsedWorkspaceQuery {
+    // Fast path: plain text / regex queries without a `:` cannot contain `tag:`.
+    if !raw.contains(':') {
+        return ParsedWorkspaceQuery {
+            tag_filters: Vec::new(),
+            has_invalid_tag: false,
+            text_query: raw.to_owned(),
+        };
+    }
+
+    let mut tag_filters = Vec::new();
+    let mut has_invalid_tag = false;
+    let mut saw_tag_operator = false;
+    let mut kept_parts: Vec<&str> = Vec::new();
+
+    for token in raw.split_whitespace() {
+        if token.len() >= 4 && token[..4].eq_ignore_ascii_case("tag:") {
+            saw_tag_operator = true;
+            let raw_tag = &token[4..];
+            if let Some((norm, _)) = normalize_tag_name(raw_tag) {
+                if !tag_filters.contains(&norm) {
+                    tag_filters.push(norm);
+                }
+            } else {
+                has_invalid_tag = true;
+            }
+        } else {
+            kept_parts.push(token);
+        }
+    }
+
+    if !saw_tag_operator {
+        return ParsedWorkspaceQuery {
+            tag_filters: Vec::new(),
+            has_invalid_tag: false,
+            text_query: raw.to_owned(),
+        };
+    }
+
+    ParsedWorkspaceQuery {
+        tag_filters,
+        has_invalid_tag,
+        text_query: kept_parts.join(" "),
     }
 }
 
@@ -252,6 +311,7 @@ pub(crate) struct WorkspaceSearchJob {
     pub(crate) generation: u64,
     pub(crate) cancel_token: Arc<AtomicU64>,
     pub(crate) dirty_buffers: HashMap<PathBuf, String>,
+    pub(crate) indexed_tag_candidates: Option<HashSet<PathBuf>>,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
@@ -514,14 +574,8 @@ fn execute_workspace_search_job(
         return;
     }
 
-    let prepared = PreparedQuery::new(
-        &job.query,
-        job.case_sensitive,
-        job.whole_word,
-        job.use_regex,
-    );
-
-    if let Some(err) = prepared.regex_error() {
+    let parsed = parse_workspace_search_query(&job.query);
+    if parsed.has_invalid_tag {
         push_update_and_wake(
             shared,
             WorkspaceSearchUpdate {
@@ -531,7 +585,7 @@ fn execute_workspace_search_job(
                     groups: Vec::new(),
                     files_scanned: 0,
                     truncated: false,
-                    regex_error: Some(err.clone()),
+                    regex_error: None,
                 },
             },
             job.wake_handle.as_ref(),
@@ -539,7 +593,36 @@ fn execute_workspace_search_job(
         return;
     }
 
-    if prepared.is_empty() {
+    let prepared = if parsed.text_query.is_empty() {
+        None
+    } else {
+        let p = PreparedQuery::new(
+            &parsed.text_query,
+            job.case_sensitive,
+            job.whole_word,
+            job.use_regex,
+        );
+        if let Some(err) = p.regex_error() {
+            push_update_and_wake(
+                shared,
+                WorkspaceSearchUpdate {
+                    window_key: job.window_key.clone(),
+                    generation: job.generation,
+                    kind: WorkspaceSearchUpdateKind::Finished {
+                        groups: Vec::new(),
+                        files_scanned: 0,
+                        truncated: false,
+                        regex_error: Some(err.clone()),
+                    },
+                },
+                job.wake_handle.as_ref(),
+            );
+            return;
+        }
+        if p.is_empty() { None } else { Some(p) }
+    };
+
+    if prepared.is_none() && parsed.tag_filters.is_empty() {
         push_update_and_wake(
             shared,
             WorkspaceSearchUpdate {
@@ -559,7 +642,8 @@ fn execute_workspace_search_job(
 
     let mut ctx = WalkContext {
         job: &job,
-        prepared: &prepared,
+        prepared: prepared.as_ref(),
+        tag_filters: &parsed.tag_filters,
         shared,
         shutdown_flag,
         per_file_delay,
@@ -600,7 +684,8 @@ fn execute_workspace_search_job(
 
 struct WalkContext<'a> {
     job: &'a WorkspaceSearchJob,
-    prepared: &'a PreparedQuery,
+    prepared: Option<&'a PreparedQuery>,
+    tag_filters: &'a [String],
     shared: &'a Arc<(Mutex<WorkspaceSearchWorkerInner>, Condvar)>,
     shutdown_flag: &'a AtomicBool,
     per_file_delay: Option<std::time::Duration>,
@@ -735,7 +820,9 @@ fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
         }
     }
 
-    let canonical_path = if is_symlink || !ctx.job.dirty_buffers.is_empty() {
+    let needs_canon =
+        is_symlink || !ctx.job.dirty_buffers.is_empty() || ctx.job.indexed_tag_candidates.is_some();
+    let canonical_path = if needs_canon {
         std::fs::canonicalize(path).ok()
     } else {
         None
@@ -746,6 +833,21 @@ fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
             .as_ref()
             .and_then(|c| ctx.job.dirty_buffers.get(c))
     });
+
+    // When the workspace tag index is loaded and not truncated, skip non-dirty files
+    // that do not match the requested `tag:` filters before reading them from disk.
+    if dirty_text.is_none()
+        && !ctx.tag_filters.is_empty()
+        && let Some(candidates) = ctx.job.indexed_tag_candidates.as_ref()
+    {
+        let in_candidates = candidates.contains(path)
+            || canonical_path
+                .as_ref()
+                .is_some_and(|c| candidates.contains(c));
+        if !in_candidates {
+            return;
+        }
+    }
 
     let owned_text;
     let text: &str = if let Some(buf) = dirty_text {
@@ -775,7 +877,33 @@ fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
 
     ctx.files_scanned += 1;
 
-    let raw_matches = ctx.prepared.find_matches(text);
+    let raw_matches: Vec<Range<usize>> = if !ctx.tag_filters.is_empty() {
+        let tags = extract_tags_from_markdown(text);
+        let all_match = ctx.tag_filters.iter().all(|filter| {
+            tags.iter()
+                .any(|occ| tag_matches_filter(&occ.normalized, filter))
+        });
+        if !all_match {
+            return;
+        }
+        if let Some(prepared) = ctx.prepared {
+            prepared.find_matches(text)
+        } else {
+            tags.iter()
+                .filter(|occ| {
+                    ctx.tag_filters
+                        .iter()
+                        .any(|filter| tag_matches_filter(&occ.normalized, filter))
+                })
+                .map(|occ| occ.byte_offset..occ.byte_end)
+                .collect()
+        }
+    } else if let Some(prepared) = ctx.prepared {
+        prepared.find_matches(text)
+    } else {
+        return;
+    };
+
     if raw_matches.is_empty() {
         return;
     }
@@ -962,6 +1090,7 @@ mod tests {
             generation,
             cancel_token: Arc::clone(&state.cancel_token),
             dirty_buffers,
+            indexed_tag_candidates: None,
             wake_handle: None,
         });
         worker.flush();
@@ -1098,6 +1227,7 @@ mod tests {
             generation: gen1,
             cancel_token: Arc::clone(&state.cancel_token),
             dirty_buffers: HashMap::new(),
+            indexed_tag_candidates: None,
             wake_handle: None,
         });
 
@@ -1116,6 +1246,7 @@ mod tests {
             generation: gen2,
             cancel_token: Arc::clone(&state.cancel_token),
             dirty_buffers: HashMap::new(),
+            indexed_tag_candidates: None,
             wake_handle: None,
         });
 
@@ -1162,5 +1293,443 @@ mod tests {
         assert!(snippet.starts_with('…'));
         assert!(snippet.ends_with('…'));
         assert_eq!(&snippet[hl], "中文目标");
+    }
+
+    fn make_test_group(name: &str, match_count: usize) -> WorkspaceSearchFileGroup {
+        let path = PathBuf::from(format!("/workspace/{name}"));
+        let matches = (0..match_count)
+            .map(|i| WorkspaceSearchMatch {
+                line_number: i + 1,
+                byte_offset: i * 16,
+                byte_end: i * 16 + 6,
+                snippet: format!("needle line {}", i + 1),
+                snippet_match_range: 0..6,
+            })
+            .collect();
+        WorkspaceSearchFileGroup {
+            path,
+            canonical_path: None,
+            display_path: name.to_owned(),
+            matches,
+        }
+    }
+
+    fn assert_flat_rows_match_full_rebuild(state: &WorkspaceSearchState) {
+        let mut rebuilt = state.clone();
+        rebuilt.rebuild_flat_rows();
+        assert_eq!(state.flat_rows, rebuilt.flat_rows);
+    }
+
+    #[test]
+    fn streaming_batch_and_finished_append_rows_matching_full_rebuild() {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+        let rev_after_begin = state.results_rev;
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("a.md", 2), make_test_group("b.md", 1)],
+                files_scanned: 5,
+            },
+        }));
+        assert_eq!(state.results_rev, rev_after_begin.wrapping_add(1));
+        assert_eq!(state.total_files_matched, 2);
+        assert_eq!(state.total_matches, 3);
+        assert_eq!(state.files_scanned, 5);
+        assert!(state.scanning);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("sub/c.md", 3)],
+                files_scanned: 12,
+            },
+        }));
+        assert_eq!(state.results_rev, rev_after_begin.wrapping_add(2));
+        assert_eq!(state.total_files_matched, 3);
+        assert_eq!(state.total_matches, 6);
+        assert_eq!(state.files_scanned, 12);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: vec![make_test_group("sub/d.md", 2)],
+                files_scanned: 20,
+                truncated: true,
+                regex_error: None,
+            },
+        }));
+        assert_eq!(state.results_rev, rev_after_begin.wrapping_add(3));
+        assert_eq!(state.total_files_matched, 4);
+        assert_eq!(state.total_matches, 8);
+        assert_eq!(state.files_scanned, 20);
+        assert!(state.truncated);
+        assert!(!state.scanning);
+        assert_eq!(state.flat_rows.len(), 4 + 8);
+        assert_flat_rows_match_full_rebuild(&state);
+    }
+
+    #[test]
+    fn incremental_append_respects_pre_collapsed_files_across_begin_scan() {
+        let mut state = WorkspaceSearchState::default();
+        let collapsed_path = PathBuf::from("/workspace/collapsed.md");
+        state.toggle_file_collapsed(&collapsed_path);
+        assert!(state.is_file_collapsed(&collapsed_path));
+
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+        assert!(state.is_file_collapsed(&collapsed_path));
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![
+                    make_test_group("collapsed.md", 4),
+                    make_test_group("expanded.md", 2),
+                ],
+                files_scanned: 2,
+            },
+        }));
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: vec![make_test_group("tail.md", 1)],
+                files_scanned: 3,
+                truncated: false,
+                regex_error: None,
+            },
+        }));
+
+        // collapsed.md contributes only its header; expanded.md contributes 1 + 2; tail.md contributes 1 + 1.
+        assert_eq!(state.flat_rows.len(), 1 + 3 + 2);
+        assert_flat_rows_match_full_rebuild(&state);
+    }
+
+    #[test]
+    fn mid_scan_toggle_file_collapsed_stays_consistent_with_subsequent_batches() {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![
+                    make_test_group("first.md", 3),
+                    make_test_group("second.md", 2)
+                ],
+                files_scanned: 2,
+            },
+        }));
+        assert_eq!(state.flat_rows.len(), 7);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        // Collapse first.md mid-scan.
+        state.toggle_file_collapsed(Path::new("/workspace/first.md"));
+        assert_eq!(state.flat_rows.len(), 4);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        // Subsequent batch and finish append after the collapsed prefix.
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("third.md", 2)],
+                files_scanned: 3,
+            },
+        }));
+        assert_eq!(state.flat_rows.len(), 7);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: vec![make_test_group("fourth.md", 1)],
+                files_scanned: 4,
+                truncated: false,
+                regex_error: None,
+            },
+        }));
+        assert_eq!(state.flat_rows.len(), 9);
+        assert_flat_rows_match_full_rebuild(&state);
+
+        // Expanding first.md restores all match rows in exact order.
+        state.toggle_file_collapsed(Path::new("/workspace/first.md"));
+        assert_eq!(state.flat_rows.len(), 12);
+        assert_flat_rows_match_full_rebuild(&state);
+    }
+
+    #[test]
+    fn empty_updates_bump_results_rev_and_stale_generations_are_ignored() {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(PathBuf::from("/workspace"));
+        let rev0 = state.results_rev;
+
+        // Stale generation is ignored without bumping results_rev.
+        assert!(!state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation: generation + 99,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: vec![make_test_group("stale.md", 1)],
+                files_scanned: 100,
+            },
+        }));
+        assert_eq!(state.results_rev, rev0);
+        assert!(state.groups.is_empty());
+        assert!(state.flat_rows.is_empty());
+
+        // Empty Batch still bumps results_rev and updates files_scanned.
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Batch {
+                groups: Vec::new(),
+                files_scanned: 10,
+            },
+        }));
+        assert_eq!(state.results_rev, rev0.wrapping_add(1));
+        assert_eq!(state.files_scanned, 10);
+        assert!(state.scanning);
+
+        // Empty Finished still bumps results_rev and clears scanning.
+        assert!(state.apply_update(WorkspaceSearchUpdate {
+            window_key: "main".to_owned(),
+            generation,
+            kind: WorkspaceSearchUpdateKind::Finished {
+                groups: Vec::new(),
+                files_scanned: 25,
+                truncated: false,
+                regex_error: None,
+            },
+        }));
+        assert_eq!(state.results_rev, rev0.wrapping_add(2));
+        assert_eq!(state.files_scanned, 25);
+        assert!(!state.scanning);
+        assert!(state.flat_rows.is_empty());
+    }
+
+    #[ignore]
+    #[test]
+    fn benchmark_incremental_streaming_62_batches_10000_matches() {
+        // 62 batches of 16 files = 992 files totaling 10,000 matches (992 * 10 + 80 = 10,000).
+        let mut batches: Vec<Vec<WorkspaceSearchFileGroup>> = Vec::with_capacity(62);
+        let mut remaining_matches = MAX_TOTAL_MATCHES;
+        let total_files = 62 * RESULT_BATCH_FILES;
+        for batch_idx in 0..62 {
+            let mut batch = Vec::with_capacity(RESULT_BATCH_FILES);
+            for file_in_batch in 0..RESULT_BATCH_FILES {
+                let global_idx = batch_idx * RESULT_BATCH_FILES + file_in_batch;
+                let files_left = total_files - global_idx;
+                let count = remaining_matches / files_left;
+                remaining_matches -= count;
+                batch.push(make_test_group(
+                    &format!("dir/file_{global_idx:04}.md"),
+                    count,
+                ));
+            }
+            batches.push(batch);
+        }
+        assert_eq!(remaining_matches, 0);
+
+        // Measure simulated baseline (calling rebuild_flat_rows on every batch + finish).
+        let mut baseline = WorkspaceSearchState::default();
+        let _ = baseline.begin_scan(PathBuf::from("/workspace"));
+        let t_base = Instant::now();
+        for batch in batches.clone() {
+            for group in batch {
+                baseline.total_matches += group.matches.len();
+                baseline.total_files_matched += 1;
+                baseline.groups.push(group);
+            }
+            baseline.rebuild_flat_rows();
+        }
+        baseline.scanning = false;
+        baseline.rebuild_flat_rows();
+        let baseline_elapsed = t_base.elapsed();
+
+        // Measure post-fix incremental apply_update across 61 Batch updates + 1 Finished update.
+        let mut incremental = WorkspaceSearchState::default();
+        let generation = incremental.begin_scan(PathBuf::from("/workspace"));
+        let last_idx = batches.len() - 1;
+        let t_inc = Instant::now();
+        for (i, batch) in batches.into_iter().enumerate() {
+            let kind = if i == last_idx {
+                WorkspaceSearchUpdateKind::Finished {
+                    groups: batch,
+                    files_scanned: (i + 1) * RESULT_BATCH_FILES,
+                    truncated: true,
+                    regex_error: None,
+                }
+            } else {
+                WorkspaceSearchUpdateKind::Batch {
+                    groups: batch,
+                    files_scanned: (i + 1) * RESULT_BATCH_FILES,
+                }
+            };
+            assert!(incremental.apply_update(WorkspaceSearchUpdate {
+                window_key: "main".to_owned(),
+                generation,
+                kind,
+            }));
+        }
+        let incremental_elapsed = t_inc.elapsed();
+
+        assert_eq!(incremental.total_matches, MAX_TOTAL_MATCHES);
+        assert_eq!(incremental.flat_rows, baseline.flat_rows);
+        eprintln!(
+            "workspace_search 62 batches / 10,000 matches: baseline={:?}, incremental={:?}, speedup={:.2}x",
+            baseline_elapsed,
+            incremental_elapsed,
+            baseline_elapsed.as_secs_f64() / incremental_elapsed.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn parse_workspace_search_query_handles_tag_operators_and_plain_queries() {
+        let plain = parse_workspace_search_query("hello: world");
+        assert!(plain.tag_filters.is_empty());
+        assert!(!plain.has_invalid_tag);
+        assert_eq!(plain.text_query, "hello: world");
+
+        let tag_only = parse_workspace_search_query("tag:#Project/Alpha");
+        assert_eq!(tag_only.tag_filters, vec!["project/alpha"]);
+        assert!(!tag_only.has_invalid_tag);
+        assert!(tag_only.text_query.is_empty());
+
+        let combined = parse_workspace_search_query("tag:inbox TAG:#review (foo|bar)");
+        assert_eq!(combined.tag_filters, vec!["inbox", "review"]);
+        assert!(!combined.has_invalid_tag);
+        assert_eq!(combined.text_query, "(foo|bar)");
+
+        let invalid = parse_workspace_search_query("tag:#123 deadline");
+        assert!(invalid.has_invalid_tag);
+    }
+
+    #[test]
+    fn tag_search_supports_exact_nested_combined_regex_and_tag_only_queries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let alpha = root.join("alpha.md");
+        let alpha_child = root.join("alpha_child.md");
+        let alphabet = root.join("alphabet.md");
+        let untagged = root.join("untagged.md");
+
+        std::fs::write(
+            &alpha,
+            "---\ntags: [project/alpha, review]\n---\nDeadline is Friday.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &alpha_child,
+            "Notes for #project/alpha/v2 with milestone and deadline.\n",
+        )
+        .unwrap();
+        std::fs::write(&alphabet, "Tagged #project/alphabet deadline.\n").unwrap();
+        std::fs::write(&untagged, "Plain note with deadline.\n").unwrap();
+
+        // Tag-only search with `#` matches exact + nested child, excludes prefix collision & untagged.
+        let tag_only = run_sync_job(
+            root,
+            "tag:#project/alpha",
+            false,
+            false,
+            false,
+            false,
+            HashMap::new(),
+        );
+        let paths: Vec<&str> = tag_only
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["alpha.md", "alpha_child.md"]);
+        assert_eq!(tag_only.groups[0].matches[0].line_number, 2);
+        assert_eq!(tag_only.groups[1].matches[0].line_number, 1);
+
+        // Tag-only search without `#` behaves identically.
+        let tag_no_hash = run_sync_job(
+            root,
+            "tag:project/alpha",
+            false,
+            false,
+            false,
+            false,
+            HashMap::new(),
+        );
+        assert_eq!(tag_no_hash.total_files_matched, 2);
+
+        // Combined tag + text query restricts results to tagged files and highlights text match.
+        let combined = run_sync_job(
+            root,
+            "tag:#project/alpha deadline",
+            false,
+            false,
+            false,
+            false,
+            HashMap::new(),
+        );
+        let combined_paths: Vec<&str> = combined
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(combined_paths, vec!["alpha.md", "alpha_child.md"]);
+        assert_eq!(combined.groups[0].matches[0].line_number, 4);
+        let hl = combined.groups[0].matches[0].snippet_match_range.clone();
+        assert_eq!(
+            combined.groups[0].matches[0].snippet[hl].to_lowercase(),
+            "deadline"
+        );
+
+        // Multiple tag: filters use AND semantics.
+        let multi = run_sync_job(
+            root,
+            "tag:#project/alpha tag:#review",
+            false,
+            false,
+            false,
+            false,
+            HashMap::new(),
+        );
+        assert_eq!(multi.total_files_matched, 1);
+        assert_eq!(multi.groups[0].display_path, "alpha.md");
+
+        // Combining tag: with use_regex = true does not treat tag: as regex syntax.
+        let regex_res = run_sync_job(
+            root,
+            "tag:#project/alpha (milestone|Friday)",
+            false,
+            false,
+            true,
+            false,
+            HashMap::new(),
+        );
+        assert!(regex_res.regex_error.is_none());
+        assert_eq!(regex_res.total_files_matched, 2);
+
+        // Dirty buffer adding a tag makes an untagged file match immediately.
+        let mut dirty = HashMap::new();
+        dirty.insert(
+            untagged.clone(),
+            "Now tagged #project/alpha deadline.\n".to_owned(),
+        );
+        let dirty_res = run_sync_job(
+            root,
+            "tag:#project/alpha deadline",
+            false,
+            false,
+            false,
+            false,
+            dirty,
+        );
+        assert_eq!(dirty_res.total_files_matched, 3);
     }
 }
