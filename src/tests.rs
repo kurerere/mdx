@@ -52487,6 +52487,410 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn split_small_edits_and_replace_all_parse_once_per_edit() {
+        let mut rt = runtime();
+        let md = "# Title\n\nAlpha beta alpha.\n\nSecond paragraph with alpha.\n";
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. commit_source_snapshot_with_coalesce_and_tx on <= 8 KiB doc parses once.
+        let parses_before_edit = crate::doc_store::block_store_parse_count_on_current_thread();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            let pos = doc.edit.text.find("beta").unwrap();
+            doc.edit.set_caret(pos);
+            doc.edit.insert("X");
+            doc.commit_source_snapshot_with_coalesce_and_tx(true, tx);
+        });
+        let parses_after_edit = crate::doc_store::block_store_parse_count_on_current_thread();
+        assert_eq!(
+            parses_after_edit - parses_before_edit,
+            1,
+            "small split edit must invoke BlockStore::from_markdown once, not twice"
+        );
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.blocks.to_markdown().contains("Xbeta"));
+        }
+
+        // 2. replace_all_matches on <= 8 KiB doc parses once.
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.open_find_replace(true, tx);
+            doc.find_replace.query.text = "alpha".to_owned();
+            doc.find_replace.replacement.text = "omega".to_owned();
+            doc.refresh_find_matches();
+        });
+        let parses_before_replace = crate::doc_store::block_store_parse_count_on_current_thread();
+        let mut replaced = 0usize;
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            replaced = doc.replace_all_matches(tx);
+        });
+        let parses_after_replace = crate::doc_store::block_store_parse_count_on_current_thread();
+        assert!(replaced >= 2);
+        assert_eq!(
+            parses_after_replace - parses_before_replace,
+            1,
+            "replace_all_matches in split mode must invoke BlockStore::from_markdown once"
+        );
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.split_preview_dirty);
+            assert!(doc.blocks.to_markdown().contains("omega"));
+        }
+    }
+
+    #[test]
+    fn split_edit_reconciles_block_ids_and_rebuilds_only_changed_preview_row() {
+        use crate::ui::preview::{
+            preview_built_block_ids, preview_row_build_count, reset_preview_row_build_counter,
+        };
+
+        let mut rt = runtime();
+        let md = concat!(
+            "# Top Heading\n\n",
+            "See [the docs][docs] for details.\n\n",
+            "Editable middle paragraph.\n\n",
+            "```rust\nfn unchanged() {}\n```\n\n",
+            "Trailing paragraph[^1].\n\n",
+            "[docs]: https://example.com/v1\n",
+        );
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let before_ids = rt.state.active_document().unwrap().blocks.all_ids();
+        assert_eq!(before_ids.len(), 5);
+        let link_block_id = before_ids[1];
+        let code_block_id = before_ids[3];
+
+        // 1. Edit only the middle paragraph (index 2).
+        reset_preview_row_build_counter();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            let pos = doc.edit.text.find("Editable middle").unwrap();
+            doc.edit.set_caret(pos);
+            doc.edit.insert("Updated ");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let after_ids = rt.state.active_document().unwrap().blocks.all_ids();
+        assert_eq!(after_ids.len(), before_ids.len());
+        assert_eq!(
+            after_ids[0], before_ids[0],
+            "prefix heading ID must persist"
+        );
+        assert_eq!(
+            after_ids[1], before_ids[1],
+            "prefix link paragraph ID must persist"
+        );
+        assert_ne!(
+            after_ids[2], before_ids[2],
+            "edited middle paragraph must get fresh ID"
+        );
+        assert_eq!(
+            after_ids[3], before_ids[3],
+            "suffix code block ID must persist"
+        );
+        assert_eq!(
+            after_ids[4], before_ids[4],
+            "suffix paragraph ID must persist"
+        );
+        assert_eq!(
+            preview_row_build_count(),
+            1,
+            "editing one paragraph in split mode must rebuild only that row memo"
+        );
+        assert_eq!(preview_built_block_ids(), vec![after_ids[2]]);
+
+        // 2. Changing a link reference definition must bump block_rev for link-using blocks
+        // while keeping unrelated blocks (such as the code block) cached.
+        let link_rev_before = rt
+            .state
+            .active_document()
+            .unwrap()
+            .block_revs
+            .get(&link_block_id)
+            .copied()
+            .unwrap_or(0);
+        let code_rev_before = rt
+            .state
+            .active_document()
+            .unwrap()
+            .block_revs
+            .get(&code_block_id)
+            .copied()
+            .unwrap_or(0);
+        reset_preview_row_build_counter();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            doc.edit.text = doc.edit.text.replace("/v1", "/v2");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = rt.state.active_document().unwrap();
+            let link_rev_after = doc.block_revs.get(&link_block_id).copied().unwrap_or(0);
+            let code_rev_after = doc.block_revs.get(&code_block_id).copied().unwrap_or(0);
+            assert!(
+                link_rev_after > link_rev_before,
+                "ref_map change must bump block_rev on link-referencing block"
+            );
+            assert_eq!(
+                code_rev_after, code_rev_before,
+                "ref_map change must not bump block_rev on code block"
+            );
+        }
+        let rebuilt_after_ref = preview_built_block_ids();
+        assert!(
+            rebuilt_after_ref.contains(&link_block_id),
+            "link-referencing row must rebuild after ref_map change"
+        );
+        assert!(
+            !rebuilt_after_ref.contains(&code_block_id),
+            "unchanged code block must not rebuild after ref_map change"
+        );
+
+        // 3. Adding a footnote definition updates footnote_index and bumps footnote_index_rev.
+        let fn_rev_before = rt
+            .state
+            .active_document()
+            .unwrap()
+            .blocks
+            .footnote_index_rev();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            doc.edit.text.push_str("\n[^1]: Footnote body.\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert!(doc.blocks.has_footnote_def("1"));
+            assert!(
+                doc.blocks.footnote_index_rev() > fn_rev_before,
+                "adding a footnote definition must advance footnote_index_rev"
+            );
+        }
+    }
+
+    #[test]
+    fn split_heading_offsets_match_parse_headings_without_reparsing() {
+        let mut rt = runtime();
+        let md = concat!(
+            "---\ntitle: Frontmatter\n---\n\n",
+            "# First Heading\n\n",
+            "Intro paragraph.\n\n",
+            "  ## Indented Heading\n\n",
+            "Body text.\n\n",
+            "### Third Heading\n\n",
+            "[^1]: Footnote text.\n",
+        );
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        let heading_parses_before = crate::document::parse_headings_count_on_current_thread();
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            let pos = doc.edit.text.find("Intro paragraph.").unwrap();
+            doc.edit.set_caret(pos);
+            doc.edit.insert("Longer prefix line.\n\n");
+            doc.commit_source_snapshot_with_tx(tx);
+            doc.refresh_split_heading_offsets();
+        });
+        let heading_parses_after = crate::document::parse_headings_count_on_current_thread();
+        assert_eq!(
+            heading_parses_after - heading_parses_before,
+            0,
+            "split preview sync and refresh_split_heading_offsets must not invoke parse_headings"
+        );
+
+        let doc = rt.state.active_document().unwrap();
+        let expected = crate::document::parse_headings(&doc.edit.text);
+        let actual: Vec<usize> = doc.cached_headings.iter().map(|h| h.offset).collect();
+        let expected_offsets: Vec<usize> = expected.iter().map(|h| h.offset).collect();
+        assert_eq!(actual, expected_offsets);
+        assert_eq!(actual.len(), 3);
+    }
+
+    #[test]
+    fn switch_to_preview_from_clean_split_reuses_blocks_without_reparse() {
+        let mut rt = runtime();
+        let md = "# Heading\n\nFirst paragraph.\n\nSecond paragraph.\n";
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            if let Some(doc) = s.active_document_mut() {
+                doc.switch_to_split_with_tx(tx);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            let pos = doc.edit.text.find("First").unwrap();
+            doc.edit.set_caret(pos);
+            doc.edit.insert("Clean ");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        let split_ids = {
+            let doc = rt.state.active_document().unwrap();
+            assert!(!doc.split_preview_dirty);
+            doc.blocks.all_ids()
+        };
+
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        rt.update(|s, tx| {
+            s.active_document_mut()
+                .unwrap()
+                .switch_to_preview_with_tx(tx);
+        });
+        let parses_after = crate::doc_store::block_store_parse_count_on_current_thread();
+        assert_eq!(
+            parses_after - parses_before,
+            0,
+            "switching from clean split mode to preview must perform zero BlockStore::from_markdown parses"
+        );
+        {
+            let doc = rt.state.active_document().unwrap();
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert_eq!(doc.blocks.all_ids(), split_ids);
+            assert!(doc.blocks.to_markdown().contains("Clean First"));
+        }
+
+        // Dirty split mode (> 8 KiB edit before debounce) must still reparse on switch to preview.
+        let mut large_md = String::from("# Large\n\n");
+        while large_md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 512 {
+            large_md.push_str("Large paragraph content for dirty split switch test.\n\n");
+        }
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                2,
+                OpenDocument::new(large_md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            s.active_document_mut().unwrap().switch_to_split_with_tx(tx);
+        });
+        rt.update(|s, tx| {
+            let doc = s.active_document_mut().unwrap();
+            doc.ensure_source_snapshot();
+            doc.edit.text.push_str("\nDirty tail.\n");
+            doc.commit_source_snapshot_with_tx(tx);
+        });
+        assert!(rt.state.active_document().unwrap().split_preview_dirty);
+        let dirty_parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        rt.update(|s, tx| {
+            s.active_document_mut()
+                .unwrap()
+                .switch_to_preview_with_tx(tx);
+        });
+        let dirty_parses_after = crate::doc_store::block_store_parse_count_on_current_thread();
+        assert_eq!(dirty_parses_after - dirty_parses_before, 1);
+        assert!(
+            rt.state
+                .active_document()
+                .unwrap()
+                .blocks
+                .to_markdown()
+                .contains("Dirty tail.")
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_split_edit_sync_reconcile_latency() {
+        use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
+
+        let mut rt = runtime();
+        let mut md = String::from("# Split Benchmark\n\n");
+        for i in 0..20 {
+            md.push_str(&format!("## Section {i}\n\nParagraph {i} body text.\n\n"));
+        }
+        assert!(md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES);
+
+        rt.update(|s, tx| {
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::new(md, DocumentOrigin::Untitled),
+            )];
+            s.active = 0;
+            s.active_document_mut().unwrap().switch_to_split_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let edits = 50usize;
+        let parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let heading_parses_before = crate::document::parse_headings_count_on_current_thread();
+        reset_preview_row_build_counter();
+        let start = std::time::Instant::now();
+        for _ in 0..edits {
+            rt.update(|s, tx| {
+                let doc = s.active_document_mut().unwrap();
+                doc.ensure_source_snapshot();
+                let pos = doc.edit.text.find("Paragraph 2 body").unwrap();
+                doc.edit.set_caret(pos);
+                doc.edit.insert("a");
+                doc.commit_source_snapshot_with_tx(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let elapsed = start.elapsed();
+        let parses = crate::doc_store::block_store_parse_count_on_current_thread() - parses_before;
+        let heading_parses =
+            crate::document::parse_headings_count_on_current_thread() - heading_parses_before;
+        let row_rebuilds = preview_row_build_count();
+
+        eprintln!(
+            "split bench ({edits} edits): total={elapsed:?} ({:.2} ms/edit), parses={parses}, heading_parses={heading_parses}, row_rebuilds={row_rebuilds}",
+            elapsed.as_secs_f64() * 1000.0 / edits as f64
+        );
+        assert_eq!(parses, edits);
+        assert_eq!(heading_parses, 0);
+        assert!(
+            row_rebuilds <= edits,
+            "reconciled split edits must rebuild at most 1 row per edit (got {row_rebuilds})"
+        );
+    }
+
+    #[test]
     fn table_structural_and_format_toolbar_edits_zero_clones_and_single_block_find() {
         let md = concat!(
             "# Document Heading with needle\n\n",

@@ -1818,6 +1818,17 @@ impl OpenDocument {
         if self.mode != DocumentMode::Split || self.cached_headings.is_empty() {
             return;
         }
+        if !self.blocks.is_touched() {
+            for heading in &mut self.cached_headings {
+                if let Some(offset) = self
+                    .blocks
+                    .heading_line_start_offset_at(heading.block_index)
+                {
+                    heading.offset = offset;
+                }
+            }
+            return;
+        }
         let parsed = parse_headings(&self.edit.text);
         for (heading, src) in self.cached_headings.iter_mut().zip(parsed.iter()) {
             heading.offset = src.offset;
@@ -1830,7 +1841,20 @@ impl OpenDocument {
             self.split_preview_debounce_at = None;
             return;
         }
-        self.blocks = BlockStore::from_markdown(self.edit.text.clone(), &mut self.next_block_id);
+        let reconciled = BlockStore::from_markdown_reconciled(
+            self.edit.text.clone(),
+            &self.blocks,
+            &mut self.next_block_id,
+        );
+        self.blocks = reconciled.store;
+        for id in reconciled.removed_ids {
+            self.block_revs.remove(&id);
+            self.mermaid_preview_debounce.remove(&id);
+            self.math_preview_debounce.remove(&id);
+        }
+        for id in reconciled.ref_map_affected_ids {
+            self.bump_block_rev(id);
+        }
         self.clear_layout_caches();
         self.refresh_block_metadata();
         self.refresh_split_heading_offsets();
@@ -5307,6 +5331,8 @@ impl OpenDocument {
             caret: source_caret,
         });
 
+        let reuse_synced_split = from_mode == DocumentMode::Split && !self.split_preview_dirty;
+
         self.selection = None;
         self.selection_drag = None;
         self.clear_editor_focus();
@@ -5322,9 +5348,16 @@ impl OpenDocument {
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
         self.invalidate_source_line_starts();
-        self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
+        let deferred_source_text = if reuse_synced_split {
+            self.blocks.is_touched().then_some(text)
+        } else {
+            self.blocks = BlockStore::from_markdown(text, &mut self.next_block_id);
+            None
+        };
         self.mode = DocumentMode::Preview;
-        self.refresh_block_metadata();
+        if !reuse_synced_split || self.cached_row_keys.len() != self.blocks.len() {
+            self.refresh_block_metadata();
+        }
 
         let mapped = if preserve_top {
             None
@@ -5336,7 +5369,10 @@ impl OpenDocument {
         let after_focus = self.current_focus_anchor();
 
         if self.history.has_any_entries() {
-            let raw_source = self.blocks.raw_source_arc();
+            let raw_source = match deferred_source_text {
+                Some(t) => Arc::from(t),
+                None => self.blocks.raw_source_arc(),
+            };
             let preview_block_ids = self.blocks.all_ids();
             let rev = self.edit_rev;
             let ts = now_ms();
@@ -5434,7 +5470,7 @@ impl OpenDocument {
                 self.cached_source_headings_dirty = false;
                 self.source_metadata_debounce_at = None;
                 self.edit_rev = self.edit_rev.wrapping_add(1);
-                self.sync_split_preview_now();
+                self.split_preview_dirty = true;
             } else {
                 self.cached_source_stats_dirty.set(true);
                 self.cached_source_headings_dirty = true;
@@ -10016,7 +10052,20 @@ pub(crate) fn fnv1a(text: &str) -> u64 {
     hash
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_PARSE_HEADINGS_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn parse_headings_count_on_current_thread() -> usize {
+    RECORD_PARSE_HEADINGS_ON_THREAD.with(Cell::get)
+}
+
 pub(crate) fn parse_headings(source: &str) -> Vec<ParsedHeading> {
+    #[cfg(test)]
+    RECORD_PARSE_HEADINGS_ON_THREAD.with(|c| c.set(c.get() + 1));
+
     let options = crate::rich_md::markdown_options();
     let mut found = Vec::new();
     let mut container_depth = 0usize;
