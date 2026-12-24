@@ -1218,8 +1218,8 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
                 .disabled(!is_document_tab)
-                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    let _ = request_print_for_tab(s, tab_id, tx);
+                .on_select(move |s: &mut State| {
+                    let _ = request_print_for_tab(s, tab_id);
                 }),
         )
         .item(
@@ -1764,8 +1764,8 @@ pub(crate) fn document_action_rail(
             reduced_motion,
         },
         k,
-        |s: &mut State, tx| {
-            let _ = request_print_active_document(s, tx);
+        |s: &mut State, _| {
+            let _ = request_print_active_document(s);
         },
     );
 
@@ -1824,8 +1824,8 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
         open,
         true,
         k,
-        |s: &mut State, tx: &mut Tx| {
-            s.toggle_sidebar(tx);
+        |s: &mut State| {
+            s.toggle_sidebar();
         },
     )
 }

@@ -7275,7 +7275,7 @@ impl State {
         self.reconcile_file_watcher();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, _tx: &mut Tx) {
+    pub(crate) fn toggle_sidebar(&mut self) {
         self.outline_drag = None;
         self.reset_outline_minimap_state();
         if self.sidebar_open {
@@ -9161,12 +9161,7 @@ pub(crate) fn write_document_to_path(s: &mut State, path: PathBuf) {
     }
 }
 
-pub(crate) fn save_dialog_result_for_tab(
-    s: &mut State,
-    tab_id: u64,
-    result: FileDialogResult,
-    _tx: &mut Tx,
-) {
+pub(crate) fn save_dialog_result_for_tab(s: &mut State, tab_id: u64, result: FileDialogResult) {
     match result {
         Ok(Some(path)) => {
             if let Some(job_id) = enqueue_document_save_for_tab_with_options(s, tab_id, path, true)
@@ -9215,8 +9210,8 @@ pub(crate) fn request_save_as_for_tab(s: &mut State, tab_id: u64, tx: &mut Tx) {
         ],
         ..Default::default()
     };
-    tx.save_file(options, move |s: &mut State, result, tx| {
-        save_dialog_result_for_tab(s, tab_id, result, tx);
+    tx.save_file(options, move |s: &mut State, result, _| {
+        save_dialog_result_for_tab(s, tab_id, result);
     });
 }
 
@@ -9433,15 +9428,15 @@ pub(crate) fn request_export_active_document(s: &mut State, format: ExportFormat
     request_export_for_tab(s, tab_id, format, tx);
 }
 
-pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64, _tx: &mut Tx) -> bool {
+pub(crate) fn request_print_for_tab(s: &mut State, tab_id: u64) -> bool {
     s.errors.clear_for_export(tab_id);
     s.export_notice = None;
     enqueue_print_for_tab(s, tab_id, None)
 }
 
-pub(crate) fn request_print_active_document(s: &mut State, tx: &mut Tx) -> bool {
+pub(crate) fn request_print_active_document(s: &mut State) -> bool {
     let tab_id = s.active_tab().id;
-    request_print_for_tab(s, tab_id, tx)
+    request_print_for_tab(s, tab_id)
 }
 
 fn read_snapshot_markdown(snapshot: &FingerprintSnapshot) -> Option<String> {
