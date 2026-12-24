@@ -1339,16 +1339,21 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     )
 }
 
-pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn mode_toggle(
+    s: &State,
+    view_state: EffectiveViewState,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let source_mode = document.mode == DocumentMode::Source;
-    let (help_label, glyph) = if source_mode {
+    let uses_source = view_state.uses_source_buffer();
+    let (help_label, glyph) = if uses_source {
         (t.preview, &PREVIEW_EYE_ICON)
     } else {
         (t.source, &SOURCE_CODE_ICON)
     };
-    let fill = if source_mode {
+    let fill = if uses_source {
         c.layer_02
     } else {
         k.alpha(c.bg_base, 0.92)
@@ -1369,7 +1374,7 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
         .press(c.pressed)
         .child(
             icon(glyph, 16.0)
-                .color(if source_mode {
+                .color(if uses_source {
                     c.text_base
                 } else {
                     c.icon_muted
@@ -1380,15 +1385,26 @@ pub(crate) fn mode_toggle(s: &State, document: &OpenDocument, lang: Language, k:
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    accessible_toggle_button(button, t.source, source_mode, true, k, toggle_document_mode)
+    accessible_toggle_button(button, t.source, uses_source, true, k, toggle_document_mode)
 }
 
-pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k: &Kit) -> El {
+pub(crate) fn split_toggle(
+    s: &State,
+    view_state: EffectiveViewState,
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let split_mode = document.mode == DocumentMode::Split;
+    let split_active = view_state.is_split_active();
+    let split_paused = view_state.is_split_paused();
     let label = t.split;
-    let fill = if split_mode {
+    let help_label = if split_paused {
+        t.split_paused_tooltip
+    } else {
+        label
+    };
+    let fill = if split_active {
         c.layer_02
     } else {
         k.alpha(c.bg_base, 0.92)
@@ -1396,7 +1412,7 @@ pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k
     let border = control_border(k);
     let mut button = row()
         .key("split-toggle")
-        .help(label)
+        .help(help_label)
         .help_side(Side::Left)
         .w(32.0)
         .h(32.0)
@@ -1408,18 +1424,28 @@ pub(crate) fn split_toggle(s: &State, document: &OpenDocument, lang: Language, k
         .press(c.pressed)
         .child(
             icon(&SPLIT_VIEW_ICON, 16.0)
-                .color(if split_mode {
+                .color(if split_active {
                     c.text_base
                 } else {
                     c.icon_muted
                 })
                 .a11y_hidden(),
         );
+    if split_paused {
+        button = button.description_static(t.split_paused_tooltip).child(
+            el().key("split-toggle-paused-dot")
+                .pin(None, Some(5.0), Some(5.0), None)
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(c.warning.fg)
+                .a11y_hidden(),
+        );
+    }
     let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSplit);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
-    accessible_toggle_button(button, label, split_mode, true, k, toggle_split_mode)
+    accessible_toggle_button(button, label, split_active, true, k, toggle_split_mode)
 }
 
 pub(crate) const SPLIT_RATIO_PRESETS: [(f32, &str, u32); 3] = [
@@ -1601,7 +1627,7 @@ fn rail_icon_button(
 pub(crate) fn document_action_rail(
     s: &State,
     document: &OpenDocument,
-    split_active: bool,
+    view_state: EffectiveViewState,
     lang: Language,
     k: &Kit,
     reduced_motion: bool,
@@ -1774,8 +1800,8 @@ pub(crate) fn document_action_rail(
         .pin(None, Some(48.0), Some(14.0), None)
         .align(Align::End)
         .gap(6.0)
-        .child(split_toggle(s, document, lang, k));
-    if split_active {
+        .child(split_toggle(s, view_state, lang, k));
+    if view_state.is_split_active() {
         rail = rail.child(split_ratio_presets(s, lang, k));
     }
     rail.child(find_btn)

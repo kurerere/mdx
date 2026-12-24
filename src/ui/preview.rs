@@ -5112,6 +5112,32 @@ pub(crate) fn source_content(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn source_content_with_notice(
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+    height: f32,
+    typewriter_mode: bool,
+    drawer_spring: Spring,
+    reduced_motion: bool,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+    top_notice: Option<El>,
+) -> El {
+    source_content_inner(
+        document,
+        lang,
+        k,
+        height,
+        typewriter_mode,
+        drawer_spring,
+        reduced_motion,
+        "content-pane",
+        wikilink_popup,
+        top_notice,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn source_content_with_key(
     document: &OpenDocument,
     lang: Language,
@@ -5122,6 +5148,33 @@ pub(crate) fn source_content_with_key(
     reduced_motion: bool,
     pane_key: &'static str,
     wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+) -> El {
+    source_content_inner(
+        document,
+        lang,
+        k,
+        height,
+        typewriter_mode,
+        drawer_spring,
+        reduced_motion,
+        pane_key,
+        wikilink_popup,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn source_content_inner(
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+    height: f32,
+    typewriter_mode: bool,
+    drawer_spring: Spring,
+    reduced_motion: bool,
+    pane_key: &'static str,
+    wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
+    top_notice: Option<El>,
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
@@ -5266,6 +5319,17 @@ pub(crate) fn source_content_with_key(
     } else {
         k.elevate(shell, k.elevation.input())
     };
+    let mut inner = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(48.0)
+        .px(18.0)
+        .pb(18.0)
+        .gap(8.0);
+    if let Some(notice) = top_notice {
+        inner = inner.child(row().w_full().pr(36.0).child(notice));
+    }
     let mut pane = col()
         .key(pane_key)
         .motion(drawer_spring)
@@ -5273,16 +5337,7 @@ pub(crate) fn source_content_with_key(
         .min_w(0.0)
         .h_full()
         .fill(k.c.page)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .pt(48.0)
-                .px(18.0)
-                .pb(18.0)
-                .child(shell),
-        );
+        .child(inner.child(shell));
     if document.edit.focused {
         let hint_pill = row()
             .key("source-editor-exit-hint-pill")

@@ -235,6 +235,122 @@ pub(crate) const SPLIT_DIVIDER_ACTIVE_WIDTH: f32 = 2.0;
 pub(crate) const SPLIT_KEY_STEP_PX: f32 = 24.0;
 pub(crate) const SPLIT_KEY_STEP_LARGE_PX: f32 = 64.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectiveViewState {
+    Preview,
+    Source,
+    SplitActive,
+    SplitPaused,
+}
+
+impl EffectiveViewState {
+    #[inline]
+    pub(crate) const fn from_mode(mode: DocumentMode, split_active: bool) -> Self {
+        match mode {
+            DocumentMode::Preview => Self::Preview,
+            DocumentMode::Source => Self::Source,
+            DocumentMode::Split if split_active => Self::SplitActive,
+            DocumentMode::Split => Self::SplitPaused,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn uses_source_buffer(self) -> bool {
+        match self {
+            Self::Preview => DocumentMode::Preview.uses_source_buffer(),
+            Self::Source => DocumentMode::Source.uses_source_buffer(),
+            Self::SplitActive | Self::SplitPaused => DocumentMode::Split.uses_source_buffer(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_split_active(self) -> bool {
+        matches!(self, Self::SplitActive)
+    }
+
+    #[inline]
+    pub(crate) const fn is_split_paused(self) -> bool {
+        matches!(self, Self::SplitPaused)
+    }
+}
+
+pub(crate) fn split_fallback_notice(
+    sidebar_open: bool,
+    pane_w: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let c = &k.c;
+    let mut actions = row().gap(6.0).center_y();
+    if sidebar_open {
+        actions = actions.child(
+            Button::new(t.split_paused_close_sidebar)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    if s.sidebar_open {
+                        s.toggle_sidebar(tx);
+                    }
+                })
+                .build(k)
+                .key("split-fallback-close-sidebar"),
+        );
+    }
+    actions = actions.child(
+        Button::new(t.preview)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                crate::input::toggle_document_mode(s, tx);
+            })
+            .build(k)
+            .key("split-fallback-preview"),
+    );
+
+    let message = row()
+        .gap(8.0)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            icon(&SPLIT_VIEW_ICON, 14.0)
+                .color(c.warning.fg)
+                .a11y_hidden(),
+        )
+        .child(
+            text(t.split_paused_notice)
+                .font(k.ty.small)
+                .color(c.warning.fg)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    let stack_actions = pane_w < 460.0 || (sidebar_open && pane_w < 520.0);
+    let body = if stack_actions {
+        col().w_full().gap(6.0).child(message).child(actions)
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(message)
+            .child(actions)
+    };
+
+    status_region(
+        body.key("split-fallback-notice")
+            .label(t.split_paused_notice)
+            .px(12.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(c.warning.bg)
+            .border(1.0, k.alpha(c.warning.fg, 0.22)),
+    )
+}
+
 pub(crate) fn clamp_split_pane_widths(ratio: f32, pane_w: f32) -> (f32, f32) {
     let available = (pane_w - SPLIT_HANDLE_WIDTH).max(0.0);
     let min_w = SPLIT_MIN_PANE_WIDTH.min(available * 0.5);
@@ -589,6 +705,9 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         .active_document()
         .is_some_and(|d| d.mode == DocumentMode::Split)
         && pane_w >= SPLIT_MIN_TOTAL_WIDTH;
+    let view_state = s
+        .active_document()
+        .map(|d| EffectiveViewState::from_mode(d.mode, split_active));
     let (split_source_w, split_preview_w) = if split_active {
         clamp_split_pane_widths(s.split_ratio, pane_w)
     } else {
@@ -706,15 +825,16 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             true,
                         )),
                 ),
-            DocumentMode::Split => source_content(
+            DocumentMode::Split => source_content_with_notice(
                 document,
                 lang,
                 k,
-                height,
+                (height - 56.0).max(120.0),
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
                 wikilink_popup,
+                Some(split_fallback_notice(s.sidebar_open, pane_w, lang, k)),
             ),
         }
     } else {
@@ -756,13 +876,15 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         ));
     }
     body = body.child(outline_toggle(s, lang, k));
-    if let Some(document) = s.active_document() {
+    if let Some(document) = s.active_document()
+        && let Some(view_state) = view_state
+    {
         body = body
-            .child(mode_toggle(s, document, lang, k))
+            .child(mode_toggle(s, view_state, lang, k))
             .child(document_action_rail(
                 s,
                 document,
-                split_active,
+                view_state,
                 lang,
                 k,
                 cx.is_reduced_motion(),
