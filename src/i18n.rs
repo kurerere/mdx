@@ -309,6 +309,7 @@ pub struct Strings {
     pub copied_as_markdown: &'static str,
     pub exporting_html: &'static str,
     pub exporting_pdf: &'static str,
+    pub printing_document: &'static str,
     pub export_open_file: &'static str,
     pub export_reveal_folder: &'static str,
     pub open_print_html: &'static str,
@@ -796,6 +797,7 @@ pub static ZH: Strings = Strings {
     copied_as_markdown: "已复制 Markdown 到剪贴板",
     exporting_html: "正在导出 HTML…",
     exporting_pdf: "正在导出 PDF…",
+    printing_document: "正在准备打印…",
     export_open_file: "打开",
     export_reveal_folder: "打开所在文件夹",
     open_print_html: "打开可打印 HTML",
@@ -1285,6 +1287,7 @@ pub static EN: Strings = Strings {
     copied_as_markdown: "Copied Markdown to clipboard",
     exporting_html: "Exporting HTML…",
     exporting_pdf: "Exporting PDF…",
+    printing_document: "Preparing print…",
     export_open_file: "Open",
     export_reveal_folder: "Reveal Folder",
     open_print_html: "Open Print HTML",
@@ -2490,6 +2493,13 @@ pub(crate) fn export_in_progress_message(
         (Language::Zh, crate::export::ExportFormat::Pdf) => format!("正在导出 PDF 至 {name}…"),
         (Language::En, crate::export::ExportFormat::Html) => format!("Exporting HTML to {name}…"),
         (Language::En, crate::export::ExportFormat::Pdf) => format!("Exporting PDF to {name}…"),
+    }
+}
+
+pub(crate) fn print_in_progress_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("正在准备打印视图（{name}）…"),
+        Language::En => format!("Preparing print view ({name})…"),
     }
 }
 
