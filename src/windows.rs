@@ -53,6 +53,7 @@ pub(crate) struct WindowSlot {
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
     pub(crate) export_notice: Option<ExportNotice>,
+    pub(crate) link_rewrite_notice: Option<crate::link_rewrite::LinkRewriteNotice>,
 }
 
 impl WindowSlot {
@@ -105,6 +106,7 @@ impl WindowSlot {
             drag_over: false,
             errors: ErrorQueue::default(),
             export_notice: None,
+            link_rewrite_notice: None,
         }
     }
 }
@@ -203,6 +205,7 @@ impl State {
             drag_over: self.drag_over,
             errors: std::mem::take(&mut self.errors),
             export_notice: self.export_notice.take(),
+            link_rewrite_notice: self.link_rewrite_notice.take(),
         };
         self.other_windows.insert(outgoing_key, outgoing);
 
@@ -236,6 +239,7 @@ impl State {
         self.drag_over = incoming.drag_over;
         self.errors = incoming.errors;
         self.export_notice = incoming.export_notice;
+        self.link_rewrite_notice = incoming.link_rewrite_notice;
         self.ensure_loaded_tabs_non_empty();
         self.sync_active_document_text_scale();
     }

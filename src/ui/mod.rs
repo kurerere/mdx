@@ -1287,6 +1287,81 @@ pub(crate) fn export_notice_bar(
     status_region(bar)
 }
 
+pub(crate) fn link_rewrite_notice_bar(
+    notice: &crate::link_rewrite::LinkRewriteNotice,
+    lang: Language,
+    k: &Kit,
+    reduced_motion: bool,
+) -> El {
+    let t = strings(lang);
+    let mut lead = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
+    if matches!(
+        notice.kind,
+        crate::link_rewrite::LinkRewriteNoticeKind::InProgress
+            | crate::link_rewrite::LinkRewriteNoticeKind::Undoing
+    ) {
+        lead = lead.child(
+            Loader::new()
+                .size(13.0)
+                .color(k.c.icon_muted)
+                .paused(reduced_motion)
+                .build(k)
+                .key("link-rewrite-notice-loader")
+                .a11y_hidden(),
+        );
+    }
+    lead = lead.child(
+        text(notice.message.clone())
+            .font(k.ty.small)
+            .color(k.c.text_base)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    let mut actions = row().gap(6.0).center_y();
+    if matches!(
+        notice.kind,
+        crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
+    ) {
+        actions = actions.child(
+            Button::new(t.link_rewrite_undo)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.undo_last_link_rewrite(tx);
+                })
+                .build(k)
+                .key("link-rewrite-notice-undo"),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(t.dismiss_notice)
+            .on_press(|s: &mut State| {
+                s.link_rewrite_notice = None;
+            })
+            .build(k)
+            .key("link-rewrite-notice-close"),
+    );
+    let bar = row()
+        .key("link-rewrite-notice-bar")
+        .label(notice.message.clone())
+        .w_full()
+        .min_h(k.text_size(32.0).round())
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(k.c.layer_02)
+        .child(lead)
+        .child(actions);
+    status_region(bar)
+}
+
 pub(crate) fn config_alert_bar(
     alert: &ConfigAlert,
     details_expanded: bool,
@@ -1715,6 +1790,16 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(notice) = &s.export_notice {
         root = root
             .child(export_notice_bar(
+                notice,
+                s.appearance.language,
+                &k,
+                cx.is_reduced_motion(),
+            ))
+            .child(horizontal_rule(&k));
+    }
+    if let Some(notice) = &s.link_rewrite_notice {
+        root = root
+            .child(link_rewrite_notice_bar(
                 notice,
                 s.appearance.language,
                 &k,

@@ -317,6 +317,11 @@ pub struct Strings {
     pub restore_session: &'static str,
     pub restore_session_description: &'static str,
     pub auto_pair: &'static str,
+    pub auto_update_links: &'static str,
+    pub auto_update_links_description: &'static str,
+    pub link_rewrite_in_progress: &'static str,
+    pub link_rewrite_undo: &'static str,
+    pub link_rewrite_undoing: &'static str,
     pub toggle_on: &'static str,
     pub toggle_off: &'static str,
     pub language: &'static str,
@@ -753,6 +758,11 @@ pub static ZH: Strings = Strings {
     restore_session: "启动时恢复上次标签页",
     restore_session_description: "正常启动时重新打开上次的标签页；关闭后，异常退出时的崩溃恢复仍会生效。",
     auto_pair: "自动配对括号与符号",
+    auto_update_links: "重命名时自动更新内部链接",
+    auto_update_links_description: "重命名笔记或文件夹时，自动更新工作区中的双链和相对 Markdown 链接。",
+    link_rewrite_in_progress: "正在更新链接…",
+    link_rewrite_undo: "撤销",
+    link_rewrite_undoing: "正在撤销链接更新…",
     toggle_on: "已开启",
     toggle_off: "已关闭",
     language: "语言",
@@ -1191,6 +1201,11 @@ pub static EN: Strings = Strings {
     restore_session: "Restore Session on Startup",
     restore_session_description: "Reopens your previous tabs on normal startup. Crash recovery stays active even when turned off.",
     auto_pair: "Auto-Pair Brackets & Symbols",
+    auto_update_links: "Auto-Update Internal Links on Rename",
+    auto_update_links_description: "Automatically update incoming wikilinks and relative Markdown links when renaming notes or folders.",
+    link_rewrite_in_progress: "Updating links…",
+    link_rewrite_undo: "Undo",
+    link_rewrite_undoing: "Undoing link updates…",
     toggle_on: "On",
     toggle_off: "Off",
     language: "Language",
@@ -3114,6 +3129,64 @@ pub fn word_count_details(
             let word_unit = if words == 1 { "word" } else { "words" };
             let char_unit = if chars == 1 { "char" } else { "chars" };
             format!("{words} {word_unit} · {chars} {char_unit} · {reading_minutes} min read")
+        }
+    }
+}
+
+pub fn link_rewrite_completed_message(
+    lang: Language,
+    links_updated: usize,
+    files_updated: usize,
+    files_skipped: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if files_skipped > 0 {
+                format!(
+                    "已更新 {files_updated} 个文件中的 {links_updated} 处链接（跳过 {files_skipped} 个文件）"
+                )
+            } else {
+                format!("已更新 {files_updated} 个文件中的 {links_updated} 处链接")
+            }
+        }
+        Language::En => {
+            let link_unit = if links_updated == 1 { "link" } else { "links" };
+            let file_unit = if files_updated == 1 { "file" } else { "files" };
+            if files_skipped > 0 {
+                format!(
+                    "Updated {links_updated} {link_unit} in {files_updated} {file_unit} ({files_skipped} skipped)"
+                )
+            } else {
+                format!("Updated {links_updated} {link_unit} in {files_updated} {file_unit}")
+            }
+        }
+    }
+}
+
+pub fn link_rewrite_undone_message(
+    lang: Language,
+    restored_files: usize,
+    skipped_files: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            if skipped_files > 0 {
+                format!(
+                    "已撤销 {restored_files} 个文件的链接更新（跳过 {skipped_files} 个已修改文件）"
+                )
+            } else {
+                format!("已撤销 {restored_files} 个文件的链接更新")
+            }
+        }
+        Language::En => {
+            let file_unit = if restored_files == 1 { "file" } else { "files" };
+            if skipped_files > 0 {
+                format!(
+                    "Restored links in {restored_files} {file_unit} ({skipped_files} modified skipped)"
+                )
+            } else {
+                format!("Restored links in {restored_files} {file_unit}")
+            }
         }
     }
 }

@@ -904,6 +904,7 @@ pub(crate) struct State {
     pub(crate) auto_save_interval_secs: u64,
     pub(crate) restore_session_on_startup: bool,
     pub(crate) auto_pair_enabled: bool,
+    pub(crate) auto_update_links_on_rename: bool,
     pub(crate) last_system_text_scale: AtomicU32,
     pub(crate) last_system_dark: AtomicBool,
     pub(crate) last_body_width: AtomicU32,
@@ -917,6 +918,9 @@ pub(crate) struct State {
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
     pub(crate) export_notice: Option<ExportNotice>,
+    pub(crate) link_rewrite_notice: Option<crate::link_rewrite::LinkRewriteNotice>,
+    pub(crate) link_rewrite_undo: Option<crate::link_rewrite::LinkRewriteUndoBatch>,
+    pub(crate) next_link_rewrite_batch_id: u64,
     pub(crate) loaded_window: String,
     pub(crate) other_windows: BTreeMap<String, WindowSlot>,
     pub(crate) window_meta: BTreeMap<String, WindowMeta>,
@@ -944,6 +948,7 @@ pub(crate) struct State {
     pub(crate) file_tree_op_worker: FileTreeOpWorker,
     pub(crate) workspace_search_worker: WorkspaceSearchWorker,
     pub(crate) link_index_worker: crate::wikilink::LinkIndexWorker,
+    pub(crate) link_rewrite_worker: crate::link_rewrite::LinkRewriteWorker,
     pub(crate) file_watcher: FileWatcher,
     pub(crate) next_open_batch_id: u64,
     pub(crate) pending_open_batches: BTreeMap<u64, OpenBatchState>,
@@ -2313,6 +2318,7 @@ impl Default for State {
             auto_save_interval_secs: settings::AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
+            auto_update_links_on_rename: true,
             last_system_text_scale: AtomicU32::new(1.0_f32.to_bits()),
             last_system_dark: AtomicBool::new(false),
             last_body_width: AtomicU32::new(DEFAULT_WINDOW_WIDTH.to_bits()),
@@ -2326,6 +2332,9 @@ impl Default for State {
             drag_over: false,
             errors: ErrorQueue::default(),
             export_notice: None,
+            link_rewrite_notice: None,
+            link_rewrite_undo: None,
+            next_link_rewrite_batch_id: 1,
             loaded_window: PRIMARY_WINDOW_KEY.to_owned(),
             other_windows: BTreeMap::new(),
             window_meta: initial_window_meta(),
@@ -2353,6 +2362,7 @@ impl Default for State {
             file_tree_op_worker: FileTreeOpWorker::new(),
             workspace_search_worker: WorkspaceSearchWorker::new(),
             link_index_worker: crate::wikilink::LinkIndexWorker::new(),
+            link_rewrite_worker: crate::link_rewrite::LinkRewriteWorker::new(),
             file_watcher: FileWatcher::new(),
             next_open_batch_id: 1,
             pending_open_batches: BTreeMap::new(),
@@ -2457,6 +2467,7 @@ impl State {
             ),
             restore_session_on_startup: self.restore_session_on_startup,
             auto_pair_enabled: self.auto_pair_enabled,
+            auto_update_links_on_rename: self.auto_update_links_on_rename,
         }
     }
 
@@ -2492,6 +2503,14 @@ impl State {
             return;
         }
         self.auto_pair_enabled = enabled;
+        self.persist_config();
+    }
+
+    pub(crate) fn set_auto_update_links_on_rename(&mut self, enabled: bool) {
+        if self.auto_update_links_on_rename == enabled {
+            return;
+        }
+        self.auto_update_links_on_rename = enabled;
         self.persist_config();
     }
 
@@ -2882,6 +2901,7 @@ impl State {
             settings::sanitize_auto_save_interval_secs(cfg.auto_save_interval_secs);
         self.restore_session_on_startup = cfg.restore_session_on_startup;
         self.auto_pair_enabled = cfg.auto_pair_enabled;
+        self.auto_update_links_on_rename = cfg.auto_update_links_on_rename;
         self.last_persisted_config = Some(self.snapshot_config());
         if let Some(tx) = tx {
             settings::apply_fonts(&self.appearance, tx);
@@ -4019,6 +4039,22 @@ impl State {
             return false;
         }
         let freshness_enqueued = self.check_document_freshness_for_paths(&events, tx);
+        if self.link_rewrite_undo.as_ref().is_some_and(|batch| {
+            events
+                .iter()
+                .any(|ev| batch.has_external_modification(&ev.path))
+        }) {
+            self.link_rewrite_undo = None;
+            if let Some(notice) = &mut self.link_rewrite_notice
+                && matches!(
+                    notice.kind,
+                    crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
+                )
+            {
+                notice.kind =
+                    crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: false };
+            }
+        }
 
         let mut folder_refreshed = false;
         if self.sidebar_mode == SidebarMode::Files {
@@ -5157,6 +5193,7 @@ impl State {
                                 doc.dirty_reconcile_in_flight = None;
                             }
                         }
+                        s.invalidate_link_rewrite_undo_for_path(&path, canonical_path.as_deref());
                         if s.save_conflict.as_ref().is_some_and(|c| c.tab_id == tab_id) {
                             s.save_conflict = None;
                             s.clear_overlay_focus(OverlayKind::SaveConflict);
@@ -7475,6 +7512,403 @@ impl State {
         self.link_index_worker.enqueue_file_refresh(job);
     }
 
+    pub(crate) fn invalidate_link_rewrite_undo_for_path(
+        &mut self,
+        path: &Path,
+        canonical: Option<&Path>,
+    ) {
+        if self
+            .link_rewrite_undo
+            .as_ref()
+            .is_some_and(|batch| batch.references_path(path, canonical))
+        {
+            self.link_rewrite_undo = None;
+            if let Some(notice) = &mut self.link_rewrite_notice
+                && matches!(
+                    notice.kind,
+                    crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
+                )
+            {
+                notice.kind =
+                    crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: false };
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_link_rewrite_for_rename(
+        &mut self,
+        entry: crate::link_rewrite::RenamedEntry,
+    ) {
+        let Some(root) = self.folder_tree.root.clone() else {
+            return;
+        };
+        let batch_id = self.next_link_rewrite_batch_id;
+        self.next_link_rewrite_batch_id = self.next_link_rewrite_batch_id.wrapping_add(1).max(1);
+
+        // Collect all open file-backed tabs across all windows.
+        let mut open_tabs = Vec::new();
+        let collect_from =
+            |tabs: &[Tab], out: &mut Vec<crate::link_rewrite::OpenTabRewriteInput>| {
+                for tab in tabs {
+                    if let Some(doc) = tab.as_document()
+                        && let Some(path) = doc.path()
+                    {
+                        out.push(crate::link_rewrite::OpenTabRewriteInput {
+                            tab_id: tab.id,
+                            path: path.to_path_buf(),
+                            canonical_path: doc.canonical_path().map(Path::to_path_buf),
+                            markdown_text: doc.markdown_text(),
+                            edit_rev: doc.edit_rev,
+                            is_dirty: doc.is_dirty(),
+                            line_ending: doc.line_ending,
+                            disk_metadata: doc.disk_metadata,
+                        });
+                    }
+                }
+            };
+        collect_from(&self.tabs, &mut open_tabs);
+        for slot in self.other_windows.values() {
+            collect_from(&slot.tabs, &mut open_tabs);
+        }
+
+        self.link_rewrite_undo = None;
+        self.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice::in_progress(
+            strings(self.appearance.language)
+                .link_rewrite_in_progress
+                .to_owned(),
+        ));
+
+        self.link_rewrite_worker
+            .enqueue_rewrite(crate::link_rewrite::LinkRewriteJobRequest {
+                batch_id,
+                window_key: self.loaded_window.clone(),
+                root,
+                entry,
+                open_tabs,
+                max_files: crate::wikilink::MAX_LINK_INDEX_FILES,
+                max_file_bytes: crate::wikilink::MAX_LINK_INDEX_FILE_BYTES,
+                wake_handle: self.primary_handle.clone(),
+            });
+    }
+
+    pub(crate) fn apply_completed_link_rewrites(&mut self, tx: &mut Tx) -> bool {
+        let results = self.link_rewrite_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
+        let mut any_applied = false;
+        for res in results {
+            match res {
+                crate::link_rewrite::LinkRewriteResult::RewriteCompleted {
+                    batch_id,
+                    window_key,
+                    root,
+                    renamed_files,
+                    pre_rename_notes,
+                    post_rename_notes,
+                    closed_links_updated,
+                    closed_files_updated,
+                    closed_files_skipped,
+                    closed_snapshots,
+                    open_tab_outputs,
+                } => {
+                    any_applied = true;
+                    let mut total_links = closed_links_updated;
+                    let mut total_files = closed_files_updated;
+                    let total_skipped = closed_files_skipped;
+                    let mut tab_snapshots = Vec::new();
+                    let mut clean_writes = Vec::new();
+
+                    // Apply open-tab rewrites across all windows.
+                    for out in open_tab_outputs {
+                        let Some(tab_win_key) = self.find_window_for_tab(out.tab_id) else {
+                            continue;
+                        };
+                        let applied_info = self.with_window_slot(&tab_win_key, |s| {
+                            let tab_idx = s.tabs.iter().position(|t| t.id == out.tab_id)?;
+                            let doc = s.tabs[tab_idx].as_document_mut()?;
+                            let was_clean = !doc.is_dirty();
+
+                            // If the tab was edited while the worker ran, recompute on its latest text.
+                            let (rewritten_md, links_count) =
+                                if doc.edit_rev == out.expected_edit_rev {
+                                    (out.rewritten_markdown.clone(), out.links_updated)
+                                } else {
+                                    let current = doc.markdown_text();
+                                    crate::link_rewrite::rewrite_markdown_links(
+                                        &current,
+                                        &out.source_old_path,
+                                        &out.source_new_path,
+                                        &root,
+                                        &pre_rename_notes,
+                                        &post_rename_notes,
+                                        &renamed_files,
+                                    )
+                                };
+
+                            if links_count == 0
+                                || !doc.apply_rewritten_markdown(rewritten_md.clone(), Some(tx))
+                            {
+                                return None;
+                            }
+
+                            let after_edit_rev = doc.edit_rev;
+                            let mut clean_write = None;
+                            let mut original_bytes = None;
+                            if was_clean {
+                                let encoded = crate::link_rewrite::encode_with_line_ending(
+                                    &doc.markdown_text(),
+                                    doc.line_ending,
+                                );
+                                doc.mark_clean_after_link_rewrite();
+                                clean_write = Some(crate::link_rewrite::CleanTabDiskWrite {
+                                    tab_id: out.tab_id,
+                                    path: out.path.clone(),
+                                    bytes: encoded,
+                                    expected_disk_metadata: out.expected_disk_metadata,
+                                });
+                                original_bytes = Some(out.original_bytes.clone());
+                            }
+
+                            Some((
+                                links_count,
+                                crate::link_rewrite::LinkRewriteTabSnapshot {
+                                    tab_id: out.tab_id,
+                                    path: out.path.clone(),
+                                    canonical_path: out.canonical_path.clone(),
+                                    was_clean,
+                                    after_edit_rev,
+                                    original_bytes,
+                                    rewritten_metadata: None,
+                                    rewritten_fingerprint: None,
+                                },
+                                clean_write,
+                            ))
+                        });
+
+                        if let Some((links_count, snap, clean_write)) = applied_info {
+                            total_links += links_count;
+                            total_files += 1;
+                            tab_snapshots.push(snap);
+                            if let Some(w) = clean_write {
+                                clean_writes.push(w);
+                            }
+                        }
+                    }
+
+                    if !clean_writes.is_empty() {
+                        self.link_rewrite_worker.enqueue_clean_tabs_write(
+                            crate::link_rewrite::CleanTabsWriteJob {
+                                batch_id,
+                                writes: clean_writes,
+                                wake_handle: self.primary_handle.clone(),
+                            },
+                        );
+                    }
+
+                    let undo_batch = crate::link_rewrite::LinkRewriteUndoBatch {
+                        batch_id,
+                        root: root.clone(),
+                        closed_files: closed_snapshots,
+                        open_tabs: tab_snapshots,
+                    };
+                    let can_undo = !undo_batch.is_empty();
+                    self.link_rewrite_undo = can_undo.then_some(undo_batch);
+
+                    let lang = self.appearance.language;
+                    if self.is_window_open(&window_key) {
+                        self.with_window_slot(&window_key, |s| {
+                            if total_links > 0 || total_skipped > 0 {
+                                let msg = crate::i18n::link_rewrite_completed_message(
+                                    lang,
+                                    total_links,
+                                    total_files,
+                                    total_skipped,
+                                );
+                                s.link_rewrite_notice =
+                                    Some(crate::link_rewrite::LinkRewriteNotice::completed(
+                                        msg, can_undo,
+                                    ));
+                            } else if s.link_rewrite_notice.as_ref().is_some_and(|n| {
+                                n.kind == crate::link_rewrite::LinkRewriteNoticeKind::InProgress
+                            }) {
+                                s.link_rewrite_notice = None;
+                            }
+                            if s.folder_tree.root.as_deref() == Some(root.as_path()) {
+                                s.enqueue_link_index_full_scan();
+                            }
+                        });
+                    }
+                }
+                crate::link_rewrite::LinkRewriteResult::CleanTabsWritten { batch_id, written } => {
+                    any_applied = true;
+                    for (tab_id, meta, fp) in written {
+                        if let Some(tab_win) = self.find_window_for_tab(tab_id) {
+                            self.with_window_slot(&tab_win, |s| {
+                                if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
+                                    && let Some(doc) = s.tabs[tab_idx].as_document_mut()
+                                {
+                                    doc.disk_metadata = Some(meta);
+                                }
+                            });
+                        }
+                        if let Some(batch) = &mut self.link_rewrite_undo
+                            && batch.batch_id == batch_id
+                            && let Some(snap) =
+                                batch.open_tabs.iter_mut().find(|t| t.tab_id == tab_id)
+                        {
+                            snap.rewritten_metadata = Some(meta);
+                            snap.rewritten_fingerprint = Some(fp);
+                        }
+                    }
+                }
+                crate::link_rewrite::LinkRewriteResult::UndoCompleted {
+                    window_key,
+                    root,
+                    restored_files,
+                    skipped_files,
+                    restored_open_tabs,
+                } => {
+                    any_applied = true;
+                    for (tab_id, meta) in restored_open_tabs {
+                        if let Some(tab_win) = self.find_window_for_tab(tab_id) {
+                            self.with_window_slot(&tab_win, |s| {
+                                if let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_id)
+                                    && let Some(doc) = s.tabs[tab_idx].as_document_mut()
+                                {
+                                    doc.disk_metadata = Some(meta);
+                                }
+                            });
+                        }
+                    }
+                    let lang = self.appearance.language;
+                    if self.is_window_open(&window_key) {
+                        self.with_window_slot(&window_key, |s| {
+                            let msg = crate::i18n::link_rewrite_undone_message(
+                                lang,
+                                restored_files,
+                                skipped_files,
+                            );
+                            s.link_rewrite_notice =
+                                Some(crate::link_rewrite::LinkRewriteNotice::undone(msg));
+                            if s.folder_tree.root.as_deref() == Some(root.as_path()) {
+                                s.enqueue_link_index_full_scan();
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        any_applied
+    }
+
+    pub(crate) fn undo_last_link_rewrite(&mut self, tx: &mut Tx) -> bool {
+        let Some(batch) = self.link_rewrite_undo.take() else {
+            return false;
+        };
+
+        let mut restored_tabs_only = 0usize;
+        let mut skipped_tabs = 0usize;
+        let mut clean_tab_disk_restores = Vec::new();
+
+        for tab_snap in batch.open_tabs {
+            let Some(tab_win) = self.find_window_for_tab(tab_snap.tab_id) else {
+                // Tab was closed; if it was clean and written to disk, restore on disk.
+                if tab_snap.was_clean
+                    && let (Some(orig), Some(fp)) =
+                        (tab_snap.original_bytes, tab_snap.rewritten_fingerprint)
+                {
+                    clean_tab_disk_restores.push((
+                        tab_snap.tab_id,
+                        crate::link_rewrite::LinkRewriteFileSnapshot {
+                            path: tab_snap.path,
+                            canonical_path: tab_snap.canonical_path,
+                            original_bytes: orig,
+                            rewritten_metadata: tab_snap.rewritten_metadata,
+                            rewritten_fingerprint: fp,
+                        },
+                    ));
+                }
+                continue;
+            };
+
+            let outcome = self.with_window_slot(&tab_win, |s| {
+                let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tab_snap.tab_id) else {
+                    return (false, false);
+                };
+                let Some(doc) = s.tabs[tab_idx].as_document_mut() else {
+                    return (false, false);
+                };
+                if doc.edit_rev != tab_snap.after_edit_rev {
+                    return (false, true);
+                }
+                if !doc.apply_undo(tx) {
+                    return (false, true);
+                }
+                if tab_snap.was_clean {
+                    doc.mark_clean_after_link_rewrite();
+                }
+                (true, false)
+            });
+
+            match outcome {
+                (true, _) => {
+                    if tab_snap.was_clean
+                        && let (Some(orig), Some(fp)) =
+                            (tab_snap.original_bytes, tab_snap.rewritten_fingerprint)
+                    {
+                        clean_tab_disk_restores.push((
+                            tab_snap.tab_id,
+                            crate::link_rewrite::LinkRewriteFileSnapshot {
+                                path: tab_snap.path,
+                                canonical_path: tab_snap.canonical_path,
+                                original_bytes: orig,
+                                rewritten_metadata: tab_snap.rewritten_metadata,
+                                rewritten_fingerprint: fp,
+                            },
+                        ));
+                    } else {
+                        restored_tabs_only += 1;
+                    }
+                }
+                (false, true) => {
+                    skipped_tabs += 1;
+                }
+                (false, false) => {}
+            }
+        }
+
+        if batch.closed_files.is_empty() && clean_tab_disk_restores.is_empty() {
+            let msg = crate::i18n::link_rewrite_undone_message(
+                self.appearance.language,
+                restored_tabs_only,
+                skipped_tabs,
+            );
+            self.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice::undone(msg));
+            if self.folder_tree.root.as_deref() == Some(batch.root.as_path()) {
+                self.enqueue_link_index_full_scan();
+            }
+            return true;
+        }
+
+        self.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice::undoing(
+            strings(self.appearance.language)
+                .link_rewrite_undoing
+                .to_owned(),
+        ));
+        self.link_rewrite_worker
+            .enqueue_undo(crate::link_rewrite::LinkRewriteUndoJob {
+                window_key: self.loaded_window.clone(),
+                root: batch.root,
+                closed_files: batch.closed_files,
+                clean_open_tabs: clean_tab_disk_restores,
+                initial_restored: restored_tabs_only,
+                initial_skipped: skipped_tabs,
+                wake_handle: self.primary_handle.clone(),
+            });
+        true
+    }
+
     pub(crate) fn apply_completed_link_index(&mut self) -> bool {
         let results = self.link_index_worker.drain_completed();
         if results.is_empty() {
@@ -7941,6 +8375,23 @@ impl State {
                                 );
                                 self.folder_tree.update_paths_for_rename(&path, &new_path);
                                 self.refresh_directory_and_tree(&parent_dir);
+                                if self.auto_update_links_on_rename
+                                    && (is_dir
+                                        || is_markdown_file(&path)
+                                        || is_markdown_file(&new_path))
+                                {
+                                    self.enqueue_link_rewrite_for_rename(
+                                        crate::link_rewrite::RenamedEntry {
+                                            old_path: path.clone(),
+                                            new_path: new_path.clone(),
+                                            old_canonical: old_canon,
+                                            new_canonical: new_canon,
+                                            is_dir,
+                                        },
+                                    );
+                                } else {
+                                    self.enqueue_link_index_full_scan();
+                                }
                                 let new_key = if is_dir {
                                     format!("tree-dir-{}", new_path.to_string_lossy())
                                 } else {
@@ -9741,6 +10192,10 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.primary_handle.is_none() && s.link_index_worker.has_pending_or_in_flight() {
         tx.wake_after(Duration::from_millis(16));
     }
+    let link_rewrite_changed = s.apply_completed_link_rewrites(tx);
+    if s.primary_handle.is_none() && s.link_rewrite_worker.has_pending_or_in_flight() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let watcher_changed = s.apply_file_watcher_events(tx);
     if s.primary_handle.is_none() && s.file_watcher.has_pending() {
         tx.wake_after(Duration::from_millis(16));
@@ -9768,6 +10223,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || file_tree_op_changed
         || workspace_search_changed
         || link_index_changed
+        || link_rewrite_changed
         || watcher_changed
         || dirty_changed
         || saved_badges_changed
