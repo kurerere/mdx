@@ -1,0 +1,146 @@
+name: Cache Warm
+
+on:
+  schedule:
+    - cron: "0 3 */5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm-ci-linux:
+    name: Warm CI cache (Linux)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            mesa-vulkan-drivers \
+            libvulkan1 \
+            libxkbcommon-dev \
+            libwayland-dev \
+            pkg-config
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-linux-v2
+          cache-on-failure: false
+      - name: Warm Clippy cache
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Warm Clippy (release) cache
+        run: cargo clippy --release --locked --bins -- -D warnings
+      - name: Warm test build cache
+        run: cargo test --locked --no-run
+
+  warm-ci-windows:
+    name: Warm CI cache (Windows)
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-v2
+          cache-on-failure: false
+      - name: Warm Clippy cache
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Warm Clippy (release) cache
+        run: cargo clippy --release --locked --bins -- -D warnings
+      - name: Warm test build cache
+        run: cargo test --locked --no-run
+
+  warm-ci-macos:
+    name: Warm CI cache (macOS)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-${{ vars.MACOS_RUNNER || 'macos-15' }}-${{ runner.arch }}-v2
+          cache-on-failure: false
+      - name: Warm Clippy cache
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Warm Clippy (release) cache
+        run: cargo clippy --release --locked --bins -- -D warnings
+      - name: Warm test build cache
+        run: cargo test --locked --no-run
+
+  warm-release:
+    name: Warm release cache (${{ matrix.id }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - id: macos-aarch64
+            os: ${{ vars.MACOS_RUNNER || 'macos-15' }}
+            target: aarch64-apple-darwin
+          - id: macos-x86_64
+            os: ${{ vars.MACOS_RUNNER || 'macos-15' }}
+            target: x86_64-apple-darwin
+          - id: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            libvulkan1 \
+            libxkbcommon-dev \
+            libwayland-dev \
+            pkg-config
+      - name: Install pinned Rust toolchain & target
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.id }}
+          cache-on-failure: false
+      - name: Warm release build cache
+        run: cargo build --release --locked --target ${{ matrix.target }}

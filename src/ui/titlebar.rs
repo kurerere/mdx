@@ -601,9 +601,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 .key("save-conflict-reload"),
         )
         .child(
-            Button::new(t.save_conflict_overwrite)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
+            danger_button(t.save_conflict_overwrite, k)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.resolve_save_conflict_overwrite(tx);
                 })
@@ -628,26 +626,6 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         .child(body)
         .footer(footer)
         .build(k, overlays);
-}
-
-fn danger_button(label: &'static str, k: &Kit) -> Button {
-    let danger_fg = k.c.danger.fg;
-    let danger_bg = k.c.danger.bg;
-    let danger_border = k.c.danger.border;
-    let danger_hover = k.alpha(danger_fg, if k.dark { 0.22 } else { 0.14 });
-    let danger_pressed = k.alpha(danger_fg, if k.dark { 0.30 } else { 0.20 });
-    Button::new(label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .skin_with(move |skin| {
-            skin.fill(danger_bg)
-                .ring(Some((1.0, danger_border)))
-                .ink(danger_fg)
-                .icon(danger_fg)
-                .hover(danger_hover)
-                .pressed(danger_pressed)
-                .shadows(Vec::new())
-        })
 }
 
 pub(crate) fn recovery_prompt_dialog(
@@ -1242,8 +1220,8 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
                 .disabled(!is_document_tab)
-                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    let _ = request_print_for_tab(s, tab_id, tx);
+                .on_select(move |s: &mut State| {
+                    let _ = request_print_for_tab(s, tab_id);
                 }),
         )
         .item(
@@ -1509,6 +1487,101 @@ pub(crate) fn split_ratio_presets(s: &State, lang: Language, k: &Kit) -> El {
     group
 }
 
+struct ModeChipSpec {
+    key: &'static str,
+    chip_label: &'static str,
+    accessible_label: &'static str,
+    tooltip: &'static str,
+    action: ShortcutAction,
+}
+
+fn active_mode_chip(
+    s: &State,
+    spec: ModeChipSpec,
+    k: &Kit,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    let badge = accent_badge_palette(k);
+    let border = control_border(k);
+    let mut chip = row()
+        .key(spec.key)
+        .help(spec.tooltip)
+        .help_side(Side::Top)
+        .min_h(k.text_size(26.0).round().max(26.0))
+        .px(10.0)
+        .py(4.0)
+        .gap(5.0)
+        .center()
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(c.pressed)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(badge.fg).a11y_hidden())
+        .child(
+            text(spec.chip_label)
+                .font(k.ty.small)
+                .color(c.text_base)
+                .a11y_hidden(),
+        );
+    let help_keys = s.shortcuts.help_keys(spec.action);
+    if !help_keys.is_empty() {
+        chip = chip.help_keys(help_keys);
+    }
+    accessible_toggle_button(chip, spec.accessible_label, true, true, k, on_press)
+}
+
+pub(crate) fn document_status_cluster(
+    s: &State,
+    document: &OpenDocument,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let t = strings(lang);
+    let mut cluster = row()
+        .key("document-status-cluster")
+        .pin(Some(14.0), None, Some(14.0), Some(10.0))
+        .justify_end()
+        .center_y()
+        .gap(6.0);
+    if s.focus_mode {
+        cluster = cluster.child(active_mode_chip(
+            s,
+            ModeChipSpec {
+                key: "focus-mode-chip",
+                chip_label: t.focus_mode_chip,
+                accessible_label: t.focus_mode,
+                tooltip: t.focus_mode_exit_tooltip,
+                action: ShortcutAction::ToggleFocusMode,
+            },
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                s.set_focus_mode(false);
+                tx.instant();
+            },
+        ));
+    }
+    if s.typewriter_mode {
+        cluster = cluster.child(active_mode_chip(
+            s,
+            ModeChipSpec {
+                key: "typewriter-mode-chip",
+                chip_label: t.typewriter_mode_chip,
+                accessible_label: t.typewriter_mode,
+                tooltip: t.typewriter_mode_exit_tooltip,
+                action: ShortcutAction::ToggleTypewriterMode,
+            },
+            k,
+            |s: &mut State, tx: &mut Tx| {
+                s.set_typewriter_mode(false, tx);
+                tx.instant();
+            },
+        ));
+    }
+    status_region(cluster.child(word_count_pill(document, lang, k)))
+}
+
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let c = &k.c;
     let stats = document.text_stats();
@@ -1522,7 +1595,6 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
         .label(details.clone())
         .help(details)
         .help_side(Side::Left)
-        .pin(None, None, Some(14.0), Some(10.0))
         .min_h(k.text_size(26.0).round().max(26.0))
         .px(10.0)
         .py(4.0)
@@ -1531,6 +1603,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
         .fill(fill)
         .border(1.0, border)
         .hover(c.hover)
+        .focusable(true)
         .hit()
         .child(
             text(compact)
@@ -1538,7 +1611,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
                 .color(c.text_muted)
                 .a11y_hidden(),
         );
-    status_region(pill)
+    status_region(k.focus_ring(pill, 2.0, 2.0))
 }
 
 struct RailButtonSpec {
@@ -1788,8 +1861,8 @@ pub(crate) fn document_action_rail(
             reduced_motion,
         },
         k,
-        |s: &mut State, tx| {
-            let _ = request_print_active_document(s, tx);
+        |s: &mut State, _| {
+            let _ = request_print_active_document(s);
         },
     );
 
@@ -1848,8 +1921,8 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
         open,
         true,
         k,
-        |s: &mut State, tx: &mut Tx| {
-            s.toggle_sidebar(tx);
+        |s: &mut State| {
+            s.toggle_sidebar();
         },
     )
 }
