@@ -10,7 +10,7 @@ use crate::default_editor::DefaultEditorError;
 use crate::error::AppError;
 use crate::export::ExportCssFallback;
 use crate::image_loader::ImageLoadError;
-use crate::settings::ThemePreset;
+use crate::settings::{ProseWidth, ThemePreset};
 use crate::updater::UpdateError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -355,6 +355,10 @@ pub struct Strings {
     pub line_height_reset: &'static str,
     pub focus_mode: &'static str,
     pub typewriter_mode: &'static str,
+    pub focus_mode_chip: &'static str,
+    pub typewriter_mode_chip: &'static str,
+    pub focus_mode_exit_tooltip: &'static str,
+    pub typewriter_mode_exit_tooltip: &'static str,
     pub code_font: &'static str,
     pub base_font: &'static str,
     pub font_default: &'static str,
@@ -446,6 +450,8 @@ pub struct Strings {
     pub table_a11y_description: &'static str,
     pub table_toolbar: &'static str,
     pub export_table_region_label: &'static str,
+    pub export_code_region_label: &'static str,
+    pub export_skip_to_content: &'static str,
     pub source_editor_exit_hint: &'static str,
     pub source_editor_a11y_description: &'static str,
 
@@ -553,6 +559,7 @@ pub struct Strings {
     pub save_conflict_diff_identical: &'static str,
     pub save_conflict_diff_label: &'static str,
     pub external_change_notice: &'static str,
+    pub external_change_review_action: &'static str,
     pub reload_skipped_notice: &'static str,
     pub reload_retry_action: &'static str,
 
@@ -594,6 +601,11 @@ pub struct Strings {
     pub palette_open_badge: &'static str,
     pub palette_recent_badge: &'static str,
     pub palette_folder_badge: &'static str,
+    pub palette_active_badge: &'static str,
+    pub palette_group_appearance: &'static str,
+    pub palette_cmd_follow_system_theme: &'static str,
+    pub palette_cmd_language_en: &'static str,
+    pub palette_cmd_language_zh: &'static str,
     pub palette_no_files: &'static str,
     pub palette_no_commands: &'static str,
     pub palette_indexing: &'static str,
@@ -797,6 +809,10 @@ pub static ZH: Strings = Strings {
     line_height_reset: "重置行高",
     focus_mode: "专注模式",
     typewriter_mode: "打字机模式",
+    focus_mode_chip: "专注",
+    typewriter_mode_chip: "打字机",
+    focus_mode_exit_tooltip: "退出专注模式",
+    typewriter_mode_exit_tooltip: "退出打字机模式",
     code_font: "代码字体",
     base_font: "基础字体",
     font_default: "默认",
@@ -888,6 +904,8 @@ pub static ZH: Strings = Strings {
     table_a11y_description: "按 Esc 退出表格，按 Alt+F10 聚焦表格工具栏",
     table_toolbar: "表格操作",
     export_table_region_label: "可滚动表格",
+    export_code_region_label: "代码块",
+    export_skip_to_content: "跳至正文",
     source_editor_exit_hint: "Esc 退出",
     source_editor_a11y_description: "按 Esc 退出源码编辑器",
 
@@ -995,6 +1013,7 @@ pub static ZH: Strings = Strings {
     save_conflict_diff_identical: "磁盘版本与当前编辑内容无文本行差异。",
     save_conflict_diff_label: "文件差异预览",
     external_change_notice: "该文件已在外部被修改，保存前请选择如何处理。",
+    external_change_review_action: "查看差异",
     reload_skipped_notice: "重新加载未应用，因为加载期间发生了本地编辑或模式切换。",
     reload_retry_action: "重试重新加载",
 
@@ -1036,6 +1055,11 @@ pub static ZH: Strings = Strings {
     palette_open_badge: "已打开",
     palette_recent_badge: "最近",
     palette_folder_badge: "文件夹",
+    palette_active_badge: "当前",
+    palette_group_appearance: "外观",
+    palette_cmd_follow_system_theme: "主题：跟随系统",
+    palette_cmd_language_en: "语言：English",
+    palette_cmd_language_zh: "语言：简体中文",
     palette_no_files: "没有匹配的文件",
     palette_no_commands: "没有匹配的命令",
     palette_indexing: "正在索引文件夹…",
@@ -1241,6 +1265,10 @@ pub static EN: Strings = Strings {
     line_height_reset: "Reset Line Height",
     focus_mode: "Focus Mode",
     typewriter_mode: "Typewriter Mode",
+    focus_mode_chip: "Focus",
+    typewriter_mode_chip: "Typewriter",
+    focus_mode_exit_tooltip: "Exit Focus Mode",
+    typewriter_mode_exit_tooltip: "Exit Typewriter Mode",
     code_font: "Code Font",
     base_font: "Base Font",
     font_default: "Default",
@@ -1332,6 +1360,8 @@ pub static EN: Strings = Strings {
     table_a11y_description: "Press Escape to exit table, Alt+F10 for table toolbar",
     table_toolbar: "Table actions",
     export_table_region_label: "Scrollable table",
+    export_code_region_label: "Code block",
+    export_skip_to_content: "Skip to content",
     source_editor_exit_hint: "Esc to exit",
     source_editor_a11y_description: "Press Escape to exit source editor",
 
@@ -1439,6 +1469,7 @@ pub static EN: Strings = Strings {
     save_conflict_diff_identical: "No line differences between disk and editor content.",
     save_conflict_diff_label: "File differences",
     external_change_notice: "This file changed on disk outside mdx.",
+    external_change_review_action: "Review changes",
     reload_skipped_notice: "Reload was skipped because local edits or a mode switch occurred.",
     reload_retry_action: "Retry reload",
 
@@ -1480,6 +1511,11 @@ pub static EN: Strings = Strings {
     palette_open_badge: "Open",
     palette_recent_badge: "Recent",
     palette_folder_badge: "Folder",
+    palette_active_badge: "Active",
+    palette_group_appearance: "Appearance",
+    palette_cmd_follow_system_theme: "Theme: Follow System",
+    palette_cmd_language_en: "Language: English",
+    palette_cmd_language_zh: "Language: Chinese (简体中文)",
     palette_no_files: "No matching files",
     palette_no_commands: "No matching commands",
     palette_indexing: "Indexing folder…",
@@ -1491,6 +1527,22 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub fn palette_theme_command_label(lang: Language, preset: ThemePreset) -> String {
+    let t = strings(lang);
+    match lang {
+        Language::Zh => format!("{}：{}", t.theme, theme_preset_name(lang, preset)),
+        Language::En => format!("{}: {}", t.theme, theme_preset_name(lang, preset)),
+    }
+}
+
+pub fn palette_prose_width_command_label(lang: Language, width: ProseWidth) -> String {
+    let t = strings(lang);
+    match lang {
+        Language::Zh => format!("{}：{}", t.prose_width, width.label(lang)),
+        Language::En => format!("{}: {}", t.prose_width, width.label(lang)),
     }
 }
 

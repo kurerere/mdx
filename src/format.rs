@@ -119,13 +119,6 @@ impl LinkPopoverState {
         });
         error
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn can_open(&self, active_doc_path: Option<&Path>) -> bool {
-        self.link_error_in_workspace(active_doc_path, None, None, &[], 0)
-            .is_none()
-    }
 }
 
 static BOLD_ICON: Icon = Icon {
@@ -342,6 +335,10 @@ pub(crate) fn apply_auto_pair_text(edit: &mut TextEdit, ch: char) -> AutoPairOut
     let Some(close) = closing_delimiter_for(ch) else {
         return AutoPairOutcome::NotHandled;
     };
+
+    if close == ch && edit.text[..pos].ends_with(ch) {
+        return AutoPairOutcome::NotHandled;
+    }
 
     if matches!(ch, '\'' | '_')
         && edit.text[..pos]
@@ -1941,17 +1938,36 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             bar_h
         };
         let left = (caret[0] - bar_w * 0.4).clamp(16.0, (win_w - est_w - 20.0).max(16.0));
-        let above_y = caret[1] - 42.0;
-        let below_y = caret[1] + caret[3] + 6.0;
-        let prefer_above = caret[1] >= 88.0 && !(doc.format_block_picker && caret[1] < 320.0);
-        let raw_top = if prefer_above { above_y } else { below_y };
-        let max_top = (win_h - est_h - 12.0).max(46.0);
-        let top = raw_top.clamp(46.0, max_top);
+        let top = format_toolbar_top(
+            caret,
+            bar_h,
+            est_h,
+            win_h,
+            k.text_scale(),
+            doc.format_block_picker,
+        );
         overlays.push(stack.pin(Some(left), Some(top), None, None));
     } else {
         let anchored = stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
         overlays.push(anchored);
     }
+}
+
+pub(crate) fn format_toolbar_top(
+    caret: [f32; 4],
+    bar_h: f32,
+    est_h: f32,
+    win_h: f32,
+    text_scale: f32,
+    format_block_picker: bool,
+) -> f32 {
+    let top_clamp = crate::app::scaled_titlebar_height(text_scale) + 8.0;
+    let above_y = caret[1] - (bar_h + 6.0);
+    let below_y = caret[1] + caret[3] + 6.0;
+    let prefer_above = above_y >= top_clamp && !(format_block_picker && caret[1] < 320.0);
+    let raw_top = if prefer_above { above_y } else { below_y };
+    let max_top = (win_h - est_h - 12.0).max(top_clamp);
+    raw_top.clamp(top_clamp, max_top)
 }
 
 #[cfg(test)]
@@ -2458,5 +2474,144 @@ mod tests {
         );
         assert!(!apply_auto_pair_backspace(&mut edit));
         assert_eq!(edit.text, "()");
+    }
+
+    #[test]
+    fn format_toolbar_top_clears_caret_and_scaled_titlebar_at_100_and_200_percent() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let k = crate::ui::kit_with_scale(false, scale);
+            let bar_h = crate::ui::scaled_height(&k, 26.0) + 12.0;
+            let top_clamp = crate::app::scaled_titlebar_height(scale) + 8.0;
+
+            // Caret with ample room above: toolbar sits above caret with 6px clearance.
+            let caret_mid = [120.0, 300.0, 2.0, 24.0 * scale];
+            let top_above = format_toolbar_top(caret_mid, bar_h, bar_h, 800.0, scale, false);
+            assert!(
+                top_above >= top_clamp - 0.01,
+                "scale={scale}: top {top_above} must stay >= top_clamp {top_clamp}"
+            );
+            assert!(
+                top_above + bar_h <= caret_mid[1] - 5.5,
+                "scale={scale}: toolbar bottom {} must stay above caret top {}",
+                top_above + bar_h,
+                caret_mid[1]
+            );
+
+            // Caret close to top: space above is too small, so toolbar flips below caret.
+            let caret_near_top = [120.0, top_clamp + bar_h * 0.5, 2.0, 24.0 * scale];
+            let top_below = format_toolbar_top(caret_near_top, bar_h, bar_h, 800.0, scale, false);
+            assert!(
+                top_below >= top_clamp - 0.01,
+                "scale={scale}: top {top_below} must stay >= top_clamp {top_clamp}"
+            );
+            assert!(
+                top_below >= caret_near_top[1] + caret_near_top[3] + 5.5,
+                "scale={scale}: toolbar top {top_below} must clear caret bottom {}",
+                caret_near_top[1] + caret_near_top[3]
+            );
+        }
+    }
+
+    fn type_char_with_auto_pair(edit: &mut TextEdit, ch: char) -> AutoPairOutcome {
+        let outcome = apply_auto_pair_text(edit, ch);
+        if outcome == AutoPairOutcome::NotHandled {
+            let pos = edit
+                .text
+                .floor_char_boundary(edit.anchor.min(edit.focus).min(edit.text.len()));
+            edit.text.insert(pos, ch);
+            edit.set_caret(pos + ch.len_utf8());
+        }
+        outcome
+    }
+
+    #[test]
+    fn auto_pair_skips_pairing_after_matching_symmetric_delimiter() {
+        for ch in ['`', '*', '~', '_', '"', '\'', '$'] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, ch),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(edit.text, format!("{ch}{ch}"));
+            assert_eq!((edit.anchor, edit.focus), (1, 1));
+
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, ch),
+                AutoPairOutcome::SkippedClosing(ch)
+            );
+            assert_eq!(edit.text, format!("{ch}{ch}"));
+            assert_eq!((edit.anchor, edit.focus), (2, 2));
+
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, ch),
+                AutoPairOutcome::NotHandled
+            );
+            assert_eq!(edit.text, format!("{ch}{ch}{ch}"));
+            assert_eq!((edit.anchor, edit.focus), (3, 3));
+        }
+
+        // Four-backtick fences also avoid inserting an extra trailing backtick.
+        let mut fence4 = source_edit_with_selection("", 0, 0);
+        for _ in 0..4 {
+            type_char_with_auto_pair(&mut fence4, '`');
+        }
+        assert_eq!(fence4.text, "````");
+        assert_eq!((fence4.anchor, fence4.focus), (4, 4));
+
+        // Typing a symmetric delimiter right after a closed span inserts a single literal char.
+        let mut after_span = source_edit_with_selection("`code`", 6, 6);
+        assert_eq!(
+            type_char_with_auto_pair(&mut after_span, '`'),
+            AutoPairOutcome::NotHandled
+        );
+        assert_eq!(after_span.text, "`code``");
+        assert_eq!((after_span.anchor, after_span.focus), (7, 7));
+    }
+
+    #[test]
+    fn auto_pair_keeps_nested_asymmetric_delimiters_and_inline_double_delimiters() {
+        // Nested asymmetric delimiters still auto-pair.
+        for (open, expected) in [('(', "(())"), ('[', "[[]]"), ('{', "{{}}")] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, open),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(edit.text, expected);
+            assert_eq!((edit.anchor, edit.focus), (2, 2));
+        }
+
+        // Inline **bold** and ~~strike~~ still pair and skip over on closing delimiters.
+        for (delim, word, expected) in [('*', "bold", "**bold**"), ('~', "strike", "~~strike~~")] {
+            let mut edit = source_edit_with_selection("", 0, 0);
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::SkippedClosing(delim)
+            );
+            for c in word.chars() {
+                assert_eq!(
+                    type_char_with_auto_pair(&mut edit, c),
+                    AutoPairOutcome::NotHandled
+                );
+            }
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::InsertedPair
+            );
+            assert_eq!(
+                type_char_with_auto_pair(&mut edit, delim),
+                AutoPairOutcome::SkippedClosing(delim)
+            );
+            assert_eq!(edit.text, expected);
+            assert_eq!((edit.anchor, edit.focus), (expected.len(), expected.len()));
+        }
     }
 }
