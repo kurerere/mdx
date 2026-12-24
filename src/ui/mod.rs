@@ -87,6 +87,71 @@ pub(crate) fn control_border_strong(k: &Kit) -> Color {
     k.alpha(k.c.text_base, alpha)
 }
 
+pub(crate) fn active_focus_border(k: &Kit) -> Color {
+    k.alpha(k.c.border_focus, 0.88)
+}
+
+pub(crate) fn blockquote_bar_color(k: &Kit) -> Color {
+    control_border(k)
+}
+
+pub(crate) fn workspace_search_match_bg(k: &Kit) -> Color {
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light | ThemePreset::Sepia | ThemePreset::SolarizedLight => 0.40,
+        ThemePreset::Dark => 0.18,
+        ThemePreset::Nord => 0.24,
+        ThemePreset::SolarizedDark => 0.22,
+    };
+    rune::oklch(0.84, 0.14, 85.0).alpha(alpha)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FootnoteChipPalette {
+    pub(crate) bg: Color,
+    pub(crate) hover: Color,
+    pub(crate) fg: Color,
+    pub(crate) border: Option<(f32, Color)>,
+}
+
+pub(crate) fn footnote_chip_palette(k: &Kit, defined: bool) -> FootnoteChipPalette {
+    use crate::settings::ThemePreset;
+    let c = &k.c;
+    let preset = ThemePreset::from_kit(k);
+    if defined {
+        let rest_alpha = if k.dark { 0.14 } else { 0.10 };
+        let hover_alpha = match preset {
+            ThemePreset::Light => 0.18,
+            ThemePreset::Dark => 0.24,
+            ThemePreset::Sepia => 0.15,
+            ThemePreset::Nord => 0.18,
+            ThemePreset::SolarizedLight => 0.13,
+            ThemePreset::SolarizedDark => 0.20,
+        };
+        FootnoteChipPalette {
+            bg: k.alpha(c.border_focus, rest_alpha),
+            hover: k.alpha(c.border_focus, hover_alpha),
+            fg: c.border_focus,
+            border: None,
+        }
+    } else {
+        let hover_alpha = match preset {
+            ThemePreset::Light => 0.16,
+            ThemePreset::Dark => 0.20,
+            ThemePreset::Sepia => 0.14,
+            ThemePreset::Nord => 0.16,
+            ThemePreset::SolarizedLight => 0.14,
+            ThemePreset::SolarizedDark => 0.18,
+        };
+        FootnoteChipPalette {
+            bg: c.warning.bg,
+            hover: k.alpha(c.warning.fg, hover_alpha),
+            fg: c.warning.fg,
+            border: Some((0.75, c.warning.border)),
+        }
+    }
+}
+
 pub(crate) fn scrollbar_thumb_colors(k: &Kit) -> (Color, Color) {
     use crate::settings::ThemePreset;
     let (rest, hover) = match ThemePreset::from_kit(k) {
@@ -1438,10 +1503,17 @@ pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: 
     k.c.text_faint = palette.text_faint;
     k.c.text_accent = palette.text_accent;
     k.c.border_base = palette.border_base;
+    k.c.border_muted = palette.border_muted;
     k.c.border_focus = palette.border_focus;
     k.c.icon_accent = palette.text_accent;
     k.c.icon_muted = palette.text_muted;
     k.c.icon_faint = palette.icon_faint;
+    k.c.danger.fg = palette.danger_fg;
+    k.c.danger.border = palette.danger_border;
+    k.c.danger.icon = palette.danger_fg;
+    k.c.warning.fg = palette.warning_fg;
+    k.c.warning.border = palette.warning_border;
+    k.c.warning.icon = palette.warning_fg;
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
         ..DialogMetrics::kit(&k)

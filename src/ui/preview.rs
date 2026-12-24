@@ -1089,10 +1089,7 @@ fn wrap_rich_container(
             .key(format!("rich-quote-{block_id}"))
             .role("blockquote")
             .w_full()
-            .border_sides(
-                [0.0, 0.0, 0.0, 3.0],
-                k.alpha(c.text_base, if k.dark { 0.28 } else { 0.18 }),
-            )
+            .border_sides([0.0, 0.0, 0.0, 3.0], crate::ui::blockquote_bar_color(k))
             .pl(14.0)
             .py(1.0)
             .child(field),
@@ -1615,7 +1612,6 @@ fn render_inline_rich_flow(
     k: &Kit,
 ) -> El {
     let t = strings(lang);
-    let c = &k.c;
     let (inactive_bg, active_bg, active_ring) = find_highlight_colors(k);
     let mut flow = row().w_full().flex_wrap().center_y();
     let mut mark_cursor = InlineMarkCursor::new(edit.marks());
@@ -1741,27 +1737,22 @@ fn render_inline_rich_flow(
                 let jump_label = label.clone();
                 let is_defined = blocks.has_footnote_def(label);
                 let chip_hl = chip_highlight_for_range(*start, *end, selection, find_ranges);
-                let (base_bg, badge_hover, fg_color, base_border, tooltip, a11y_label) =
-                    if is_defined {
-                        (
-                            k.alpha(c.border_focus, if k.dark { 0.18 } else { 0.10 }),
-                            k.alpha(c.border_focus, if k.dark { 0.30 } else { 0.18 }),
-                            c.border_focus,
-                            None,
-                            t.footnote_jump_def.to_owned(),
-                            crate::i18n::footnote_ref_label(lang, label),
-                        )
-                    } else {
-                        let missing_msg = crate::i18n::footnote_missing_def_tooltip(lang, label);
-                        (
-                            c.warning.bg,
-                            k.alpha(c.warning.fg, if k.dark { 0.24 } else { 0.16 }),
-                            c.warning.fg,
-                            Some((0.75, c.warning.border)),
-                            missing_msg.clone(),
-                            missing_msg,
-                        )
-                    };
+                let chip_palette = crate::ui::footnote_chip_palette(k, is_defined);
+                let (tooltip, a11y_label) = if is_defined {
+                    (
+                        t.footnote_jump_def.to_owned(),
+                        crate::i18n::footnote_ref_label(lang, label),
+                    )
+                } else {
+                    let missing_msg = crate::i18n::footnote_missing_def_tooltip(lang, label);
+                    (missing_msg.clone(), missing_msg)
+                };
+                let (base_bg, badge_hover, fg_color, base_border) = (
+                    chip_palette.bg,
+                    chip_palette.hover,
+                    chip_palette.fg,
+                    chip_palette.border,
+                );
                 let (badge_bg, badge_border, attach_active_key) = match chip_hl {
                     ChipHighlight::None => (base_bg, base_border, false),
                     ChipHighlight::Selection => (k.selection(), base_border, false),
@@ -2595,7 +2586,7 @@ fn render_math_block_card(
                     .child(header)
                     .child(k.focus_ring(body, 2.0, -2.0));
                 if has_find {
-                    let active_border = rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+                    let (_, _, active_border) = crate::find_replace::find_highlight_colors(k);
                     frame = frame.border(1.25, active_border);
                 }
                 frame
@@ -3000,7 +2991,7 @@ fn render_image_block(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let hairline = k.alpha(c.text_base, if k.dark { 0.14 } else { 0.11 });
+    let hairline = crate::ui::control_border(k);
     let avail_w = (prose_w - 2.0).max(200.0);
     let accessible_alt = if !alt.trim().is_empty() {
         alt.to_owned()
@@ -3108,7 +3099,7 @@ fn render_image_block(
             )
         }
         crate::image_loader::ImageLoadState::Failed(err) => {
-            let err_border = k.alpha(c.danger.icon, if k.dark { 0.40 } else { 0.30 });
+            let err_border = c.danger.border;
             let err_reason = crate::i18n::image_load_error_message(lang, err);
             let err_label = if !alt.trim().is_empty() {
                 format!(
@@ -4341,8 +4332,8 @@ pub(crate) fn markdown_document_with_options(
                                         .child(html_view);
                                     if doc.find_replace.html_is_active_match(block_id) {
                                         let active_fill = rune::oklch(0.76, 0.17, 65.0).alpha(0.14);
-                                        let active_border =
-                                            rune::oklch(0.76, 0.17, 65.0).alpha(0.60);
+                                        let (_, _, active_border) =
+                                            crate::find_replace::find_highlight_colors(&row_kit);
                                         html_box = html_box
                                             .fill(active_fill)
                                             .border(1.0, active_border)
