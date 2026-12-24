@@ -736,6 +736,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 lang,
                 k,
                 height,
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -757,6 +758,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                             lang,
                             k,
                             height,
+                            s.focus_mode,
                             s.typewriter_mode,
                             drawer_spring,
                             cx.is_reduced_motion(),
@@ -796,6 +798,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 lang,
                 k,
                 height,
+                s.focus_mode,
                 s.typewriter_mode,
                 drawer_spring,
                 cx.is_reduced_motion(),
@@ -852,7 +855,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 k,
                 cx.is_reduced_motion(),
             ))
-            .child(word_count_pill(document, lang, k));
+            .child(document_status_cluster(s, document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(
                 document, pane_w, lang, k,
@@ -1795,6 +1798,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::settings::effective_text_scale(system_text_scale, s.appearance.text_scale);
     let k = kit_with_preset(preset, text_scale);
     cx.caption_color(k.c.icon_muted);
+    cx.help_look(rune::HelpLook::system(k.dark).on_focus(true));
     let insets = cx.chrome_insets();
     let mut overlays = Vec::new();
     let mut root = col()
