@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -2010,116 +2010,35 @@ pub(crate) struct FileTreeOpResult {
     pub(crate) outcome: FileTreeOpOutcome,
 }
 
-struct FileTreeOpWorkerInner {
-    pending: VecDeque<FileTreeOpJob>,
-    completed: VecDeque<FileTreeOpResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
+pub(crate) struct FileTreeOpPolicy;
+
+impl WorkerPolicy for FileTreeOpPolicy {
+    type Queue = VecDeque<FileTreeOpJob>;
+    type Job = FileTreeOpJob;
+    type EnqueueOutput = ();
+    type Result = FileTreeOpResult;
+    type Wake = Option<rune::AppHandle<State>>;
+
+    const THREAD_NAME: &'static str = "mdx-file-tree-op";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+    const WAKE_ON_FALLBACK: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.push_back(job);
+    }
+
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        Some(execute_file_tree_op_job(job))
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, _| s.apply_completed_file_tree_ops());
+        }
+    }
 }
 
-pub(crate) struct FileTreeOpWorker {
-    shared: Arc<(Mutex<FileTreeOpWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for FileTreeOpWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FileTreeOpWorker {
-    pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(FileTreeOpWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, job: FileTreeOpJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-file-tree-op".to_owned())
-                    .spawn(move || file_tree_op_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let (result, wake_handle) = execute_file_tree_op_job(job);
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, _| s.apply_completed_file_tree_ops());
-            }
-        }
-    }
-
-    pub(crate) fn drain_completed(&self) -> Vec<FileTreeOpResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
-    }
-
-    pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
-    }
-}
+pub(crate) type FileTreeOpWorker = SingleThreadWorker<FileTreeOpPolicy>;
 
 fn execute_file_tree_op_job(
     job: FileTreeOpJob,
@@ -2209,56 +2128,6 @@ fn execute_file_tree_op_job(
         },
         job.wake_handle,
     )
-}
-
-fn file_tree_op_worker_loop(shared: Arc<(Mutex<FileTreeOpWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while inner.pending.is_empty() && !inner.shutdown {
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-            if inner.shutdown {
-                break;
-            }
-            let job = inner.pending.pop_front().expect("pending non-empty");
-            inner.in_flight = true;
-            job
-        };
-
-        let (result, wake_handle) = execute_file_tree_op_job(job);
-
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.in_flight = false;
-            inner.completed.push_back(result);
-            #[cfg(test)]
-            {
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            cvar.notify_all();
-        }
-
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, _| s.apply_completed_file_tree_ops());
-        }
-    }
-}
-
-impl Drop for FileTreeOpWorker {
-    fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 #[cfg(test)]
