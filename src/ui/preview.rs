@@ -3012,6 +3012,7 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
                                 doc.jump_to_source_offset(offset, tx);
                             }
                         }
+                        doc.unfold_ancestors_of_heading_key(&key_for_state);
                     }
                     tx.scroll_key_to(key.clone(), 24.0);
                 },
