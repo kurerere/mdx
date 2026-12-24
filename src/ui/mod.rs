@@ -254,7 +254,7 @@ pub(crate) fn block_card_header(left: El, controls: El, show_divider: bool, k: &
 
 #[cfg(test)]
 pub(crate) const PROSE_MAX_WIDTH: f32 = 760.0;
-pub(crate) const GUTTER_WIDTH: f32 = 76.0;
+pub(crate) const GUTTER_WIDTH: f32 = 100.0;
 
 pub(crate) fn gutter_width(k: &Kit) -> f32 {
     (GUTTER_WIDTH + (k.text_size(36.0) - 36.0).max(0.0)).round()

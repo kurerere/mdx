@@ -1042,6 +1042,9 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                         | ShortcutAction::ToggleOutline
                         | ShortcutAction::ToggleFocusMode
                         | ShortcutAction::ToggleTypewriterMode
+                        | ShortcutAction::ToggleFold
+                        | ShortcutAction::FoldAll
+                        | ShortcutAction::UnfoldAll
                         | ShortcutAction::Save
                         | ShortcutAction::ExportHtml
                         | ShortcutAction::ExportPdf
@@ -2820,8 +2823,8 @@ mod tests {
 
     #[test]
     fn palette_appearance_commands_filter_all_variants_and_track_active_badges() {
-        // Guardrail: ShortcutAction::ALL stays at 34 entries without appearance commands.
-        assert_eq!(ShortcutAction::ALL.len(), 34);
+        // Guardrail: ShortcutAction::ALL stays at 37 entries without appearance commands.
+        assert_eq!(ShortcutAction::ALL.len(), 37);
 
         let mut s = State::default();
         s.appearance.language = Language::En;

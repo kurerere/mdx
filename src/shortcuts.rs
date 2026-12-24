@@ -54,6 +54,9 @@ pub enum ShortcutAction {
     ToggleSidebar,
     ToggleFocusMode,
     ToggleTypewriterMode,
+    ToggleFold,
+    FoldAll,
+    UnfoldAll,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -92,6 +95,9 @@ impl ShortcutAction {
         Self::ToggleSidebar,
         Self::ToggleFocusMode,
         Self::ToggleTypewriterMode,
+        Self::ToggleFold,
+        Self::FoldAll,
+        Self::UnfoldAll,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -142,6 +148,9 @@ impl ShortcutAction {
                 Self::ToggleSidebar,
                 Self::ToggleFocusMode,
                 Self::ToggleTypewriterMode,
+                Self::ToggleFold,
+                Self::FoldAll,
+                Self::UnfoldAll,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -182,6 +191,9 @@ impl ShortcutAction {
             | Self::ToggleSidebar
             | Self::ToggleFocusMode
             | Self::ToggleTypewriterMode
+            | Self::ToggleFold
+            | Self::FoldAll
+            | Self::UnfoldAll
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::ZoomReset
@@ -221,6 +233,9 @@ impl ShortcutAction {
             Self::ToggleSidebar => "toggle-sidebar",
             Self::ToggleFocusMode => "toggle-focus-mode",
             Self::ToggleTypewriterMode => "toggle-typewriter-mode",
+            Self::ToggleFold => "toggle-fold",
+            Self::FoldAll => "fold-all",
+            Self::UnfoldAll => "unfold-all",
             Self::ZoomIn => "zoom-in",
             Self::ZoomOut => "zoom-out",
             Self::ZoomReset => "zoom-reset",
@@ -260,6 +275,9 @@ impl ShortcutAction {
             Self::ToggleSidebar => "mod+shift+b",
             Self::ToggleFocusMode => "f8",
             Self::ToggleTypewriterMode => "f9",
+            Self::ToggleFold => "mod+alt+[",
+            Self::FoldAll => "mod+shift+alt+[",
+            Self::UnfoldAll => "mod+shift+alt+]",
             Self::ZoomIn => "mod+=",
             Self::ZoomOut => "mod+-",
             Self::ZoomReset => "mod+0",
@@ -304,6 +322,9 @@ impl ShortcutAction {
             Self::ToggleSidebar => t.shortcut_toggle_sidebar,
             Self::ToggleFocusMode => t.shortcut_toggle_focus_mode,
             Self::ToggleTypewriterMode => t.shortcut_toggle_typewriter_mode,
+            Self::ToggleFold => t.shortcut_toggle_fold,
+            Self::FoldAll => t.shortcut_fold_all,
+            Self::UnfoldAll => t.shortcut_unfold_all,
             Self::ZoomIn => t.shortcut_zoom_in,
             Self::ZoomOut => t.shortcut_zoom_out,
             Self::ZoomReset => t.shortcut_zoom_reset,
@@ -345,6 +366,9 @@ pub struct ShortcutConfig {
     pub toggle_sidebar: String,
     pub toggle_focus_mode: String,
     pub toggle_typewriter_mode: String,
+    pub toggle_fold: String,
+    pub fold_all: String,
+    pub unfold_all: String,
     pub zoom_in: String,
     pub zoom_out: String,
     pub zoom_reset: String,
@@ -386,6 +410,9 @@ impl Default for ShortcutConfig {
             toggle_typewriter_mode: ShortcutAction::ToggleTypewriterMode
                 .default_spec()
                 .to_owned(),
+            toggle_fold: ShortcutAction::ToggleFold.default_spec().to_owned(),
+            fold_all: ShortcutAction::FoldAll.default_spec().to_owned(),
+            unfold_all: ShortcutAction::UnfoldAll.default_spec().to_owned(),
             zoom_in: ShortcutAction::ZoomIn.default_spec().to_owned(),
             zoom_out: ShortcutAction::ZoomOut.default_spec().to_owned(),
             zoom_reset: ShortcutAction::ZoomReset.default_spec().to_owned(),
@@ -427,6 +454,9 @@ impl ShortcutConfig {
             ShortcutAction::ToggleSidebar => &self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &self.toggle_focus_mode,
             ShortcutAction::ToggleTypewriterMode => &self.toggle_typewriter_mode,
+            ShortcutAction::ToggleFold => &self.toggle_fold,
+            ShortcutAction::FoldAll => &self.fold_all,
+            ShortcutAction::UnfoldAll => &self.unfold_all,
             ShortcutAction::ZoomIn => &self.zoom_in,
             ShortcutAction::ZoomOut => &self.zoom_out,
             ShortcutAction::ZoomReset => &self.zoom_reset,
@@ -466,6 +496,9 @@ impl ShortcutConfig {
             ShortcutAction::ToggleSidebar => &mut self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &mut self.toggle_focus_mode,
             ShortcutAction::ToggleTypewriterMode => &mut self.toggle_typewriter_mode,
+            ShortcutAction::ToggleFold => &mut self.toggle_fold,
+            ShortcutAction::FoldAll => &mut self.fold_all,
+            ShortcutAction::UnfoldAll => &mut self.unfold_all,
             ShortcutAction::ZoomIn => &mut self.zoom_in,
             ShortcutAction::ZoomOut => &mut self.zoom_out,
             ShortcutAction::ZoomReset => &mut self.zoom_reset,

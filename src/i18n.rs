@@ -294,6 +294,9 @@ pub struct Strings {
     pub new_from_template: &'static str,
     pub recent_files: &'static str,
     pub recent_folders: &'static str,
+    pub clear_recent: &'static str,
+    pub clear_recent_files: &'static str,
+    pub clear_recent_folders: &'static str,
     pub switch_folder: &'static str,
     pub open_another_folder: &'static str,
     pub open_markdown_title: &'static str,
@@ -309,6 +312,7 @@ pub struct Strings {
     pub copied_as_markdown: &'static str,
     pub exporting_html: &'static str,
     pub exporting_pdf: &'static str,
+    pub printing_document: &'static str,
     pub export_open_file: &'static str,
     pub export_reveal_folder: &'static str,
     pub open_print_html: &'static str,
@@ -616,6 +620,11 @@ pub struct Strings {
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
     pub shortcut_toggle_typewriter_mode: &'static str,
+    pub shortcut_toggle_fold: &'static str,
+    pub shortcut_fold_all: &'static str,
+    pub shortcut_unfold_all: &'static str,
+    pub fold_section: &'static str,
+    pub unfold_section: &'static str,
     pub shortcut_zoom_in: &'static str,
     pub shortcut_zoom_out: &'static str,
     pub shortcut_zoom_reset: &'static str,
@@ -781,6 +790,9 @@ pub static ZH: Strings = Strings {
     new_from_template: "从模板新建",
     recent_files: "最近打开",
     recent_folders: "最近文件夹",
+    clear_recent: "清空",
+    clear_recent_files: "清空最近打开",
+    clear_recent_folders: "清空最近文件夹",
     switch_folder: "切换文件夹",
     open_another_folder: "打开文件夹…",
     open_markdown_title: "打开 Markdown",
@@ -796,6 +808,7 @@ pub static ZH: Strings = Strings {
     copied_as_markdown: "已复制 Markdown 到剪贴板",
     exporting_html: "正在导出 HTML…",
     exporting_pdf: "正在导出 PDF…",
+    printing_document: "正在准备打印…",
     export_open_file: "打开",
     export_reveal_folder: "打开所在文件夹",
     open_print_html: "打开可打印 HTML",
@@ -1103,6 +1116,11 @@ pub static ZH: Strings = Strings {
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
     shortcut_toggle_typewriter_mode: "切换打字机模式",
+    shortcut_toggle_fold: "折叠 / 展开当前区块",
+    shortcut_fold_all: "全部折叠",
+    shortcut_unfold_all: "全部展开",
+    fold_section: "折叠区块",
+    unfold_section: "展开区块",
     shortcut_zoom_in: "放大",
     shortcut_zoom_out: "缩小",
     shortcut_zoom_reset: "重置缩放",
@@ -1270,6 +1288,9 @@ pub static EN: Strings = Strings {
     new_from_template: "New from Template",
     recent_files: "Recent Files",
     recent_folders: "Recent Folders",
+    clear_recent: "Clear",
+    clear_recent_files: "Clear Recent Files",
+    clear_recent_folders: "Clear Recent Folders",
     switch_folder: "Switch Folder",
     open_another_folder: "Open Folder…",
     open_markdown_title: "Open Markdown",
@@ -1285,6 +1306,7 @@ pub static EN: Strings = Strings {
     copied_as_markdown: "Copied Markdown to clipboard",
     exporting_html: "Exporting HTML…",
     exporting_pdf: "Exporting PDF…",
+    printing_document: "Preparing print…",
     export_open_file: "Open",
     export_reveal_folder: "Reveal Folder",
     open_print_html: "Open Print HTML",
@@ -1592,6 +1614,11 @@ pub static EN: Strings = Strings {
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
     shortcut_toggle_typewriter_mode: "Toggle Typewriter Mode",
+    shortcut_toggle_fold: "Toggle Fold",
+    shortcut_fold_all: "Fold All",
+    shortcut_unfold_all: "Unfold All",
+    fold_section: "Fold section",
+    unfold_section: "Unfold section",
     shortcut_zoom_in: "Zoom In",
     shortcut_zoom_out: "Zoom Out",
     shortcut_zoom_reset: "Reset Zoom",
@@ -1626,6 +1653,19 @@ pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
     match lang {
         Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
         Language::En => format!("Folder index capped at {max_files} files"),
+    }
+}
+
+pub fn folded_blocks_label(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("展开已折叠的 {count} 个区块"),
+        Language::En => {
+            if count == 1 {
+                "Expand 1 folded block".to_owned()
+            } else {
+                format!("Expand {count} folded blocks")
+            }
+        }
     }
 }
 
@@ -2493,6 +2533,13 @@ pub(crate) fn export_in_progress_message(
     }
 }
 
+pub(crate) fn print_in_progress_message(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("正在准备打印视图（{name}）…"),
+        Language::En => format!("Preparing print view ({name})…"),
+    }
+}
+
 pub fn export_succeeded_message(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("已导出至 {name}"),
@@ -3120,6 +3167,20 @@ pub fn recent_folder_label(lang: Language, name: &str, parent: Option<&str>) -> 
             Language::En => format!("{name} ({dir})"),
         },
         None => name.to_owned(),
+    }
+}
+
+pub fn remove_recent_file_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("从最近打开中移除 {name}"),
+        Language::En => format!("Remove {name} from Recent Files"),
+    }
+}
+
+pub fn remove_recent_folder_label(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Zh => format!("从最近文件夹中移除 {name}"),
+        Language::En => format!("Remove {name} from Recent Folders"),
     }
 }
 
