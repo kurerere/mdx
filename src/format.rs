@@ -1730,7 +1730,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 return;
             }
             doc.format_block_picker = false;
-            let snap = doc.snapshot_block_for_history(block_id);
+            doc.ensure_edit_snapshot(block_id, table_cell);
             if let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
                 && apply_rich_format(edit, fmt)
             {
@@ -1738,8 +1738,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 let focus_key = target_widget_key(&doc.blocks, block_id, table_cell);
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
-                doc.mark_blocks_modified();
-                doc.record_block_history(snap, false);
+                doc.mark_block_modified(block_id);
+                doc.commit_edit_snapshot(block_id, table_cell, false);
                 s.clear_overlay_focus(OverlayKind::FormatBlockPicker);
                 tx.focus(focus_key, false);
             }

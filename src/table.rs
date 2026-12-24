@@ -1248,6 +1248,11 @@ impl TableEditState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_cached_metrics(&self) -> bool {
+        self.cached_metrics.borrow().is_some()
+    }
+
     pub(crate) fn col_count(&self) -> usize {
         self.headers.len().max(1)
     }
@@ -1387,21 +1392,25 @@ impl TableEditState {
         self.focus_cell_at(block_id, r, c, usize::MAX)
     }
 
-    pub(crate) fn insert_row_below(&mut self, block_id: u64) -> String {
+    pub(crate) fn insert_row_at(
+        &mut self,
+        row_idx: usize,
+        cells: Vec<TextEdit>,
+        row_id: u64,
+        mark_cells_dirty: bool,
+    ) -> bool {
         let cols = self.col_count();
+        if row_idx > self.rows.len() || cells.len() != cols {
+            return false;
+        }
         self.sync_row_revs_len();
-        let insert_idx = if self.active_cell.0 == 0 {
-            0
-        } else {
-            self.active_cell.0.min(self.rows.len())
-        };
-        let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
-        self.rows.insert(insert_idx, blank);
-        let new_r = insert_idx + 1;
-        let new_id = self.alloc_row_id();
+        self.rows.insert(row_idx, cells);
+        let new_r = row_idx + 1;
+        self.next_row_id = self.next_row_id.max(row_id.saturating_add(1));
         self.row_revs.insert(new_r, 0);
-        self.row_ids.insert(new_r, new_id);
+        self.row_ids.insert(new_r, row_id);
         self.bump_row_revs_from(new_r + 1);
+        let mut spliced = false;
         self.snapshot_metrics_valid.set(false);
         let mut invalidate_cache = false;
         if let Some(cached_arc) = self.cached_metrics.borrow_mut().as_mut() {
@@ -1414,6 +1423,7 @@ impl TableEditState {
                 cached.cell_widths.insert(new_r, vec![(0.0, 0.0); cols]);
                 cached.row_measured.insert(new_r, true);
                 cached.rows_spliced = true;
+                spliced = true;
             } else {
                 invalidate_cache = true;
             }
@@ -1421,28 +1431,54 @@ impl TableEditState {
         if invalidate_cache {
             *self.cached_metrics.borrow_mut() = None;
         }
-        for (dr, _) in self.dirty_cells.borrow_mut().iter_mut() {
-            if *dr >= new_r {
-                *dr += 1;
+        {
+            let mut dirty = self.dirty_cells.borrow_mut();
+            for (dr, _) in dirty.iter_mut() {
+                if *dr >= new_r {
+                    *dr += 1;
+                }
+            }
+            if mark_cells_dirty && spliced {
+                for c in 0..cols {
+                    dirty.push((new_r, c));
+                }
             }
         }
         self.splice_cached_height_row_inserted(new_r, cols);
-        self.focus_cell(block_id, new_r, self.active_cell.1)
+        if mark_cells_dirty
+            && let Some(cached) = self.cached_heights.borrow_mut().as_mut()
+            && !cached.dirty_rows.contains(&new_r)
+        {
+            cached.dirty_rows.push(new_r);
+        }
+        self.active_cell.0 = self.active_cell.0.min(self.total_rows() - 1);
+        true
     }
 
-    pub(crate) fn delete_active_row(&mut self, block_id: u64) -> Option<String> {
-        let (r, c) = self.active_cell;
-        if r == 0 || r > self.rows.len() {
+    pub(crate) fn insert_blank_row_at(&mut self, row_idx: usize, row_id: u64) -> bool {
+        let cols = self.col_count();
+        let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
+        self.insert_row_at(row_idx, blank, row_id, false)
+    }
+
+    pub(crate) fn delete_row_at(&mut self, row_idx: usize) -> Option<(u64, Vec<TextEdit>)> {
+        if row_idx >= self.rows.len() {
             return None;
         }
+        let r = row_idx + 1;
         self.sync_row_revs_len();
-        self.rows.remove(r - 1);
+        let mut removed_cells = self.rows.remove(row_idx);
+        for cell in &mut removed_cells {
+            cell.focused = false;
+        }
         if r < self.row_revs.len() {
             self.row_revs.remove(r);
         }
-        if r < self.row_ids.len() {
-            self.row_ids.remove(r);
-        }
+        let removed_row_id = if r < self.row_ids.len() {
+            self.row_ids.remove(r)
+        } else {
+            r as u64
+        };
         self.bump_row_revs_from(r);
         self.snapshot_metrics_valid.set(false);
         let pad = 2.0 * CELL_PAD_X + CELL_TEXT_SLACK;
@@ -1482,19 +1518,25 @@ impl TableEditState {
         }
         drop(dirty);
         self.splice_cached_height_row_deleted(r);
-        let next_r = r.min(self.rows.len());
-        Some(self.focus_cell(block_id, next_r, c))
+        self.active_cell.0 = self.active_cell.0.min(self.total_rows() - 1);
+        Some((removed_row_id, removed_cells))
     }
 
-    pub(crate) fn insert_col_right(&mut self, block_id: u64, lang: Language) -> String {
-        let insert_c = (self.active_cell.1 + 1).min(self.col_count());
-        self.alignments.insert(insert_c, TableAlign::Left);
-        self.headers.insert(
-            insert_c,
-            new_cell_edit(&table_column_header(lang, self.col_count() + 1), false),
-        );
-        for row_cells in &mut self.rows {
-            row_cells.insert(insert_c, new_cell_edit("", false));
+    pub(crate) fn insert_col_at(
+        &mut self,
+        col_idx: usize,
+        align: TableAlign,
+        header: TextEdit,
+        cells: Vec<TextEdit>,
+        mark_body_cells_dirty: bool,
+    ) -> bool {
+        if col_idx > self.col_count() || cells.len() != self.rows.len() {
+            return false;
+        }
+        self.alignments.insert(col_idx, align);
+        self.headers.insert(col_idx, header);
+        for (row_cells, cell) in self.rows.iter_mut().zip(cells) {
+            row_cells.insert(col_idx, cell);
         }
         self.bump_row_revs_from(0);
         self.snapshot_metrics_valid.set(false);
@@ -1510,7 +1552,7 @@ impl TableEditState {
                 && cached_arc.fit.len() + 1 == new_cols
                 && cached_arc.measured_natural.len() + 1 == new_cols
                 && cached_arc.measured_fit.len() + 1 == new_cols
-                && insert_c < new_cols
+                && col_idx < new_cols
                 && cached_arc
                     .cell_widths
                     .iter()
@@ -1518,12 +1560,12 @@ impl TableEditState {
             {
                 let cached = Arc::make_mut(cached_arc);
                 for row in &mut cached.cell_widths {
-                    row.insert(insert_c, (0.0, 0.0));
+                    row.insert(col_idx, (0.0, 0.0));
                 }
-                cached.measured_natural.insert(insert_c, MIN_COL_WIDTH);
-                cached.measured_fit.insert(insert_c, MIN_COL_WIDTH);
-                cached.natural.insert(insert_c, MIN_COL_WIDTH);
-                cached.fit.insert(insert_c, MIN_COL_WIDTH);
+                cached.measured_natural.insert(col_idx, MIN_COL_WIDTH);
+                cached.measured_fit.insert(col_idx, MIN_COL_WIDTH);
+                cached.natural.insert(col_idx, MIN_COL_WIDTH);
+                cached.fit.insert(col_idx, MIN_COL_WIDTH);
                 cached.columns_spliced = true;
                 spliced = true;
             } else {
@@ -1536,32 +1578,55 @@ impl TableEditState {
         let mut dirty = self.dirty_cells.borrow_mut();
         if spliced {
             for (_, dc) in dirty.iter_mut() {
-                if *dc >= insert_c {
+                if *dc >= col_idx {
                     *dc += 1;
                 }
             }
-            if !dirty.contains(&(0, insert_c)) {
-                dirty.push((0, insert_c));
+            dirty.push((0, col_idx));
+            if mark_body_cells_dirty {
+                for r in 1..total_rows {
+                    dirty.push((r, col_idx));
+                }
             }
         } else {
             dirty.clear();
         }
         drop(dirty);
-        self.focus_cell(block_id, self.active_cell.0, insert_c)
+        self.active_cell.1 = self.active_cell.1.min(self.col_count() - 1);
+        true
     }
 
-    pub(crate) fn delete_active_col(&mut self, block_id: u64) -> Option<String> {
-        if self.col_count() <= 1 {
+    pub(crate) fn insert_blank_col_at(
+        &mut self,
+        col_idx: usize,
+        align: TableAlign,
+        header: TextEdit,
+    ) -> bool {
+        let blank_cells: Vec<TextEdit> = (0..self.rows.len())
+            .map(|_| new_cell_edit("", false))
+            .collect();
+        self.insert_col_at(col_idx, align, header, blank_cells, false)
+    }
+
+    pub(crate) fn delete_col_at(
+        &mut self,
+        col_idx: usize,
+    ) -> Option<(TableAlign, TextEdit, Vec<TextEdit>)> {
+        if self.col_count() <= 1 || col_idx >= self.col_count() {
             return None;
         }
-        let (r, c) = self.active_cell;
-        let remove_c = c.min(self.col_count() - 1);
-        self.alignments.remove(remove_c);
-        self.headers.remove(remove_c);
+        let removed_align = self.alignments.remove(col_idx);
+        let mut removed_header = self.headers.remove(col_idx);
+        removed_header.focused = false;
+        let mut removed_cells = Vec::with_capacity(self.rows.len());
         for row_cells in &mut self.rows {
-            if remove_c < row_cells.len() {
-                row_cells.remove(remove_c);
-            }
+            let mut cell = if col_idx < row_cells.len() {
+                row_cells.remove(col_idx)
+            } else {
+                new_cell_edit("", false)
+            };
+            cell.focused = false;
+            removed_cells.push(cell);
         }
         self.bump_row_revs_from(0);
         self.snapshot_metrics_valid.set(false);
@@ -1577,7 +1642,7 @@ impl TableEditState {
                 && cached_arc.fit.len() == old_cols
                 && cached_arc.measured_natural.len() == old_cols
                 && cached_arc.measured_fit.len() == old_cols
-                && remove_c < old_cols
+                && col_idx < old_cols
                 && cached_arc
                     .cell_widths
                     .iter()
@@ -1585,12 +1650,12 @@ impl TableEditState {
             {
                 let cached = Arc::make_mut(cached_arc);
                 for row in &mut cached.cell_widths {
-                    row.remove(remove_c);
+                    row.remove(col_idx);
                 }
-                cached.measured_natural.remove(remove_c);
-                cached.measured_fit.remove(remove_c);
-                cached.natural.remove(remove_c);
-                cached.fit.remove(remove_c);
+                cached.measured_natural.remove(col_idx);
+                cached.measured_fit.remove(col_idx);
+                cached.natural.remove(col_idx);
+                cached.fit.remove(col_idx);
                 cached.columns_spliced = true;
                 spliced = true;
             } else {
@@ -1602,9 +1667,9 @@ impl TableEditState {
         }
         let mut dirty = self.dirty_cells.borrow_mut();
         if spliced {
-            dirty.retain(|&(_, dc)| dc != remove_c);
+            dirty.retain(|&(_, dc)| dc != col_idx);
             for (_, dc) in dirty.iter_mut() {
-                if *dc > remove_c {
+                if *dc > col_idx {
                     *dc -= 1;
                 }
             }
@@ -1612,16 +1677,114 @@ impl TableEditState {
             dirty.clear();
         }
         drop(dirty);
-        let next_c = remove_c.min(self.col_count() - 1);
-        Some(self.focus_cell(block_id, r, next_c))
+        self.active_cell.1 = self.active_cell.1.min(self.col_count() - 1);
+        Some((removed_align, removed_header, removed_cells))
     }
 
-    pub(crate) fn cycle_active_col_align(&mut self) {
-        let col_idx = self.active_cell.1;
-        if let Some(align) = self.alignments.get_mut(col_idx) {
-            *align = align.next();
-            self.bump_row_revs_from(0);
+    pub(crate) fn set_col_align(
+        &mut self,
+        col_idx: usize,
+        align: TableAlign,
+    ) -> Option<TableAlign> {
+        let slot = self.alignments.get_mut(col_idx)?;
+        let prev = *slot;
+        *slot = align;
+        self.bump_row_revs_from(0);
+        Some(prev)
+    }
+
+    pub(crate) fn insert_row_below_with_delta(&mut self, block_id: u64) -> (String, usize, u64) {
+        let insert_idx = if self.active_cell.0 == 0 {
+            0
+        } else {
+            self.active_cell.0.min(self.rows.len())
+        };
+        let new_id = self.alloc_row_id();
+        self.insert_blank_row_at(insert_idx, new_id);
+        let new_r = insert_idx + 1;
+        let key = self.focus_cell(block_id, new_r, self.active_cell.1);
+        (key, insert_idx, new_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_row_below(&mut self, block_id: u64) -> String {
+        self.insert_row_below_with_delta(block_id).0
+    }
+
+    pub(crate) fn delete_active_row_with_delta(
+        &mut self,
+        block_id: u64,
+    ) -> Option<(String, usize, u64, Vec<TextEdit>)> {
+        let (r, c) = self.active_cell;
+        if r == 0 || r > self.rows.len() {
+            return None;
         }
+        let row_idx = r - 1;
+        let (row_id, cells) = self.delete_row_at(row_idx)?;
+        let next_r = r.min(self.rows.len());
+        let key = self.focus_cell(block_id, next_r, c);
+        Some((key, row_idx, row_id, cells))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_active_row(&mut self, block_id: u64) -> Option<String> {
+        self.delete_active_row_with_delta(block_id)
+            .map(|(key, _, _, _)| key)
+    }
+
+    pub(crate) fn insert_col_right_with_delta(
+        &mut self,
+        block_id: u64,
+        lang: Language,
+    ) -> (String, usize, TableAlign, TextEdit) {
+        let insert_c = (self.active_cell.1 + 1).min(self.col_count());
+        let align = TableAlign::Left;
+        let header = new_cell_edit(&table_column_header(lang, self.col_count() + 1), false);
+        let header_for_history = header.clone();
+        self.insert_blank_col_at(insert_c, align, header);
+        let key = self.focus_cell(block_id, self.active_cell.0, insert_c);
+        (key, insert_c, align, header_for_history)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_col_right(&mut self, block_id: u64, lang: Language) -> String {
+        self.insert_col_right_with_delta(block_id, lang).0
+    }
+
+    pub(crate) fn delete_active_col_with_delta(
+        &mut self,
+        block_id: u64,
+    ) -> Option<(String, usize, TableAlign, TextEdit, Vec<TextEdit>)> {
+        if self.col_count() <= 1 {
+            return None;
+        }
+        let (r, c) = self.active_cell;
+        let remove_c = c.min(self.col_count() - 1);
+        let (align, header, cells) = self.delete_col_at(remove_c)?;
+        let next_c = remove_c.min(self.col_count() - 1);
+        let key = self.focus_cell(block_id, r, next_c);
+        Some((key, remove_c, align, header, cells))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_active_col(&mut self, block_id: u64) -> Option<String> {
+        self.delete_active_col_with_delta(block_id)
+            .map(|(key, _, _, _, _)| key)
+    }
+
+    pub(crate) fn cycle_active_col_align_with_delta(
+        &mut self,
+    ) -> Option<(usize, TableAlign, TableAlign)> {
+        let col_idx = self.active_cell.1;
+        let before = *self.alignments.get(col_idx)?;
+        let after = before.next();
+        self.set_col_align(col_idx, after)?;
+        Some((col_idx, before, after))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cycle_active_col_align(&mut self) {
+        let _ = self.cycle_active_col_align_with_delta();
     }
 
     pub(crate) fn will_move_next_append_row(&self) -> bool {
@@ -1629,42 +1792,27 @@ impl TableEditState {
         c + 1 >= self.col_count() && r + 1 >= self.total_rows()
     }
 
-    pub(crate) fn move_next_cell(&mut self, block_id: u64) -> String {
+    pub(crate) fn move_next_cell_with_delta(
+        &mut self,
+        block_id: u64,
+    ) -> (String, Option<(usize, u64)>) {
         let cols = self.col_count();
         let (r, c) = self.active_cell;
         if c + 1 < cols {
-            self.focus_cell(block_id, r, c + 1)
+            (self.focus_cell(block_id, r, c + 1), None)
         } else if r + 1 < self.total_rows() {
-            self.focus_cell(block_id, r + 1, 0)
+            (self.focus_cell(block_id, r + 1, 0), None)
         } else {
-            self.sync_row_revs_len();
-            let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
-            self.rows.push(blank);
-            let new_r = self.total_rows() - 1;
+            let row_idx = self.rows.len();
             let new_id = self.alloc_row_id();
-            self.row_revs.push(0);
-            self.row_ids.push(new_id);
-            self.snapshot_metrics_valid.set(false);
-            let mut invalidate_cache = false;
-            if let Some(cached_arc) = self.cached_metrics.borrow_mut().as_mut() {
-                if cached_arc.cell_widths.len() + 1 == self.total_rows()
-                    && cached_arc.row_measured.len() + 1 == self.total_rows()
-                    && cached_arc.natural.len() == cols
-                {
-                    let cached = Arc::make_mut(cached_arc);
-                    cached.cell_widths.push(vec![(0.0, 0.0); cols]);
-                    cached.row_measured.push(true);
-                    cached.rows_spliced = true;
-                } else {
-                    invalidate_cache = true;
-                }
-            }
-            if invalidate_cache {
-                *self.cached_metrics.borrow_mut() = None;
-            }
-            self.splice_cached_height_row_inserted(new_r, cols);
-            self.focus_cell(block_id, r + 1, 0)
+            self.insert_blank_row_at(row_idx, new_id);
+            (self.focus_cell(block_id, r + 1, 0), Some((row_idx, new_id)))
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_next_cell(&mut self, block_id: u64) -> String {
+        self.move_next_cell_with_delta(block_id).0
     }
 
     pub(crate) fn move_prev_cell(&mut self, block_id: u64) -> Option<String> {
@@ -1700,40 +1848,24 @@ impl TableEditState {
         r + 1 >= self.total_rows()
     }
 
-    pub(crate) fn move_down_cell(&mut self, block_id: u64) -> String {
-        let cols = self.col_count();
+    pub(crate) fn move_down_cell_with_delta(
+        &mut self,
+        block_id: u64,
+    ) -> (String, Option<(usize, u64)>) {
         let (r, c) = self.active_cell;
         if r + 1 < self.total_rows() {
-            self.focus_cell(block_id, r + 1, c)
+            (self.focus_cell(block_id, r + 1, c), None)
         } else {
-            self.sync_row_revs_len();
-            let blank: Vec<TextEdit> = (0..cols).map(|_| new_cell_edit("", false)).collect();
-            self.rows.push(blank);
-            let new_r = self.total_rows() - 1;
+            let row_idx = self.rows.len();
             let new_id = self.alloc_row_id();
-            self.row_revs.push(0);
-            self.row_ids.push(new_id);
-            self.snapshot_metrics_valid.set(false);
-            let mut invalidate_cache = false;
-            if let Some(cached_arc) = self.cached_metrics.borrow_mut().as_mut() {
-                if cached_arc.cell_widths.len() + 1 == self.total_rows()
-                    && cached_arc.row_measured.len() + 1 == self.total_rows()
-                    && cached_arc.natural.len() == cols
-                {
-                    let cached = Arc::make_mut(cached_arc);
-                    cached.cell_widths.push(vec![(0.0, 0.0); cols]);
-                    cached.row_measured.push(true);
-                    cached.rows_spliced = true;
-                } else {
-                    invalidate_cache = true;
-                }
-            }
-            if invalidate_cache {
-                *self.cached_metrics.borrow_mut() = None;
-            }
-            self.splice_cached_height_row_inserted(new_r, cols);
-            self.focus_cell(block_id, r + 1, c)
+            self.insert_blank_row_at(row_idx, new_id);
+            (self.focus_cell(block_id, r + 1, c), Some((row_idx, new_id)))
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_down_cell(&mut self, block_id: u64) -> String {
+        self.move_down_cell_with_delta(block_id).0
     }
 }
 
@@ -1771,29 +1903,116 @@ fn focus_active_table_cell(
     }
 }
 
+enum TableStructuralDelta {
+    InsertRow {
+        row_idx: usize,
+        row_id: u64,
+    },
+    DeleteRow {
+        row_idx: usize,
+        row_id: u64,
+        cells: Vec<TextEdit>,
+    },
+    InsertCol {
+        col_idx: usize,
+        align: TableAlign,
+        header: Box<TextEdit>,
+    },
+    DeleteCol {
+        col_idx: usize,
+        align: TableAlign,
+        header: Box<TextEdit>,
+        cells: Vec<TextEdit>,
+    },
+    SetColAlign {
+        col_idx: usize,
+        before: TableAlign,
+        after: TableAlign,
+    },
+}
+
+impl TableStructuralDelta {
+    fn into_history_op(self, index: usize, block_id: u64) -> crate::history::HistoryOp {
+        match self {
+            Self::InsertRow { row_idx, row_id } => crate::history::HistoryOp::TableInsertRow {
+                index,
+                block_id,
+                row_idx,
+                row_id,
+            },
+            Self::DeleteRow {
+                row_idx,
+                row_id,
+                cells,
+            } => crate::history::HistoryOp::TableDeleteRow {
+                index,
+                block_id,
+                row_idx,
+                row_id,
+                cells,
+            },
+            Self::InsertCol {
+                col_idx,
+                align,
+                header,
+            } => crate::history::HistoryOp::TableInsertCol {
+                index,
+                block_id,
+                col_idx,
+                align,
+                header,
+            },
+            Self::DeleteCol {
+                col_idx,
+                align,
+                header,
+                cells,
+            } => crate::history::HistoryOp::TableDeleteCol {
+                index,
+                block_id,
+                col_idx,
+                align,
+                header,
+                cells,
+            },
+            Self::SetColAlign {
+                col_idx,
+                before,
+                after,
+            } => crate::history::HistoryOp::TableSetColAlign {
+                index,
+                block_id,
+                col_idx,
+                before,
+                after,
+            },
+        }
+    }
+}
+
 fn apply_table_toolbar_edit(
     s: &mut State,
     tx: &mut rune::Tx,
     block_id: u64,
     refresh_layout: bool,
-    mutate: impl FnOnce(&mut TableEditState, Language) -> Option<String>,
+    mutate: impl FnOnce(&mut TableEditState, Language) -> Option<(String, TableStructuralDelta)>,
 ) {
     let lang = s.appearance.language;
     if let Some(doc) = s.active_document_mut() {
-        let snap = doc.snapshot_block_for_history(block_id);
+        let token = doc.begin_table_structural_history(block_id);
         let next = find_table_mut(&mut doc.blocks, block_id).and_then(|t| mutate(t, lang));
-        if let Some(key) = next {
+        if let Some((key, delta)) = next {
             doc.focused_block = Some(block_id);
             doc.focused_table_toolbar = None;
             if refresh_layout {
                 doc.table_cell_doc_rects.remove(&block_id);
             }
             doc.bump_block_rev(block_id);
-            if refresh_layout {
-                doc.refresh_block_metadata();
-            }
-            doc.mark_blocks_modified();
-            doc.record_block_history(snap, false);
+            doc.refresh_single_block_metadata(block_id);
+            doc.mark_block_modified(block_id);
+            doc.record_table_structural_history(token, |index, block_id| {
+                delta.into_history_op(index, block_id)
+            });
             tx.focus(key, false);
         }
     }
@@ -2369,25 +2588,31 @@ fn table_cell_widget(
                             _ => false,
                         })
                         .unwrap_or(false);
-                let snap = will_append
-                    .then(|| doc.snapshot_block_for_history(block_id))
+                let token = will_append
+                    .then(|| doc.begin_table_structural_history(block_id))
                     .flatten();
                 let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
-                    let before_rows = table.rows.len();
-                    let key = if ev.mods.shift {
-                        table.move_prev_cell(block_id)
+                    if ev.mods.shift {
+                        (table.move_prev_cell(block_id), None)
                     } else {
-                        Some(table.move_next_cell(block_id))
-                    };
-                    (key, table.rows.len() != before_rows)
+                        let (key, inserted) = table.move_next_cell_with_delta(block_id);
+                        (Some(key), inserted)
+                    }
                 });
-                if let Some((key, added_row)) = res {
+                if let Some((key, inserted)) = res {
                     if let Some(key) = key {
                         doc.bump_block_rev(block_id);
-                        if added_row {
-                            doc.refresh_block_metadata();
-                            doc.mark_blocks_modified();
-                            doc.record_block_history(snap, false);
+                        if let Some((row_idx, row_id)) = inserted {
+                            doc.refresh_single_block_metadata(block_id);
+                            doc.mark_block_modified(block_id);
+                            doc.record_table_structural_history(token, |index, block_id| {
+                                crate::history::HistoryOp::TableInsertRow {
+                                    index,
+                                    block_id,
+                                    row_idx,
+                                    row_id,
+                                }
+                            });
                         }
                         tx.focus(key, false);
                     } else {
@@ -2416,20 +2641,24 @@ fn table_cell_widget(
                     _ => false,
                 })
                 .unwrap_or(false);
-            let snap = will_append
-                .then(|| doc.snapshot_block_for_history(block_id))
+            let token = will_append
+                .then(|| doc.begin_table_structural_history(block_id))
                 .flatten();
-            let res = find_table_mut(&mut doc.blocks, block_id).map(|table| {
-                let before_rows = table.rows.len();
-                let key = table.move_down_cell(block_id);
-                (key, table.rows.len() != before_rows)
-            });
-            if let Some((key, added_row)) = res {
+            let res = find_table_mut(&mut doc.blocks, block_id)
+                .map(|table| table.move_down_cell_with_delta(block_id));
+            if let Some((key, inserted)) = res {
                 doc.bump_block_rev(block_id);
-                if added_row {
-                    doc.refresh_block_metadata();
-                    doc.mark_blocks_modified();
-                    doc.record_block_history(snap, false);
+                if let Some((row_idx, row_id)) = inserted {
+                    doc.refresh_single_block_metadata(block_id);
+                    doc.mark_block_modified(block_id);
+                    doc.record_table_structural_history(token, |index, block_id| {
+                        crate::history::HistoryOp::TableInsertRow {
+                            index,
+                            block_id,
+                            row_idx,
+                            row_id,
+                        }
+                    });
                 }
                 tx.focus(key, false);
             }
@@ -3266,7 +3495,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
-                    Some(t.insert_row_below(block_id))
+                    let (key, row_idx, row_id) = t.insert_row_below_with_delta(block_id);
+                    Some((key, TableStructuralDelta::InsertRow { row_idx, row_id }))
                 });
             },
         ))
@@ -3278,7 +3508,16 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 apply_table_toolbar_edit(s, tx, block_id, true, |t, lang| {
-                    Some(t.insert_col_right(block_id, lang))
+                    let (key, col_idx, align, header) =
+                        t.insert_col_right_with_delta(block_id, lang);
+                    Some((
+                        key,
+                        TableStructuralDelta::InsertCol {
+                            col_idx,
+                            align,
+                            header: Box::new(header),
+                        },
+                    ))
                 });
             },
         ))
@@ -3290,7 +3529,15 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
-                    t.delete_active_row(block_id)
+                    let (key, row_idx, row_id, cells) = t.delete_active_row_with_delta(block_id)?;
+                    Some((
+                        key,
+                        TableStructuralDelta::DeleteRow {
+                            row_idx,
+                            row_id,
+                            cells,
+                        },
+                    ))
                 });
             },
         ))
@@ -3302,7 +3549,17 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 apply_table_toolbar_edit(s, tx, block_id, true, |t, _| {
-                    t.delete_active_col(block_id)
+                    let (key, col_idx, align, header, cells) =
+                        t.delete_active_col_with_delta(block_id)?;
+                    Some((
+                        key,
+                        TableStructuralDelta::DeleteCol {
+                            col_idx,
+                            align,
+                            header: Box::new(header),
+                            cells,
+                        },
+                    ))
                 });
             },
         ))
@@ -3314,8 +3571,16 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             k,
             move |s, tx| {
                 apply_table_toolbar_edit(s, tx, block_id, false, |t, _| {
-                    t.cycle_active_col_align();
-                    Some(t.focus_cell(block_id, t.active_cell.0, t.active_cell.1))
+                    let (col_idx, before, after) = t.cycle_active_col_align_with_delta()?;
+                    let key = t.focus_cell(block_id, t.active_cell.0, t.active_cell.1);
+                    Some((
+                        key,
+                        TableStructuralDelta::SetColAlign {
+                            col_idx,
+                            before,
+                            after,
+                        },
+                    ))
                 });
             },
         ))
@@ -5983,7 +6248,15 @@ mod tests {
             .copied()
             .unwrap_or(0);
         apply_table_toolbar_edit(&mut state, &mut tx, block_id, true, |t, _| {
-            t.delete_active_row(block_id)
+            let (key, row_idx, row_id, cells) = t.delete_active_row_with_delta(block_id)?;
+            Some((
+                key,
+                TableStructuralDelta::DeleteRow {
+                    row_idx,
+                    row_id,
+                    cells,
+                },
+            ))
         });
         {
             let doc = state.active_document().unwrap();
@@ -6000,8 +6273,16 @@ mod tests {
         // 2. Non-layout edit (refresh_layout = false) preserves cached cell rects,
         //    bumps block rev, clears toolbar focus, and records undoable history.
         apply_table_toolbar_edit(&mut state, &mut tx, block_id, false, |t, _| {
-            t.cycle_active_col_align();
-            Some(t.focus_cell(block_id, t.active_cell.0, t.active_cell.1))
+            let (col_idx, before, after) = t.cycle_active_col_align_with_delta()?;
+            let key = t.focus_cell(block_id, t.active_cell.0, t.active_cell.1);
+            Some((
+                key,
+                TableStructuralDelta::SetColAlign {
+                    col_idx,
+                    before,
+                    after,
+                },
+            ))
         });
         let rev_after_align = {
             let doc = state.active_document().unwrap();
@@ -6019,7 +6300,8 @@ mod tests {
         //    refreshes block metadata, and bumps block rev.
         let height_before = state.active_document().unwrap().cached_row_heights[0];
         apply_table_toolbar_edit(&mut state, &mut tx, block_id, true, |t, _| {
-            Some(t.insert_row_below(block_id))
+            let (key, row_idx, row_id) = t.insert_row_below_with_delta(block_id);
+            Some((key, TableStructuralDelta::InsertRow { row_idx, row_id }))
         });
         {
             let doc = state.active_document().unwrap();
