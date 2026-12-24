@@ -8809,6 +8809,51 @@ impl OpenDocument {
         self.apply_prepared_reload_for_scale(prepared, self.cached_text_scale)
     }
 
+    fn commit_prepared_block_reload(
+        &mut self,
+        edit: TextEdit,
+        blocks: BlockStore,
+        next_block_id: u64,
+        metadata: BlockMetadata,
+        text_scale: f32,
+        target_scale: f32,
+    ) -> RetiredReloadData {
+        self.edit = edit;
+        let old_blocks = std::mem::replace(&mut self.blocks, blocks);
+        self.blocks.clear_pending_metadata_delta();
+        self.next_block_id = self.next_block_id.max(next_block_id);
+        self.cached_text_stats.set(metadata.total_text_stats);
+        self.cached_source_stats_dirty.set(false);
+        self.cached_source_headings_dirty = false;
+        self.cached_image_key_index = None;
+        let retired = RetiredReloadData {
+            _blocks: old_blocks,
+            _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
+            _heading_keys: std::mem::replace(&mut self.cached_heading_keys, metadata.heading_keys),
+            _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
+            _ordered_nums: std::mem::replace(&mut self.cached_ordered_nums, metadata.ordered_nums),
+            _code_indices: std::mem::replace(&mut self.cached_code_indices, metadata.code_indices),
+            _image_blocks: std::mem::replace(&mut self.cached_image_blocks, metadata.image_blocks),
+            _row_heights: std::mem::replace(&mut self.cached_row_heights, metadata.row_heights),
+            _row_offsets: std::mem::replace(&mut self.cached_row_offsets, metadata.row_offsets),
+            _block_text_stats: std::mem::replace(
+                &mut self.cached_block_text_stats,
+                metadata.block_text_stats,
+            ),
+        };
+        if (target_scale - text_scale).abs() >= 1e-4 {
+            let row_heights = self.blocks.all_row_heights(target_scale);
+            self.cached_row_heights = row_heights;
+            recompute_row_offsets_from(&mut self.cached_row_offsets, &self.cached_row_heights, 0);
+            self.cached_text_scale = target_scale;
+        } else {
+            self.cached_text_scale = text_scale;
+        }
+        self.refresh_split_heading_offsets();
+        self.structure_rev = self.structure_rev.wrapping_add(1);
+        retired
+    }
+
     pub(crate) fn apply_prepared_reload_for_scale(
         &mut self,
         prepared: PreparedReload,
@@ -8895,69 +8940,19 @@ impl OpenDocument {
                 metadata,
                 text_scale,
             } => {
-                let metadata = *metadata;
-                self.edit = if self.mode == DocumentMode::Split {
+                let edit = if self.mode == DocumentMode::Split {
                     TextEdit::new(blocks.to_markdown())
                 } else {
                     TextEdit::new("")
                 };
-                let old_blocks = std::mem::replace(&mut self.blocks, *blocks);
-                self.blocks.clear_pending_metadata_delta();
-                self.next_block_id = self.next_block_id.max(next_block_id);
-                self.cached_text_stats.set(metadata.total_text_stats);
-                self.cached_source_stats_dirty.set(false);
-                self.cached_source_headings_dirty = false;
-                self.cached_image_key_index = None;
-                let retired = RetiredReloadData {
-                    _blocks: old_blocks,
-                    _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
-                    _heading_keys: std::mem::replace(
-                        &mut self.cached_heading_keys,
-                        metadata.heading_keys,
-                    ),
-                    _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
-                    _ordered_nums: std::mem::replace(
-                        &mut self.cached_ordered_nums,
-                        metadata.ordered_nums,
-                    ),
-                    _code_indices: std::mem::replace(
-                        &mut self.cached_code_indices,
-                        metadata.code_indices,
-                    ),
-                    _image_blocks: std::mem::replace(
-                        &mut self.cached_image_blocks,
-                        metadata.image_blocks,
-                    ),
-                    _row_heights: std::mem::replace(
-                        &mut self.cached_row_heights,
-                        metadata.row_heights,
-                    ),
-                    _row_offsets: std::mem::replace(
-                        &mut self.cached_row_offsets,
-                        metadata.row_offsets,
-                    ),
-                    _block_text_stats: std::mem::replace(
-                        &mut self.cached_block_text_stats,
-                        metadata.block_text_stats,
-                    ),
-                };
-                if (target_scale - text_scale).abs() >= 1e-4 {
-                    let row_heights = self.blocks.all_row_heights(target_scale);
-                    self.cached_row_heights = row_heights;
-                    recompute_row_offsets_from(
-                        &mut self.cached_row_offsets,
-                        &self.cached_row_heights,
-                        0,
-                    );
-                    self.cached_text_scale = target_scale;
-                } else {
-                    self.cached_text_scale = text_scale;
-                }
-                if self.mode == DocumentMode::Split {
-                    self.refresh_split_heading_offsets();
-                }
-                self.structure_rev = self.structure_rev.wrapping_add(1);
-                Some(retired)
+                Some(self.commit_prepared_block_reload(
+                    edit,
+                    *blocks,
+                    next_block_id,
+                    *metadata,
+                    text_scale,
+                    target_scale,
+                ))
             }
             PreparedReloadBody::Split {
                 edit,
@@ -8965,65 +8960,14 @@ impl OpenDocument {
                 next_block_id,
                 metadata,
                 text_scale,
-            } => {
-                let metadata = *metadata;
-                self.edit = *edit;
-                let old_blocks = std::mem::replace(&mut self.blocks, *blocks);
-                self.blocks.clear_pending_metadata_delta();
-                self.next_block_id = self.next_block_id.max(next_block_id);
-                self.cached_text_stats.set(metadata.total_text_stats);
-                self.cached_source_stats_dirty.set(false);
-                self.cached_source_headings_dirty = false;
-                self.cached_image_key_index = None;
-                let retired = RetiredReloadData {
-                    _blocks: old_blocks,
-                    _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
-                    _heading_keys: std::mem::replace(
-                        &mut self.cached_heading_keys,
-                        metadata.heading_keys,
-                    ),
-                    _row_keys: std::mem::replace(&mut self.cached_row_keys, metadata.row_keys),
-                    _ordered_nums: std::mem::replace(
-                        &mut self.cached_ordered_nums,
-                        metadata.ordered_nums,
-                    ),
-                    _code_indices: std::mem::replace(
-                        &mut self.cached_code_indices,
-                        metadata.code_indices,
-                    ),
-                    _image_blocks: std::mem::replace(
-                        &mut self.cached_image_blocks,
-                        metadata.image_blocks,
-                    ),
-                    _row_heights: std::mem::replace(
-                        &mut self.cached_row_heights,
-                        metadata.row_heights,
-                    ),
-                    _row_offsets: std::mem::replace(
-                        &mut self.cached_row_offsets,
-                        metadata.row_offsets,
-                    ),
-                    _block_text_stats: std::mem::replace(
-                        &mut self.cached_block_text_stats,
-                        metadata.block_text_stats,
-                    ),
-                };
-                if (target_scale - text_scale).abs() >= 1e-4 {
-                    let row_heights = self.blocks.all_row_heights(target_scale);
-                    self.cached_row_heights = row_heights;
-                    recompute_row_offsets_from(
-                        &mut self.cached_row_offsets,
-                        &self.cached_row_heights,
-                        0,
-                    );
-                    self.cached_text_scale = target_scale;
-                } else {
-                    self.cached_text_scale = text_scale;
-                }
-                self.refresh_split_heading_offsets();
-                self.structure_rev = self.structure_rev.wrapping_add(1);
-                Some(retired)
-            }
+            } => Some(self.commit_prepared_block_reload(
+                *edit,
+                *blocks,
+                next_block_id,
+                *metadata,
+                text_scale,
+                target_scale,
+            )),
         };
 
         self.edit_rev = self.edit_rev.wrapping_add(1);
