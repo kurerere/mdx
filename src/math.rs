@@ -1048,6 +1048,330 @@ pub(crate) fn parse_tex(input: &str) -> Result<Vec<MathNode>, MathError> {
     Ok(nodes)
 }
 
+pub(crate) fn render_tex_to_mathml(tex: &str, display: bool) -> String {
+    let trimmed = tex.trim();
+    match parse_tex(trimmed) {
+        Ok(nodes) => {
+            let mut out = String::with_capacity(trimmed.len().saturating_mul(4).max(64));
+            if display {
+                out.push_str(
+                    "<span class=\"mdx-math mdx-math-display\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\">",
+                );
+            } else {
+                out.push_str(
+                    "<span class=\"mdx-math mdx-math-inline\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\">",
+                );
+            }
+            serialize_math_sequence(&nodes, MathFont::Default, true, &mut out);
+            out.push_str("</math></span>");
+            out
+        }
+        Err(_) => {
+            let escaped = crate::export::escape_html(trimmed);
+            if display {
+                format!(
+                    "<span class=\"mdx-math-fallback mdx-math-display\"><code>{escaped}</code></span>"
+                )
+            } else {
+                format!("<code class=\"mdx-math-fallback mdx-math-inline\">{escaped}</code>")
+            }
+        }
+    }
+}
+
+fn mathml_variant_attr(font: MathFont) -> &'static str {
+    match font {
+        MathFont::Default => "",
+        MathFont::Roman => " mathvariant=\"normal\"",
+        MathFont::Bold => " mathvariant=\"bold\"",
+        MathFont::Italic => " mathvariant=\"italic\"",
+        MathFont::Mono => " mathvariant=\"monospace\"",
+        MathFont::Blackboard => " mathvariant=\"double-struck\"",
+        MathFont::Calligraphic => " mathvariant=\"script\"",
+    }
+}
+
+fn transform_mathml_text(text: &str, font: MathFont) -> String {
+    match font {
+        MathFont::Blackboard => text.chars().map(map_blackboard_char).collect(),
+        MathFont::Calligraphic => text.chars().map(map_calligraphic_char).collect(),
+        _ => text.to_owned(),
+    }
+}
+
+fn serialize_math_sequence(
+    nodes: &[MathNode],
+    font: MathFont,
+    allow_multiline_table: bool,
+    out: &mut String,
+) {
+    if allow_multiline_table && nodes.iter().any(|n| matches!(n, MathNode::Newline)) {
+        out.push_str("<mtable>");
+        for line in nodes.split(|n| matches!(n, MathNode::Newline)) {
+            out.push_str("<mtr><mtd>");
+            serialize_math_row_items(line, font, out);
+            out.push_str("</mtd></mtr>");
+        }
+        out.push_str("</mtable>");
+        return;
+    }
+    serialize_math_row_items(nodes, font, out);
+}
+
+fn serialize_math_row_items(nodes: &[MathNode], font: MathFont, out: &mut String) {
+    for node in nodes {
+        serialize_math_node(node, font, out);
+    }
+}
+
+fn serialize_math_grouped(nodes: &[MathNode], font: MathFont, out: &mut String) {
+    if nodes.len() == 1 {
+        serialize_math_node(&nodes[0], font, out);
+    } else {
+        out.push_str("<mrow>");
+        serialize_math_row_items(nodes, font, out);
+        out.push_str("</mrow>");
+    }
+}
+
+fn serialize_math_node(node: &MathNode, font: MathFont, out: &mut String) {
+    match node {
+        MathNode::Ident(s) => {
+            let mapped = transform_mathml_text(s, font);
+            let variant = mathml_variant_attr(font);
+            out.push_str("<mi");
+            out.push_str(variant);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(&mapped));
+            out.push_str("</mi>");
+        }
+        MathNode::Number(s) => {
+            let variant = mathml_variant_attr(font);
+            out.push_str("<mn");
+            out.push_str(variant);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(s));
+            out.push_str("</mn>");
+        }
+        MathNode::Operator(s) => {
+            out.push_str("<mo>");
+            out.push_str(&crate::export::escape_html(s));
+            out.push_str("</mo>");
+        }
+        MathNode::Symbol(s) => {
+            let is_alpha = !s.is_empty() && s.chars().all(char::is_alphabetic);
+            if is_alpha {
+                let mapped = transform_mathml_text(s, font);
+                let variant = mathml_variant_attr(font);
+                out.push_str("<mi");
+                out.push_str(variant);
+                out.push('>');
+                out.push_str(&crate::export::escape_html(&mapped));
+                out.push_str("</mi>");
+            } else {
+                out.push_str("<mo>");
+                out.push_str(&crate::export::escape_html(s));
+                out.push_str("</mo>");
+            }
+        }
+        MathNode::Text {
+            font: text_font,
+            content,
+        } => {
+            let effective = if *text_font == MathFont::Default {
+                font
+            } else {
+                *text_font
+            };
+            let mapped = transform_mathml_text(content, effective);
+            let variant = mathml_variant_attr(effective);
+            out.push_str("<mtext");
+            out.push_str(variant);
+            out.push('>');
+            out.push_str(&crate::export::escape_html(&mapped));
+            out.push_str("</mtext>");
+        }
+        MathNode::Styled {
+            font: style_font,
+            body,
+        } => {
+            let effective = if *style_font == MathFont::Default {
+                font
+            } else {
+                *style_font
+            };
+            serialize_math_grouped(body, effective, out);
+        }
+        MathNode::Group(nodes) => {
+            serialize_math_grouped(nodes, font, out);
+        }
+        MathNode::Frac { num, den } => {
+            out.push_str("<mfrac>");
+            serialize_math_grouped(num, font, out);
+            serialize_math_grouped(den, font, out);
+            out.push_str("</mfrac>");
+        }
+        MathNode::Sqrt { index, radicand } => {
+            if let Some(idx) = index {
+                out.push_str("<mroot>");
+                serialize_math_grouped(radicand, font, out);
+                serialize_math_grouped(idx, font, out);
+                out.push_str("</mroot>");
+            } else {
+                out.push_str("<msqrt>");
+                serialize_math_row_items(radicand, font, out);
+                out.push_str("</msqrt>");
+            }
+        }
+        MathNode::Script { base, sub, sup } => match (sub.as_deref(), sup.as_deref()) {
+            (Some(sub), Some(sup)) => {
+                out.push_str("<msubsup>");
+                serialize_math_node(base, font, out);
+                serialize_math_grouped(sub, font, out);
+                serialize_math_grouped(sup, font, out);
+                out.push_str("</msubsup>");
+            }
+            (Some(sub), None) => {
+                out.push_str("<msub>");
+                serialize_math_node(base, font, out);
+                serialize_math_grouped(sub, font, out);
+                out.push_str("</msub>");
+            }
+            (None, Some(sup)) => {
+                out.push_str("<msup>");
+                serialize_math_node(base, font, out);
+                serialize_math_grouped(sup, font, out);
+                out.push_str("</msup>");
+            }
+            (None, None) => {
+                serialize_math_node(base, font, out);
+            }
+        },
+        MathNode::BigOp {
+            symbol,
+            lower,
+            upper,
+        } => {
+            let op_html = format!(
+                "<mo largeop=\"true\" movablelimits=\"true\">{}</mo>",
+                crate::export::escape_html(symbol)
+            );
+            match (lower.as_deref(), upper.as_deref()) {
+                (Some(lo), Some(hi)) => {
+                    out.push_str("<munderover>");
+                    out.push_str(&op_html);
+                    serialize_math_grouped(lo, font, out);
+                    serialize_math_grouped(hi, font, out);
+                    out.push_str("</munderover>");
+                }
+                (Some(lo), None) => {
+                    out.push_str("<munder>");
+                    out.push_str(&op_html);
+                    serialize_math_grouped(lo, font, out);
+                    out.push_str("</munder>");
+                }
+                (None, Some(hi)) => {
+                    out.push_str("<mover>");
+                    out.push_str(&op_html);
+                    serialize_math_grouped(hi, font, out);
+                    out.push_str("</mover>");
+                }
+                (None, None) => {
+                    out.push_str(&op_html);
+                }
+            }
+        }
+        MathNode::Delimited { left, right, body } => {
+            out.push_str("<mrow>");
+            if !left.is_empty() && left != "." {
+                out.push_str("<mo fence=\"true\" stretchy=\"true\">");
+                out.push_str(&crate::export::escape_html(left));
+                out.push_str("</mo>");
+            }
+            serialize_math_row_items(body, font, out);
+            if !right.is_empty() && right != "." {
+                out.push_str("<mo fence=\"true\" stretchy=\"true\">");
+                out.push_str(&crate::export::escape_html(right));
+                out.push_str("</mo>");
+            }
+            out.push_str("</mrow>");
+        }
+        MathNode::Accent { kind, body } => match kind {
+            AccentKind::Underline => {
+                out.push_str("<munder>");
+                serialize_math_grouped(body, font, out);
+                out.push_str("<mo stretchy=\"true\">&#x00AF;</mo></munder>");
+            }
+            other => {
+                let glyph = match other {
+                    AccentKind::Hat => "^",
+                    AccentKind::Bar | AccentKind::Overline => "&#x00AF;",
+                    AccentKind::Vec => "&#x2192;",
+                    AccentKind::Tilde => "~",
+                    AccentKind::Dot => "&#x02D9;",
+                    AccentKind::Ddot => "&#x00A8;",
+                    AccentKind::Underline => unreachable!(),
+                };
+                out.push_str("<mover accent=\"true\">");
+                serialize_math_grouped(body, font, out);
+                out.push_str("<mo stretchy=\"true\">");
+                out.push_str(glyph);
+                out.push_str("</mo></mover>");
+            }
+        },
+        MathNode::Matrix { kind, rows } => {
+            let (left, right) = match kind {
+                MatrixKind::Plain | MatrixKind::Aligned => ("", ""),
+                MatrixKind::Paren => ("(", ")"),
+                MatrixKind::Bracket => ("[", "]"),
+                MatrixKind::Brace => ("{", "}"),
+                MatrixKind::Pipe => ("|", "|"),
+                MatrixKind::DoublePipe => ("‖", "‖"),
+                MatrixKind::Cases => ("{", ""),
+            };
+            let has_delims = !left.is_empty() || !right.is_empty();
+            if has_delims {
+                out.push_str("<mrow>");
+            }
+            if !left.is_empty() {
+                out.push_str("<mo fence=\"true\" stretchy=\"true\">");
+                out.push_str(&crate::export::escape_html(left));
+                out.push_str("</mo>");
+            }
+            out.push_str("<mtable>");
+            for row in rows {
+                out.push_str("<mtr>");
+                for cell in row {
+                    out.push_str("<mtd>");
+                    serialize_math_row_items(cell, font, out);
+                    out.push_str("</mtd>");
+                }
+                out.push_str("</mtr>");
+            }
+            out.push_str("</mtable>");
+            if !right.is_empty() {
+                out.push_str("<mo fence=\"true\" stretchy=\"true\">");
+                out.push_str(&crate::export::escape_html(right));
+                out.push_str("</mo>");
+            }
+            if has_delims {
+                out.push_str("</mrow>");
+            }
+        }
+        MathNode::Space(em) => {
+            let width = if em.is_finite() && *em > 0.0 {
+                *em
+            } else {
+                0.0
+            };
+            out.push_str(&format!("<mspace width=\"{width:.3}em\"/>"));
+        }
+        MathNode::Newline => {
+            out.push_str("<mspace linebreak=\"newline\"/>");
+        }
+    }
+}
+
 fn map_blackboard_char(ch: char) -> char {
     match ch {
         'C' => 'ℂ',

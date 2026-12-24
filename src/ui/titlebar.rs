@@ -1217,7 +1217,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .item(
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
-                .disabled(!is_document_tab)
+                .disabled(!is_document_tab || s.is_tab_printing(tab_id))
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     let _ = request_print_for_tab(s, tab_id, tx);
                 }),
@@ -1614,6 +1614,7 @@ pub(crate) fn document_action_rail(
     let reloading = s.is_tab_reloading(tab_id);
     let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
     let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
+    let printing = s.is_tab_printing(tab_id);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1752,14 +1753,18 @@ pub(crate) fn document_action_rail(
         s,
         RailButtonSpec {
             key: "action-print",
-            label: Cow::Borrowed(t.print_document),
+            label: Cow::Borrowed(if printing {
+                t.printing_document
+            } else {
+                t.print_document
+            }),
             action: ShortcutAction::Print,
             glyph: &PRINT_ICON,
             glyph_size: 16.0,
             active: false,
             expandable: false,
-            enabled: true,
-            busy: false,
+            enabled: !printing,
+            busy: printing,
             attention_dot: false,
             reduced_motion,
         },

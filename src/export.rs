@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{
+    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd, html,
+};
 
 use crate::app::{State, file_name};
 use crate::doc_store::FingerprintSnapshot;
@@ -45,7 +47,7 @@ impl ExportFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ExportJobKind {
     Export(ExportFormat),
     Print,
@@ -391,8 +393,9 @@ pub(crate) fn temp_print_html_path(doc_title: &str) -> PathBuf {
 pub(crate) fn render_markdown_to_html_fragment(markdown: &str) -> String {
     let events: Vec<Event<'_>> = Parser::new_ext(markdown, markdown_options()).collect();
     let sanitized_events = sanitize_export_events(events, ImageUrlPolicy::HtmlFragment);
+    let math_events = transform_math_events(sanitized_events);
     let mut out = String::new();
-    html::push_html(&mut out, sanitized_events.into_iter());
+    html::push_html(&mut out, math_events.into_iter());
     out
 }
 
@@ -556,7 +559,8 @@ pub(crate) fn render_markdown_to_html_document(
             base_dir: options.base_dir.as_deref(),
         },
     );
-    let accessible_events = enhance_export_accessibility(sanitized_events, options.lang);
+    let accessible_events =
+        enhance_export_accessibility(sanitized_events, options.lang, options.preset);
 
     let mut body_html = String::new();
     html::push_html(&mut body_html, accessible_events.into_iter());
@@ -815,12 +819,19 @@ fn sanitize_image_dest_url(raw_url: &str, policy: ImageUrlPolicy<'_>) -> Option<
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkEndAction {
+    CloseLink,
+    CloseWikiSpan,
+    Drop,
+}
+
 fn sanitize_export_events<'a>(
     events: Vec<Event<'a>>,
     image_policy: ImageUrlPolicy<'_>,
 ) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
-    let mut link_allowed_stack: Vec<bool> = Vec::new();
+    let mut link_stack: Vec<LinkEndAction> = Vec::new();
     let mut image_allowed_stack: Vec<bool> = Vec::new();
 
     for event in events {
@@ -829,13 +840,39 @@ fn sanitize_export_events<'a>(
                 out.push(Event::Text(raw));
             }
             Event::Start(Tag::Link {
+                link_type: LinkType::WikiLink { .. },
+                dest_url,
+                title,
+                id,
+            }) => {
+                let (target, heading) = crate::wikilink::split_target_and_heading(&dest_url);
+                if target.is_empty()
+                    && let Some(heading) = heading
+                {
+                    let href = format!("#{}", slugify_heading(heading));
+                    link_stack.push(LinkEndAction::CloseLink);
+                    out.push(Event::Start(Tag::Link {
+                        link_type: LinkType::Inline,
+                        dest_url: CowStr::from(href),
+                        title,
+                        id,
+                    }));
+                } else {
+                    let target_attr = escape_html(dest_url.trim());
+                    link_stack.push(LinkEndAction::CloseWikiSpan);
+                    out.push(Event::InlineHtml(CowStr::from(format!(
+                        "<span class=\"mdx-wikilink\" data-wikilink-target=\"{target_attr}\">"
+                    ))));
+                }
+            }
+            Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 title,
                 id,
             }) => {
                 if let Some(safe_url) = sanitize_html_link_href(&dest_url) {
-                    link_allowed_stack.push(true);
+                    link_stack.push(LinkEndAction::CloseLink);
                     out.push(Event::Start(Tag::Link {
                         link_type,
                         dest_url: CowStr::from(safe_url.to_owned()),
@@ -843,14 +880,16 @@ fn sanitize_export_events<'a>(
                         id,
                     }));
                 } else {
-                    link_allowed_stack.push(false);
+                    link_stack.push(LinkEndAction::Drop);
                 }
             }
-            Event::End(TagEnd::Link) => {
-                if link_allowed_stack.pop().unwrap_or(false) {
-                    out.push(Event::End(TagEnd::Link));
+            Event::End(TagEnd::Link) => match link_stack.pop().unwrap_or(LinkEndAction::Drop) {
+                LinkEndAction::CloseLink => out.push(Event::End(TagEnd::Link)),
+                LinkEndAction::CloseWikiSpan => {
+                    out.push(Event::InlineHtml(CowStr::from("</span>")));
                 }
-            }
+                LinkEndAction::Drop => {}
+            },
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
@@ -879,6 +918,46 @@ fn sanitize_export_events<'a>(
     }
 
     out
+}
+
+fn transform_math_events<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            Event::InlineMath(tex) => {
+                Event::InlineHtml(CowStr::from(crate::math::render_tex_to_mathml(&tex, false)))
+            }
+            Event::DisplayMath(tex) => {
+                Event::InlineHtml(CowStr::from(crate::math::render_tex_to_mathml(&tex, true)))
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn is_safe_generated_mermaid_svg(svg: &str) -> bool {
+    let trimmed = svg.trim();
+    if !trimmed.starts_with("<svg") || !trimmed.ends_with("</svg>") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("<script")
+        && !lower.contains("javascript:")
+        && !lower.contains("<foreignobject")
+}
+
+fn push_mermaid_code_fallback<'a>(out: &mut Vec<Event<'a>>, lang_token: &str, source: String) {
+    let open_html = if lang_token.is_empty() {
+        "<pre tabindex=\"0\"><code>".to_owned()
+    } else {
+        format!(
+            "<pre tabindex=\"0\"><code class=\"language-{}\">",
+            escape_html(lang_token)
+        )
+    };
+    out.push(Event::Html(CowStr::from(open_html)));
+    out.push(Event::Text(CowStr::from(source)));
+    out.push(Event::Html(CowStr::from("</code></pre>\n")));
 }
 
 fn task_item_plain_text(remaining_events: &[Event<'_>]) -> String {
@@ -914,7 +993,11 @@ fn alert_svg_body(alert: AlertKind) -> &'static str {
     }
 }
 
-fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> Vec<Event<'a>> {
+fn enhance_export_accessibility<'a>(
+    events: Vec<Event<'a>>,
+    lang: Language,
+    preset: ThemePreset,
+) -> Vec<Event<'a>> {
     let fallback_task_label = strings(lang).task_item;
     let mut labels: Vec<Option<String>> = vec![None; events.len()];
     for (idx, event) in events.iter().enumerate() {
@@ -931,8 +1014,56 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
 
     let mut out = Vec::with_capacity(events.len());
     let mut blockquote_is_alert: Vec<bool> = Vec::new();
+    let mut pending_mermaid: Option<(String, String)> = None;
+    let mut mermaid_style: Option<rune_kit::MarkdownStyle> = None;
     for (idx, event) in events.into_iter().enumerate() {
+        if let Some((lang_token, mut source)) = pending_mermaid.take() {
+            match event {
+                Event::End(TagEnd::CodeBlock) => {
+                    let style = mermaid_style.get_or_insert_with(|| {
+                        let kit = crate::ui::kit_with_preset(preset, 1.0);
+                        rune_kit::MarkdownStyle::from_kit(&kit)
+                    });
+                    match rune_kit::mermaid::try_svg_bare(&source, style) {
+                        Ok(svg) if is_safe_generated_mermaid_svg(&svg) => {
+                            let alt = crate::mermaid::mermaid_diagram_alt(lang, &source);
+                            let escaped_alt = escape_html(&alt);
+                            let figure = format!(
+                                "<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\"{escaped_alt}\">\n{}\n<figcaption class=\"mdx-sr-only\">{escaped_alt}</figcaption>\n</figure>\n",
+                                svg.trim()
+                            );
+                            out.push(Event::Html(CowStr::from(figure)));
+                        }
+                        _ => {
+                            push_mermaid_code_fallback(&mut out, &lang_token, source);
+                        }
+                    }
+                }
+                Event::Text(t) | Event::Code(t) => {
+                    source.push_str(&t);
+                    pending_mermaid = Some((lang_token, source));
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    source.push('\n');
+                    pending_mermaid = Some((lang_token, source));
+                }
+                _ => {
+                    pending_mermaid = Some((lang_token, source));
+                }
+            }
+            continue;
+        }
         match event {
+            Event::InlineMath(tex) => {
+                out.push(Event::InlineHtml(CowStr::from(
+                    crate::math::render_tex_to_mathml(&tex, false),
+                )));
+            }
+            Event::DisplayMath(tex) => {
+                out.push(Event::InlineHtml(CowStr::from(
+                    crate::math::render_tex_to_mathml(&tex, true),
+                )));
+            }
             Event::TaskListMarker(checked) => {
                 let label = labels[idx].as_deref().unwrap_or(fallback_task_label);
                 let escaped_label = escape_html(label);
@@ -970,6 +1101,19 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
+                if let CodeBlockKind::Fenced(ref info) = kind {
+                    let lang_token = info
+                        .trim()
+                        .split([' ', '\t', ','])
+                        .next()
+                        .unwrap_or_default();
+                    if crate::mermaid::is_mermaid_language(
+                        (!lang_token.is_empty()).then_some(lang_token),
+                    ) {
+                        pending_mermaid = Some((lang_token.to_owned(), String::new()));
+                        continue;
+                    }
+                }
                 let open_html = match kind {
                     CodeBlockKind::Fenced(info) => {
                         let lang = info
@@ -1006,6 +1150,9 @@ fn enhance_export_accessibility<'a>(events: Vec<Event<'a>>, lang: Language) -> V
             }
             other => out.push(other),
         }
+    }
+    if let Some((lang_token, source)) = pending_mermaid {
+        push_mermaid_code_fallback(&mut out, &lang_token, source);
     }
     out
 }
@@ -1343,6 +1490,66 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     }}
     .mdx-prose del {{
       color: var(--mdx-fg-muted);
+    }}
+    .mdx-prose .mdx-wikilink {{
+      display: inline;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--mdx-soft-fill);
+      border: 1px solid var(--mdx-border);
+      color: var(--mdx-fg);
+      font-size: 0.94em;
+    }}
+    .mdx-prose .mdx-math-inline {{
+      display: inline-block;
+      vertical-align: baseline;
+    }}
+    .mdx-prose .mdx-math-display {{
+      display: block;
+      margin: 16px 0;
+      overflow-x: auto;
+      text-align: center;
+    }}
+    .mdx-prose .mdx-math-fallback {{
+      font-family: var(--mdx-font-mono);
+    }}
+    .mdx-prose span.mdx-math-fallback.mdx-math-display {{
+      padding: 12px 16px;
+      background: var(--mdx-code-bg);
+      border: 1px solid var(--mdx-border);
+      border-radius: 8px;
+      text-align: left;
+    }}
+    .mdx-prose span.mdx-math-fallback.mdx-math-display code {{
+      background: transparent;
+      padding: 0;
+      white-space: pre-wrap;
+    }}
+    .mdx-prose figure.mdx-mermaid {{
+      margin: 16px 0 22px;
+      padding: 14px 16px;
+      background: var(--mdx-surface);
+      border: 1px solid var(--mdx-border);
+      border-radius: 8px;
+      overflow-x: auto;
+      text-align: center;
+    }}
+    .mdx-prose figure.mdx-mermaid svg {{
+      max-width: 100%;
+      height: auto;
+      display: block;
+      margin: 0 auto;
+    }}
+    .mdx-sr-only {{
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }}
     @page {{
       margin: 18mm 16mm;
@@ -3235,5 +3442,93 @@ mod tests {
                 other => panic!("expected BrowserTimeout with fallback HTML, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn render_markdown_to_html_document_renders_mathml_mermaid_svg_and_wikilinks() {
+        let md = concat!(
+            "# Architecture Overview\n\n",
+            "Inline energy $E = mc^2$ and jump to [[#Architecture Overview]] or [[#Architecture Overview|Overview]].\n\n",
+            "See also [[Design Notes]] and [[Design Notes|the design doc]].\n\n",
+            "$$\\frac{a + b}{c} = \\sqrt{x_1^2 + y_1^2}$$\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[Input] --> B[Output]\n",
+            "```\n\n",
+            "<script>alert('xss')</script>\n",
+        );
+        let opts = HtmlExportOptions::new("Tech Spec", false, Language::En, None, None);
+        let rendered = render_markdown_to_html_document(md, &opts);
+        let html = &rendered.html;
+
+        // Strict offline CSP preserved.
+        assert!(html.contains(EXPORT_HTML_CSP));
+        assert!(!html.contains("<script>alert('xss')</script>"));
+        assert!(html.contains("&lt;script&gt;alert('xss')&lt;/script&gt;"));
+
+        // Inline and display math serialized as MathML.
+        assert!(html.contains("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">"));
+        assert!(
+            html.contains("<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\">")
+        );
+        assert!(html.contains("<mfrac>"));
+        assert!(html.contains("<msqrt>"));
+        assert!(html.contains("<msubsup>"));
+
+        // Mermaid flowchart rendered as inline SVG inside an accessible figure.
+        assert!(html.contains("<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\""));
+        assert!(html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(html.contains("</svg>"));
+        assert!(html.contains("<figcaption class=\"mdx-sr-only\">"));
+
+        // Same-document wikilinks resolve to heading anchors; cross-note wikilinks render as spans.
+        assert!(html.contains("<a href=\"#architecture-overview\">#Architecture Overview</a>"));
+        assert!(html.contains("<a href=\"#architecture-overview\">Overview</a>"));
+        assert!(html.contains(
+            "<span class=\"mdx-wikilink\" data-wikilink-target=\"Design Notes\">Design Notes</span>"
+        ));
+        assert!(
+            html.contains("<span class=\"mdx-wikilink\" data-wikilink-target=\"Design Notes\">the design doc</span>")
+        );
+        assert!(!html.contains("href=\"Design Notes\""));
+    }
+
+    #[test]
+    fn invalid_math_and_malformed_mermaid_fall_back_cleanly_and_escape_markup() {
+        let md = concat!(
+            "Broken inline $^2$ end.\n\n",
+            "$$\\begin{pmatrix} a & b$$\n\n",
+            "```mermaid\n",
+            "not-a-valid-mermaid-diagram <script>evil()</script>\n",
+            "```\n",
+        );
+        let opts = HtmlExportOptions::new("Fallback", false, Language::En, None, None);
+        let html = render_markdown_to_html_document(md, &opts).html;
+
+        assert!(html.contains("mdx-math-fallback mdx-math-inline"));
+        assert!(html.contains("mdx-math-fallback mdx-math-display"));
+        assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
+        assert!(!html.contains("<figure class=\"mdx-mermaid\""));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+
+        let xss_math = crate::math::render_tex_to_mathml("x + } <script>alert(1)</script>", false);
+        assert!(xss_math.contains("mdx-math-fallback mdx-math-inline"));
+        assert!(!xss_math.contains("<script>"));
+        assert!(xss_math.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn render_markdown_to_html_fragment_renders_mathml_and_wikilinks() {
+        let frag = render_markdown_to_html_fragment(
+            "Area $A = \\pi r^2$, see [[#Summary|Summary]] and [[Other Note]].",
+        );
+        assert!(frag.contains("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">"));
+        assert!(frag.contains("<msup>"));
+        assert!(frag.contains("<a href=\"#summary\">Summary</a>"));
+        assert!(frag.contains(
+            "<span class=\"mdx-wikilink\" data-wikilink-target=\"Other Note\">Other Note</span>"
+        ));
+        assert!(!frag.contains("href=\"Other Note\""));
     }
 }

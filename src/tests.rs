@@ -30858,6 +30858,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
         });
+        assert!(rt.state.is_tab_printing(tab_id));
         rt.state.export_worker.flush();
         assert_ne!(
             rt.state.export_worker.last_worker_thread_id(),
@@ -30869,7 +30870,20 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         });
         rt.frame(1.0 / 60.0);
 
-        assert!(rt.state.errors.is_empty());
+        assert!(!rt.state.is_tab_printing(tab_id));
+        // Headless tx.open_url rejects file:// URIs; apply_completed_exports must surface
+        // an actionable BrowserLaunch error retaining the generated HTML path rather than
+        // failing silently.
+        assert_eq!(rt.state.errors.items().len(), 1);
+        let launch_err = &rt.state.errors.items()[0].error;
+        assert!(matches!(
+            launch_err,
+            crate::error::AppError::ExportDocument {
+                error: crate::export::ExportError::BrowserLaunch(_),
+                ..
+            }
+        ));
+        assert_eq!(launch_err.export_fallback_path(), Some(print_out.as_path()));
         let notice = rt
             .state
             .export_notice
@@ -30991,6 +31005,172 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert!(!copy_active_as_html(s, tx));
         });
         assert_eq!(cb.text(), prev_clip);
+    }
+
+    #[test]
+    fn copy_as_markdown_and_html_respect_source_and_split_selections() {
+        let md = "# Title\n\nSelected **中文** snippet with $x^2$.\n\nTrailing paragraph.\n";
+        let path = temp_markdown("copy-source-split", md);
+        let mut rt = runtime();
+        let cb = rune::clipboard::memory();
+        rt.use_clipboard(&cb);
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            load_file(s, &path);
+            let doc = s.active_document_mut().unwrap();
+            doc.set_mode_for_restore(DocumentMode::Source);
+            let target = "Selected **中文** snippet with $x^2$.";
+            let start = doc.edit.text.find(target).unwrap();
+            let end = start + target.len();
+            // Reversed anchor > focus selection must still extract the exact UTF-8 slice.
+            doc.edit.anchor = end;
+            doc.edit.focus = start;
+        });
+        let _ = std::fs::remove_file(&path);
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("Selected **中文** snippet with $x^2$.")
+        );
+        assert_eq!(
+            rt.state.export_notice.as_ref().map(|n| n.message.as_str()),
+            Some("Copied Markdown to clipboard")
+        );
+
+        rt.update(|s, tx| {
+            assert!(copy_active_as_html(s, tx));
+        });
+        let html = cb.text().expect("expected selected HTML in source mode");
+        assert!(html.contains("<strong>中文</strong>"));
+        assert!(html.contains("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">"));
+        assert!(html.contains("<msup>"));
+        assert!(!html.contains("<h1>Title</h1>"));
+        assert!(!html.contains("Trailing paragraph"));
+
+        // Split mode with a source selection copies only that selection.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.set_mode_for_restore(DocumentMode::Split);
+            let start = doc.edit.text.find("Trailing paragraph.").unwrap();
+            doc.edit.anchor = start;
+            doc.edit.focus = start + "Trailing paragraph.".len();
+        });
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(
+            cb.text().as_deref().map(String::as_str),
+            Some("Trailing paragraph.")
+        );
+
+        // Collapsed source selection falls back to copying the full document.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().unwrap();
+            doc.set_mode_for_restore(DocumentMode::Source);
+            doc.edit.anchor = 0;
+            doc.edit.focus = 0;
+        });
+        rt.update(|s, tx| {
+            assert!(copy_active_as_markdown(s, tx));
+        });
+        assert_eq!(cb.text().as_deref().map(String::as_str), Some(md));
+    }
+
+    #[test]
+    fn print_lifecycle_guards_concurrency_shows_in_progress_css_fallback_and_clears_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("notes.md");
+        std::fs::write(&src_path, "# Print Notes\n\nBody text.\n").unwrap();
+        let missing_css = dir.path().join("missing-print.css");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.appearance.export_css_path = Some(missing_css.clone());
+            load_file(s, &src_path);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let tab_id = rt.state.active_tab().id;
+        let print_out = dir.path().join("notes.print.html");
+
+        rt.update(|s, tx| {
+            assert!(enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+            // Duplicate print request on the same tab must be rejected while active.
+            assert!(!enqueue_print_for_tab(s, tab_id, Some(print_out.clone())));
+            assert!(!request_print_for_tab(s, tab_id, tx));
+        });
+        assert!(rt.state.is_tab_printing(tab_id));
+        assert!(rt.state.is_tab_exporting_any(tab_id));
+        assert!(rt.state.is_tab_busy(tab_id));
+
+        rt.frame(1.0 / 60.0);
+        let in_progress = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("in-progress print notice should be shown");
+        assert_eq!(
+            in_progress.kind,
+            crate::export::ExportNoticeKind::InProgress
+        );
+        assert!(in_progress.message.contains("notes.print.html"));
+        assert!(rt.find("export-notice-loader").is_some());
+
+        let a11y_str = rt.accessibility_json().to_string();
+        assert!(
+            a11y_str.contains("Preparing print"),
+            "print rail button should indicate active print job: {a11y_str}"
+        );
+
+        // Flush worker and apply PrintReady completion.
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.is_tab_printing(tab_id));
+        assert!(!rt.state.is_tab_busy(tab_id));
+        let ready_notice = rt
+            .state
+            .export_notice
+            .as_ref()
+            .expect("PrintReady notice should be shown");
+        assert_eq!(
+            ready_notice.kind,
+            crate::export::ExportNoticeKind::PrintReady
+        );
+        assert!(
+            ready_notice.message.contains("missing-print.css"),
+            "PrintReady notice should include custom CSS fallback warning: {}",
+            ready_notice.message
+        );
+        assert_eq!(rt.state.errors.items().len(), 1);
+        assert_eq!(
+            rt.state.errors.items()[0].error.export_fallback_path(),
+            Some(print_out.as_path())
+        );
+
+        // Failed print job (writing to a directory path) clears active state and in-progress notice.
+        let bad_target = dir.path().join("cannot-write-dir");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        rt.update(|s, _| {
+            s.errors.clear();
+            assert!(enqueue_print_for_tab(s, tab_id, Some(bad_target.clone())));
+        });
+        assert!(rt.state.is_tab_printing(tab_id));
+        rt.state.export_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_exports(tx));
+        });
+        assert!(!rt.state.is_tab_printing(tab_id));
+        assert!(rt.state.export_notice.is_none());
+        assert_eq!(rt.state.errors.items().len(), 1);
     }
 
     #[test]
