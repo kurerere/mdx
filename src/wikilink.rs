@@ -359,27 +359,40 @@ impl WorkspaceLinkIndex {
         }
     }
 
+    pub(crate) fn resolve_backlinks_key(
+        &self,
+        active_path: Option<&Path>,
+        active_canonical: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(canon) = active_canonical {
+            return self
+                .backlinks
+                .contains_key(canon)
+                .then(|| canon.to_path_buf());
+        }
+        if let Some(path) = active_path {
+            if self.backlinks.contains_key(path) {
+                return Some(path.to_path_buf());
+            }
+            if let Some(canon) = self.path_to_canonical.get(path)
+                && self.backlinks.contains_key(canon)
+            {
+                return Some(canon.clone());
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub(crate) fn backlinks_for(
         &self,
         active_path: Option<&Path>,
         active_canonical: Option<&Path>,
     ) -> &[BacklinkEntry] {
-        if let Some(canon) = active_canonical {
-            return self.backlinks.get(canon).map(Vec::as_slice).unwrap_or(&[]);
-        }
-        if let Some(path) = active_path {
-            if let Some(entries) = self.backlinks.get(path) {
-                return entries.as_slice();
-            }
-            if let Some(entries) = self
-                .path_to_canonical
-                .get(path)
-                .and_then(|canon| self.backlinks.get(canon))
-            {
-                return entries.as_slice();
-            }
-        }
-        &[]
+        self.resolve_backlinks_key(active_path, active_canonical)
+            .and_then(|key| self.backlinks.get(&key))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub(crate) fn rebuild_tags(&mut self) {
