@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
 use rune::{Align, El, ScrollSpec, Side, Tx, col, row, text};
@@ -11,6 +10,7 @@ use crate::document::DocumentMode;
 use crate::folder_tree::{is_markdown_file, scan_recursive_files};
 use crate::i18n::strings;
 use crate::rich_md::markdown_options;
+use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 pub(crate) const MAX_LINK_INDEX_FILES: usize = 5_000;
 pub(crate) const MAX_LINK_INDEX_FILE_BYTES: u64 = 1024 * 1024;
@@ -562,162 +562,88 @@ enum LinkWorkerJob {
     RefreshFile(LinkIndexFileRefreshJob),
 }
 
-struct LinkIndexWorkerInner {
-    pending: VecDeque<LinkWorkerJob>,
-    completed: VecDeque<LinkIndexResult>,
-    in_flight: bool,
-    shutdown: bool,
-    #[cfg(test)]
-    jobs_completed: usize,
-    #[cfg(test)]
-    last_worker_thread_id: Option<std::thread::ThreadId>,
-}
+struct LinkIndexPolicy;
 
-pub(crate) struct LinkIndexWorker {
-    shared: Arc<(Mutex<LinkIndexWorkerInner>, Condvar)>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
+impl WorkerPolicy for LinkIndexPolicy {
+    type Queue = VecDeque<LinkWorkerJob>;
+    type Job = LinkWorkerJob;
+    type EnqueueOutput = ();
+    type Result = LinkIndexResult;
+    type Wake = Option<rune::AppHandle<State>>;
 
-impl Default for LinkIndexWorker {
-    fn default() -> Self {
-        Self::new()
+    const THREAD_NAME: &'static str = "mdx-link-index";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+    const WAKE_ON_FALLBACK: bool = true;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        match &job {
+            LinkWorkerJob::FullScan(scan) => {
+                // Drop any older pending jobs for this window.
+                queue.retain(|existing| match existing {
+                    LinkWorkerJob::FullScan(other) => other.window_key != scan.window_key,
+                    LinkWorkerJob::RefreshFile(other) => other.window_key != scan.window_key,
+                });
+            }
+            LinkWorkerJob::RefreshFile(rf) => {
+                queue.retain(|existing| {
+                    !matches!(
+                        existing,
+                        LinkWorkerJob::RefreshFile(other)
+                            if other.window_key == rf.window_key
+                                && other.file_path == rf.file_path
+                                && other.index_gen == rf.index_gen
+                    )
+                });
+            }
+        }
+        queue.push_back(job);
     }
+
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        Some(execute_link_job(job))
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, _| s.apply_completed_link_index());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LinkIndexWorker {
+    worker: SingleThreadWorker<LinkIndexPolicy>,
 }
 
 impl LinkIndexWorker {
     pub(crate) fn new() -> Self {
-        Self {
-            shared: Arc::new((
-                Mutex::new(LinkIndexWorkerInner {
-                    pending: VecDeque::new(),
-                    completed: VecDeque::new(),
-                    in_flight: false,
-                    shutdown: false,
-                    #[cfg(test)]
-                    jobs_completed: 0,
-                    #[cfg(test)]
-                    last_worker_thread_id: None,
-                }),
-                Condvar::new(),
-            )),
-            worker: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn enqueue_full_scan(&mut self, job: LinkIndexFullScanJob) {
-        self.enqueue(LinkWorkerJob::FullScan(job));
+        self.worker.enqueue(LinkWorkerJob::FullScan(job));
     }
 
     pub(crate) fn enqueue_file_refresh(&mut self, job: LinkIndexFileRefreshJob) {
-        self.enqueue(LinkWorkerJob::RefreshFile(job));
-    }
-
-    fn enqueue(&mut self, job: LinkWorkerJob) {
-        let mut fallback = None;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            match &job {
-                LinkWorkerJob::FullScan(scan) => {
-                    // Drop any older pending jobs for this window.
-                    inner.pending.retain(|existing| match existing {
-                        LinkWorkerJob::FullScan(other) => other.window_key != scan.window_key,
-                        LinkWorkerJob::RefreshFile(other) => other.window_key != scan.window_key,
-                    });
-                }
-                LinkWorkerJob::RefreshFile(rf) => {
-                    inner.pending.retain(|existing| {
-                        !matches!(
-                            existing,
-                            LinkWorkerJob::RefreshFile(other)
-                                if other.window_key == rf.window_key
-                                    && other.file_path == rf.file_path
-                                    && other.index_gen == rf.index_gen
-                        )
-                    });
-                }
-            }
-            inner.pending.push_back(job);
-            if self.worker.is_none() {
-                let shared = Arc::clone(&self.shared);
-                match std::thread::Builder::new()
-                    .name("mdx-link-index".to_owned())
-                    .spawn(move || link_index_worker_loop(shared))
-                {
-                    Ok(handle) => {
-                        self.worker = Some(handle);
-                    }
-                    Err(_) => {
-                        fallback = inner.pending.pop_front();
-                    }
-                }
-            }
-            cvar.notify_all();
-        }
-        if let Some(job) = fallback {
-            let (result, wake_handle) = execute_link_job(job);
-            {
-                let (lock, cvar) = &*self.shared;
-                let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-                inner.completed.push_back(result);
-                #[cfg(test)]
-                {
-                    inner.jobs_completed += 1;
-                    inner.last_worker_thread_id = Some(std::thread::current().id());
-                }
-                cvar.notify_all();
-            }
-            if let Some(handle) = wake_handle {
-                handle.update_if(|s, _| s.apply_completed_link_index());
-            }
-        }
+        self.worker.enqueue(LinkWorkerJob::RefreshFile(job));
     }
 
     pub(crate) fn drain_completed(&self) -> Vec<LinkIndexResult> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.completed.drain(..).collect()
+        self.worker.drain_completed()
     }
 
     pub(crate) fn has_pending_or_in_flight(&self) -> bool {
-        let (lock, _) = &*self.shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight || !inner.pending.is_empty()
+        self.worker.has_pending_or_in_flight()
     }
 
     #[cfg(test)]
     pub(crate) fn flush(&self) {
-        if self.worker.is_none() {
-            return;
-        }
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.in_flight || !inner.pending.is_empty() {
-            inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+        self.worker.flush();
     }
 
     #[cfg(test)]
     pub(crate) fn last_worker_thread_id(&self) -> Option<std::thread::ThreadId> {
-        let (lock, _) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_worker_thread_id
-    }
-}
-
-impl Drop for LinkIndexWorker {
-    fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutdown = true;
-            inner.pending.clear();
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.worker.last_worker_thread_id()
     }
 }
 
@@ -830,41 +756,6 @@ fn execute_link_job(job: LinkWorkerJob) -> (LinkIndexResult, Option<rune::AppHan
                 },
                 rf.wake_handle,
             )
-        }
-    }
-}
-
-fn link_index_worker_loop(shared: Arc<(Mutex<LinkIndexWorkerInner>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let job = {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while inner.pending.is_empty() && !inner.shutdown {
-                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
-            if inner.shutdown {
-                break;
-            }
-            let job = inner.pending.pop_front().expect("pending non-empty");
-            inner.in_flight = true;
-            job
-        };
-
-        let (result, wake_handle) = execute_link_job(job);
-
-        {
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            inner.in_flight = false;
-            inner.completed.push_back(result);
-            #[cfg(test)]
-            {
-                inner.jobs_completed += 1;
-                inner.last_worker_thread_id = Some(std::thread::current().id());
-            }
-            cvar.notify_all();
-        }
-        if let Some(handle) = wake_handle {
-            handle.update_if(|s, _| s.apply_completed_link_index());
         }
     }
 }
@@ -1643,5 +1534,125 @@ mod tests {
         assert_eq!(dups.len(), 2);
         assert_eq!(dups[0].insert_target, "a/Dup");
         assert_eq!(dups[1].insert_target, "b/Dup");
+    }
+
+    #[test]
+    fn link_index_worker_coalesces_redundant_pending_jobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let note_a = root.join("A.md");
+        let note_b = root.join("B.md");
+        std::fs::write(&note_a, "See [[B]].\n").unwrap();
+        std::fs::write(&note_b, "# B\n").unwrap();
+
+        let make_scan = |window_key: &str, index_gen: u64| LinkIndexFullScanJob {
+            window_key: window_key.to_owned(),
+            root: root.to_path_buf(),
+            index_gen,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        };
+        let make_refresh =
+            |window_key: &str, file_path: &Path, index_gen: u64| LinkIndexFileRefreshJob {
+                window_key: window_key.to_owned(),
+                root: root.to_path_buf(),
+                file_path: file_path.to_path_buf(),
+                index_gen,
+                max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+                wake_handle: None,
+            };
+
+        let mut worker = LinkIndexWorker::new();
+        // Hold the first job briefly so subsequent enqueues coalesce in the pending queue.
+        worker
+            .worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(100)));
+        worker.enqueue_full_scan(make_scan("blocker", 1));
+        worker.enqueue_file_refresh(make_refresh("primary", &note_a, 1));
+        worker.enqueue_file_refresh(make_refresh("primary", &note_a, 1));
+        worker.enqueue_file_refresh(make_refresh("other", &note_b, 1));
+        // A full scan for "primary" drops all older pending jobs for "primary" but keeps "other".
+        worker.enqueue_full_scan(make_scan("primary", 2));
+        // Duplicate refreshes for the same (window, path, gen) coalesce into one.
+        worker.enqueue_file_refresh(make_refresh("primary", &note_a, 2));
+        worker.enqueue_file_refresh(make_refresh("primary", &note_a, 2));
+        worker.worker.set_artificial_delay(None);
+        worker.flush();
+
+        assert_eq!(worker.worker.jobs_completed(), 4);
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 4);
+        assert!(matches!(
+            &results[0],
+            LinkIndexResult::FullScan { window_key, index_gen: 1, .. } if window_key == "blocker"
+        ));
+        assert!(matches!(
+            &results[1],
+            LinkIndexResult::FileRefresh { window_key, index_gen: 1, .. } if window_key == "other"
+        ));
+        assert!(matches!(
+            &results[2],
+            LinkIndexResult::FullScan { window_key, index_gen: 2, .. } if window_key == "primary"
+        ));
+        assert!(matches!(
+            &results[3],
+            LinkIndexResult::FileRefresh { window_key, index_gen: 2, .. } if window_key == "primary"
+        ));
+    }
+
+    #[test]
+    fn link_index_worker_falls_back_synchronously_on_spawn_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("Target.md");
+        let source = root.join("Source.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&source, "See [[Target]].\n").unwrap();
+
+        let main_thread = std::thread::current().id();
+        let mut worker = LinkIndexWorker::new();
+        worker.worker.set_force_spawn_failure(true);
+
+        worker.enqueue_full_scan(LinkIndexFullScanJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            index_gen: 1,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+
+        assert!(!worker.worker.has_worker());
+        assert!(!worker.has_pending_or_in_flight());
+        assert_eq!(worker.last_worker_thread_id(), Some(main_thread));
+        assert_eq!(worker.worker.jobs_completed(), 1);
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 1);
+        assert!(matches!(
+            &results[0],
+            LinkIndexResult::FullScan { window_key, notes, .. }
+                if window_key == "primary" && notes.len() == 2
+        ));
+
+        worker.enqueue_file_refresh(LinkIndexFileRefreshJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            file_path: source,
+            index_gen: 1,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+
+        assert!(!worker.worker.has_worker());
+        assert_eq!(worker.last_worker_thread_id(), Some(main_thread));
+        assert_eq!(worker.worker.jobs_completed(), 2);
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 1);
+        assert!(matches!(
+            &results[0],
+            LinkIndexResult::FileRefresh { window_key, links, .. }
+                if window_key == "primary" && links.len() == 1
+        ));
     }
 }
