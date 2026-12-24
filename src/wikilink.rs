@@ -96,6 +96,7 @@ pub(crate) struct WorkspaceLinkIndex {
     pub(crate) notes: Vec<WorkspaceNote>,
     pub(crate) outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
     pub(crate) backlinks: HashMap<PathBuf, Vec<BacklinkEntry>>,
+    pub(crate) path_to_canonical: HashMap<PathBuf, PathBuf>,
     pub(crate) file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
     pub(crate) tag_tree: Vec<TagTreeNode>,
     pub(crate) total_unique_tags: usize,
@@ -112,6 +113,7 @@ impl WorkspaceLinkIndex {
         self.notes.clear();
         self.outgoing.clear();
         self.backlinks.clear();
+        self.path_to_canonical.clear();
         self.file_tags.clear();
         self.tag_tree.clear();
         self.total_unique_tags = 0;
@@ -286,6 +288,11 @@ impl WorkspaceLinkIndex {
 
     pub(crate) fn rebuild_backlinks(&mut self) {
         self.backlinks.clear();
+        self.path_to_canonical.clear();
+        for note in &self.notes {
+            self.path_to_canonical
+                .insert(note.path.clone(), note.canonical_path.clone());
+        }
         let Some(root) = self.root.as_deref() else {
             return;
         };
@@ -357,19 +364,20 @@ impl WorkspaceLinkIndex {
         active_path: Option<&Path>,
         active_canonical: Option<&Path>,
     ) -> Option<PathBuf> {
-        if let Some(canon) = active_canonical
-            && self.backlinks.contains_key(canon)
-        {
-            return Some(canon.to_path_buf());
+        if let Some(canon) = active_canonical {
+            return self
+                .backlinks
+                .contains_key(canon)
+                .then(|| canon.to_path_buf());
         }
         if let Some(path) = active_path {
             if self.backlinks.contains_key(path) {
                 return Some(path.to_path_buf());
             }
-            if let Ok(canon) = std::fs::canonicalize(path)
-                && self.backlinks.contains_key(&canon)
+            if let Some(canon) = self.path_to_canonical.get(path)
+                && self.backlinks.contains_key(canon)
             {
-                return Some(canon);
+                return Some(canon.clone());
             }
         }
         None
@@ -2711,5 +2719,227 @@ let x = \"#fenced-code-tag\";
         assert!(index.file_tags.is_empty());
         assert!(index.tag_tree.is_empty());
         assert_eq!(index.total_unique_tags, 0);
+    }
+
+    #[test]
+    fn backlinks_for_zero_backlinks_and_active_canonical_miss_return_empty_without_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("Target.md");
+        let orphan = root.join("Orphan.md");
+        let source = root.join("Source.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&orphan, "# Orphan\n").unwrap();
+        std::fs::write(&source, "See [[Target]].\n").unwrap();
+
+        let root_canon = crate::windows::canonicalize_path(root);
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let orphan_canon = crate::windows::canonicalize_path(&orphan).unwrap();
+        let source_canon = crate::windows::canonicalize_path(&source).unwrap();
+
+        let notes = vec![
+            build_workspace_note(root, orphan.clone(), orphan_canon.clone()),
+            build_workspace_note(root, source.clone(), source_canon.clone()),
+            build_workspace_note(root, target.clone(), target_canon.clone()),
+        ];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            source_canon,
+            extract_links_and_tags_from_markdown("See [[Target]].\n").0,
+        );
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        assert!(index.apply_full_scan(
+            root.to_path_buf(),
+            root_canon,
+            gen1,
+            notes,
+            outgoing,
+            HashMap::new(),
+            false,
+        ));
+
+        // Target has one backlink when queried with its canonical path.
+        assert_eq!(
+            index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            1
+        );
+
+        // Zero-backlink note returns empty for both Some(canon) and None.
+        assert!(
+            index
+                .backlinks_for(Some(&orphan), Some(&orphan_canon))
+                .is_empty()
+        );
+        assert!(index.backlinks_for(Some(&orphan), None).is_empty());
+
+        // When active_canonical is Some(...) and misses, return &[] immediately without
+        // falling through to active_path (even when active_path maps to a note with backlinks).
+        let missing_canon = root.join("NonExistentCanonical.md");
+        assert!(
+            index
+                .backlinks_for(Some(&target), Some(&missing_canon))
+                .is_empty()
+        );
+        assert!(
+            index
+                .backlinks_for(Some(&target_canon), Some(&missing_canon))
+                .is_empty()
+        );
+        assert!(index.backlinks_for(None, None).is_empty());
+    }
+
+    #[test]
+    fn backlinks_for_none_canonical_uses_path_to_canonical_and_stays_in_sync() {
+        let root = PathBuf::from("/virtual/workspace");
+        let alias_target = root.join("alias/Target.md");
+        let canon_target = PathBuf::from("/real/workspace/Target.md");
+        let source_path = root.join("Source.md");
+        let source_canon = PathBuf::from("/real/workspace/Source.md");
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.clone());
+        let notes = vec![
+            build_workspace_note(&root, source_path.clone(), source_canon.clone()),
+            build_workspace_note(&root, alias_target.clone(), canon_target.clone()),
+        ];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            source_canon.clone(),
+            extract_links_and_tags_from_markdown("See [[Target]].\n").0,
+        );
+
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(PathBuf::from("/real/workspace")),
+            gen1,
+            notes,
+            outgoing,
+            HashMap::new(),
+            false,
+        ));
+
+        // path_to_canonical is populated from notes.
+        assert_eq!(
+            index.path_to_canonical.get(&alias_target),
+            Some(&canon_target)
+        );
+        assert_eq!(
+            index.path_to_canonical.get(&source_path),
+            Some(&source_canon)
+        );
+
+        // active_canonical: None resolves via path_to_canonical when active_path != canonical_path.
+        let via_alias = index.backlinks_for(Some(&alias_target), None);
+        assert_eq!(via_alias.len(), 1);
+        assert_eq!(via_alias[0].source_name, "Source.md");
+
+        // active_canonical: None also resolves directly when active_path is already canonical.
+        let via_canon = index.backlinks_for(Some(&canon_target), None);
+        assert_eq!(via_canon.len(), 1);
+
+        // Incremental note update keeps path_to_canonical in sync.
+        let renamed_alias = root.join("renamed/Target.md");
+        let updated_note = build_workspace_note(&root, renamed_alias.clone(), canon_target.clone());
+        assert!(index.apply_file_refresh(
+            &root,
+            gen1,
+            Some(updated_note),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!index.path_to_canonical.contains_key(&alias_target));
+        assert_eq!(
+            index.path_to_canonical.get(&renamed_alias),
+            Some(&canon_target)
+        );
+        assert_eq!(index.backlinks_for(Some(&renamed_alias), None).len(), 1);
+        assert!(index.backlinks_for(Some(&alias_target), None).is_empty());
+
+        // Incremental removal removes the entry from path_to_canonical.
+        assert!(index.apply_file_refresh(
+            &root,
+            gen1,
+            None,
+            None,
+            Some(canon_target.clone()),
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!index.path_to_canonical.contains_key(&renamed_alias));
+        assert!(index.backlinks_for(Some(&renamed_alias), None).is_empty());
+
+        // reset_for_root clears path_to_canonical.
+        assert!(!index.path_to_canonical.is_empty());
+        index.reset_for_root(None);
+        assert!(index.path_to_canonical.is_empty());
+    }
+
+    #[test]
+    fn backlinks_for_does_not_call_fs_canonicalize() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("Target.md");
+        let source = root.join("Source.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&source, "See [[Target]].\n").unwrap();
+
+        let root_canon = crate::windows::canonicalize_path(root);
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let source_canon = crate::windows::canonicalize_path(&source).unwrap();
+
+        let notes = vec![
+            build_workspace_note(root, source.clone(), source_canon.clone()),
+            build_workspace_note(root, target.clone(), target_canon.clone()),
+        ];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            source_canon,
+            extract_links_and_tags_from_markdown("See [[Target]].\n").0,
+        );
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        assert!(index.apply_full_scan(
+            root.to_path_buf(),
+            root_canon,
+            gen1,
+            notes,
+            outgoing,
+            HashMap::new(),
+            false,
+        ));
+
+        // Construct an unnormalized path that exists on disk and canonicalizes to target_canon,
+        // but is not a key in backlinks or path_to_canonical (`Path::eq` ignores `.`, so use `sub/..`).
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let unnormalized_target = root.join("sub").join("..").join("Target.md");
+        assert_ne!(unnormalized_target, target);
+        assert_ne!(unnormalized_target, target_canon);
+        assert_eq!(
+            crate::windows::canonicalize_path(&unnormalized_target).as_deref(),
+            Some(target_canon.as_path()),
+            "precondition: filesystem canonicalize would resolve the unnormalized path"
+        );
+
+        // Because backlinks_for performs zero std::fs::canonicalize calls, this unindexed
+        // unnormalized path must return empty rather than hitting the filesystem.
+        assert!(
+            index
+                .backlinks_for(Some(&unnormalized_target), None)
+                .is_empty()
+        );
+
+        // Conversely, after deleting the file from disk (so fs::canonicalize would fail),
+        // looking up the indexed path with active_canonical: None still succeeds via
+        // in-memory path_to_canonical without touching the filesystem.
+        std::fs::remove_file(&target).unwrap();
+        assert!(std::fs::canonicalize(&target).is_err());
+        assert_eq!(index.backlinks_for(Some(&target), None).len(), 1);
     }
 }
