@@ -1631,16 +1631,22 @@ pub(crate) fn command_palette_overlay(
 
     let result_count = i18n::palette_result_count(lang, mode, items.len());
     let footer = row()
+        .key("command-palette-footer")
         .w_full()
+        .min_w(0.0)
         .px(12.0)
         .py(7.0)
         .fill(surface.recessed)
         .center_y()
         .justify_between()
+        .flex_wrap()
         .gap(8.0)
         .child(
             row()
+                .min_w(0.0)
+                .shrink()
                 .center_y()
+                .flex_wrap()
                 .gap(10.0)
                 .child(crate::ui::status_region(
                     row()

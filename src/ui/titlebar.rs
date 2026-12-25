@@ -26,6 +26,26 @@ pub(crate) fn scaled_dialog_width(k: &Kit, base_w: f32, viewport: [f32; 2]) -> f
     crate::ui::scaled_width(k, base_w).min(max_w)
 }
 
+pub(crate) fn scaled_dialog_max_height(viewport: [f32; 2]) -> f32 {
+    (viewport[1] - 32.0).max(160.0).min(viewport[1])
+}
+
+pub(crate) const SAVE_CONFLICT_SIDE_BY_SIDE_MIN_WIDTH: f32 = 640.0;
+
+pub(crate) fn effective_save_conflict_diff_view(
+    preferred: SaveConflictDiffView,
+    k: &Kit,
+    viewport: [f32; 2],
+) -> SaveConflictDiffView {
+    if preferred == SaveConflictDiffView::SideBySide {
+        let available_w = scaled_dialog_width(k, 880.0, viewport);
+        if available_w < SAVE_CONFLICT_SIDE_BY_SIDE_MIN_WIDTH {
+            return SaveConflictDiffView::Unified;
+        }
+    }
+    preferred
+}
+
 pub(crate) fn unsaved_confirm_dialog(
     s: &State,
     k: &Kit,
@@ -80,6 +100,7 @@ pub(crate) fn unsaved_confirm_dialog(
                     s.unsaved_confirm = None;
                     s.pending_after_save = None;
                     reload_tab_from_disk_force(s, tab_id, tx);
+                    s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
                 })
                 .build(&btn_kit)
                 .key("unsaved-confirm-reload");
@@ -226,7 +247,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         .unwrap_or_else(|| file_name(&conflict.path));
     let desc = i18n::save_conflict_description(lang, &name);
 
-    let view_mode = conflict.view_mode;
+    let view_mode = effective_save_conflict_diff_view(conflict.view_mode, k, viewport);
     let diff = &conflict.diff;
     let diff_colors = diff_palette(k);
     let added_fg = diff_colors.added_fg;
@@ -248,7 +269,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     };
     let meta_style = scaled_text_style(k, 12.0, 500.0, 16.0);
 
-    let mut summary_left = row().gap(8.0).center_y();
+    let mut summary_left = row().gap(8.0).center_y().flex_wrap().min_w(0.0);
     if diff.fallback.is_none() {
         summary_left = summary_left
             .child(
@@ -297,6 +318,9 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     let mode_toggle = row()
         .gap(4.0)
         .center_y()
+        .flex_wrap()
+        .min_w(0.0)
+        .shrink()
         .child(with_pressed_state(
             unified_btn
                 .on_press(|s: &mut State, _tx: &mut Tx| {
@@ -321,9 +345,14 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         ));
 
     let toolbar = row()
+        .key("save-conflict-toolbar")
         .w_full()
+        .min_w(0.0)
+        .gap(8.0)
         .center_y()
-        .child(summary_left.grow(1.0))
+        .justify_between()
+        .flex_wrap()
+        .child(summary_left.grow(1.0).min_w(0.0))
         .child(mode_toggle);
 
     let gutter_w = k.text_size(32.0);
@@ -559,7 +588,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         }
     }
 
-    let diff_height = (viewport[1] * 0.42).clamp(160.0, 340.0);
+    let diff_height = (scaled_dialog_max_height(viewport) * 0.45).clamp(72.0, 340.0);
     let mut diff_frame = col()
         .w_full()
         .fill(surface_bg)
@@ -753,7 +782,7 @@ pub(crate) fn recovery_prompt_dialog(
     let mut has_body = false;
     if !items.is_empty() {
         has_body = true;
-        let list_max_h = (viewport[1] * 0.28).clamp(84.0, 180.0);
+        let list_max_h = (scaled_dialog_max_height(viewport) * 0.30).clamp(64.0, 180.0);
         let surface_bg = surface.recessed;
         let item_style = scaled_text_style(k, 13.0, 500.0, 18.0);
         let tag_style = scaled_text_style(k, 11.0, 500.0, 14.0);

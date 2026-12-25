@@ -55872,4 +55872,421 @@ Second body.
         rt.frame(1.0 / 60.0);
         assert!(rt.state.command_palette.is_none());
     }
+
+    #[test]
+    fn shared_modals_clamp_height_and_scroll_body_at_320x256_and_200_percent_zoom() {
+        assert_eq!(crate::ui::scaled_dialog_max_height([1280.0, 800.0]), 768.0);
+        assert_eq!(crate::ui::scaled_dialog_max_height([320.0, 256.0]), 224.0);
+        assert_eq!(crate::ui::scaled_dialog_max_height([320.0, 140.0]), 140.0);
+
+        let mut rt = runtime();
+        rt.set_viewport((320.0, 256.0), 1.0);
+        rt.update(|s, _| {
+            s.appearance.text_scale = 2.0;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: (0..30)
+                    .map(|i| format!("Disk line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                truncated: false,
+            };
+            let memory = (0..30)
+                .map(|i| format!("Editor line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut dialog = SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("conflict.md"),
+                Some(&disk),
+                &memory,
+            );
+            dialog.view_mode = SaveConflictDiffView::SideBySide;
+            s.open_save_conflict(dialog);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let panel = element_info(&rt, "save-conflict-dialog");
+        assert!(
+            panel.rect[3] <= 256.0 + 1.0,
+            "save-conflict panel height {} exceeded 256px viewport",
+            panel.rect[3]
+        );
+        assert!(
+            panel.rect[1] >= -1.0 && panel.rect[1] + panel.rect[3] <= 256.0 + 1.0,
+            "save-conflict panel {:?} clipped vertically",
+            panel.rect
+        );
+        let a11y = rt.accessibility_json();
+        assert!(
+            find_a11y_node(&a11y, "save-conflict-body").is_some(),
+            "save-conflict modal should expose accessible scroll region"
+        );
+        for key in [
+            "save-conflict-cancel",
+            "save-conflict-save-as",
+            "save-conflict-reload",
+            "save-conflict-overwrite",
+        ] {
+            rt.update(|_, tx| {
+                tx.scroll_into_view_in("save-conflict-body", key);
+            });
+            rt.frame(1.0 / 60.0);
+            let btn = element_info(&rt, key);
+            assert!(
+                btn.rect[1] + btn.rect[3] <= 256.0 + 1.0,
+                "{key} bottom {} clipped below 256px viewport",
+                btn.rect[1] + btn.rect[3]
+            );
+            assert!(
+                btn.rect[0] + btn.rect[2] <= 320.0 + 1.0,
+                "{key} right {} clipped beyond 320px viewport",
+                btn.rect[0] + btn.rect[2]
+            );
+        }
+
+        // Verify build_standard_modal (recovery_prompt_dialog) also clamps height and keeps footer reachable.
+        rt.update(|s, _| {
+            s.save_conflict = None;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: (0..8)
+                    .map(|i| RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: i + 1,
+                        path: PathBuf::from(format!("draft-{i}.md")),
+                        draft_id: format!("draft-{i}"),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    })
+                    .collect(),
+                confirming_discard: false,
+            });
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rec_panel = element_info(&rt, "recovery-prompt-dialog");
+        assert!(
+            rec_panel.rect[3] <= 256.0 + 1.0,
+            "recovery-prompt panel height {} exceeded 256px viewport",
+            rec_panel.rect[3]
+        );
+        let rec_a11y = rt.accessibility_json();
+        assert!(
+            find_a11y_node(&rec_a11y, "recovery-prompt-body").is_some(),
+            "recovery-prompt modal should expose accessible scroll region"
+        );
+        for key in ["recovery-prompt-discard", "recovery-prompt-accept"] {
+            rt.update(|_, tx| {
+                tx.scroll_into_view_in("recovery-prompt-body", key);
+            });
+            rt.frame(1.0 / 60.0);
+            let btn = element_info(&rt, key);
+            assert!(
+                btn.rect[1] + btn.rect[3] <= 256.0 + 1.0,
+                "{key} bottom {} clipped below 256px viewport",
+                btn.rect[1] + btn.rect[3]
+            );
+        }
+    }
+
+    #[test]
+    fn save_conflict_collapses_side_by_side_on_narrow_viewport_and_preserves_preference() {
+        let k = crate::ui::kit_for_preset(crate::settings::ThemePreset::Light);
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k,
+                [320.0, 256.0],
+            ),
+            SaveConflictDiffView::Unified
+        );
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k,
+                [1280.0, 800.0],
+            ),
+            SaveConflictDiffView::SideBySide
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((320.0, 480.0), 1.0);
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: "alpha\nbeta\n".to_owned(),
+                truncated: false,
+            };
+            let mut dialog = SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("conflict.md"),
+                Some(&disk),
+                "alpha\ngamma\n",
+            );
+            dialog.view_mode = SaveConflictDiffView::SideBySide;
+            s.open_save_conflict(dialog);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Stored preference stays SideBySide while narrow viewport renders Unified and wraps toolbar.
+        assert_eq!(
+            rt.state.save_conflict.as_ref().map(|c| c.view_mode),
+            Some(SaveConflictDiffView::SideBySide)
+        );
+        let a11y_narrow = rt.accessibility_json();
+        let unified_node =
+            find_a11y_node(&a11y_narrow, "save-conflict-view-unified").expect("unified btn");
+        assert!(a11y_states(unified_node).contains(&"checked"));
+        for key in [
+            "save-conflict-toolbar",
+            "save-conflict-view-unified",
+            "save-conflict-view-side-by-side",
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[0] + info.rect[2] <= 320.0 + 1.0,
+                "{key} right edge {} overflowed 320px viewport",
+                info.rect[0] + info.rect[2]
+            );
+        }
+
+        // Widening the window restores SideBySide automatically from the preserved preference.
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+        let a11y_wide = rt.accessibility_json();
+        let side_node =
+            find_a11y_node(&a11y_wide, "save-conflict-view-side-by-side").expect("side btn");
+        assert!(a11y_states(side_node).contains(&"checked"));
+    }
+
+    #[test]
+    fn banners_and_palette_footer_wrap_cleanly_at_320px_width() {
+        let mut rt = runtime();
+        rt.set_viewport((320.0, 600.0), 1.0);
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file("# Title\n\nBody\n".to_owned(), PathBuf::from("a.md"));
+            doc.mode = DocumentMode::Split;
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("disk"),
+                disk_metadata: None,
+            });
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice {
+                message: "Updated 3 links across 2 files".to_owned(),
+                kind: crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true },
+            });
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        for key in [
+            "document-notice-bar",
+            "notice-review-changes",
+            "notice-reload",
+            "notice-save-as",
+            "notice-dismiss",
+            "link-rewrite-notice-bar",
+            "link-rewrite-notice-undo",
+            "link-rewrite-notice-close",
+            "split-fallback-notice",
+            "split-fallback-preview",
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[0] + info.rect[2] <= 320.0 + 1.0,
+                "{key} right edge {} overflowed 320px viewport",
+                info.rect[0] + info.rect[2]
+            );
+        }
+
+        rt.update(|s, _| {
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Commands,
+            ));
+            s.refresh_command_palette_cache();
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let footer = element_info(&rt, "command-palette-footer");
+        assert!(
+            footer.rect[0] + footer.rect[2] <= 320.0 + 1.0,
+            "command-palette-footer right edge {} overflowed 320px viewport",
+            footer.rect[0] + footer.rect[2]
+        );
+    }
+
+    #[test]
+    fn conflict_diff_and_reload_capture_and_restore_keyboard_focus() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("doc.md");
+        std::fs::write(&path, "# Disk\n").expect("write");
+
+        let mut rt = runtime();
+        let tab_id = 42;
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file("# Editor\n".to_owned(), path.clone());
+            doc.mode = DocumentMode::Source;
+            doc.saved_rev = None;
+            doc.cached_dirty = true;
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                disk_metadata: None,
+            });
+            s.tabs = vec![Tab::document(tab_id, doc)];
+            s.active = 0;
+            tx.focus("settings-button", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // request_conflict_diff_for_tab captures prior focus for OverlayKind::SaveConflict.
+        rt.update(|s, tx| {
+            assert!(request_conflict_diff_for_tab(s, tab_id, tx));
+            assert!(s.has_overlay_focus(OverlayKind::SaveConflict));
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# Disk\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                path.clone(),
+                Some(&disk),
+                "# Editor\n",
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("save-conflict-cancel"));
+        rt.update(|s, tx| {
+            s.close_save_conflict(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+
+        // request_reload_tab captures prior focus and unsaved-confirm-reload restores it.
+        rt.update(|s, tx| {
+            assert!(request_reload_tab(s, tab_id, tx));
+            assert!(s.unsaved_confirm.is_some());
+            assert!(s.has_overlay_focus(OverlayKind::UnsavedConfirm));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("unsaved-confirm-cancel"));
+        rt.click("unsaved-confirm-reload");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+    }
+
+    #[test]
+    fn dismissing_notice_banners_transfers_focus_to_editor_or_tab() {
+        let mut rt = runtime();
+        let tab_id = 77;
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file("# Doc\n".to_owned(), PathBuf::from("doc.md"));
+            doc.mode = DocumentMode::Source;
+            doc.notice = Some(DocumentNotice::ReloadSkipped);
+            s.tabs = vec![Tab::document(tab_id, doc)];
+            s.active = 0;
+            s.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice {
+                message: "Updated links".to_owned(),
+                kind: crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: false },
+            });
+            tx.focus("notice-dismiss", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("notice-dismiss"));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_document().expect("doc").notice.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        rt.update(|_, tx| {
+            tx.focus("link-rewrite-notice-close", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("link-rewrite-notice-close")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.link_rewrite_notice.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+    }
+
+    #[test]
+    fn empty_recent_item_removal_and_clear_transfer_focus_deterministically() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+            s.recent = vec![
+                PathBuf::from("one.md"),
+                PathBuf::from("two.md"),
+                PathBuf::from("three.md"),
+            ];
+            s.recent_folders = vec![PathBuf::from("folder-a"), PathBuf::from("folder-b")];
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Removing middle item (index 1) focuses next item (shifted into index 1).
+        rt.update(|_, tx| tx.focus("recent-remove-1", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent.len(), 2);
+        assert_eq!(focused_key(&rt).as_deref(), Some("recent-1"));
+
+        // 2. Removing last item (index 1) focuses previous item (index 0).
+        rt.update(|_, tx| tx.focus("recent-remove-1", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent.len(), 1);
+        assert_eq!(focused_key(&rt).as_deref(), Some("recent-0"));
+
+        // 3. Clearing remaining recent files transfers focus to adjacent recent-folders section.
+        rt.update(|_, tx| tx.focus("recent-files-clear", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent.is_empty());
+        assert_eq!(focused_key(&rt).as_deref(), Some("recent-folder-0"));
+
+        // 4. Clearing recent folders when both sections are now empty transfers focus to open-button.
+        rt.update(|_, tx| tx.focus("recent-folders-clear", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent_folders.is_empty());
+        assert_eq!(focused_key(&rt).as_deref(), Some("open-button"));
+    }
 }
