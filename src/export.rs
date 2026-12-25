@@ -1205,6 +1205,24 @@ fn is_valid_svg_font_family(val: &str) -> bool {
     })
 }
 
+fn is_valid_svg_aria_label(val: &str) -> bool {
+    !val.is_empty() && val.chars().all(|c| !c.is_control())
+}
+
+fn is_valid_svg_id_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+}
+
+fn is_valid_svg_id_list(val: &str) -> bool {
+    let mut tokens = val.split_ascii_whitespace();
+    tokens.next().is_some_and(is_valid_svg_id_token) && tokens.all(is_valid_svg_id_token)
+}
+
 fn validate_svg_attr(tag: &str, name: &str, raw_value: &str) -> Option<String> {
     let decoded = decode_basic_xml_entities(raw_value);
     let value = decoded.trim();
@@ -1226,6 +1244,9 @@ fn validate_svg_attr(tag: &str, name: &str, raw_value: &str) -> Option<String> {
         ("svg", "xmlns") => value == "http://www.w3.org/2000/svg",
         ("svg", "width" | "height") => is_valid_svg_number(value),
         ("svg", "viewBox") => is_valid_svg_viewbox(value),
+        ("svg", "role") => matches!(value, "img" | "graphics-document"),
+        ("svg", "aria-label") => is_valid_svg_aria_label(value),
+        ("svg", "aria-labelledby") => is_valid_svg_id_list(value),
         ("g", "transform") => is_valid_svg_transform(value),
         ("path", "d") => is_valid_svg_path_d(value),
         ("path" | "rect", "fill" | "stroke") => is_valid_svg_color(value),
@@ -1281,7 +1302,7 @@ fn parse_svg_tag_attributes(mut input: &str) -> Vec<(&str, &str)> {
 }
 
 pub(crate) fn sanitize_mermaid_svg(svg: &str) -> Option<String> {
-    const ALLOWED_TAGS: &[&str] = &["svg", "g", "path", "rect", "text", "tspan"];
+    const ALLOWED_TAGS: &[&str] = &["svg", "g", "path", "rect", "text", "tspan", "title", "desc"];
 
     let mut out = String::with_capacity(svg.len());
     let mut open_stack: Vec<&'static str> = Vec::new();
@@ -1304,7 +1325,10 @@ pub(crate) fn sanitize_mermaid_svg(svg: &str) -> Option<String> {
 
         if rel_lt > 0 && skip_stack.is_empty() && !open_stack.is_empty() {
             let text_chunk = &svg[cursor..cursor + rel_lt];
-            if matches!(open_stack.last().copied(), Some("text" | "tspan")) {
+            if matches!(
+                open_stack.last().copied(),
+                Some("text" | "tspan" | "title" | "desc")
+            ) {
                 out.push_str(&escape_html(&decode_basic_xml_entities(text_chunk)));
             } else if text_chunk.chars().all(char::is_whitespace) {
                 out.push_str(text_chunk);
@@ -1382,6 +1406,14 @@ pub(crate) fn sanitize_mermaid_svg(svg: &str) -> Option<String> {
             continue;
         }
 
+        if matches!(open_stack.last().copied(), Some("title" | "desc")) {
+            // Keep <title> and <desc> strictly text-only by rejecting nested tags.
+            if !self_closing && !raw_name.is_empty() {
+                skip_stack.push(raw_name.to_owned());
+            }
+            continue;
+        }
+
         let Some(&canonical_tag) = ALLOWED_TAGS
             .iter()
             .find(|&&allowed| allowed.eq_ignore_ascii_case(raw_name))
@@ -1450,6 +1482,33 @@ fn render_mermaid_svg_for_export(
     sanitize_mermaid_svg(&raw_svg)
 }
 
+fn inject_mermaid_svg_a11y(svg: &str, alt: &str) -> String {
+    let Some(open_end) = svg.find('>') else {
+        return svg.to_owned();
+    };
+    let open_tag = &svg[..open_end];
+    let rest = &svg[open_end + 1..];
+    let open_attrs = open_tag.strip_prefix("<svg").unwrap_or("");
+    let has_role = parse_svg_tag_attributes(open_attrs)
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("role"));
+    let has_title = rest.contains("<title>") || rest.contains("<title ");
+
+    let mut out = String::with_capacity(svg.len() + alt.len() + 32);
+    out.push_str(open_tag);
+    if !has_role {
+        out.push_str(" role=\"img\"");
+    }
+    out.push('>');
+    if !has_title {
+        out.push_str("<title>");
+        out.push_str(&escape_html(alt));
+        out.push_str("</title>");
+    }
+    out.push_str(rest);
+    out
+}
+
 fn render_mermaid_code_block_html(
     lang_tag: &str,
     source: &str,
@@ -1458,14 +1517,17 @@ fn render_mermaid_code_block_html(
     prose_width: ProseWidth,
 ) -> String {
     if let Some(safe_svg) = render_mermaid_svg_for_export(source, preset, prose_width) {
-        let alt = escape_html(&mermaid_diagram_alt(lang, source));
+        let raw_alt = mermaid_diagram_alt(lang, source);
+        let alt = escape_html(&raw_alt);
+        let accessible_svg = inject_mermaid_svg_a11y(&safe_svg, &raw_alt);
         format!(
-            "<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\"{alt}\">\n{safe_svg}\n</figure>\n"
+            "<figure class=\"mdx-mermaid\" tabindex=\"0\" role=\"region\" aria-label=\"{alt}\">\n{accessible_svg}\n</figure>\n"
         )
     } else {
+        let code_region_label = escape_html(strings(lang).export_code_region_label);
+        let escaped_lang = escape_html(lang_tag);
         format!(
-            "<pre tabindex=\"0\" class=\"mdx-mermaid-fallback\"><code class=\"language-{}\">{}</code></pre>\n",
-            escape_html(lang_tag),
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"{code_region_label}: {escaped_lang}\" class=\"mdx-mermaid-fallback\"><code class=\"language-{escaped_lang}\">{}</code></pre>\n",
             escape_html(source)
         )
     }
@@ -1484,20 +1546,26 @@ fn render_inline_math_html(tex: &str) -> String {
     )
 }
 
-fn render_display_math_html(tex: &str, standalone_block: bool) -> String {
+fn render_display_math_html(tex: &str, standalone_block: bool, lang: Language) -> String {
     let trimmed = tex.trim();
     if !trimmed.is_empty()
         && let Ok(mathml) = render_tex_to_mathml(trimmed, true)
     {
+        let math_label = escape_html(strings(lang).export_math_region_label);
         return if standalone_block {
-            format!("<div class=\"mdx-math-block\">{mathml}</div>\n")
+            format!(
+                "<div class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"{math_label}\">{mathml}</div>\n"
+            )
         } else {
-            format!("<span class=\"mdx-math-block\">{mathml}</span>")
+            format!(
+                "<span class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"{math_label}\">{mathml}</span>"
+            )
         };
     }
     if standalone_block {
+        let code_region_label = escape_html(strings(lang).export_code_region_label);
         format!(
-            "<pre tabindex=\"0\" class=\"mdx-math-fallback\"><code class=\"language-math\">{}</code></pre>\n",
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"{code_region_label}: math\" class=\"mdx-math-fallback\"><code class=\"language-math\">{}</code></pre>\n",
             escape_html(tex)
         )
     } else {
@@ -1590,14 +1658,14 @@ fn enhance_export_accessibility<'a>(
                 if matches!(iter.peek(), Some((_, Event::End(TagEnd::Paragraph)))) {
                     let _ = iter.next();
                     if let Event::DisplayMath(tex) = math_ev {
-                        let rendered = render_display_math_html(&tex, true);
+                        let rendered = render_display_math_html(&tex, true, lang);
                         out.push(Event::Html(CowStr::from(rendered)));
                     }
                     continue;
                 }
                 out.push(event);
                 if let Event::DisplayMath(tex) = math_ev {
-                    let rendered = render_display_math_html(&tex, false);
+                    let rendered = render_display_math_html(&tex, false, lang);
                     out.push(Event::InlineHtml(CowStr::from(rendered)));
                 }
                 continue;
@@ -1624,7 +1692,7 @@ fn enhance_export_accessibility<'a>(
                 out.push(Event::InlineHtml(CowStr::from(rendered)));
             }
             Event::DisplayMath(tex) => {
-                let rendered = render_display_math_html(&tex, false);
+                let rendered = render_display_math_html(&tex, false, lang);
                 out.push(Event::InlineHtml(CowStr::from(rendered)));
             }
             Event::Start(Tag::BlockQuote(Some(bq_kind))) => {
@@ -2153,6 +2221,10 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       overflow-x: auto;
       text-align: center;
     }}
+    .mdx-prose .mdx-mermaid:focus-visible {{
+      outline: 2px solid var(--mdx-link);
+      outline-offset: 2px;
+    }}
     .mdx-prose .mdx-mermaid svg {{
       display: block;
       max-width: 100%;
@@ -2165,6 +2237,10 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
       padding: 6px 0;
       overflow-x: auto;
       text-align: center;
+    }}
+    .mdx-prose .mdx-math-block:focus-visible {{
+      outline: 2px solid var(--mdx-link);
+      outline-offset: 2px;
     }}
     .mdx-prose .mdx-math-inline {{
       display: inline;
@@ -4271,14 +4347,19 @@ mod tests {
 
         // Inline and display math serialized as MathML.
         assert!(html.contains("<span class=\"mdx-math-inline\"><math>"));
-        assert!(html.contains("<div class=\"mdx-math-block\"><math display=\"block\">"));
+        assert!(html.contains(
+            "<div class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"Math equation\"><math display=\"block\">"
+        ));
         assert!(html.contains("<mfrac>"));
         assert!(html.contains("<msqrt>"));
         assert!(html.contains("<msubsup>"));
 
         // Mermaid flowchart rendered as inline SVG inside an accessible figure.
-        assert!(html.contains("<figure class=\"mdx-mermaid\" role=\"figure\" aria-label=\""));
+        assert!(html.contains(
+            "<figure class=\"mdx-mermaid\" tabindex=\"0\" role=\"region\" aria-label=\""
+        ));
         assert!(html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(html.contains("role=\"img\"><title>Mermaid flowchart</title>"));
         assert!(html.contains("</svg>"));
 
         // Same-document wikilinks resolve to heading anchors; cross-note wikilinks render as spans.
@@ -4307,10 +4388,10 @@ mod tests {
 
         assert!(html.contains("<code class=\"mdx-math-fallback\">^2</code>"));
         assert!(html.contains(
-            "<pre tabindex=\"0\" class=\"mdx-math-fallback\"><code class=\"language-math\">"
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: math\" class=\"mdx-math-fallback\"><code class=\"language-math\">"
         ));
         assert!(html.contains(
-            "<pre tabindex=\"0\" class=\"mdx-mermaid-fallback\"><code class=\"language-mermaid\">"
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: mermaid\" class=\"mdx-mermaid-fallback\"><code class=\"language-mermaid\">"
         ));
         assert!(!html.contains("<figure class=\"mdx-mermaid\""));
         assert!(!html.contains("<script>"));
@@ -4436,7 +4517,7 @@ mod tests {
             assert!(
                 rendered
                     .html
-                    .contains("<figure class=\"mdx-mermaid\" role=\"figure\"")
+                    .contains("<figure class=\"mdx-mermaid\" tabindex=\"0\" role=\"region\"")
             );
             assert!(rendered.html.contains("aria-label=\"Mermaid flowchart\""));
             assert!(
@@ -4483,12 +4564,12 @@ mod tests {
         let rendered = render_markdown_to_html_document(md, &opts);
 
         assert!(rendered.html.contains(
-            "<pre tabindex=\"0\" class=\"mdx-mermaid-fallback\"><code class=\"language-mermaid\">unsupportedDiagram\n  &lt;script&gt;alert(1)&lt;/script&gt;\n</code></pre>"
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: mermaid\" class=\"mdx-mermaid-fallback\"><code class=\"language-mermaid\">unsupportedDiagram\n  &lt;script&gt;alert(1)&lt;/script&gt;\n</code></pre>"
         ));
         assert!(
             rendered
                 .html
-                .contains("<figure class=\"mdx-mermaid\" role=\"figure\"")
+                .contains("<figure class=\"mdx-mermaid\" tabindex=\"0\" role=\"region\"")
         );
         assert!(
             rendered
@@ -4501,7 +4582,7 @@ mod tests {
                 .contains("<span class=\"mdx-math-inline\"><math>")
         );
         assert!(rendered.html.contains(
-            "<pre tabindex=\"0\" class=\"mdx-math-fallback\"><code class=\"language-math\">\\begin{matrix} a</code></pre>"
+            "<pre tabindex=\"0\" role=\"region\" aria-label=\"Code block: math\" class=\"mdx-math-fallback\"><code class=\"language-math\">\\begin{matrix} a</code></pre>"
         ));
         assert!(!rendered.html.contains("<script>"));
     }
@@ -4560,11 +4641,9 @@ mod tests {
                 .html
                 .contains("<span class=\"mdx-math-inline\"><math>")
         );
-        assert!(
-            rendered
-                .html
-                .contains("<div class=\"mdx-math-block\"><math display=\"block\">")
-        );
+        assert!(rendered.html.contains(
+            "<div class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"Math equation\"><math display=\"block\">"
+        ));
         assert!(rendered.html.contains("<mfrac>"));
         assert!(rendered.html.contains("<munderover>"));
         assert!(
@@ -4603,5 +4682,128 @@ mod tests {
         let bytes = std::fs::read(&pdf_path).expect("read generated PDF");
         assert!(bytes.starts_with(b"%PDF-"), "output should be a valid PDF");
         assert!(bytes.len() > 2048, "PDF should contain rendered content");
+    }
+
+    #[test]
+    fn sanitize_mermaid_svg_preserves_accessible_tags_and_attrs_while_rejecting_unsafe_values() {
+        let valid_svg = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" ",
+            "role=\"img\" aria-label=\"Flow &amp; Overview\" aria-labelledby=\"diag_title diag-desc\">",
+            "<title onclick=\"evil()\" id=\"bad\">System &lt;Flow&gt;<span>ignored</span></title>",
+            "<desc style=\"color:red\">Shows <script>alert(1)</script>steps</desc>",
+            "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#112233\"/>",
+            "</svg>",
+        );
+        let cleaned = sanitize_mermaid_svg(valid_svg).expect("accessible svg should sanitize");
+        assert!(cleaned.contains("role=\"img\""));
+        assert!(cleaned.contains("aria-label=\"Flow &amp; Overview\""));
+        assert!(cleaned.contains("aria-labelledby=\"diag_title diag-desc\""));
+        assert!(cleaned.contains("<title>System &lt;Flow&gt;</title>"));
+        assert!(cleaned.contains("<desc>Shows steps</desc>"));
+        assert!(!cleaned.contains("onclick"));
+        assert!(!cleaned.contains("id=\"bad\""));
+        assert!(!cleaned.contains("style="));
+        assert!(!cleaned.contains("<span"));
+        assert!(!cleaned.contains("<script"));
+
+        let graphics_doc = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"graphics-document\">",
+            "<title>Diagram</title>",
+            "</svg>",
+        );
+        let cleaned_doc = sanitize_mermaid_svg(graphics_doc).expect("graphics-document role");
+        assert!(cleaned_doc.contains("role=\"graphics-document\""));
+
+        let invalid_attrs = concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" ",
+            "role=\"button\" aria-label=\"javascript:alert(1)\" aria-labelledby=\"1bad id!bad\">",
+            "<title>Keep title text</title>",
+            "</svg>",
+        );
+        let cleaned_invalid =
+            sanitize_mermaid_svg(invalid_attrs).expect("svg with invalid a11y attrs");
+        assert!(!cleaned_invalid.contains("role="));
+        assert!(!cleaned_invalid.contains("aria-label="));
+        assert!(!cleaned_invalid.contains("aria-labelledby="));
+        assert!(cleaned_invalid.contains("<title>Keep title text</title>"));
+    }
+
+    #[test]
+    fn inject_mermaid_svg_a11y_escapes_title_and_avoids_duplicate_injection() {
+        let base = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\"><g/></svg>";
+        let injected = inject_mermaid_svg_a11y(base, "Flow <A> & B");
+        assert_eq!(
+            injected,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" role=\"img\"><title>Flow &lt;A&gt; &amp; B</title><g/></svg>"
+        );
+
+        let existing = "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"graphics-document\"><title>Existing</title><g/></svg>";
+        let preserved = inject_mermaid_svg_a11y(existing, "Fallback");
+        assert_eq!(preserved, existing);
+    }
+
+    #[test]
+    fn export_mermaid_math_and_fallbacks_have_wcag_semantics_and_focus_styles_in_en_and_zh() {
+        let md = concat!(
+            "```mermaid\n",
+            "flowchart LR\n",
+            "  A[Start] --> B[Done]\n",
+            "```\n\n",
+            "```mmd\n",
+            "invalidDiagramSyntax\n",
+            "```\n\n",
+            "$$E = mc^2$$\n\n",
+            "Inline display $$x + y$$ in text.\n\n",
+            "$$\\begin{matrix} broken$$\n\n",
+            "Broken inline $^2$ math.\n",
+        );
+
+        for lang in [Language::En, Language::Zh] {
+            let t = strings(lang);
+            let expected_mermaid_alt =
+                mermaid_diagram_alt(lang, "flowchart LR\n  A[Start] --> B[Done]\n");
+            let opts = HtmlExportOptions::new("A11y Export", false, lang, None, None);
+            let html = render_markdown_to_html_document(md, &opts).html;
+
+            // Scrollable Mermaid figure + inline SVG accessible name.
+            assert!(html.contains(&format!(
+                "<figure class=\"mdx-mermaid\" tabindex=\"0\" role=\"region\" aria-label=\"{expected_mermaid_alt}\">"
+            )));
+            assert!(html.contains(&format!(
+                "role=\"img\"><title>{expected_mermaid_alt}</title>"
+            )));
+
+            // Scrollable display MathML containers (standalone div and inline-paragraph span).
+            assert!(html.contains(&format!(
+                "<div class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><math display=\"block\">",
+                t.export_math_region_label
+            )));
+            assert!(html.contains(&format!(
+                "<span class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><math display=\"block\">",
+                t.export_math_region_label
+            )));
+
+            // Fallback <pre> blocks labeled consistently with standard code blocks.
+            assert!(html.contains(&format!(
+                "<pre tabindex=\"0\" role=\"region\" aria-label=\"{}: mmd\" class=\"mdx-mermaid-fallback\"><code class=\"language-mmd\">",
+                t.export_code_region_label
+            )));
+            assert!(html.contains(&format!(
+                "<pre tabindex=\"0\" role=\"region\" aria-label=\"{}: math\" class=\"mdx-math-fallback\"><code class=\"language-math\">",
+                t.export_code_region_label
+            )));
+
+            // Inline math fallback remains non-focusable.
+            assert!(html.contains("<code class=\"mdx-math-fallback\">^2</code>"));
+            assert!(!html.contains("<code tabindex=\"0\" class=\"mdx-math-fallback\""));
+
+            // Visible focus indicators for Mermaid and display math containers.
+            assert!(html.contains(
+                ".mdx-prose .mdx-mermaid:focus-visible {\n      outline: 2px solid var(--mdx-link);\n      outline-offset: 2px;\n    }"
+            ));
+            assert!(html.contains(
+                ".mdx-prose .mdx-math-block:focus-visible {\n      outline: 2px solid var(--mdx-link);\n      outline-offset: 2px;\n    }"
+            ));
+        }
     }
 }
