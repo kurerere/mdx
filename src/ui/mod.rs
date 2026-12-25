@@ -8,7 +8,7 @@ pub(crate) mod preview;
 pub(crate) mod titlebar;
 
 pub(crate) use a11y::*;
-pub(crate) use titlebar::scaled_dialog_width;
+pub(crate) use titlebar::{scaled_dialog_max_height, scaled_dialog_width};
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
@@ -348,6 +348,26 @@ impl EffectiveViewState {
     }
 }
 
+pub(crate) fn wrapping_banner_actions(children: impl IntoIterator<Item = El>) -> El {
+    let mut actions = row().gap(6.0).center_y().flex_wrap().min_w(0.0).shrink();
+    for child in children {
+        actions = actions.child(child);
+    }
+    actions
+}
+
+pub(crate) fn wrapping_banner_row(lead: El, actions: El) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .child(lead)
+        .child(actions)
+}
+
 pub(crate) fn split_fallback_notice(
     sidebar_open: bool,
     pane_w: f32,
@@ -356,9 +376,9 @@ pub(crate) fn split_fallback_notice(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let mut actions = row().gap(6.0).center_y();
+    let mut action_items = Vec::new();
     if sidebar_open {
-        actions = actions.child(
+        action_items.push(
             Button::new(t.split_paused_close_sidebar)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -371,7 +391,7 @@ pub(crate) fn split_fallback_notice(
                 .key("split-fallback-close-sidebar"),
         );
     }
-    actions = actions.child(
+    action_items.push(
         Button::new(t.preview)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
@@ -381,6 +401,7 @@ pub(crate) fn split_fallback_notice(
             .build(k)
             .key("split-fallback-preview"),
     );
+    let actions = wrapping_banner_actions(action_items);
 
     let message = row()
         .gap(8.0)
@@ -403,15 +424,14 @@ pub(crate) fn split_fallback_notice(
 
     let stack_actions = pane_w < 460.0 || (sidebar_open && pane_w < 520.0);
     let body = if stack_actions {
-        col().w_full().gap(6.0).child(message).child(actions)
-    } else {
-        row()
+        col()
             .w_full()
-            .gap(8.0)
-            .center_y()
-            .justify_between()
+            .min_w(0.0)
+            .gap(6.0)
             .child(message)
             .child(actions)
+    } else {
+        wrapping_banner_row(message, actions)
     };
 
     status_region(
@@ -1606,123 +1626,95 @@ pub(crate) fn document_notice_bar(
             disk_fingerprint, ..
         } => {
             let fp = *disk_fingerprint;
-            let actions = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(t.external_change_review_action)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_conflict_diff_for_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-review-changes"),
-                )
-                .child(
-                    Button::new(t.reload_confirm_action)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_reload_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-reload"),
-                )
-                .child(
-                    Button::new(t.save_conflict_save_as)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_save_as_for_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-save-as"),
-                )
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(t.dismiss_notice)
-                        .on_press(move |s: &mut State| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.dismissed_external_fingerprint = Some(fp);
-                                doc.notice = None;
-                            }
-                        })
-                        .build(k)
-                        .key("notice-dismiss"),
-                );
+            let actions = wrapping_banner_actions([
+                Button::new(t.external_change_review_action)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_conflict_diff_for_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-review-changes"),
+                Button::new(t.reload_confirm_action)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_reload_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-reload"),
+                Button::new(t.save_conflict_save_as)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_save_as_for_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-save-as"),
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.dismiss_document_notice(tab_id, Some(fp), tx);
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("notice-dismiss"),
+            ]);
             (t.external_change_notice.to_owned(), actions)
         }
         DocumentNotice::ReloadSkipped => {
-            let actions = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(t.reload_retry_action)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.notice = None;
-                            }
-                            reload_tab_from_disk_force(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-retry-reload"),
-                )
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(t.dismiss_notice)
-                        .on_press(move |s: &mut State| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.notice = None;
-                            }
-                        })
-                        .build(k)
-                        .key("notice-dismiss"),
-                );
+            let actions = wrapping_banner_actions([
+                Button::new(t.reload_retry_action)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                            && let Some(doc) = tab.as_document_mut()
+                        {
+                            doc.notice = None;
+                        }
+                        reload_tab_from_disk_force(s, tab_id, tx);
+                        s.restore_focus_after_banner_dismiss(tx);
+                    })
+                    .build(k)
+                    .key("notice-retry-reload"),
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.dismiss_document_notice(tab_id, None, tx);
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("notice-dismiss"),
+            ]);
             (t.reload_skipped_notice.to_owned(), actions)
         }
         DocumentNotice::DetachedDuplicate { original_path } => {
             let msg = crate::i18n::detached_duplicate_notice(lang, &file_name(original_path));
-            let actions = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(t.save_conflict_save_as)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_save_as_for_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-save-as"),
-                )
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(t.dismiss_notice)
-                        .on_press(move |s: &mut State| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.notice = None;
-                            }
-                        })
-                        .build(k)
-                        .key("notice-dismiss"),
-                );
+            let actions = wrapping_banner_actions([
+                Button::new(t.save_conflict_save_as)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_save_as_for_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-save-as"),
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.dismiss_document_notice(tab_id, None, tx);
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("notice-dismiss"),
+            ]);
             (msg, actions)
         }
         DocumentNotice::LinkOpenFailed { .. }
@@ -1740,46 +1732,34 @@ pub(crate) fn document_notice_bar(
                 }
                 _ => unreachable!(),
             };
-            let actions = row().gap(6.0).center_y().child(
-                IconButton::new(k.glyph.close)
-                    .variant(IconButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .label(t.dismiss_notice)
-                    .on_press(move |s: &mut State| {
-                        if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                            && let Some(doc) = tab.as_document_mut()
-                        {
-                            doc.notice = None;
-                        }
-                    })
-                    .build(k)
-                    .key("notice-dismiss"),
-            );
+            let actions = wrapping_banner_actions([IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(t.dismiss_notice)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.dismiss_document_notice(tab_id, None, tx);
+                })
+                .build(k)
+                .press_on_return()
+                .key("notice-dismiss")]);
             (msg, actions)
         }
     };
+    let lead = text(message.clone())
+        .font(k.ty.small)
+        .color(k.c.warning.fg)
+        .wrap()
+        .grow(1.0)
+        .min_w(0.0);
     Some(alert_banner(
-        row()
+        wrapping_banner_row(lead, actions)
             .key("document-notice-bar")
-            .label(message.clone())
-            .w_full()
+            .label(message)
             .min_h(k.text_size(32.0).round())
             .pl(14.0)
             .pr(6.0)
             .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .fill(k.c.warning.bg)
-            .child(
-                text(message)
-                    .font(k.ty.small)
-                    .color(k.c.warning.fg)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(actions),
+            .fill(k.c.warning.bg),
     ))
 }
 
@@ -1902,12 +1882,12 @@ pub(crate) fn link_rewrite_notice_bar(
             .grow(1.0)
             .min_w(0.0),
     );
-    let mut actions = row().gap(6.0).center_y();
+    let mut action_items = Vec::new();
     if matches!(
         notice.kind,
         crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
     ) {
-        actions = actions.child(
+        action_items.push(
             Button::new(t.link_rewrite_undo)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -1918,31 +1898,27 @@ pub(crate) fn link_rewrite_notice_bar(
                 .key("link-rewrite-notice-undo"),
         );
     }
-    actions = actions.child(
+    action_items.push(
         IconButton::new(k.glyph.close)
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .label(t.dismiss_notice)
-            .on_press(|s: &mut State| {
-                s.link_rewrite_notice = None;
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                s.dismiss_link_rewrite_notice(tx);
             })
             .build(k)
+            .press_on_return()
             .key("link-rewrite-notice-close"),
     );
-    let bar = row()
+    let actions = wrapping_banner_actions(action_items);
+    let bar = wrapping_banner_row(lead, actions)
         .key("link-rewrite-notice-bar")
         .label(notice.message.clone())
-        .w_full()
         .min_h(k.text_size(32.0).round())
         .pl(14.0)
         .pr(6.0)
         .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .fill(k.c.layer_02)
-        .child(lead)
-        .child(actions);
+        .fill(k.c.layer_02);
     status_region(bar)
 }
 

@@ -1,12 +1,12 @@
 use crate::app::State;
 use crate::i18n::Language;
 use crate::settings::ThemePreset;
-use crate::ui::scaled_dialog_width;
-use rune::{Color, El, Shadow, Span, TextStyle, Tx, col, el, rich, row, text};
+use crate::ui::{accessible_scroll_region, scaled_dialog_max_height, scaled_dialog_width};
+use rune::{Color, El, ScrollSpec, Shadow, Span, TextStyle, Tx, col, el, rich, row, text};
 use rune_kit::headless::{AlertDialog, Dialog as HeadlessDialog};
 use rune_kit::{
     Button, ButtonMetrics, ButtonSkin, ButtonVariant, ControlSize, IconButton, IconButtonVariant,
-    Kit,
+    Kit, ScrollBar,
 };
 
 pub(crate) const CONFIRM_DIALOG_WIDTH: f32 = 432.0;
@@ -549,24 +549,101 @@ pub(crate) fn build_alert_modal(
         .wrap()
         .w_full();
 
-    let mut header_col = col().w_full().gap(8.0).child(title_el);
-    if let Some(desc_el) = header_desc {
-        header_col = header_col.child(col().key(desc_key.clone()).w_full().child(desc_el));
-    }
-
+    let max_h = scaled_dialog_max_height(viewport);
     let pad_x = if viewport[0] < 400.0 { 16.0 } else { 24.0 };
-    let mut content = col()
-        .key("content")
-        .w_full()
-        .px(pad_x)
-        .pt(24.0)
-        .pb(22.0)
-        .gap(if body.is_some() { 18.0 } else { 24.0 })
-        .child(header_col);
-    if let Some(body_el) = body {
-        content = content.child(body_el);
-    }
-    content = content.child(modal_actions_row(leading_action, trailing_actions));
+    let compact_y = viewport[1] < 360.0;
+    let scroll_whole_modal = compact_y && k.text_scale() > 1.25;
+    let pad_top = if compact_y { 12.0 } else { 24.0 };
+    let pad_bottom = if compact_y { 12.0 } else { 22.0 };
+    let section_gap = if compact_y {
+        8.0
+    } else if body.is_some() {
+        18.0
+    } else {
+        24.0
+    };
+    let footer = modal_actions_row(leading_action, trailing_actions);
+    let content = if scroll_whole_modal {
+        let mut all = col()
+            .w_full()
+            .px(pad_x)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .gap(section_gap)
+            .child(title_el);
+        if let Some(desc_el) = header_desc {
+            all = all.child(col().key(desc_key.clone()).w_full().child(desc_el));
+        }
+        if let Some(body_el) = body {
+            all = all.child(body_el);
+        }
+        all = all.child(footer);
+        col()
+            .key("content")
+            .w_full()
+            .max_h(max_h)
+            .min_h(0.0)
+            .shrink()
+            .child(
+                accessible_scroll_region(
+                    all.min_h(0.0)
+                        .shrink()
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_bar(k)
+                        .key(format!("{key}-body")),
+                    title.clone(),
+                    k,
+                )
+                .w_full()
+                .max_h(max_h)
+                .min_h(0.0)
+                .shrink(),
+            )
+    } else {
+        let mut scroll_col = col().w_full().gap(if compact_y { 8.0 } else { 14.0 });
+        let mut has_scroll_body = false;
+        if let Some(desc_el) = header_desc {
+            has_scroll_body = true;
+            scroll_col = scroll_col.child(col().key(desc_key.clone()).w_full().child(desc_el));
+        }
+        if let Some(body_el) = body {
+            has_scroll_body = true;
+            scroll_col = scroll_col.child(body_el);
+        }
+
+        let mut content = col()
+            .key("content")
+            .w_full()
+            .max_h(max_h)
+            .min_h(0.0)
+            .shrink()
+            .px(pad_x)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .gap(section_gap)
+            .child(title_el);
+        if has_scroll_body {
+            let body_scroll = accessible_scroll_region(
+                scroll_col
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_bar(k)
+                    .key(format!("{key}-body")),
+                title.clone(),
+                k,
+            )
+            .w_full()
+            .min_h(0.0)
+            .shrink();
+            content = content.child(body_scroll);
+        }
+        content.child(footer)
+    };
 
     let panel_el = apply_modal_shadows(
         col()
@@ -574,6 +651,7 @@ pub(crate) fn build_alert_modal(
             .child(content)
             .w_full()
             .max_w(scaled_dialog_width(k, base_width, viewport))
+            .max_h(max_h)
             .shrink()
             .min_h(0.0)
             .radius(CONFIRM_DIALOG_RADIUS)
@@ -646,7 +724,7 @@ pub(crate) fn build_standard_modal(
     let desc_key = format!("{key}-desc");
 
     let title_style = k.text(TextStyle::new(16.0, 600.0).lh(22.0));
-    let mut title_col = col().grow(1.0).min_w(0.0).gap(4.0).child(
+    let title_col = col().grow(1.0).min_w(0.0).gap(4.0).child(
         text(title.clone())
             .key(title_key.clone())
             .font(title_style)
@@ -654,16 +732,6 @@ pub(crate) fn build_standard_modal(
             .wrap()
             .w_full(),
     );
-    if let Some(sub) = subtitle.clone() {
-        title_col = title_col.child(
-            text(sub)
-                .key(desc_key.clone())
-                .font(confirm_body_style(k))
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        );
-    }
 
     let on_close_btn = on_close.clone();
     let close_btn = IconButton::new(k.glyph.close)
@@ -683,21 +751,115 @@ pub(crate) fn build_standard_modal(
         .child(title_col)
         .child(close_btn);
 
+    let max_h = scaled_dialog_max_height(viewport);
     let pad_x = if viewport[0] < 400.0 { 16.0 } else { 24.0 };
-    let mut content = col()
-        .key("content")
-        .w_full()
-        .px(pad_x)
-        .pt(22.0)
-        .pb(20.0)
-        .gap(18.0)
-        .child(header);
-    if let Some(body_el) = body {
-        content = content.child(body_el);
-    }
-    if leading_action.is_some() || !trailing_actions.is_empty() {
-        content = content.child(modal_actions_row(leading_action, trailing_actions));
-    }
+    let compact_y = viewport[1] < 360.0;
+    let scroll_whole_modal = compact_y && k.text_scale() > 1.25;
+    let pad_top = if compact_y { 12.0 } else { 22.0 };
+    let pad_bottom = if compact_y { 12.0 } else { 20.0 };
+    let section_gap = if compact_y { 8.0 } else { 18.0 };
+    let has_footer = leading_action.is_some() || !trailing_actions.is_empty();
+
+    let content = if scroll_whole_modal {
+        let mut all = col()
+            .w_full()
+            .px(pad_x)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .gap(section_gap)
+            .child(header);
+        if let Some(sub) = subtitle.clone() {
+            all = all.child(
+                text(sub)
+                    .key(desc_key.clone())
+                    .font(confirm_body_style(k))
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if let Some(body_el) = body {
+            all = all.child(body_el);
+        }
+        if has_footer {
+            all = all.child(modal_actions_row(leading_action, trailing_actions));
+        }
+        col()
+            .key("content")
+            .w_full()
+            .max_h(max_h)
+            .min_h(0.0)
+            .shrink()
+            .child(
+                accessible_scroll_region(
+                    all.min_h(0.0)
+                        .shrink()
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_bar(k)
+                        .key(format!("{key}-body")),
+                    title.clone(),
+                    k,
+                )
+                .w_full()
+                .max_h(max_h)
+                .min_h(0.0)
+                .shrink(),
+            )
+    } else {
+        let mut scroll_col = col().w_full().gap(if compact_y { 8.0 } else { 14.0 });
+        let mut has_scroll_body = false;
+        if let Some(sub) = subtitle.clone() {
+            has_scroll_body = true;
+            scroll_col = scroll_col.child(
+                text(sub)
+                    .key(desc_key.clone())
+                    .font(confirm_body_style(k))
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if let Some(body_el) = body {
+            has_scroll_body = true;
+            scroll_col = scroll_col.child(body_el);
+        }
+
+        let mut content = col()
+            .key("content")
+            .w_full()
+            .max_h(max_h)
+            .min_h(0.0)
+            .shrink()
+            .px(pad_x)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .gap(section_gap)
+            .child(header);
+        if has_scroll_body {
+            let body_scroll = accessible_scroll_region(
+                scroll_col
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_bar(k)
+                    .key(format!("{key}-body")),
+                title.clone(),
+                k,
+            )
+            .w_full()
+            .min_h(0.0)
+            .shrink();
+            content = content.child(body_scroll);
+        }
+        if has_footer {
+            content = content.child(modal_actions_row(leading_action, trailing_actions));
+        }
+        content
+    };
 
     let panel_el = apply_modal_shadows(
         col()
@@ -705,6 +867,7 @@ pub(crate) fn build_standard_modal(
             .child(content)
             .w_full()
             .max_w(scaled_dialog_width(k, base_width, viewport))
+            .max_h(max_h)
             .shrink()
             .min_h(0.0)
             .radius(CONFIRM_DIALOG_RADIUS)
