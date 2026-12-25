@@ -348,7 +348,14 @@ impl EffectiveViewState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitFallbackKind {
+    SingleDocSplit,
+    DualPaneCollapse,
+}
+
 pub(crate) fn split_fallback_notice(
+    kind: SplitFallbackKind,
     sidebar_open: bool,
     pane_w: f32,
     lang: Language,
@@ -356,6 +363,10 @@ pub(crate) fn split_fallback_notice(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
+    let notice_text = match kind {
+        SplitFallbackKind::SingleDocSplit => t.split_paused_notice,
+        SplitFallbackKind::DualPaneCollapse => t.dual_pane_paused_notice,
+    };
     let mut actions = row().gap(6.0).center_y();
     if sidebar_open {
         actions = actions.child(
@@ -371,16 +382,28 @@ pub(crate) fn split_fallback_notice(
                 .key("split-fallback-close-sidebar"),
         );
     }
-    actions = actions.child(
-        Button::new(t.preview)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                crate::input::toggle_document_mode(s, tx);
-            })
-            .build(k)
-            .key("split-fallback-preview"),
-    );
+    actions = match kind {
+        SplitFallbackKind::SingleDocSplit => actions.child(
+            Button::new(t.preview)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    crate::input::toggle_document_mode(s, tx);
+                })
+                .build(k)
+                .key("split-fallback-preview"),
+        ),
+        SplitFallbackKind::DualPaneCollapse => actions.child(
+            Button::new(t.focus_other_pane)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, _: &mut Tx| {
+                    let _ = s.focus_other_pane();
+                })
+                .build(k)
+                .key("split-fallback-focus-other-pane"),
+        ),
+    };
 
     let message = row()
         .gap(8.0)
@@ -393,7 +416,7 @@ pub(crate) fn split_fallback_notice(
                 .a11y_hidden(),
         )
         .child(
-            text(t.split_paused_notice)
+            text(notice_text)
                 .font(k.ty.small)
                 .color(c.warning.fg)
                 .wrap()
@@ -416,7 +439,7 @@ pub(crate) fn split_fallback_notice(
 
     status_region(
         body.key("split-fallback-notice")
-            .label(t.split_paused_notice)
+            .label(notice_text)
             .px(12.0)
             .py(8.0)
             .radius(8.0)
@@ -833,6 +856,42 @@ pub(crate) fn markdown_style_fluid_for_width(k: &Kit, prose_max_w: f32) -> Markd
         .code_margin(12.0, 22.0)
 }
 
+fn dual_pane_name(pane: ActivePane, lang: Language) -> &'static str {
+    let t = strings(lang);
+    match pane {
+        ActivePane::Primary => t.primary_pane,
+        ActivePane::Secondary => t.secondary_pane,
+    }
+}
+
+fn dual_pane_region_label(pane: ActivePane, title: &str, dirty: bool, lang: Language) -> String {
+    let t = strings(lang);
+    let pane_name = dual_pane_name(pane, lang);
+    if dirty {
+        format!("{pane_name}: {title}, {}", t.tab_attention)
+    } else {
+        format!("{pane_name}: {title}")
+    }
+}
+
+fn dual_pane_focus_label(
+    pane: ActivePane,
+    title: &str,
+    dirty: bool,
+    is_focused: bool,
+    lang: Language,
+) -> String {
+    let t = strings(lang);
+    let mut parts = vec![format!("{}: {title}", dual_pane_name(pane, lang))];
+    if dirty {
+        parts.push(t.tab_attention.to_owned());
+    }
+    if is_focused {
+        parts.push(t.focused_pane_badge.to_owned());
+    }
+    parts.join(", ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dual_pane_header(
     tab: &Tab,
@@ -866,21 +925,37 @@ fn dual_pane_header(
         c.text_muted
     };
 
-    let mut title_row = row().grow(1.0).min_w(0.0).gap(6.0).center().child(
-        text(title)
-            .font(scaled_text_style(
-                k,
-                12.0,
-                if is_focused { 600.0 } else { 500.0 },
-                16.0,
-            ))
-            .color(title_color)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    let focus_label = dual_pane_focus_label(pane, &title, dirty, is_focused, lang);
+
+    let mut title_row = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .center()
+        .a11y_hidden()
+        .child(
+            text(title)
+                .font(scaled_text_style(
+                    k,
+                    12.0,
+                    if is_focused { 600.0 } else { 500.0 },
+                    16.0,
+                ))
+                .color(title_color)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
     if dirty {
-        title_row = title_row.child(el().w(6.0).h(6.0).radius(999.0).fill(c.border_focus));
+        title_row = title_row.child(
+            el().key(format!("dual-pane-dirty-dot-{pane_tag}"))
+                .w(6.0)
+                .h(6.0)
+                .radius(999.0)
+                .fill(c.border_focus)
+                .a11y_hidden(),
+        );
     }
     if is_focused {
         title_row = title_row.child(
@@ -890,35 +965,56 @@ fn dual_pane_header(
                 .py(1.0)
                 .radius(999.0)
                 .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
+                .a11y_hidden()
                 .child(
                     text(t.focused_pane_badge)
                         .font(scaled_text_style(k, 10.0, 600.0, 14.0))
-                        .color(c.border_focus),
+                        .color(c.border_focus)
+                        .a11y_hidden(),
                 ),
         );
     }
 
-    let mut bar = row()
-        .key(format!("dual-pane-header-{pane_tag}"))
-        .w_full()
-        .h(DUAL_PANE_HEADER_HEIGHT)
-        .pl(pad_left)
-        .pr(pad_right)
-        .gap(8.0)
-        .center()
-        .fill(bg)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State, _tx: &mut Tx| {
+    let focus_btn = accessible_button(
+        row()
+            .key(format!("dual-pane-focus-{pane_tag}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(MIN_TARGET_SIZE)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .child(
+                el().key(format!("dual-pane-indicator-{pane_tag}"))
+                    .w(6.0)
+                    .h(6.0)
+                    .radius(999.0)
+                    .fill(indicator_color)
+                    .a11y_hidden(),
+            )
+            .child(title_row),
+        focus_label,
+        true,
+        k,
+        move |s: &mut State, _tx: &mut Tx| {
             s.focus_pane(pane);
-        })
-        .child(
-            el().key(format!("dual-pane-indicator-{pane_tag}"))
-                .w(6.0)
-                .h(6.0)
-                .radius(999.0)
-                .fill(indicator_color),
-        )
-        .child(title_row);
+        },
+    );
+
+    let mut bar = scaled_row_height(
+        row()
+            .key(format!("dual-pane-header-{pane_tag}"))
+            .w_full()
+            .pl(pad_left)
+            .pr(pad_right)
+            .gap(8.0)
+            .center()
+            .fill(bg)
+            .child(focus_btn),
+        k,
+        DUAL_PANE_HEADER_HEIGHT,
+        4.0,
+    );
 
     if let Some(mode) = doc_mode {
         let is_source = mode == DocumentMode::Source;
@@ -989,11 +1085,16 @@ fn dual_pane_slot_view(
     wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
     drawer_spring: Spring,
     reduced_motion: bool,
+    top_notice: Option<El>,
     lang: Language,
     k: &Kit,
 ) -> El {
+    let t = strings(lang);
     let is_focused = s.focused_pane == pane;
     let pane_tag = pane.key_tag();
+    let title = tab.title(lang);
+    let dirty = tab.as_document().is_some_and(OpenDocument::is_dirty);
+    let region_label = dual_pane_region_label(pane, &title, dirty, lang);
     let pane_wikilink = if is_focused { wikilink_popup } else { None };
     let pane_layout = PreviewLayoutSpec {
         wikilink_popup: pane_wikilink,
@@ -1029,26 +1130,76 @@ fn dual_pane_slot_view(
             ),
         }
     } else {
-        el().key(format!("dual-{pane_tag}-empty"))
+        let empty_surface = el()
+            .key(format!("dual-{pane_tag}-empty"))
             .grow(1.0)
             .min_h(0.0)
             .w_full()
             .on_press(move |s: &mut State, _tx: &mut Tx| {
                 s.focus_pane(pane);
             })
-            .child(empty_state(s, k, reduced_motion))
+            .child(empty_state(s, k, reduced_motion));
+        if !is_focused {
+            let pane_name = dual_pane_name(pane, lang);
+            let focus_empty_btn = accessible_button(
+                row()
+                    .key(format!("dual-{pane_tag}-empty-focus"))
+                    .min_h(MIN_TARGET_SIZE)
+                    .px(10.0)
+                    .py(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_01)
+                    .hover(k.c.hover)
+                    .press(k.c.pressed)
+                    .border(1.0, control_border(k))
+                    .child(
+                        text(t.focus_empty_pane)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .a11y_hidden(),
+                    ),
+                format!("{}, {pane_name}", t.focus_empty_pane),
+                true,
+                k,
+                move |s: &mut State, _tx: &mut Tx| {
+                    s.focus_pane(pane);
+                },
+            );
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(
+                    row()
+                        .w_full()
+                        .pt(8.0)
+                        .pl(pad_left)
+                        .pr(pad_right)
+                        .justify_center()
+                        .child(focus_empty_btn),
+                )
+                .child(empty_surface)
+        } else {
+            empty_surface
+        }
     };
 
-    col()
+    let mut slot = col()
         .key(format!("dual-pane-slot-{pane_tag}"))
+        .role("region")
+        .label(region_label)
         .w(slot_w)
         .min_w(0.0)
         .h_full()
         .clip_soft(0.0)
         .child(dual_pane_header(
             tab, pane, is_focused, pad_left, pad_right, lang, k,
-        ))
-        .child(content)
+        ));
+    if let Some(notice) = top_notice {
+        slot = slot.child(row().w_full().pl(12.0).pr(56.0).pt(8.0).child(notice));
+    }
+    slot.child(content)
 }
 
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
@@ -1133,9 +1284,10 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         viewport_h: body_h,
         wikilink_popup,
     };
+    let dual_header_h = scaled_height(k, DUAL_PANE_HEADER_HEIGHT);
     let main_pane = if dual_pane_active && let Some(secondary_tab) = s.secondary_tab() {
         let primary_tab = s.primary_tab();
-        let pane_content_h = (height - DUAL_PANE_HEADER_HEIGHT).max(160.0);
+        let pane_content_h = (height - dual_header_h).max(160.0);
         let primary_pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
         row()
             .key("dual-split-pane")
@@ -1154,6 +1306,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 wikilink_popup,
                 drawer_spring,
                 cx.is_reduced_motion(),
+                None,
                 lang,
                 k,
             ))
@@ -1179,12 +1332,13 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 wikilink_popup,
                 drawer_spring,
                 cx.is_reduced_motion(),
+                None,
                 lang,
                 k,
             ))
     } else if dual_pane_configured {
         let focused_tab = s.active_tab();
-        let pane_content_h = (height - DUAL_PANE_HEADER_HEIGHT).max(160.0);
+        let pane_content_h = (height - dual_header_h).max(160.0);
         let pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
         dual_pane_slot_view(
             s,
@@ -1198,6 +1352,13 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             wikilink_popup,
             drawer_spring,
             cx.is_reduced_motion(),
+            Some(split_fallback_notice(
+                SplitFallbackKind::DualPaneCollapse,
+                s.sidebar_open,
+                pane_w,
+                lang,
+                k,
+            )),
             lang,
             k,
         )
@@ -1290,7 +1451,13 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 drawer_spring,
                 cx.is_reduced_motion(),
                 wikilink_popup,
-                Some(split_fallback_notice(s.sidebar_open, pane_w, lang, k)),
+                Some(split_fallback_notice(
+                    SplitFallbackKind::SingleDocSplit,
+                    s.sidebar_open,
+                    pane_w,
+                    lang,
+                    k,
+                )),
             ),
         }
     } else {

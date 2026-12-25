@@ -51072,9 +51072,10 @@ let badident = wrngfn();
         assert!(wide_rt.find("dual-pane-header-p").is_some());
         assert!(wide_rt.find("dual-pane-header-s").is_some());
         assert!(wide_rt.find("split-resize-handle").is_some());
+        assert!(wide_rt.find("split-fallback-notice").is_none());
 
         // Narrow below SPLIT_MIN_TOTAL_WIDTH (560px): collapses to focused secondary pane only,
-        // without clearing secondary_tab_id.
+        // without clearing secondary_tab_id, and exposes a status notice with recovery actions.
         let mut narrow_rt = Runtime::new(
             make_state(),
             view,
@@ -51092,6 +51093,249 @@ let badident = wrngfn();
         assert!(narrow_rt.find("dual-pane-header-s").is_some());
         assert!(narrow_rt.find("dual-pane-header-p").is_none());
         assert!(narrow_rt.find("split-resize-handle").is_none());
+
+        let t = strings(Language::En);
+        let notice = element_info(&narrow_rt, "split-fallback-notice");
+        assert_eq!(notice.role, "status");
+        assert_eq!(notice.label.as_deref(), Some(t.dual_pane_paused_notice));
+        assert_in_viewport(&notice, (520.0, 760.0));
+        let rail = element_info(&narrow_rt, "document-action-rail");
+        assert!(
+            notice.rect[0] + notice.rect[2] <= rail.rect[0] + 0.5,
+            "dual-pane collapse notice must not overlap document-action-rail: notice={:?}, rail={:?}",
+            notice.rect,
+            rail.rect
+        );
+        assert!(narrow_rt.find("split-fallback-close-sidebar").is_none());
+        assert!(narrow_rt.find("split-fallback-focus-other-pane").is_some());
+
+        // Activating Focus Other Pane switches to Primary pane while keeping dual-pane configured.
+        click(&mut narrow_rt, "split-fallback-focus-other-pane");
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(narrow_rt.state.focused_pane, ActivePane::Primary);
+        assert_eq!(narrow_rt.state.secondary_tab_id, Some(2));
+        assert!(narrow_rt.find("dual-pane-header-p").is_some());
+        assert!(narrow_rt.find("dual-pane-header-s").is_none());
+
+        // With sidebar open in narrow view, Close sidebar recovery action is shown and works.
+        narrow_rt.update(|s, _| {
+            s.sidebar_open = true;
+        });
+        for _ in 0..20 {
+            narrow_rt.frame(1.0 / 60.0);
+        }
+        let close_sidebar_btn = element_info(&narrow_rt, "split-fallback-close-sidebar");
+        let rail_with_sidebar = element_info(&narrow_rt, "document-action-rail");
+        assert!(
+            close_sidebar_btn.rect[0] + close_sidebar_btn.rect[2]
+                <= rail_with_sidebar.rect[0] + 0.5,
+            "close-sidebar button must not overlap document-action-rail: btn={:?}, rail={:?}",
+            close_sidebar_btn.rect,
+            rail_with_sidebar.rect
+        );
+        click(&mut narrow_rt, "split-fallback-close-sidebar");
+        narrow_rt.frame(1.0 / 60.0);
+        assert!(!narrow_rt.state.sidebar_open);
+    }
+
+    #[test]
+    fn dual_pane_accessibility_landmarks_keyboard_focus_and_hidden_dots() {
+        for lang in [Language::En, Language::Zh] {
+            let t = strings(lang);
+            let mut primary_doc = OpenDocument::file(
+                "# Primary Doc\n\nBody 1.\n".into(),
+                PathBuf::from("primary.md"),
+            );
+            primary_doc.cached_dirty = true;
+            assert!(primary_doc.is_dirty());
+
+            let secondary_doc = OpenDocument::file(
+                "# Secondary Doc\n\nBody 2.\n".into(),
+                PathBuf::from("secondary.md"),
+            );
+
+            let mut s = State::default();
+            s.appearance.language = lang;
+            s.tabs = vec![
+                Tab::document(1, primary_doc),
+                Tab::document(2, secondary_doc),
+            ];
+            s.active = 0;
+            s.next_tab_id = 3;
+            assert!(s.open_tab_to_side(2));
+            assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+            let mut rt = Runtime::new(
+                s,
+                view,
+                (1200.0, 760.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(1.0 / 60.0);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+
+            let tree = rt.accessibility_json();
+
+            // Pane slots expose region landmarks with localized pane position, title, and dirty state.
+            let primary_slot = find_a11y_node(&tree, "dual-pane-slot-p").expect("primary slot");
+            assert_eq!(primary_slot["role"], "region");
+            assert_eq!(
+                primary_slot["name"],
+                format!("{}: primary.md, {}", t.primary_pane, t.tab_attention)
+            );
+
+            let secondary_slot = find_a11y_node(&tree, "dual-pane-slot-s").expect("secondary slot");
+            assert_eq!(secondary_slot["role"], "region");
+            assert_eq!(
+                secondary_slot["name"],
+                format!("{}: secondary.md", t.secondary_pane)
+            );
+
+            // Header focus buttons expose combined labels and are siblings of mode/close buttons.
+            let primary_focus =
+                find_a11y_node(&tree, "dual-pane-focus-p").expect("primary focus button");
+            assert_eq!(primary_focus["role"], "button");
+            assert_eq!(
+                primary_focus["name"],
+                format!("{}: primary.md, {}", t.primary_pane, t.tab_attention)
+            );
+            assert!(
+                find_a11y_node(primary_focus, "dual-pane-mode-p-1").is_none(),
+                "mode button must not be nested inside dual-pane-focus-p"
+            );
+            assert!(
+                find_a11y_node(primary_focus, "dual-pane-close-p").is_none(),
+                "close button must not be nested inside dual-pane-focus-p"
+            );
+            assert!(find_a11y_node(&tree, "dual-pane-mode-p-1").is_some());
+            assert!(find_a11y_node(&tree, "dual-pane-close-p").is_some());
+
+            let secondary_focus =
+                find_a11y_node(&tree, "dual-pane-focus-s").expect("secondary focus button");
+            assert_eq!(secondary_focus["role"], "button");
+            assert_eq!(
+                secondary_focus["name"],
+                format!(
+                    "{}: secondary.md, {}",
+                    t.secondary_pane, t.focused_pane_badge
+                )
+            );
+
+            // Decorative indicator dots, dirty dots, and focus badges are hidden from the a11y tree.
+            assert!(rt.find("dual-pane-indicator-p").is_some());
+            assert!(rt.find("dual-pane-indicator-s").is_some());
+            assert!(rt.find("dual-pane-dirty-dot-p").is_some());
+            assert!(rt.find("dual-pane-focus-badge-s").is_some());
+            assert!(find_a11y_node(&tree, "dual-pane-indicator-p").is_none());
+            assert!(find_a11y_node(&tree, "dual-pane-indicator-s").is_none());
+            assert!(find_a11y_node(&tree, "dual-pane-dirty-dot-p").is_none());
+            assert!(find_a11y_node(&tree, "dual-pane-focus-badge-s").is_none());
+
+            // Keyboard focus + Enter on primary focus button switches focused_pane to Primary.
+            focus_and_press(&mut rt, "dual-pane-focus-p", Key::Enter);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.focused_pane, ActivePane::Primary);
+
+            // Empty unfocused pane exposes a sibling keyboard-focusable button without nesting empty_state buttons.
+            rt.update(|s, _| {
+                s.tabs[1] = Tab::empty(2);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.focused_pane, ActivePane::Primary);
+            assert!(rt.find("dual-s-empty").is_some());
+            let empty_tree = rt.accessibility_json();
+            let empty_focus_btn = find_a11y_node(&empty_tree, "dual-s-empty-focus")
+                .expect("unfocused empty pane should expose sibling focus button");
+            assert_eq!(empty_focus_btn["role"], "button");
+            assert_eq!(
+                empty_focus_btn["name"],
+                format!("{}, {}", t.focus_empty_pane, t.secondary_pane)
+            );
+            assert!(
+                find_a11y_node(empty_focus_btn, "open-button").is_none(),
+                "empty_state buttons must not be nested inside dual-s-empty-focus"
+            );
+
+            focus_and_press(&mut rt, "dual-s-empty-focus", Key::Enter);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.focused_pane, ActivePane::Secondary);
+            assert!(
+                rt.find("dual-s-empty-focus").is_none(),
+                "focused empty pane should not render unfocused empty focus button"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_pane_header_scales_at_200_percent_zoom() {
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        s.tabs = vec![
+            Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Primary Doc\n\nBody 1.\n".into(),
+                    PathBuf::from("primary.md"),
+                ),
+            ),
+            Tab::document(
+                2,
+                OpenDocument::file(
+                    "# Secondary Doc\n\nBody 2.\n".into(),
+                    PathBuf::from("secondary.md"),
+                ),
+            ),
+        ];
+        s.active = 0;
+        s.next_tab_id = 3;
+        assert!(s.open_tab_to_side(2));
+
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1200.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_text_scale(2.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+
+        let k = kit_with_scale(false, 2.0);
+        let expected_min_h = crate::ui::scaled_height(&k, crate::ui::DUAL_PANE_HEADER_HEIGHT);
+        assert!(
+            expected_min_h >= 68.0,
+            "200% zoom header min height should be at least 68px, got {expected_min_h}"
+        );
+
+        let primary_header = element_info(&rt, "dual-pane-header-p");
+        let secondary_header = element_info(&rt, "dual-pane-header-s");
+        assert!(
+            primary_header.rect[3] >= expected_min_h - 0.5,
+            "primary header height should scale at 200% zoom: rect={:?}, expected_min_h={expected_min_h}",
+            primary_header.rect
+        );
+        assert!(
+            secondary_header.rect[3] >= expected_min_h - 0.5,
+            "secondary header height should scale at 200% zoom: rect={:?}, expected_min_h={expected_min_h}",
+            secondary_header.rect
+        );
+        let badge = element_info(&rt, "dual-pane-focus-badge-s");
+        assert!(
+            badge.rect[1] >= secondary_header.rect[1] - 0.5
+                && badge.rect[1] + badge.rect[3]
+                    <= secondary_header.rect[1] + secondary_header.rect[3] + 0.5,
+            "focus badge must fit inside scaled header without clipping: badge={:?}, header={:?}",
+            badge.rect,
+            secondary_header.rect
+        );
     }
 
     #[test]
