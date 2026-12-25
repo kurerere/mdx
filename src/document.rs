@@ -1526,6 +1526,7 @@ pub(crate) struct OpenDocument {
     pub(crate) collapsed_frontmatter: Vec<u64>,
     pub(crate) folded_blocks: HashSet<u64>,
     pub(crate) cached_visible_blocks: Vec<usize>,
+    pub(crate) cached_visible_folded_counts: Vec<usize>,
     pub(crate) cached_block_to_visible: Vec<Option<usize>>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -1679,6 +1680,7 @@ impl OpenDocument {
             collapsed_frontmatter: Vec::new(),
             folded_blocks: HashSet::new(),
             cached_visible_blocks: Vec::new(),
+            cached_visible_folded_counts: Vec::new(),
             cached_block_to_visible: Vec::new(),
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -3126,6 +3128,7 @@ impl OpenDocument {
             self.rebuild_visible_rows(false);
         } else {
             self.cached_visible_blocks.clear();
+            self.cached_visible_folded_counts.clear();
             self.cached_block_to_visible.clear();
         }
     }
@@ -5764,6 +5767,18 @@ impl OpenDocument {
     }
 
     #[inline]
+    pub(crate) fn visible_folded_descendant_count_at(&self, vis_idx: usize) -> usize {
+        if self.folded_blocks.is_empty() {
+            0
+        } else {
+            self.cached_visible_folded_counts
+                .get(vis_idx)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    #[inline]
     pub(crate) fn visible_index_for_block(&self, block_idx: usize) -> Option<usize> {
         if self.folded_blocks.is_empty() {
             (block_idx < self.blocks.len()).then_some(block_idx)
@@ -5802,6 +5817,7 @@ impl OpenDocument {
 
         if self.folded_blocks.is_empty() {
             self.cached_visible_blocks.clear();
+            self.cached_visible_folded_counts.clear();
             self.cached_block_to_visible.clear();
             if self.mode.shows_preview() {
                 self.cached_row_heights =
@@ -5815,6 +5831,7 @@ impl OpenDocument {
             }
         } else {
             let mut visible = Vec::with_capacity(len);
+            let mut visible_folded_counts = Vec::with_capacity(len);
             let mut block_to_vis = vec![None; len];
             let mut idx = 0;
             while idx < len {
@@ -5825,12 +5842,15 @@ impl OpenDocument {
                     && self.folded_blocks.contains(&id)
                     && let Some(range) = self.blocks.fold_range_at(idx)
                 {
+                    visible_folded_counts.push(range.len());
                     idx = range.end;
                 } else {
+                    visible_folded_counts.push(0);
                     idx += 1;
                 }
             }
             self.cached_visible_blocks = visible;
+            self.cached_visible_folded_counts = visible_folded_counts;
             self.cached_block_to_visible = block_to_vis;
 
             if self.mode.shows_preview() {
@@ -9810,6 +9830,7 @@ impl OpenDocument {
         self.collapsed_frontmatter.clear();
         self.folded_blocks.clear();
         self.cached_visible_blocks.clear();
+        self.cached_visible_folded_counts.clear();
         self.cached_block_to_visible.clear();
         self.slash_dismissed_block = None;
         self.slash_selected = 0;

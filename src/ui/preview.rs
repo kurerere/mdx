@@ -4583,7 +4583,7 @@ pub(crate) fn markdown_document_with_options(
                 let foldable_here = doc.blocks.is_foldable_at(idx);
                 let folded_here = foldable_here && doc.is_block_folded(block_id);
                 let folded_count_here = if folded_here {
-                    doc.blocks.folded_descendant_count_at(idx)
+                    doc.visible_folded_descendant_count_at(vis_idx)
                 } else {
                     0
                 };

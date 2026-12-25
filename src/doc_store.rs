@@ -2982,6 +2982,7 @@ impl BlockStore {
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn folded_descendant_count_at(&self, idx: usize) -> usize {
         self.fold_range_at(idx).map_or(0, |r| r.len())
     }
