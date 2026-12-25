@@ -1258,11 +1258,11 @@ fn wrap_rich_container(
                     .child(text(title).font(title_style).color(title_fg).a11y_hidden())
                     .child(
                         icon(&glyphs::CHEVRON_DOWN, 12.0)
-                            .color(k.alpha(title_fg, 0.78))
+                            .color(title_fg)
                             .a11y_hidden(),
                     );
                 if alert_picker_here {
-                    header_row = header_row.fill(k.alpha(accent, if k.dark { 0.22 } else { 0.14 }));
+                    header_row = header_row.border(1.0, accent);
                 }
                 let header_btn = crate::ui::accessible_expandable_button(
                     header_row,
@@ -3332,7 +3332,7 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
     let t = strings(lang);
     let c = &k.c;
     let surface = k.alpha(c.text_base, if k.dark { 0.045 } else { 0.025 });
-    let border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
+    let border = crate::ui::control_border(k);
     let row_height = k.text_size(26.0).round();
 
     let mut card = col()
@@ -3958,6 +3958,7 @@ fn folded_indicator_pill(block_id: u64, folded_count: usize, lang: Language, k: 
                 .center()
                 .radius(4.0)
                 .fill(pill_bg)
+                .border(1.0, crate::ui::control_border(k))
                 .hover(c.hover)
                 .press(c.pressed)
                 .help(label.clone())

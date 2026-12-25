@@ -563,6 +563,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     let mut diff_frame = col()
         .w_full()
         .fill(surface_bg)
+        .border(1.0, crate::ui::control_border(k))
         .radius(10.0)
         .clip_rounded(10.0);
 

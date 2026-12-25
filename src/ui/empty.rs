@@ -77,6 +77,7 @@ pub(crate) fn empty_secondary_button<M>(
         .gap(8.0)
         .radius(8.0)
         .fill(soft_surface)
+        .border(1.0, crate::ui::control_border(k))
         .hover(c.hover)
         .press(c.pressed)
         .child(

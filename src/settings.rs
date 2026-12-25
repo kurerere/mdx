@@ -1821,19 +1821,21 @@ fn theme_card(
         );
     }
 
-    let mut card = col()
-        .key(key)
-        .grow(1.0)
-        .min_w(0.0)
-        .radius(10.0)
-        .fill(surface.recessed)
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .child(card_header)
-        .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
-    if selected {
-        card = card.border(2.0, k.c.border_focus);
-    }
+    let card = crate::ui::apply_control_border(
+        col()
+            .key(key)
+            .grow(1.0)
+            .min_w(0.0)
+            .radius(10.0)
+            .fill(surface.recessed)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .child(card_header)
+            .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0))),
+        selected,
+        2.0,
+        k,
+    );
     crate::ui::accessible_option_button(card, title, selected, true, k, move |s: &mut State| {
         s.appearance.select_preset(preset);
         s.persist_config();
@@ -2880,16 +2882,17 @@ pub fn settings_dialog(
                     }
                     false
                 });
-            let mut custom_input_box = el()
-                .grow(1.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(surface.recessed)
-                .child(custom_input_field);
-            if dialog.custom_dict_input.focused {
-                custom_input_box = custom_input_box.border(1.5, k.c.border_focus);
-            }
+            let custom_input_box = crate::ui::apply_control_border(
+                el().grow(1.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(surface.recessed)
+                    .child(custom_input_field),
+                dialog.custom_dict_input.focused,
+                1.5,
+                k,
+            );
             let can_add_custom =
                 crate::spellcheck::normalize_custom_word(&dialog.custom_dict_input.text).is_some();
             let add_custom_btn =
@@ -3072,67 +3075,69 @@ pub fn settings_dialog(
 
             match attachment_mode {
                 AttachmentFolderMode::Subfolder => {
-                    let mut subfolder_input = crate::ui::scaled_row_height(
-                        text_input(&dialog.attachment_subfolder_edit, k.ty.ui_compact)
-                            .single_line()
-                            .key("attachment-subfolder-input")
-                            .label(t.attachment_subfolder)
-                            .w_full(),
-                        k,
-                        28.0,
-                        3.0,
-                    )
-                    .px(8.0)
-                    .radius(6.0)
-                    .fill(surface.recessed)
-                    .color(k.c.text_base)
-                    .caret(k.c.text_base, k.selection())
-                    .placeholder(DEFAULT_ATTACHMENT_SUBFOLDER, k.c.text_faint)
-                    .on_edit(|s: &mut State| {
-                        &mut s
-                            .settings
-                            .as_mut()
-                            .expect("settings dialog missing")
-                            .attachment_subfolder_edit
-                    })
-                    .on_focus_change(|s: &mut State, focused, _| {
-                        let sanitized = s.attachments.subfolder.clone();
-                        if let Some(dialog) = &mut s.settings {
-                            dialog.attachment_subfolder_edit.focused = focused;
-                            if !focused && dialog.attachment_subfolder_edit.text != sanitized {
-                                dialog.attachment_subfolder_edit.text = sanitized;
-                                let len = dialog.attachment_subfolder_edit.text.len();
-                                dialog.attachment_subfolder_edit.anchor = len;
-                                dialog.attachment_subfolder_edit.focus = len;
-                            }
-                        }
-                    })
-                    .on_input_change(|s: &mut State, _| {
-                        let raw = s
-                            .settings
-                            .as_ref()
-                            .map(|d| d.attachment_subfolder_edit.text.clone())
-                            .unwrap_or_default();
-                        s.set_attachment_subfolder(&raw);
-                    })
-                    .on_input_key(|s: &mut State, ev, _| {
-                        if ev.key == Key::Enter {
+                    let subfolder_input = crate::ui::apply_control_border(
+                        crate::ui::scaled_row_height(
+                            text_input(&dialog.attachment_subfolder_edit, k.ty.ui_compact)
+                                .single_line()
+                                .key("attachment-subfolder-input")
+                                .label(t.attachment_subfolder)
+                                .w_full(),
+                            k,
+                            28.0,
+                            3.0,
+                        )
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(surface.recessed)
+                        .color(k.c.text_base)
+                        .caret(k.c.text_base, k.selection())
+                        .placeholder(DEFAULT_ATTACHMENT_SUBFOLDER, k.c.text_faint)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .settings
+                                .as_mut()
+                                .expect("settings dialog missing")
+                                .attachment_subfolder_edit
+                        })
+                        .on_focus_change(|s: &mut State, focused, _| {
                             let sanitized = s.attachments.subfolder.clone();
-                            if let Some(dialog) = &mut s.settings
-                                && dialog.attachment_subfolder_edit.text != sanitized
-                            {
-                                dialog.attachment_subfolder_edit.text = sanitized;
-                                let len = dialog.attachment_subfolder_edit.text.len();
-                                dialog.attachment_subfolder_edit.anchor = len;
-                                dialog.attachment_subfolder_edit.focus = len;
+                            if let Some(dialog) = &mut s.settings {
+                                dialog.attachment_subfolder_edit.focused = focused;
+                                if !focused && dialog.attachment_subfolder_edit.text != sanitized {
+                                    dialog.attachment_subfolder_edit.text = sanitized;
+                                    let len = dialog.attachment_subfolder_edit.text.len();
+                                    dialog.attachment_subfolder_edit.anchor = len;
+                                    dialog.attachment_subfolder_edit.focus = len;
+                                }
                             }
-                            return true;
-                        }
-                        false
-                    });
-                    if dialog.attachment_subfolder_edit.focused {
-                        subfolder_input = subfolder_input.border(1.5, k.c.border_focus);
-                    }
+                        })
+                        .on_input_change(|s: &mut State, _| {
+                            let raw = s
+                                .settings
+                                .as_ref()
+                                .map(|d| d.attachment_subfolder_edit.text.clone())
+                                .unwrap_or_default();
+                            s.set_attachment_subfolder(&raw);
+                        })
+                        .on_input_key(|s: &mut State, ev, _| {
+                            if ev.key == Key::Enter {
+                                let sanitized = s.attachments.subfolder.clone();
+                                if let Some(dialog) = &mut s.settings
+                                    && dialog.attachment_subfolder_edit.text != sanitized
+                                {
+                                    dialog.attachment_subfolder_edit.text = sanitized;
+                                    let len = dialog.attachment_subfolder_edit.text.len();
+                                    dialog.attachment_subfolder_edit.anchor = len;
+                                    dialog.attachment_subfolder_edit.focus = len;
+                                }
+                                return true;
+                            }
+                            false
+                        }),
+                        dialog.attachment_subfolder_edit.focused,
+                        1.5,
+                        k,
+                    );
 
                     attachments_group = attachments_group.child(
                         col()

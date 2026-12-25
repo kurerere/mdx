@@ -1430,8 +1430,10 @@ mod suite {
                 "light card must use focus border when Light is selected"
             );
             assert!(
-                element_info(&rt, "theme-card-dark").border_color.is_none(),
-                "dark card must be borderless when Light is selected"
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, crate::ui::control_border(&k_light))),
+                "dark card must use control_border when Light is selected"
             );
 
             click(&mut rt, "theme-card-dark");
@@ -1446,8 +1448,10 @@ mod suite {
                 "dark card must use focus border when Dark is selected"
             );
             assert!(
-                element_info(&rt, "theme-card-light").border_color.is_none(),
-                "light card must be borderless when Dark is selected"
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, crate::ui::control_border(&k_dark))),
+                "light card must use control_border when Dark is selected"
             );
 
             click(&mut rt, "theme-card-light");
@@ -1460,21 +1464,30 @@ mod suite {
                     .border_color
                     .is_some_and(|c| colors_close(c, k_explicit_light.c.border_focus))
             );
-            assert!(element_info(&rt, "theme-card-dark").border_color.is_none());
+            assert!(
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, crate::ui::control_border(&k_explicit_light)))
+            );
 
             click(&mut rt, "theme-system");
+            let k_system = kit(system_dark);
             assert_eq!(rt.state.appearance.theme, Theme::System);
             assert!(rt.state.appearance.theme.is_dark(true));
             assert!(!rt.state.appearance.theme.is_dark(false));
             assert!(rt.find("theme-card-light-check").is_none());
             assert!(rt.find("theme-card-dark-check").is_none());
             assert!(
-                element_info(&rt, "theme-card-light").border_color.is_none(),
-                "light card must not show focus border in System mode"
+                element_info(&rt, "theme-card-light")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, crate::ui::control_border(&k_system))),
+                "light card must use control_border (not focus border) in System mode"
             );
             assert!(
-                element_info(&rt, "theme-card-dark").border_color.is_none(),
-                "dark card must not show focus border in System mode"
+                element_info(&rt, "theme-card-dark")
+                    .border_color
+                    .is_some_and(|c| colors_close(c, crate::ui::control_border(&k_system))),
+                "dark card must use control_border (not focus border) in System mode"
             );
 
             click(&mut rt, "theme-system");
@@ -15348,6 +15361,268 @@ let c = 3;
                 }
             }
         }
+    }
+
+    #[test]
+    fn wcag_control_borders_overlays_buttons_and_open_alerts_pass_all_six_presets() {
+        for preset in crate::settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            let surface = crate::ui::surface::surface_tokens(&k);
+            let ctrl_border = crate::ui::control_border(&k);
+            assert!(
+                colors_close(surface.border, ctrl_border),
+                "{preset:?} surface.border must match control_border"
+            );
+
+            // Overlay metrics must define 1.0 px semantic borders.
+            let dialog_m = k.metrics.dialog.expect("dialog metrics");
+            assert_eq!(dialog_m.border_width, 1.0, "{preset:?} dialog border_width");
+            assert!(
+                dialog_m
+                    .border_color
+                    .is_some_and(|c| colors_close(c, surface.modal_border)),
+                "{preset:?} dialog border_color"
+            );
+            let menu_m = k.metrics.menu.expect("menu metrics");
+            assert_eq!(menu_m.border_width, 1.0, "{preset:?} menu border_width");
+            assert_eq!(
+                menu_m.standard_inner_border, 1.0,
+                "{preset:?} menu standard_inner_border"
+            );
+            assert!(
+                menu_m
+                    .border_color
+                    .is_some_and(|c| colors_close(c, surface.border)),
+                "{preset:?} menu border_color"
+            );
+            let popover_m = k.metrics.popover.expect("popover metrics");
+            assert_eq!(
+                popover_m.border_width, 1.0,
+                "{preset:?} popover border_width"
+            );
+            assert!(
+                popover_m
+                    .border_color
+                    .is_some_and(|c| colors_close(c, surface.border)),
+                "{preset:?} popover border_color"
+            );
+
+            // Floating/control surface.border against page, card, and recessed.
+            for (name, bg) in [
+                ("page", k.c.page),
+                ("surface.card", surface.card),
+                ("surface.recessed", surface.recessed),
+            ] {
+                let border_over_bg = composite_srgb_over(surface.border, bg);
+                let ratio = wcag_contrast_ratio(border_over_bg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} surface.border over {name} must be >= 3.0:1, got {ratio:.2}:1"
+                );
+            }
+
+            // Modal dialog border rendered on surface.card must achieve >= 3.0:1 against
+            // both surface.card and the scrim-composited backdrop.
+            let scrim_page = composite_srgb_over(surface.scrim, k.c.page);
+            let rendered_modal_border = composite_srgb_over(surface.modal_border, surface.card);
+            let modal_vs_card = wcag_contrast_ratio(rendered_modal_border, surface.card);
+            let modal_vs_scrim = wcag_contrast_ratio(rendered_modal_border, scrim_page);
+            assert!(
+                modal_vs_card >= 3.0 && modal_vs_scrim >= 3.0,
+                "{preset:?} modal_border must be >= 3.0:1 against both card ({modal_vs_card:.2}:1) and scrim ({modal_vs_scrim:.2}:1)"
+            );
+
+            // Shared tonal button skins: 1.0 px ring >= 3.0:1 and text >= 4.5:1.
+            let sec_skin = crate::ui::surface::secondary_skin(&k, surface.card);
+            let (sec_w, sec_ring) = sec_skin.ring.expect("secondary_skin must have ring");
+            assert_eq!(sec_w, 1.0);
+            let sec_ring_ratio =
+                wcag_contrast_ratio(composite_srgb_over(sec_ring, surface.card), surface.card);
+            assert!(
+                sec_ring_ratio >= 3.0,
+                "{preset:?} secondary_skin ring over surface.card must be >= 3.0:1, got {sec_ring_ratio:.2}:1"
+            );
+            let sec_text_ratio = wcag_contrast_ratio(
+                composite_srgb_over(sec_skin.ink, sec_skin.fill),
+                sec_skin.fill,
+            );
+            assert!(
+                sec_text_ratio >= 4.5,
+                "{preset:?} secondary_skin text must be >= 4.5:1, got {sec_text_ratio:.2}:1"
+            );
+
+            let d_soft = crate::ui::surface::danger_soft_skin(&k, surface.card);
+            let (d_w, d_ring) = d_soft.ring.expect("danger_soft_skin must have ring");
+            assert_eq!(d_w, 1.0);
+            assert!(colors_close(d_ring, k.c.danger.border));
+            let d_ring_ratio =
+                wcag_contrast_ratio(composite_srgb_over(d_ring, surface.card), surface.card);
+            assert!(
+                d_ring_ratio >= 3.0,
+                "{preset:?} danger_soft_skin ring over surface.card must be >= 3.0:1, got {d_ring_ratio:.2}:1"
+            );
+
+            let err_bg = crate::ui::surface::error_banner_fill(&k);
+            let err_action = crate::ui::surface::error_banner_action_skin(&k, err_bg);
+            let (err_w, err_ring) = err_action
+                .ring
+                .expect("error_banner_action_skin must have ring");
+            assert_eq!(err_w, 1.0);
+            assert!(colors_close(err_ring, k.c.danger.border));
+            let err_ring_ratio = wcag_contrast_ratio(composite_srgb_over(err_ring, err_bg), err_bg);
+            assert!(
+                err_ring_ratio >= 3.0,
+                "{preset:?} error_banner_action_skin ring over err_bg must be >= 3.0:1, got {err_ring_ratio:.2}:1"
+            );
+
+            // Empty secondary button and folded indicator pill.
+            let empty_sec_fill = crate::ui::surface::empty_secondary_fill(&k);
+            let empty_sec_border_ratio =
+                wcag_contrast_ratio(composite_srgb_over(ctrl_border, k.c.page), k.c.page);
+            assert!(
+                empty_sec_border_ratio >= 3.0,
+                "{preset:?} empty_secondary_button border must be >= 3.0:1, got {empty_sec_border_ratio:.2}:1"
+            );
+            assert!(
+                wcag_contrast_ratio(
+                    composite_srgb_over(k.c.text_base, empty_sec_fill),
+                    empty_sec_fill,
+                ) >= 4.5
+            );
+
+            let pill_bg = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.09 } else { 0.06 }),
+                k.c.page,
+            );
+            let pill_border_ratio =
+                wcag_contrast_ratio(composite_srgb_over(ctrl_border, k.c.page), k.c.page);
+            assert!(
+                pill_border_ratio >= 3.0,
+                "{preset:?} folded_indicator_pill border must be >= 3.0:1, got {pill_border_ratio:.2}:1"
+            );
+            let pill_text_ratio =
+                wcag_contrast_ratio(composite_srgb_over(k.c.text_muted, pill_bg), pill_bg);
+            assert!(
+                pill_text_ratio >= 4.5,
+                "{preset:?} folded_indicator_pill text must be >= 4.5:1, got {pill_text_ratio:.2}:1"
+            );
+
+            // Region container borders: TOC, split_fallback_notice, diff_frame.
+            let toc_surface = composite_srgb_over(
+                k.alpha(k.c.text_base, if k.dark { 0.045 } else { 0.025 }),
+                k.c.page,
+            );
+            let toc_border_ratio =
+                wcag_contrast_ratio(composite_srgb_over(ctrl_border, toc_surface), toc_surface);
+            assert!(
+                toc_border_ratio >= 3.0,
+                "{preset:?} TOC border must be >= 3.0:1, got {toc_border_ratio:.2}:1"
+            );
+
+            let warn_bg = composite_srgb_over(k.c.warning.bg, k.c.page);
+            let warn_border_page =
+                wcag_contrast_ratio(composite_srgb_over(k.c.warning.border, k.c.page), k.c.page);
+            let warn_border_bg =
+                wcag_contrast_ratio(composite_srgb_over(k.c.warning.border, warn_bg), warn_bg);
+            assert!(
+                warn_border_page >= 3.0 && warn_border_bg >= 3.0,
+                "{preset:?} split_fallback_notice warning.border must be >= 3.0:1, got {warn_border_page:.2}:1 (page) / {warn_border_bg:.2}:1 (bg)"
+            );
+
+            // Open GFM alert picker headers: 1.0 px accent border, no heavy tint, full title_fg chevron.
+            for alert in crate::rich_md::AlertKind::ALL {
+                let (accent, bg, title_fg) = crate::ui::preview::alert_palette(alert, &k);
+                let eff_bg = composite_srgb_over(bg, k.c.page);
+                let title_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(title_fg, eff_bg), eff_bg);
+                let chevron_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(title_fg, eff_bg), eff_bg);
+                let open_border_ratio =
+                    wcag_contrast_ratio(composite_srgb_over(accent, eff_bg), eff_bg);
+                assert!(
+                    title_ratio >= 4.5,
+                    "{preset:?} open alert {alert:?} title must be >= 4.5:1, got {title_ratio:.2}:1"
+                );
+                assert!(
+                    chevron_ratio >= 3.0,
+                    "{preset:?} open alert {alert:?} chevron must be >= 3.0:1, got {chevron_ratio:.2}:1"
+                );
+                assert!(
+                    open_border_ratio >= 3.0,
+                    "{preset:?} open alert {alert:?} border must be >= 3.0:1, got {open_border_ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_controls_and_open_alert_headers_apply_wcag_borders() {
+        // 1. Empty secondary buttons render 1.0 px control_border.
+        let rt = empty_runtime();
+        let k_light = kit(false);
+        let expected_border = crate::ui::control_border(&k_light);
+        for key in ["open-folder-button", "new-document"] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.border_color
+                    .is_some_and(|c| colors_close(c, expected_border)),
+                "{key} must render control_border, got {:?}",
+                info.border_color
+            );
+        }
+
+        // 2. Settings unfocused inputs render 1.0 px control_border and upgrade on focus.
+        let mut rt = runtime();
+        click(&mut rt, "settings-button");
+        click(&mut rt, "settings-nav-general");
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(crate::settings::AttachmentFolderMode::Subfolder);
+        });
+        rt.frame(1.0 / 60.0);
+        let subfolder_unfocused = element_info(&rt, "attachment-subfolder-input");
+        assert!(
+            subfolder_unfocused
+                .border_color
+                .is_some_and(|c| colors_close(c, expected_border)),
+            "unfocused attachment-subfolder-input must render control_border, got {:?}",
+            subfolder_unfocused.border_color
+        );
+        rt.update(|_, tx| tx.focus("attachment-subfolder-input", true));
+        rt.frame(1.0 / 60.0);
+        let subfolder_focused = element_info(&rt, "attachment-subfolder-input");
+        assert!(
+            subfolder_focused
+                .border_color
+                .is_some_and(|c| colors_close(c, k_light.c.border_focus)),
+            "focused attachment-subfolder-input must render border_focus, got {:?}",
+            subfolder_focused.border_color
+        );
+
+        // 3. Open GFM alert header renders 1.0 px accent border without heavy fill.
+        let mut rt = runtime_with_markdown("> [!NOTE]\n> Sample alert body.\n");
+        let block_id = rt
+            .state
+            .active_document()
+            .and_then(|d| d.blocks.id_at(0))
+            .expect("alert block id");
+        let header_key = format!("alert-header-{block_id}");
+        click(&mut rt, &header_key);
+        rt.frame(1.0 / 60.0);
+        let (accent, _, _) =
+            crate::ui::preview::alert_palette(crate::rich_md::AlertKind::Note, &k_light);
+        let header_info = element_info(&rt, &header_key);
+        assert!(
+            header_info
+                .border_color
+                .is_some_and(|c| colors_close(c, accent)),
+            "open alert header must render 1.0 px accent border, got {:?}",
+            header_info.border_color
+        );
+        assert!(
+            header_info.fill.a <= 0.08,
+            "open alert header must not apply heavy translucent fill, got {:?}",
+            header_info.fill
+        );
     }
 
     fn composite_srgb_over(fg: Color, bg: Color) -> Color {
@@ -55726,7 +56001,11 @@ Second body.
             assert!(contrast(k.c.text_base, empty_sec) >= 4.5);
             assert!(contrast(surface.primary_fg, surface.primary_bg) >= 4.5);
 
-            assert!(sec_skin.ring.is_none());
+            assert!(
+                sec_skin.ring.is_some_and(
+                    |(w, c)| w == 1.0 && colors_close(c, crate::ui::control_border(&k))
+                )
+            );
             assert!(contrast(sec_skin.ink, sec_skin.fill) >= 4.5);
             assert!(contrast(sec_skin.ink, rune_kit::over(sec_skin.hover, sec_skin.fill)) >= 4.5);
             assert!(
@@ -55736,10 +56015,20 @@ Second body.
                 ) >= 4.5
             );
 
-            assert!(d_soft.ring.is_none());
+            assert!(
+                d_soft
+                    .ring
+                    .is_some_and(|(w, c)| w == 1.0 && colors_close(c, k.c.danger.border))
+            );
             assert!(contrast(d_soft.ink, d_soft.fill) >= 4.5);
             assert!(contrast(d_soft.ink, rune_kit::over(d_soft.hover, d_soft.fill)) >= 4.5);
             assert!(contrast(d_soft.ink, rune_kit::over(d_soft.pressed, d_soft.fill)) >= 4.5);
+
+            assert!(
+                err_action
+                    .ring
+                    .is_some_and(|(w, c)| w == 1.0 && colors_close(c, k.c.danger.border))
+            );
 
             assert!(d_ghost.ring.is_none());
             assert!(contrast(d_ghost.ink, surface.card) >= 4.5);

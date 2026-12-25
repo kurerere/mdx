@@ -21,6 +21,8 @@ pub(crate) const CONFIRM_MAX_VISIBLE_FILES: usize = 4;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SurfaceTokens {
     pub(crate) card: Color,
+    pub(crate) border: Color,
+    pub(crate) modal_border: Color,
     pub(crate) scrim: Color,
     pub(crate) primary_bg: Color,
     pub(crate) primary_fg: Color,
@@ -143,8 +145,17 @@ pub(crate) fn surface_tokens(k: &Kit) -> SurfaceTokens {
             },
         ]
     };
+    let border = crate::ui::control_border(k);
+    let modal_border = match preset {
+        ThemePreset::Light => rune_kit::over(k.alpha(k.c.text_base, 0.82), card),
+        ThemePreset::Sepia => rune_kit::over(k.alpha(k.c.text_base, 0.86), card),
+        ThemePreset::SolarizedLight => rune_kit::over(k.alpha(k.c.text_base, 0.90), card),
+        ThemePreset::Dark | ThemePreset::Nord | ThemePreset::SolarizedDark => border,
+    };
     SurfaceTokens {
         card,
+        border,
+        modal_border,
         scrim: Color::BLACK.alpha(scrim_alpha),
         primary_bg,
         primary_fg,
@@ -167,6 +178,7 @@ pub(crate) fn apply_modal_shadows(mut el: El, surface: SurfaceTokens) -> El {
 }
 
 pub(crate) fn apply_floating_shadows(mut el: El, surface: SurfaceTokens) -> El {
+    el = el.border(1.0, surface.border);
     for sh in surface.floating_shadows {
         el = el.box_shadow(sh);
     }
@@ -233,7 +245,7 @@ pub(crate) fn secondary_skin(k: &Kit, base: Color) -> ButtonSkin {
     };
     ButtonSkin::for_variant(k, ButtonVariant::Neutral)
         .fill(fill)
-        .ring(None)
+        .ring(Some((1.0, crate::ui::control_border(k))))
         .ink(k.c.text_base)
         .icon(k.c.text_base)
         .hover(hover)
@@ -281,7 +293,7 @@ pub(crate) fn danger_soft_skin(k: &Kit, base: Color) -> ButtonSkin {
     };
     ButtonSkin::for_variant(k, ButtonVariant::Danger)
         .fill(fill)
-        .ring(None)
+        .ring(Some((1.0, k.c.danger.border)))
         .ink(fg)
         .icon(fg)
         .hover(hover)
@@ -326,7 +338,7 @@ pub(crate) fn error_banner_action_skin(k: &Kit, banner_bg: Color) -> ButtonSkin 
     };
     ButtonSkin::for_variant(k, ButtonVariant::Danger)
         .fill(fill)
-        .ring(None)
+        .ring(Some((1.0, k.c.danger.border)))
         .ink(fg)
         .icon(fg)
         .hover(hover)
@@ -578,6 +590,7 @@ pub(crate) fn build_alert_modal(
             .min_h(0.0)
             .radius(CONFIRM_DIALOG_RADIUS)
             .fill(surface.card)
+            .border(1.0, surface.modal_border)
             .token_motion(k.motion.overlay),
         surface,
     );
@@ -709,6 +722,7 @@ pub(crate) fn build_standard_modal(
             .min_h(0.0)
             .radius(CONFIRM_DIALOG_RADIUS)
             .fill(surface.card)
+            .border(1.0, surface.modal_border)
             .token_motion(k.motion.overlay),
         surface,
     );
@@ -752,6 +766,7 @@ pub(crate) fn build_custom_modal(
         .min_h(0.0)
         .radius(CONFIRM_DIALOG_RADIUS)
         .fill(surface.card)
+        .border(1.0, surface.modal_border)
         .token_motion(k.motion.overlay);
     if let Some(h) = height {
         shell = shell.h(h);
