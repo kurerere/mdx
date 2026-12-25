@@ -55872,4 +55872,444 @@ Second body.
         rt.frame(1.0 / 60.0);
         assert!(rt.state.command_palette.is_none());
     }
+
+    fn assert_fold_caches_match_fresh_rebuild(doc: &mut OpenDocument, label: &str) {
+        let got_folded = doc.folded_blocks.clone();
+        let got_visible = doc.cached_visible_blocks.clone();
+        let got_b2v = doc.cached_block_to_visible.clone();
+        let got_heights = doc.cached_row_heights.clone();
+        let got_offsets = doc.cached_row_offsets.clone();
+
+        doc.rebuild_visible_rows(false);
+
+        assert_eq!(
+            got_folded, doc.folded_blocks,
+            "{label}: folded_blocks mismatch"
+        );
+        assert_eq!(
+            got_visible, doc.cached_visible_blocks,
+            "{label}: cached_visible_blocks mismatch"
+        );
+        assert_eq!(
+            got_b2v, doc.cached_block_to_visible,
+            "{label}: cached_block_to_visible mismatch"
+        );
+        assert_eq!(
+            got_heights, doc.cached_row_heights,
+            "{label}: cached_row_heights mismatch"
+        );
+        assert_eq!(
+            got_offsets, doc.cached_row_offsets,
+            "{label}: cached_row_offsets mismatch"
+        );
+    }
+
+    #[test]
+    fn fold_aware_incremental_metadata_structural_edits_and_undo_redo() {
+        let md = "\
+# Folded Section
+
+Hidden paragraph 1.
+
+Hidden paragraph 2.
+
+# Active Section
+
+Alpha Beta
+
+- First item
+- Second item
+
+# Trailing Section
+
+Trailing body.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("fold-incremental.md"));
+        let folded_h1_id = doc.blocks.id_at(0).unwrap();
+        assert!(doc.toggle_fold_block(folded_h1_id));
+        assert_eq!(doc.visible_row_count(), 7);
+
+        let full_before = doc.full_block_metadata_compute_count;
+        let all_heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+        // 1. Enter split on "Alpha Beta" (block 4) in unfolded section -> Splice (+1 visible row).
+        let para_idx = 4;
+        let para_id = doc.blocks.id_at(para_idx).unwrap();
+        doc.focus_rich_block(para_id, Some(5));
+        let tok = doc.begin_splice_history(para_idx, para_idx + 1);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(para_idx) {
+            edit.text = "Alpha".to_owned();
+            edit.anchor = 5;
+            edit.focus = 5;
+        }
+        let split_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            para_idx + 1,
+            EditorBlock::Rich {
+                id: split_id,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new(" Beta"),
+            },
+        );
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok, para_idx + 2);
+
+        assert_eq!(
+            doc.full_block_metadata_compute_count, full_before,
+            "Enter split while another heading is folded must stay incremental"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before,
+            "Enter split while folded must not call all_row_heights_with_layout"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Enter split");
+
+        // 2. Tab indent on "- Second item" (block 7) -> Sparse.
+        let list_idx = 7;
+        let list_id = doc.blocks.id_at(list_idx).unwrap();
+        let snap = doc.snapshot_block_for_history(list_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+            *kind = kind.with_list_level(1);
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+
+        assert_eq!(
+            doc.full_block_metadata_compute_count, full_before,
+            "Tab indent while another heading is folded must stay incremental"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Tab indent");
+
+        // 3. Shift+Tab outdent on block 7 -> Sparse.
+        let snap2 = doc.snapshot_block_for_history(list_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+            *kind = kind.with_list_level(0);
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap2, false);
+
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Shift+Tab outdent");
+
+        // 4. Backspace merge of split block back into "Alpha" -> Splice (-1 visible row).
+        let tok_merge = doc.begin_splice_history(para_idx, para_idx + 2);
+        let _removed = doc.blocks.remove_block_taking(para_idx + 1);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(para_idx) {
+            edit.text = "Alpha Beta".to_owned();
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok_merge, para_idx + 1);
+
+        assert_eq!(
+            doc.full_block_metadata_compute_count, full_before,
+            "Backspace merge while another heading is folded must stay incremental"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Backspace merge");
+
+        // 5. Undo and Redo all structural edits while folded.
+        let mut tx = Tx::default();
+        for step in 0..4 {
+            assert!(doc.apply_undo(&mut tx), "undo step {step} should succeed");
+            assert_eq!(
+                doc.full_block_metadata_compute_count, full_before,
+                "undo step {step} must stay incremental while folded"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                all_heights_before
+            );
+            assert_fold_caches_match_fresh_rebuild(&mut doc, &format!("after undo {step}"));
+        }
+        for step in 0..4 {
+            assert!(doc.apply_redo(&mut tx), "redo step {step} should succeed");
+            assert_eq!(
+                doc.full_block_metadata_compute_count, full_before,
+                "redo step {step} must stay incremental while folded"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                all_heights_before
+            );
+            assert_fold_caches_match_fresh_rebuild(&mut doc, &format!("after redo {step}"));
+        }
+    }
+
+    #[test]
+    fn fold_aware_incremental_metadata_fold_structure_changes_match_full_rebuild() {
+        let md = "\
+# Section 1
+
+Body 1A.
+
+Body 1B.
+
+## Subheading
+
+Sub body.
+
+# Section 2
+
+- Parent item
+  - Child item
+- Sibling item
+
+Trailing paragraph.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("fold-structure.md"));
+        let h1_id = doc.blocks.id_at(0).unwrap();
+        let list_parent_id = doc.blocks.id_at(6).unwrap();
+        assert!(doc.toggle_fold_block(h1_id));
+        assert!(doc.toggle_fold_block(list_parent_id));
+
+        let full_before = doc.full_block_metadata_compute_count;
+
+        // 1. Cleanly hidden splice inside folded heading (# Section 1): insert a paragraph at block 2.
+        let hidden_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            2,
+            EditorBlock::Rich {
+                id: hidden_id,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new("Inserted hidden paragraph."),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after cleanly hidden splice");
+
+        // 2. Sparse edit indenting "- Sibling item" right after folded "- Parent item":
+        //    must detect list fold boundary change and rebuild visible rows once.
+        let sibling_idx = doc
+            .blocks
+            .position_by_id(doc.blocks.id_at(9).unwrap())
+            .unwrap();
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(sibling_idx) {
+            *kind = kind.with_list_level(1);
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            doc.visible_index_for_block(sibling_idx),
+            None,
+            "indented sibling right after folded list must become hidden"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after indenting list sibling");
+
+        // 3. Sparse heading level change on "# Section 2" (block 6) -> H2, which is now nested
+        //    under folded "# Section 1" and becomes hidden!
+        let h2_idx = 6;
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(h2_idx) {
+            *kind = RichBlockKind::Heading(2);
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            doc.visible_index_for_block(h2_idx),
+            None,
+            "demoting # Section 2 to ## under folded # Section 1 must hide it"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after heading level change");
+
+        // 4. Splice deleting folded "# Section 1" (block 0): must prune folded_blocks and reveal
+        //    all blocks except the still-folded list parent's children.
+        doc.blocks.remove_block(0);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert!(!doc.is_block_folded(h1_id));
+        assert!(doc.is_block_folded(list_parent_id));
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after deleting folded heading");
+    }
+
+    #[test]
+    fn fold_aware_single_pass_layout_in_sync_layout_metrics_and_full_fallback() {
+        let mut md = String::from("# Folded Huge Section\n\n");
+        for i in 0..80 {
+            md.push_str(&format!("Hidden paragraph {i} with enough words.\n\n"));
+        }
+        md.push_str("# Visible Section\n\n");
+        for i in 0..10 {
+            md.push_str(&format!("Visible paragraph {i}.\n\n"));
+        }
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("single-pass-layout.md"));
+        let folded_h1_id = doc.blocks.id_at(0).unwrap();
+        assert!(doc.toggle_fold_block(folded_h1_id));
+        let vis_count = doc.visible_row_count();
+        assert_eq!(vis_count, 12);
+        assert!(doc.blocks.len() > 90);
+
+        // 1. sync_layout_metrics while folded: zero all_row_heights_with_layout calls,
+        //    and exactly `vis_count` slot height estimates.
+        let all_before = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let slot_before =
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread();
+        assert!(doc.sync_layout_metrics(1.25, crate::settings::ProseWidth::Wide, 1.8));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread() - all_before,
+            0,
+            "sync_layout_metrics while folded must not call all_row_heights_with_layout"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread()
+                - slot_before,
+            vis_count,
+            "sync_layout_metrics while folded must estimate height once per visible block only"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after sync_layout_metrics");
+
+        // 2. Full metadata fallback while folded: zero all_row_heights_with_layout calls,
+        //    and exactly `vis_count` slot height estimates.
+        doc.cached_ordered_nums.clear();
+        let full_before = doc.full_block_metadata_compute_count;
+        let all_before = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let slot_before =
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before + 1);
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread() - all_before,
+            0,
+            "full metadata fallback while folded must not call all_row_heights_with_layout"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread()
+                - slot_before,
+            vis_count,
+            "full metadata fallback while folded must estimate height once per visible block only"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after full metadata fallback");
+    }
+
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn benchmark_fold_aware_structural_edits_large_document() {
+        let mut md = String::new();
+        for s in 0..30 {
+            md.push_str(&format!("# Section {s}\n\n"));
+            for p in 0..100 {
+                md.push_str(&format!(
+                    "Paragraph {s}.{p} with realistic markdown content for benchmarking.\n\n"
+                ));
+            }
+        }
+        md.push_str("# Active Section\n\nAlpha Beta\n\n- List item 1\n- List item 2\n");
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("bench-folded.md"));
+        let total_blocks = doc.blocks.len();
+        assert!(total_blocks > 3000);
+
+        // Fold the first 20 sections (~2000 hidden blocks).
+        let to_fold: Vec<u64> = doc
+            .cached_headings
+            .iter()
+            .take(20)
+            .map(|h| h.block_id)
+            .collect();
+        for id in to_fold {
+            assert!(doc.toggle_fold_block(id));
+        }
+
+        let para_idx = total_blocks - 3;
+        let list_idx = total_blocks - 1;
+        let list_id = doc.blocks.id_at(list_idx).unwrap();
+        let full_before = doc.full_block_metadata_compute_count;
+        let all_before = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+        let t0 = std::time::Instant::now();
+        let iters = 50;
+        let mut tx = Tx::default();
+        for _ in 0..iters {
+            // Enter split (Splice +1)
+            let tok = doc.begin_splice_history(para_idx, para_idx + 1);
+            let split_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                para_idx + 1,
+                EditorBlock::Rich {
+                    id: split_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Split tail"),
+                },
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, para_idx + 2);
+
+            // Undo (Splice -1)
+            assert!(doc.apply_undo(&mut tx));
+
+            // Tab indent (Sparse)
+            let snap = doc.snapshot_block_for_history(list_id);
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+                *kind = kind.with_list_level(1);
+            }
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.record_block_history(snap, false);
+
+            // Undo (Sparse)
+            assert!(doc.apply_undo(&mut tx));
+        }
+        let folded_elapsed = t0.elapsed();
+
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_before
+        );
+
+        // Measure unfolded incremental baseline on the same document for comparison.
+        assert!(doc.unfold_all());
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let tok = doc.begin_splice_history(para_idx, para_idx + 1);
+            let split_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                para_idx + 1,
+                EditorBlock::Rich {
+                    id: split_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Split tail"),
+                },
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, para_idx + 2);
+            assert!(doc.apply_undo(&mut tx));
+
+            let snap = doc.snapshot_block_for_history(list_id);
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+                *kind = kind.with_list_level(1);
+            }
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.record_block_history(snap, false);
+            assert!(doc.apply_undo(&mut tx));
+        }
+        let unfolded_elapsed = t1.elapsed();
+
+        eprintln!(
+            "fold_aware_structural_edits_large_document: blocks={total_blocks}, folded={:.3} ms/op, unfolded={:.3} ms/op ({}x4 ops)",
+            folded_elapsed.as_secs_f64() * 1000.0 / (iters as f64 * 4.0),
+            unfolded_elapsed.as_secs_f64() * 1000.0 / (iters as f64 * 4.0),
+            iters,
+        );
+    }
 }

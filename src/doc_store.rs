@@ -30,6 +30,7 @@ pub(crate) const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 thread_local! {
     static RECORD_PARSE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
     static RECORD_ALL_ROW_HEIGHTS_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+    static RECORD_SLOT_HEIGHT_ESTIMATES_ON_THREAD: Cell<usize> = const { Cell::new(0) };
     static RECORD_CANONICAL_SERIALIZE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -41,6 +42,11 @@ pub(crate) fn block_store_parse_count_on_current_thread() -> usize {
 #[cfg(test)]
 pub(crate) fn block_store_all_row_heights_count_on_current_thread() -> usize {
     RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn block_store_slot_height_estimate_count_on_current_thread() -> usize {
+    RECORD_SLOT_HEIGHT_ESTIMATES_ON_THREAD.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -3274,6 +3280,8 @@ impl BlockStore {
         prose_width: crate::settings::ProseWidth,
         line_height: f32,
     ) -> f32 {
+        #[cfg(test)]
+        RECORD_SLOT_HEIGHT_ESTIMATES_ON_THREAD.with(|c| c.set(c.get() + 1));
         let Some(slot) = self.slots.get(idx) else {
             return 0.0;
         };
