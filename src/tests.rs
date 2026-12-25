@@ -55872,4 +55872,280 @@ Second body.
         rt.frame(1.0 / 60.0);
         assert!(rt.state.command_palette.is_none());
     }
+
+    #[test]
+    fn preview_single_block_edits_use_incremental_find_updates() {
+        let md = concat!(
+            "# Heading needle\n\n",
+            "- list item needle\n",
+            "- temp\n",
+            "- [ ] task item needle\n\n",
+            "alpha needle omega\n\n",
+            "extra paragraph 1 with needle\n\n",
+            "extra paragraph 2 with needle\n\n",
+            "extra paragraph 3 with needle\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        assert!(rt.state.auto_pair_enabled);
+
+        let (list_id, empty_list_id, task_id, para_id) = {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.len() >= 8);
+            (
+                doc.blocks.id_at(1).expect("list item block"),
+                doc.blocks.id_at(2).expect("empty list item block"),
+                doc.blocks.id_at(3).expect("task item block"),
+                doc.blocks.id_at(4).expect("paragraph block"),
+            )
+        };
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let verify_incremental =
+            |rt: &mut Runtime<State>, label: &str, action: &mut dyn FnMut(&mut Runtime<State>)| {
+                rt.update(|s, _| {
+                    let doc = open_document_mut(s);
+                    doc.reset_find_scan_counts();
+                    doc.blocks.reset_searchable_block_visit_count();
+                });
+                action(rt);
+                let (full_scans, visited, incremental_matches) = {
+                    let doc = open_document(&rt.state);
+                    (
+                        doc.full_find_scan_count(),
+                        doc.blocks.searchable_block_visit_count(),
+                        doc.find_replace.matches.clone(),
+                    )
+                };
+                assert_eq!(
+                    full_scans, 0,
+                    "{label} must not trigger full-document refresh_find_matches"
+                );
+                assert_eq!(
+                    visited, 1,
+                    "{label} must visit only the single edited block for Find"
+                );
+                rt.update(|s, _| {
+                    open_document_mut(s).refresh_find_matches();
+                });
+                assert_eq!(
+                    incremental_matches,
+                    open_document(&rt.state).find_replace.matches,
+                    "{label} incremental Find matches must match full rescan"
+                );
+            };
+
+        // 1. List indentation (Tab / Shift+Tab).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(list_id, Some(0));
+            tx.focus(format!("rich-block-{list_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "list indent Tab", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(1),
+            Some(1),
+            "Tab should indent list item"
+        );
+
+        // 2. Container stripping (Backspace at block start: unindent then strip bullet to paragraph).
+        verify_incremental(&mut rt, "container strip Backspace (unindent)", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(1),
+            Some(0),
+            "Backspace at start of nested list item should outdent"
+        );
+        verify_incremental(
+            &mut rt,
+            "container strip Backspace (to paragraph)",
+            &mut |rt| {
+                rt.key(KeyEvent {
+                    key: Key::Backspace,
+                    mods: Mods::default(),
+                });
+                rt.frame(0.0);
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(1),
+            None,
+            "Backspace at start of level-0 list item should strip container"
+        );
+
+        // 3. Empty list Enter exit (converts empty list item to paragraph in place).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let idx = doc
+                .blocks
+                .position_by_id(empty_list_id)
+                .expect("empty list idx");
+            if let Some(EditorBlock::Rich { kind, edit, .. }) = doc.blocks.materialize_mut(idx) {
+                assert!(kind.is_list(), "block 2 should be a list item");
+                edit.text.clear();
+                edit.anchor = 0;
+                edit.focus = 0;
+            }
+            doc.focus_rich_block(empty_list_id, Some(0));
+            tx.focus(format!("rich-block-{empty_list_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "empty list Enter exit", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(2),
+            None,
+            "Enter on empty list item should convert it to a paragraph"
+        );
+
+        // 4. Task checkbox toggle.
+        verify_incremental(&mut rt, "task checkbox toggle", &mut |rt| {
+            click(rt, &format!("task-check-{task_id}"));
+        });
+        let task_checked = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(
+                task_id,
+                open_document(&rt.state).focused_block,
+                |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { checked, .. },
+                        ..
+                    } => Some(*checked),
+                    _ => None,
+                },
+            )
+            .flatten();
+        assert_eq!(task_checked, Some(true), "checkbox click should check task");
+
+        // 5. Auto-pair insert & 6. Auto-pair backspace (shift match range forward then back).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(para_id, Some(0));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "auto-pair insert", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Text("(".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let after_insert = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph text after auto-pair insert");
+        assert_eq!(after_insert, "()alpha needle omega");
+
+        verify_incremental(&mut rt, "auto-pair backspace", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let after_backspace = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph text after auto-pair backspace");
+        assert_eq!(after_backspace, "alpha needle omega");
+
+        // Auto-pair selection wrap (wraps "needle" -> "(needle)").
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let idx = doc.blocks.position_by_id(para_id).expect("para idx");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx) {
+                edit.anchor = 6;
+                edit.focus = 12;
+                edit.focused = true;
+            }
+            doc.focused_block = Some(para_id);
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "auto-pair selection wrap", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Text("(".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let after_wrap = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph text after auto-pair wrap");
+        assert_eq!(after_wrap, "alpha (needle) omega");
+
+        // 7. Auto-pair closing delimiter skip with inline input rule (`needle`).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(para_id, Some(usize::MAX));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(0.0);
+        for ch in [" ", "`", "n", "e", "e", "d", "l", "e"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        verify_incremental(&mut rt, "auto-pair closing delimiter skip", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Text("`".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let (after_skip, has_code_mark) = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                let has_code = e
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == rune::Mark::Code && &e.text[m.range()] == "needle");
+                Some((e.text.clone(), has_code))
+            })
+            .flatten()
+            .expect("paragraph text after closing delimiter skip");
+        assert_eq!(after_skip, "alpha (needle) omega needle");
+        assert!(
+            has_code_mark,
+            "closing backtick skip-over should apply inline code mark"
+        );
+    }
 }
