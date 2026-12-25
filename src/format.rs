@@ -1839,7 +1839,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         .layout_size("app")
         .unwrap_or([crate::DEFAULT_WINDOW_WIDTH, crate::DEFAULT_WINDOW_HEIGHT]);
     let link_input_w = {
-        let reserved_w = crate::ui::scaled_width(k, 210.0) + 48.0;
+        let reserved_w = crate::ui::scaled_width(k, 210.0) + 52.0;
         crate::ui::scaled_width(k, 210.0).min((win_w - reserved_w).max(160.0))
     };
 

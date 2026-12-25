@@ -24,6 +24,14 @@ pub(crate) fn accessible_input_shell_for(el: El, input_key: impl Into<String>, k
         .focus_ring_always()
 }
 
+pub(crate) fn apply_control_border(el: El, active: bool, active_width: f32, k: &Kit) -> El {
+    if active {
+        el.border(active_width, k.c.border_focus)
+    } else {
+        el.border(1.0, crate::ui::control_border(k))
+    }
+}
+
 pub(crate) fn accessible_button<M>(
     el: El,
     label: impl Into<String>,

@@ -421,7 +421,7 @@ pub(crate) fn split_fallback_notice(
             .py(8.0)
             .radius(8.0)
             .fill(c.warning.bg)
-            .border(1.0, k.alpha(c.warning.fg, 0.22)),
+            .border(1.0, c.warning.border),
     )
 }
 
@@ -2121,19 +2121,22 @@ pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: 
     k.metrics.dialog = Some(DialogMetrics {
         radius: 12.0,
         fill: Some(surface.card),
-        border_width: 0.0,
+        border_width: 1.0,
+        border_color: Some(surface.modal_border),
         ..DialogMetrics::kit(&k)
     });
     k.metrics.menu = Some(MenuMetrics {
         fill: Some(surface.card),
-        border_width: 0.0,
-        standard_inner_border: 0.0,
+        border_width: 1.0,
+        standard_inner_border: 1.0,
+        border_color: Some(surface.border),
         padding: 4.0,
         standard_padding: 4.0,
         ..MenuMetrics::kit(&k)
     });
     k.metrics.popover = Some(PopoverMetrics {
-        border_width: 0.0,
+        border_width: 1.0,
+        border_color: Some(surface.border),
         ..PopoverMetrics::kit(&k)
     });
     k.metrics.text_area = Some(TextAreaMetrics {
