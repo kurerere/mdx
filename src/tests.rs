@@ -54404,6 +54404,203 @@ Ending paragraph.
     }
 
     #[test]
+    fn preview_folding_cached_descendant_counts_nested_empty_edits_and_resets() {
+        let md = "\
+# H1 Outer
+
+Intro.
+
+## H2 Inner
+
+Inner body 1.
+
+### H3 Deep
+
+Deep body.
+
+## H2 Empty Sibling
+
+## H2 Trailing Body
+
+Body after empty sibling.
+
+# H1 Empty EOF
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("folded-counts.md"));
+        // Block layout:
+        // 0: # H1 Outer
+        // 1: Intro.
+        // 2: ## H2 Inner
+        // 3: Inner body 1.
+        // 4: ### H3 Deep
+        // 5: Deep body.
+        // 6: ## H2 Empty Sibling
+        // 7: ## H2 Trailing Body
+        // 8: Body after empty sibling.
+        // 9: # H1 Empty EOF
+        assert_eq!(doc.blocks.len(), 10);
+
+        let assert_parity = |doc: &OpenDocument| {
+            if doc.folded_blocks.is_empty() {
+                assert!(doc.cached_visible_folded_counts.is_empty());
+                for vis_idx in 0..doc.visible_row_count() {
+                    assert_eq!(doc.visible_folded_descendant_count_at(vis_idx), 0);
+                }
+            } else {
+                assert_eq!(
+                    doc.cached_visible_folded_counts.len(),
+                    doc.cached_visible_blocks.len()
+                );
+                for vis_idx in 0..doc.visible_row_count() {
+                    let block_idx = doc.visible_block_at(vis_idx).unwrap();
+                    let block_id = doc.blocks.id_at(block_idx).unwrap();
+                    let expected = if doc.is_block_folded(block_id) {
+                        doc.blocks.folded_descendant_count_at(block_idx)
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        doc.visible_folded_descendant_count_at(vis_idx),
+                        expected,
+                        "mismatch at vis_idx={vis_idx} block_idx={block_idx}"
+                    );
+                }
+            }
+            // Out-of-bounds lookup safely returns 0.
+            assert_eq!(
+                doc.visible_folded_descendant_count_at(doc.visible_row_count() + 10),
+                0
+            );
+        };
+
+        // Initially unfolded: cache is empty and lookups return 0.
+        assert_parity(&doc);
+
+        let h1_outer = doc.blocks.id_at(0).unwrap();
+        let h2_inner = doc.blocks.id_at(2).unwrap();
+        let h2_empty_sibling = doc.blocks.id_at(6).unwrap();
+        let h1_empty_eof = doc.blocks.id_at(9).unwrap();
+
+        // Empty folds: heading before sibling heading and heading at EOF store 0 and advance idx.
+        assert!(doc.toggle_fold_block(h2_empty_sibling));
+        assert!(doc.toggle_fold_block(h1_empty_eof));
+        assert_eq!(doc.cached_visible_blocks, (0..10).collect::<Vec<_>>());
+        assert_eq!(doc.cached_visible_folded_counts, vec![0; 10]);
+        assert_parity(&doc);
+
+        // Nested folds: fold inner H2 (hides blocks 3, 4, 5 -> count 3).
+        assert!(doc.toggle_fold_block(h2_inner));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![0, 0, 3, 0, 0, 0, 0]);
+        assert_parity(&doc);
+
+        // Fold outer H1 (hides blocks 1..9 -> count 8, swallowing folded H2 Inner & H2 Empty Sibling).
+        assert!(doc.toggle_fold_block(h1_outer));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 9]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![8, 0]);
+        assert_parity(&doc);
+
+        // Unfold outer H1: H2 Inner remains folded with count 3, empty folds remain 0.
+        assert!(doc.toggle_fold_block(h1_outer));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![0, 0, 3, 0, 0, 0, 0]);
+        assert_parity(&doc);
+
+        // Edits while folded: insert a new block inside H2 Trailing Body (at index 8)
+        // and refresh block metadata, then fold H1 Outer and verify count increased from 8 to 9.
+        let inserted_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            8,
+            EditorBlock::Rich {
+                id: inserted_id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit("Inserted body.", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.len(), 11);
+        assert_parity(&doc);
+
+        assert!(doc.toggle_fold_block(h1_outer));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 10]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![9, 0]);
+        assert_parity(&doc);
+
+        // Deleting a visible block after a folded section keeps counts accurate.
+        assert!(doc.delete_editor_block(10));
+        assert_eq!(doc.blocks.len(), 10);
+        assert_eq!(doc.cached_visible_blocks, vec![0]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![9]);
+        assert_parity(&doc);
+
+        // Unfold all resets cached_visible_folded_counts and returns 0 for all rows.
+        assert!(doc.unfold_all());
+        assert!(doc.folded_blocks.is_empty());
+        assert!(doc.cached_visible_blocks.is_empty());
+        assert!(doc.cached_visible_folded_counts.is_empty());
+        assert_parity(&doc);
+    }
+
+    #[test]
+    fn preview_folding_large_folded_document_render_benchmark() {
+        use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        let section_count = 40usize;
+        let paras_per_section = 400usize;
+        let mut md = String::with_capacity(section_count * paras_per_section * 32);
+        for s in 0..section_count {
+            md.push_str(&format!("# Section {s}\n\n"));
+            for p in 0..paras_per_section {
+                md.push_str(&format!("Body paragraph {s}.{p}.\n\n"));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("folded-bench.md"));
+            doc.fold_all();
+            assert_eq!(doc.visible_row_count(), section_count);
+            for vis_idx in 0..section_count {
+                let block_idx = doc.visible_block_at(vis_idx).unwrap();
+                assert_eq!(
+                    doc.visible_folded_descendant_count_at(vis_idx),
+                    doc.blocks.folded_descendant_count_at(block_idx)
+                );
+                assert_eq!(
+                    doc.visible_folded_descendant_count_at(vis_idx),
+                    paras_per_section
+                );
+            }
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+
+        // Prime initial layout frames and memo cache until steady state.
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+
+        reset_preview_row_build_counter();
+        let frames = 60usize;
+        let t_start = Instant::now();
+        for _ in 0..frames {
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        let elapsed = t_start.elapsed();
+        eprintln!(
+            "large folded document render benchmark ({section_count} folded headings x {paras_per_section} hidden blocks, {frames} frames): total={elapsed:?}, per_frame={:?}",
+            elapsed / frames as u32
+        );
+        assert_eq!(
+            preview_row_build_count(),
+            0,
+            "expected steady-state folded rows to hit row memoization"
+        );
+    }
+
+    #[test]
     fn preview_folding_nested_list_levels_bullet_numbered_task() {
         let md = "\
 - Bullet parent
