@@ -1245,29 +1245,34 @@ fn wrap_rich_container(
                 .gap(6.0);
             if !alert_join_prev {
                 let header_label = format!("{title} — {}", t.change_block_type);
-                let mut header_row = row()
-                    .key(format!("alert-header-{block_id}"))
-                    .center_y()
-                    .gap(6.0)
-                    .px(4.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .hover(k.alpha(accent, if k.dark { 0.16 } else { 0.10 }))
-                    .press(k.alpha(accent, if k.dark { 0.24 } else { 0.16 }))
-                    .child(icon(alert_icon(alert), 15.0).color(title_fg).a11y_hidden())
-                    .child(text(title).font(title_style).color(title_fg).a11y_hidden())
-                    .child(
-                        icon(&glyphs::CHEVRON_DOWN, 12.0)
-                            .color(k.alpha(title_fg, 0.78))
-                            .a11y_hidden(),
-                    );
+                let mut header_row = crate::ui::ensure_min_target(crate::ui::scaled_row_height(
+                    row().key(format!("alert-header-{block_id}")),
+                    k,
+                    24.0,
+                    2.0,
+                ))
+                .center_y()
+                .gap(6.0)
+                .px(4.0)
+                .radius(4.0)
+                .hover(k.alpha(accent, if k.dark { 0.16 } else { 0.10 }))
+                .press(k.alpha(accent, if k.dark { 0.24 } else { 0.16 }))
+                .child(icon(alert_icon(alert), 15.0).color(title_fg).a11y_hidden())
+                .child(text(title).font(title_style).color(title_fg).a11y_hidden())
+                .child(
+                    icon(&glyphs::CHEVRON_DOWN, 12.0)
+                        .color(k.alpha(title_fg, 0.78))
+                        .a11y_hidden(),
+                );
                 if alert_picker_here {
                     header_row = header_row.fill(k.alpha(accent, if k.dark { 0.22 } else { 0.14 }));
                 }
-                let header_btn = crate::ui::accessible_expandable_button(
+                let header_btn = crate::ui::accessible_popup_trigger(
                     header_row,
                     header_label,
                     alert_picker_here,
+                    Some("alert-picker-menu"),
+                    rune::HasPopup::Menu,
                     true,
                     k,
                     move |s: &mut State, tx: &mut Tx| {
@@ -1635,14 +1640,17 @@ pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     ));
 
     let menu_w = crate::ui::scaled_width(k, 168.0);
-    let menu = col()
-        .key("alert-picker-menu")
-        .w(menu_w)
-        .radius(9.0)
-        .clip_rounded(9.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
-        .child(list);
+    let menu = crate::ui::accessible_menu(
+        col()
+            .key("alert-picker-menu")
+            .w(menu_w)
+            .radius(9.0)
+            .clip_rounded(9.0)
+            .fill(c.bg_base)
+            .border(1.0, hairline)
+            .child(list),
+        t.change_block_type,
+    );
 
     let anchored = k
         .elevate(menu, &k.elevation.overlay)
@@ -3333,7 +3341,7 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
     let c = &k.c;
     let surface = k.alpha(c.text_base, if k.dark { 0.045 } else { 0.025 });
     let border = k.alpha(c.text_base, if k.dark { 0.12 } else { 0.09 });
-    let row_height = k.text_size(26.0).round();
+    let row_height = crate::ui::scaled_height(k, 26.0);
 
     let mut card = col()
         .key(format!("rich-toc-{block_id}"))
@@ -3364,7 +3372,7 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
         card = card.child(text(t.no_headings).font(k.ty.small).color(c.text_faint));
     } else {
         let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
-        for h in headings {
+        for (idx, h) in headings.iter().enumerate() {
             let indent = 6.0 + (h.level.saturating_sub(min_level) as f32) * 14.0;
             let key_for_state = h.key.clone();
             let key = h.key.clone();
@@ -3372,6 +3380,7 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
             let is_top = h.level == min_level;
             card = card.child(crate::ui::accessible_option_button(
                 row()
+                    .key(format!("rich-toc-{block_id}-item-{idx}"))
                     .w_full()
                     .min_h(row_height)
                     .pl(indent)
@@ -3949,33 +3958,37 @@ fn folded_indicator_pill(block_id: u64, folded_count: usize, lang: Language, k: 
     let c = &k.c;
     let label = crate::i18n::folded_blocks_label(lang, folded_count);
     let pill_bg = k.alpha(c.text_base, if k.dark { 0.09 } else { 0.06 });
-    accessible_button(
-        ensure_min_target(
-            row()
-                .key(format!("block-folded-pill-{block_id}"))
-                .px(6.0)
-                .py(1.0)
-                .center()
-                .radius(4.0)
-                .fill(pill_bg)
-                .hover(c.hover)
-                .press(c.pressed)
-                .help(label.clone())
-                .child(
-                    text("⋯")
-                        .font(k.text(TextStyle::new(11.0, 600.0).lh(14.0)))
-                        .color(c.text_muted)
-                        .a11y_hidden(),
-                ),
+    accessible_disclosure_button(
+        accessible_button(
+            ensure_min_target(
+                row()
+                    .key(format!("block-folded-pill-{block_id}"))
+                    .px(6.0)
+                    .py(1.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(pill_bg)
+                    .hover(c.hover)
+                    .press(c.pressed)
+                    .help(label.clone())
+                    .child(
+                        text("⋯")
+                            .font(k.text(TextStyle::new(11.0, 600.0).lh(14.0)))
+                            .color(c.text_muted)
+                            .a11y_hidden(),
+                    ),
+            ),
+            label,
+            true,
+            k,
+            move |s: &mut State| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.toggle_fold_block(block_id);
+                }
+            },
         ),
-        label,
-        true,
-        k,
-        move |s: &mut State| {
-            if let Some(doc) = s.active_document_mut() {
-                doc.toggle_fold_block(block_id);
-            }
-        },
+        false,
+        None,
     )
 }
 
@@ -6969,6 +6982,154 @@ mod wikilink_autocomplete_key_tests {
         assert_eq!(
             state.active_document().unwrap().markdown_text().trim(),
             "See [[Alpha]]"
+        );
+    }
+
+    fn find_a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|v| v.as_array())
+            .and_then(|children| children.iter().find_map(|c| find_a11y_node(c, key)))
+    }
+
+    fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+        node.get("states")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn alert_headers_and_inline_toc_preserve_min_target_size_across_text_scales() {
+        let md = "[TOC]\n\n# Alpha\n\n## Beta\n\n> [!NOTE]\n> Alert body.\n";
+        for (app_scale, system_scale, expected_effective) in [
+            (1.0_f32, 1.0_f32, 1.0_f32),
+            (0.75, 1.0, 0.75),
+            (0.75, 0.5, 0.5),
+        ] {
+            let mut rt = rune::Runtime::new(
+                State::default(),
+                crate::ui::view,
+                (1280.0, 820.0),
+                rune::Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.set_system_text_scale(system_scale);
+            rt.update(|s, _| {
+                s.appearance.language = Language::En;
+                s.appearance.text_scale = app_scale;
+                let mut doc = OpenDocument::file(md.to_owned(), std::path::PathBuf::from("a.md"));
+                doc.switch_to_preview();
+                doc.clear_editor_focus();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                (rt.state.effective_text_scale() - expected_effective).abs() < 1e-4,
+                "expected effective scale {expected_effective}, got {}",
+                rt.state.effective_text_scale()
+            );
+
+            let (toc_id, alert_id) = {
+                let doc = rt.state.active_document().expect("active doc");
+                let toc_id = doc.blocks.id_at(0).expect("toc block");
+                let alert_id = doc.blocks.id_at(3).expect("alert block");
+                (toc_id, alert_id)
+            };
+
+            let keys = [
+                format!("rich-toc-{toc_id}-item-0"),
+                format!("rich-toc-{toc_id}-item-1"),
+                format!("alert-header-{alert_id}"),
+            ];
+            for key in keys {
+                let info = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key.as_str()))
+                    .unwrap_or_else(|| panic!("missing {key} at scale {expected_effective}"));
+                assert!(
+                    info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                        && info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                    "{key} below 24px target size at scale {expected_effective}: {:?}",
+                    info.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alert_picker_and_folded_pill_emit_expected_aria_semantics() {
+        let md = "# Section\n\nParagraph inside section.\n\n> [!NOTE]\n> Alert body.\n";
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            crate::ui::view,
+            (1280.0, 820.0),
+            rune::Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(md.to_owned(), std::path::PathBuf::from("a.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (heading_id, alert_id) = {
+            let doc = rt.state.active_document().expect("active doc");
+            let heading_id = doc.blocks.id_at(0).expect("heading id");
+            let alert_id = doc.blocks.id_at(2).expect("alert block");
+            (heading_id, alert_id)
+        };
+
+        // 1. Alert header exposes collapsed and hasPopup="menu" when closed.
+        let header_key = format!("alert-header-{alert_id}");
+        let closed_tree = rt.accessibility_json();
+        let header_closed = find_a11y_node(&closed_tree, &header_key).expect("alert header");
+        assert_eq!(header_closed["role"], "button");
+        assert_eq!(header_closed["hasPopup"], "menu");
+        assert!(a11y_states(header_closed).contains(&"collapsed"));
+
+        // 2. Opening the alert picker sets expanded and mounts alert-picker-menu with role="menu".
+        rt.click(&header_key);
+        rt.frame(1.0 / 60.0);
+        let open_tree = rt.accessibility_json();
+        let header_open = find_a11y_node(&open_tree, &header_key).expect("open alert header");
+        assert!(a11y_states(header_open).contains(&"expanded"));
+        assert_eq!(header_open["hasPopup"], "menu");
+        assert_eq!(
+            header_open["controls"],
+            serde_json::json!(["alert-picker-menu"])
+        );
+        let menu = find_a11y_node(&open_tree, "alert-picker-menu").expect("alert-picker-menu");
+        assert_eq!(menu["role"], "menu");
+        assert_eq!(menu["name"], crate::i18n::EN.change_block_type);
+
+        // 3. Folding the heading exposes block-folded-pill-* with collapsed (expanded=false).
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.alert_picker = None;
+                doc.toggle_fold_block(heading_id);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let folded_tree = rt.accessibility_json();
+        let pill_key = format!("block-folded-pill-{heading_id}");
+        let pill = find_a11y_node(&folded_tree, &pill_key).expect("block-folded-pill");
+        assert_eq!(pill["role"], "button");
+        assert!(
+            a11y_states(pill).contains(&"collapsed"),
+            "folded pill must expose collapsed state (expanded=false), got {pill}"
         );
     }
 }

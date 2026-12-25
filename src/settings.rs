@@ -1340,6 +1340,7 @@ pub struct SettingsDialogState {
     pub shortcut_error: Option<ShortcutRecordingError>,
     pub custom_dict_input: TextEdit,
     pub attachment_subfolder_edit: TextEdit,
+    pub attachment_subfolder_notice: Option<String>,
 }
 
 impl Default for SettingsDialogState {
@@ -1353,6 +1354,7 @@ impl Default for SettingsDialogState {
             shortcut_error: None,
             custom_dict_input: TextEdit::default(),
             attachment_subfolder_edit: TextEdit::new(DEFAULT_ATTACHMENT_SUBFOLDER),
+            attachment_subfolder_notice: None,
         }
     }
 }
@@ -3009,7 +3011,15 @@ pub fn settings_dialog(
                 auto_update_links,
             );
             let attachment_mode = s.attachments.folder_mode;
-            let mut attachment_mode_buttons = row().w_full().flex_wrap().center_y().gap(6.0);
+            let mut attachment_mode_buttons = crate::ui::accessible_radio_group(
+                row()
+                    .key("attachment-mode-group")
+                    .w_full()
+                    .flex_wrap()
+                    .center_y()
+                    .gap(6.0),
+                t.attachment_folder,
+            );
             for (mode, key_name, label) in [
                 (
                     AttachmentFolderMode::SameFolder,
@@ -3100,19 +3110,21 @@ pub fn settings_dialog(
                         if let Some(dialog) = &mut s.settings {
                             dialog.attachment_subfolder_edit.focused = focused;
                             if !focused && dialog.attachment_subfolder_edit.text != sanitized {
-                                dialog.attachment_subfolder_edit.text = sanitized;
+                                dialog.attachment_subfolder_edit.text = sanitized.clone();
                                 let len = dialog.attachment_subfolder_edit.text.len();
                                 dialog.attachment_subfolder_edit.anchor = len;
                                 dialog.attachment_subfolder_edit.focus = len;
+                                dialog.attachment_subfolder_notice = Some(sanitized);
                             }
                         }
                     })
                     .on_input_change(|s: &mut State, _| {
-                        let raw = s
-                            .settings
-                            .as_ref()
-                            .map(|d| d.attachment_subfolder_edit.text.clone())
-                            .unwrap_or_default();
+                        let raw = if let Some(dialog) = &mut s.settings {
+                            dialog.attachment_subfolder_notice = None;
+                            dialog.attachment_subfolder_edit.text.clone()
+                        } else {
+                            String::new()
+                        };
                         s.set_attachment_subfolder(&raw);
                     })
                     .on_input_key(|s: &mut State, ev, _| {
@@ -3121,10 +3133,11 @@ pub fn settings_dialog(
                             if let Some(dialog) = &mut s.settings
                                 && dialog.attachment_subfolder_edit.text != sanitized
                             {
-                                dialog.attachment_subfolder_edit.text = sanitized;
+                                dialog.attachment_subfolder_edit.text = sanitized.clone();
                                 let len = dialog.attachment_subfolder_edit.text.len();
                                 dialog.attachment_subfolder_edit.anchor = len;
                                 dialog.attachment_subfolder_edit.focus = len;
+                                dialog.attachment_subfolder_notice = Some(sanitized);
                             }
                             return true;
                         }
@@ -3134,26 +3147,42 @@ pub fn settings_dialog(
                         subfolder_input = subfolder_input.border(1.5, k.c.border_focus);
                     }
 
-                    attachments_group = attachments_group.child(
-                        col()
-                            .key("setting-attachment-subfolder")
-                            .w_full()
-                            .gap(6.0)
-                            .child(
-                                text(t.attachment_subfolder)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(subfolder_input)
-                            .child(
-                                text(t.attachment_subfolder_hint)
-                                    .key("attachment-subfolder-hint")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .wrap()
-                                    .w_full(),
-                            ),
+                    let mut subfolder_col = col()
+                        .key("setting-attachment-subfolder")
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text(t.attachment_subfolder)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(subfolder_input);
+                    if let Some(sanitized) = dialog.attachment_subfolder_notice.as_deref() {
+                        let notice = crate::i18n::attachment_subfolder_sanitized(lang, sanitized);
+                        subfolder_col = subfolder_col.child(crate::ui::status_region(
+                            row()
+                                .key("attachment-subfolder-status")
+                                .label(notice.clone())
+                                .w_full()
+                                .child(
+                                    text(notice)
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .wrap()
+                                        .w_full(),
+                                ),
+                        ));
+                    }
+                    subfolder_col = subfolder_col.child(
+                        text(t.attachment_subfolder_hint)
+                            .key("attachment-subfolder-hint")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
                     );
+
+                    attachments_group = attachments_group.child(subfolder_col);
                 }
                 AttachmentFolderMode::CustomFolder => {
                     let has_custom_folder = s.attachments.custom_folder.is_some();
@@ -4434,6 +4463,108 @@ mod tests {
         assert!(
             (max_kit.text_size(10.5) - base_kit.text_size(10.5) * TEXT_SCALE_MAX).abs() < 1e-4,
             "system active badge size should scale to 200% without capping"
+        );
+    }
+
+    fn find_a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|v| v.as_array())
+            .and_then(|children| children.iter().find_map(|c| find_a11y_node(c, key)))
+    }
+
+    #[test]
+    fn attachment_mode_radio_group_and_subfolder_sanitization_status_emit_a11y_semantics() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            crate::ui::view,
+            (1280.0, 820.0),
+            rune::Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.attachments.folder_mode = AttachmentFolderMode::Subfolder;
+            s.settings = Some(SettingsDialogState {
+                section: SettingsSection::General,
+                attachment_subfolder_edit: rune::TextEdit::new("assets"),
+                ..SettingsDialogState::default()
+            });
+        });
+        rt.frame(1.0 / 60.0);
+
+        let a11y = rt.accessibility_json();
+        let group =
+            find_a11y_node(&a11y, "attachment-mode-group").expect("attachment-mode-group node");
+        assert_eq!(group["role"], "radio-group");
+        assert_eq!(group["name"], crate::i18n::EN.attachment_folder);
+        assert!(
+            find_a11y_node(&a11y, "attachment-subfolder-status").is_none(),
+            "no sanitization notice should appear before an invalid path is submitted"
+        );
+
+        // Enter on an invalid path rewrites to sanitized fallback and emits role="status" without stealing focus.
+        rt.update(|s, tx| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.attachment_subfolder_edit = rune::TextEdit::new("../outside");
+                dialog.attachment_subfolder_edit.focused = true;
+            }
+            s.set_attachment_subfolder("../outside");
+            tx.focus("attachment-subfolder-input", true);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+
+        let enter_a11y = rt.accessibility_json();
+        let status = find_a11y_node(&enter_a11y, "attachment-subfolder-status")
+            .expect("attachment-subfolder-status after Enter");
+        assert_eq!(status["role"], "status");
+        assert_eq!(
+            status["name"],
+            crate::i18n::attachment_subfolder_sanitized(Language::En, DEFAULT_ATTACHMENT_SUBFOLDER)
+        );
+        let focused_after_enter = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key);
+        assert_eq!(
+            focused_after_enter.as_deref(),
+            Some("attachment-subfolder-input"),
+            "status announcement must not steal focus from attachment-subfolder-input"
+        );
+
+        // Blur on an invalid path also emits the localized role="status" announcement.
+        rt.update(|s, tx| {
+            if let Some(dialog) = &mut s.settings {
+                dialog.attachment_subfolder_notice = None;
+                dialog.attachment_subfolder_edit = rune::TextEdit::new("bad:dir");
+                dialog.attachment_subfolder_edit.focused = true;
+            }
+            s.set_attachment_subfolder("bad:dir");
+            tx.focus("attachment-subfolder-input", true);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| {
+            tx.focus("attachment-mode-subfolder", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let blur_a11y = rt.accessibility_json();
+        let blur_status = find_a11y_node(&blur_a11y, "attachment-subfolder-status")
+            .expect("attachment-subfolder-status after blur");
+        assert_eq!(blur_status["role"], "status");
+        assert_eq!(
+            blur_status["name"],
+            crate::i18n::attachment_subfolder_sanitized(Language::En, DEFAULT_ATTACHMENT_SUBFOLDER)
         );
     }
 }
