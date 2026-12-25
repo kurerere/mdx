@@ -8793,6 +8793,7 @@ impl State {
                 .expanded_tags
                 .insert(normalized_tag.to_owned());
         }
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn toggle_tag_sort_order(&mut self) {
@@ -8800,6 +8801,7 @@ impl State {
             crate::wikilink::TagSortOrder::NameAsc => crate::wikilink::TagSortOrder::CountDesc,
             crate::wikilink::TagSortOrder::CountDesc => crate::wikilink::TagSortOrder::NameAsc,
         };
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn search_by_tag(&mut self, display_tag: &str, tx: &mut Tx) {
@@ -9295,7 +9297,7 @@ impl State {
                         continue;
                     }
                     let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_full_scan_retiring(
+                        let (applied, retired) = s.folder_tree.link_index.apply_full_scan_retiring(
                             root,
                             root_canonical,
                             index_gen,
@@ -9304,7 +9306,11 @@ impl State {
                             backlinks,
                             file_tags,
                             truncated,
-                        )
+                        );
+                        if applied {
+                            s.folder_tree.rebuild_flat_tag_rows();
+                        }
+                        (applied, retired)
                     });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -9329,16 +9335,21 @@ impl State {
                         continue;
                     }
                     let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_file_refresh_retiring(
-                            &root,
-                            index_gen,
-                            note,
-                            removed_path,
-                            removed_canonical,
-                            links,
-                            backlinks,
-                            tags,
-                        )
+                        let (applied, retired) =
+                            s.folder_tree.link_index.apply_file_refresh_retiring(
+                                &root,
+                                index_gen,
+                                note,
+                                removed_path,
+                                removed_canonical,
+                                links,
+                                backlinks,
+                                tags,
+                            );
+                        if applied {
+                            s.folder_tree.rebuild_flat_tag_rows();
+                        }
+                        (applied, retired)
                     });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);

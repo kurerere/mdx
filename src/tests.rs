@@ -47672,6 +47672,308 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn benchmark_tags_sidebar_typing_frames_1000_tags_5000_notes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let active_path = root.join("Active.md");
+        std::fs::write(&active_path, "# Active Note\n\nTyping benchmark.\n").unwrap();
+        let active_canon =
+            std::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+
+        let mut notes = Vec::with_capacity(5_000);
+        let mut file_tags = std::collections::HashMap::with_capacity(5_000);
+        for i in 0..5_000usize {
+            let rel = format!("notes/note-{i:04}.md");
+            let path = root.join(&rel);
+            let canon = path.clone();
+            let stem = format!("note-{i:04}");
+            let rel_stem = format!("notes/{stem}");
+            notes.push(crate::wikilink::WorkspaceNote {
+                path,
+                canonical_path: canon.clone(),
+                relative_path: rel.clone(),
+                stem: stem.clone(),
+                relative_stem: rel_stem.clone(),
+                stem_lower: stem,
+                relative_stem_lower: rel_stem,
+                relative_path_lower: rel,
+            });
+            let tag_idx = i % 1_000;
+            let group = tag_idx / 10;
+            let leaf = tag_idx % 10;
+            let (norm, disp) = if leaf == 0 {
+                (format!("topic-{group:03}"), format!("Topic-{group:03}"))
+            } else {
+                (
+                    format!("topic-{group:03}/sub-{leaf}"),
+                    format!("Topic-{group:03}/Sub-{leaf}"),
+                )
+            };
+            file_tags.insert(
+                canon,
+                vec![crate::wikilink::TagOccurrence {
+                    normalized: norm,
+                    display: disp,
+                    line_number: 1,
+                    byte_offset: 0,
+                    byte_end: 16,
+                    snippet: format!("Tag occurrence in note {i:04}"),
+                }],
+            );
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.link_index.root = Some(root.clone());
+            s.folder_tree.link_index.loaded = true;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.rev = 1;
+            s.folder_tree.link_index.notes = notes;
+            s.folder_tree.link_index.file_tags = file_tags;
+            s.folder_tree.link_index.rebuild_tags();
+            s.folder_tree.rebuild_flat_tag_rows();
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file_with_canonical_path(
+                    "# Active Note\n\nTyping benchmark.\n".to_owned(),
+                    active_path.clone(),
+                    Some(active_canon.clone()),
+                    1.0,
+                ),
+            )];
+            s.active = 0;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Tags;
+        });
+        assert_eq!(rt.state.folder_tree.link_index.total_unique_tags, 1_000);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let frames = 30usize;
+        let start = std::time::Instant::now();
+        for step in 0..frames {
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.edit.insert(if step % 2 == 0 { "a" } else { " " });
+                }
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let elapsed = start.elapsed();
+        let per_frame_ms = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+        eprintln!(
+            "tags_sidebar_typing_frames_1000_tags_5000_notes: {frames} frames in {:.2} ms ({per_frame_ms:.3} ms/frame)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn tags_panel_virtualizes_large_tree_and_memos_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let active_path = root.join("Active.md");
+        std::fs::write(&active_path, "# Active\n\nBody.\n").unwrap();
+        let active_canon =
+            std::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+
+        let mut notes = Vec::with_capacity(550);
+        let mut file_tags = std::collections::HashMap::with_capacity(550);
+        // Create 520 root tags; tag-000 has a nested child + direct notes, and tag-519 has
+        // 4 notes so CountDesc brings it to the top.
+        for i in 0..520usize {
+            let rel = format!("note-{i:03}.md");
+            let path = root.join(&rel);
+            let canon = path.clone();
+            let stem = format!("note-{i:03}");
+            notes.push(crate::wikilink::WorkspaceNote {
+                path,
+                canonical_path: canon.clone(),
+                relative_path: rel.clone(),
+                stem: stem.clone(),
+                relative_stem: stem.clone(),
+                stem_lower: stem.clone(),
+                relative_stem_lower: stem,
+                relative_path_lower: rel,
+            });
+            let mut tags = vec![crate::wikilink::TagOccurrence {
+                normalized: format!("tag-{i:03}"),
+                display: format!("Tag-{i:03}"),
+                line_number: 1,
+                byte_offset: 0,
+                byte_end: 8,
+                snippet: format!("Snippet for tag-{i:03}"),
+            }];
+            if i == 0 {
+                tags.push(crate::wikilink::TagOccurrence {
+                    normalized: "tag-000/child".to_owned(),
+                    display: "Tag-000/Child".to_owned(),
+                    line_number: 2,
+                    byte_offset: 10,
+                    byte_end: 24,
+                    snippet: "Nested child snippet".to_owned(),
+                });
+            }
+            file_tags.insert(canon, tags);
+        }
+        // Add 3 extra notes tagged with `tag-519` so it sorts first under CountDesc.
+        for extra in 0..3usize {
+            let rel = format!("popular-{extra}.md");
+            let path = root.join(&rel);
+            let canon = path.clone();
+            let stem = format!("popular-{extra}");
+            notes.push(crate::wikilink::WorkspaceNote {
+                path,
+                canonical_path: canon.clone(),
+                relative_path: rel.clone(),
+                stem: stem.clone(),
+                relative_stem: stem.clone(),
+                stem_lower: stem.clone(),
+                relative_stem_lower: stem,
+                relative_path_lower: rel,
+            });
+            file_tags.insert(
+                canon,
+                vec![crate::wikilink::TagOccurrence {
+                    normalized: "tag-519".to_owned(),
+                    display: "Tag-519".to_owned(),
+                    line_number: 1,
+                    byte_offset: 0,
+                    byte_end: 8,
+                    snippet: format!("Popular snippet #{extra}"),
+                }],
+            );
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.link_index.root = Some(root.clone());
+            s.folder_tree.link_index.loaded = true;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.rev = 1;
+            s.folder_tree.link_index.notes = notes;
+            s.folder_tree.link_index.file_tags = file_tags;
+            s.folder_tree.link_index.rebuild_tags();
+            s.folder_tree.rebuild_flat_tag_rows();
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file_with_canonical_path(
+                    "# Active\n\nBody.\n".to_owned(),
+                    active_path.clone(),
+                    Some(active_canon.clone()),
+                    1.0,
+                ),
+            )];
+            s.active = 0;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Tags;
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Virtualizes 520+ tags so only visible + overscan rows mount.
+        let mounted_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("tag-row-wrap-"))
+            })
+            .count();
+        assert!(
+            mounted_rows > 0 && mounted_rows < 500,
+            "tags panel should virtualize 520 tags, got {mounted_rows}"
+        );
+        assert!(rt.find("tag-row-wrap-tag-000").is_some());
+        assert!(rt.find("tag-row-tag-000").is_some());
+        assert!(rt.find("tag-search-tag-000").is_some());
+        assert!(rt.find("tags-count").is_some());
+
+        // 2. Unrelated editing frames rebuild zero tag rows.
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.insert("\nMore prose.\n");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let edit_rebuilds = tags_panel_rebuild_count();
+        assert_eq!(
+            edit_rebuilds, 0,
+            "unrelated editing frame should rebuild 0 tag rows, got {edit_rebuilds}"
+        );
+
+        // 3. Expanding a tag rebuilds only visible rows and shows child tag + direct note.
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            s.toggle_tag_expanded("tag-000");
+        });
+        rt.frame(1.0 / 60.0);
+        let expand_rebuilds = tags_panel_rebuild_count();
+        assert!(
+            expand_rebuilds > 0 && expand_rebuilds < 500,
+            "toggling tag expansion should rebuild only visible rows, got {expand_rebuilds}"
+        );
+        assert!(rt.find("tag-row-tag-000--child").is_some());
+        assert!(rt.find("tag-note-tag-000-0").is_some());
+
+        // 4. Toggling sort order to CountDesc rebuilds only visible rows and promotes `tag-519`.
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            s.toggle_tag_sort_order();
+        });
+        rt.frame(1.0 / 60.0);
+        let sort_rebuilds = tags_panel_rebuild_count();
+        assert!(
+            sort_rebuilds > 0 && sort_rebuilds < 500,
+            "toggling tag sort order should rebuild only visible rows, got {sort_rebuilds}"
+        );
+        assert!(
+            rt.find("tag-row-tag-519").is_some(),
+            "expected highest-count tag-519 to appear at top under CountDesc"
+        );
+
+        // 5. Removing an expanded tag during a link_index refresh drops stale rows cleanly
+        // and rebuilds only visible rows.
+        rt.update(|s, _| {
+            s.toggle_tag_sort_order(); // back to NameAsc so tag-000 is at top
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.expanded_tags.contains("tag-000"));
+        assert!(rt.find("tag-row-tag-000").is_some());
+
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            let note0 = root.join("note-000.md");
+            s.folder_tree.link_index.file_tags.remove(&note0);
+            s.folder_tree.link_index.rev = s.folder_tree.link_index.rev.wrapping_add(1);
+            s.folder_tree.link_index.rebuild_tags();
+            s.folder_tree.rebuild_flat_tag_rows();
+        });
+        rt.frame(1.0 / 60.0);
+        let refresh_rebuilds = tags_panel_rebuild_count();
+        assert!(
+            refresh_rebuilds > 0 && refresh_rebuilds < 500,
+            "link_index refresh should rebuild only visible rows, got {refresh_rebuilds}"
+        );
+        assert!(
+            rt.find("tag-row-tag-000").is_none(),
+            "removed expanded tag-000 should not render stale rows"
+        );
+        assert!(
+            rt.find("tag-note-tag-000-0").is_none(),
+            "removed expanded tag-000 note should not render stale rows"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wikilink_open_link_rejects_symlink_escape_without_creating_external_files() {

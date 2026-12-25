@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app::State;
-use crate::wikilink::{TagSortOrder, WorkspaceLinkIndex};
+use crate::wikilink::{TagSortOrder, TagTreeNode, WorkspaceLinkIndex};
 use crate::worker::{SingleThreadWorker, WorkerPolicy};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -91,6 +91,37 @@ pub(crate) struct FlatTreeRow {
     pub(crate) name: String,
     pub(crate) depth: usize,
     pub(crate) kind: FlatRowKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FlatTagRowKind {
+    Tag {
+        key_slug: String,
+        full_normalized: String,
+        segment: String,
+        full_display: String,
+        total_note_count: usize,
+        expanded: bool,
+    },
+    Note {
+        note_path: PathBuf,
+        note_name: String,
+        note_relative: String,
+        line_number: usize,
+        byte_offset: usize,
+        snippet: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlatTagRow {
+    pub(crate) key: String,
+    pub(crate) depth: usize,
+    pub(crate) kind: FlatTagRowKind,
+}
+
+fn tag_key_slug(normalized: &str) -> String {
+    normalized.replace('/', "--")
 }
 
 pub(crate) fn is_markdown_file(path: &Path) -> bool {
@@ -402,6 +433,8 @@ pub(crate) struct FolderTreeState {
     pub(crate) link_index: WorkspaceLinkIndex,
     pub(crate) expanded_tags: BTreeSet<String>,
     pub(crate) tag_sort: TagSortOrder,
+    pub(crate) flat_tag_rows: Vec<FlatTagRow>,
+    pub(crate) tag_rows_rev: u64,
     pub(crate) scan_gen: u64,
     pub(crate) file_index_rev: u64,
     pub(crate) tree_rev: u64,
@@ -427,6 +460,7 @@ impl FolderTreeState {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.file_index_rev = self.file_index_rev.wrapping_add(1);
         self.rebuild_flat_rows();
+        self.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn clear(&mut self) {
@@ -445,6 +479,8 @@ impl FolderTreeState {
         self.file_index_rev = self.file_index_rev.wrapping_add(1);
         self.flat_rows.clear();
         self.tree_rev = self.tree_rev.wrapping_add(1);
+        self.flat_tag_rows.clear();
+        self.tag_rows_rev = self.tag_rows_rev.wrapping_add(1);
     }
 
     pub(crate) fn toggle_show_all_files(&mut self) {
@@ -848,6 +884,94 @@ impl FolderTreeState {
         self.flatten_dir(root, 0, &mut visited_stack, &mut rows);
         self.flat_rows = rows;
         self.tree_rev = self.tree_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn rebuild_flat_tag_rows(&mut self) {
+        let mut rows = std::mem::take(&mut self.flat_tag_rows);
+        rows.clear();
+        if self.root.is_some() && !self.link_index.tag_tree.is_empty() {
+            Self::flatten_tag_nodes(
+                &self.link_index.tag_tree,
+                0,
+                self.tag_sort,
+                &self.expanded_tags,
+                &mut rows,
+            );
+        }
+        self.flat_tag_rows = rows;
+        self.tag_rows_rev = self.tag_rows_rev.wrapping_add(1);
+    }
+
+    fn flatten_tag_nodes(
+        nodes: &[TagTreeNode],
+        depth: usize,
+        sort: TagSortOrder,
+        expanded_tags: &BTreeSet<String>,
+        rows: &mut Vec<FlatTagRow>,
+    ) {
+        let push_node = |node: &TagTreeNode, rows: &mut Vec<FlatTagRow>| {
+            let key_slug = tag_key_slug(&node.full_normalized);
+            let expanded = expanded_tags.contains(&node.full_normalized);
+            rows.push(FlatTagRow {
+                key: format!("tag-row-wrap-{key_slug}"),
+                depth,
+                kind: FlatTagRowKind::Tag {
+                    key_slug: key_slug.clone(),
+                    full_normalized: node.full_normalized.clone(),
+                    segment: node.segment.clone(),
+                    full_display: node.full_display.clone(),
+                    total_note_count: node.total_note_count,
+                    expanded,
+                },
+            });
+            if expanded {
+                if !node.children.is_empty() {
+                    Self::flatten_tag_nodes(&node.children, depth + 1, sort, expanded_tags, rows);
+                }
+                for (idx, entry) in node.direct_notes.iter().enumerate() {
+                    rows.push(FlatTagRow {
+                        key: format!("tag-note-{key_slug}-{idx}"),
+                        depth: depth + 1,
+                        kind: FlatTagRowKind::Note {
+                            note_path: entry.note_path.clone(),
+                            note_name: entry.note_name.clone(),
+                            note_relative: entry.note_relative.clone(),
+                            line_number: entry.line_number,
+                            byte_offset: entry.byte_offset,
+                            snippet: entry.snippet.clone(),
+                        },
+                    });
+                }
+            }
+        };
+
+        match sort {
+            TagSortOrder::NameAsc => {
+                // `WorkspaceLinkIndex::rebuild_tags` already constructs `tag_tree` and every
+                // `children` slice in sorted `BTreeMap` (`NameAsc`) order.
+                for node in nodes {
+                    push_node(node, rows);
+                }
+            }
+            TagSortOrder::CountDesc => {
+                if nodes.len() <= 1 {
+                    for node in nodes {
+                        push_node(node, rows);
+                    }
+                    return;
+                }
+                let mut order: Vec<usize> = (0..nodes.len()).collect();
+                order.sort_by(|&a, &b| {
+                    nodes[b]
+                        .total_note_count
+                        .cmp(&nodes[a].total_note_count)
+                        .then_with(|| nodes[a].full_normalized.cmp(&nodes[b].full_normalized))
+                });
+                for idx in order {
+                    push_node(&nodes[idx], rows);
+                }
+            }
+        }
     }
 
     fn flatten_dir<'a>(

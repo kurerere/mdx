@@ -743,6 +743,7 @@ impl WorkspaceLinkIndex {
         self.tag_tree = roots.into_values().map(BuilderNode::into_tree).collect();
     }
 
+    #[cfg(test)]
     pub(crate) fn sorted_tag_tree(&self, sort: TagSortOrder) -> Vec<TagTreeNode> {
         fn sort_nodes(nodes: &mut [TagTreeNode], sort: TagSortOrder) {
             for node in nodes.iter_mut() {
