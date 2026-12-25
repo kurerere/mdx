@@ -50323,6 +50323,418 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn spellcheck_highlight_colors_meet_wcag_contrast_across_all_presets() {
+        for preset in settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            assert_eq!(
+                settings::ThemePreset::from_kit(&k),
+                preset,
+                "ThemePreset::from_kit must resolve {preset:?}"
+            );
+            let (bg, ring) = crate::spellcheck::spellcheck_highlight_colors(&k);
+            let eff_bg = composite_srgb_over(bg, k.c.page);
+
+            let ring_vs_page = wcag_contrast_ratio(composite_srgb_over(ring, k.c.page), k.c.page);
+            assert!(
+                ring_vs_page >= 3.0,
+                "{preset:?} spellcheck ring vs page must be >= 3.0:1, got {ring_vs_page:.2}:1"
+            );
+
+            let ring_vs_fill = wcag_contrast_ratio(composite_srgb_over(ring, eff_bg), eff_bg);
+            assert!(
+                ring_vs_fill >= 3.0,
+                "{preset:?} spellcheck ring vs blended fill must be >= 3.0:1, got {ring_vs_fill:.2}:1"
+            );
+
+            let text_vs_fill =
+                wcag_contrast_ratio(composite_srgb_over(k.c.text_base, eff_bg), eff_bg);
+            assert!(
+                text_vs_fill >= 4.5,
+                "{preset:?} body text over spellcheck fill must be >= 4.5:1, got {text_vs_fill:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn spellcheck_highlights_are_visually_distinct_from_find_pills_without_color() {
+        let k = kit(false);
+        let sample = "speling match";
+        let spell_range = 0..7;
+        let spell_hls = crate::spellcheck::spellcheck_highlights_for_ranges(
+            std::slice::from_ref(&spell_range),
+            sample,
+            &k,
+        );
+        let find_hls = crate::find_replace::highlights_for_ranges(
+            &[(8, 13, false), (8, 13, true)],
+            sample,
+            &k,
+        );
+        assert_eq!(spell_hls.len(), 1);
+        assert_eq!(find_hls.len(), 2);
+
+        let spell = &spell_hls[0];
+        let find_inactive = &find_hls[0];
+        let find_active = &find_hls[1];
+
+        // Non-color geometry: spellcheck uses a sharp-cornered (radius 0) thicker 2pt frame,
+        // while find-in-page uses rounded pills (radius 3) with no ring or a thin 1pt ring.
+        assert_eq!(spell.radius, crate::spellcheck::SPELLCHECK_CORNER_RADIUS);
+        assert_ne!(spell.radius, find_inactive.radius);
+        assert_ne!(spell.radius, find_active.radius);
+        let (_, spell_ring_w) = spell.ring.expect("spellcheck highlight must have a ring");
+        assert_eq!(spell_ring_w, crate::spellcheck::SPELLCHECK_RING_WIDTH);
+        assert!(find_inactive.ring.is_none());
+        let (_, find_active_ring_w) = find_active.ring.expect("active find match has a ring");
+        assert!(
+            spell_ring_w > find_active_ring_w,
+            "spellcheck ring ({spell_ring_w}) must be thicker than find active ring ({find_active_ring_w})"
+        );
+        assert_ne!(spell.pad, find_active.pad);
+        assert_ne!(spell.vpad, find_active.vpad);
+    }
+
+    #[test]
+    fn spellcheck_programmatic_descriptions_update_in_preview_and_source_for_en_and_zh() {
+        for lang in [crate::i18n::Language::En, crate::i18n::Language::Zh] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                let mut doc = OpenDocument::file(
+                    "Four typos: speling wrd teh mistke.\n".into(),
+                    PathBuf::from("a11y_spell_desc.md"),
+                );
+                doc.switch_to_preview();
+                doc.clear_editor_focus();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+            run_spellcheck_poll_until_done(&mut rt, 0.5);
+            rt.frame(0.0);
+
+            let bid = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("first block");
+            let block_key = format!("rich-block-{bid}");
+
+            // Unfocused rich block exposes capped misspelling summary (3 words + remainder 1).
+            let tree = rt.accessibility_json();
+            let block_node = find_a11y_node(&tree, &block_key).expect("unfocused rich block node");
+            let desc = block_node["description"]
+                .as_str()
+                .expect("unfocused rich block should expose misspelling description");
+            assert!(desc.contains("4"), "expected total count in {desc:?}");
+            assert!(
+                desc.contains("speling"),
+                "expected first preview word in {desc:?}"
+            );
+            assert!(
+                desc.contains("wrd"),
+                "expected second preview word in {desc:?}"
+            );
+            assert!(
+                desc.contains("teh"),
+                "expected third preview word in {desc:?}"
+            );
+            assert!(
+                !desc.contains("mistke"),
+                "4th word should be capped behind remainder count in {desc:?}"
+            );
+            match lang {
+                crate::i18n::Language::En => assert!(desc.contains("1 more"), "got {desc:?}"),
+                crate::i18n::Language::Zh => assert!(desc.contains("另有 1 处"), "got {desc:?}"),
+            }
+
+            // Focused rich block exposes the same localized misspelling description.
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                doc.focus_rich_block(bid, Some(12));
+                tx.focus(block_key.clone(), false);
+            });
+            rt.frame(0.0);
+            let focused_tree = rt.accessibility_json();
+            let focused_node =
+                find_a11y_node(&focused_tree, &block_key).expect("focused rich block node");
+            let focused_desc = focused_node["description"]
+                .as_str()
+                .expect("focused rich block should expose misspelling description");
+            assert_eq!(focused_desc, desc);
+
+            // Switch to Source mode: `input` combines base a11y description with misspelling summary.
+            rt.update(|s, _| {
+                open_document_mut(s).switch_to_source();
+            });
+            run_spellcheck_poll_until_done(&mut rt, 0.8);
+            rt.frame(0.0);
+            let source_tree = rt.accessibility_json();
+            let input_node = find_a11y_node(&source_tree, "input").expect("source input node");
+            let input_desc = input_node["description"]
+                .as_str()
+                .expect("source input should expose description");
+            let base_desc = crate::i18n::strings(lang).source_editor_a11y_description;
+            assert!(input_desc.contains(base_desc), "got {input_desc:?}");
+            assert!(input_desc.contains("speling"), "got {input_desc:?}");
+
+            // Ignore all four misspelled words: descriptions clear in both source and preview.
+            rt.update(|s, _| {
+                for w in ["speling", "wrd", "teh", "mistke"] {
+                    assert!(s.ignore_word_in_active_document(w));
+                }
+            });
+            run_spellcheck_poll_until_done(&mut rt, 1.1);
+            rt.frame(0.0);
+            let cleared_source_tree = rt.accessibility_json();
+            let cleared_input =
+                find_a11y_node(&cleared_source_tree, "input").expect("source input node");
+            assert_eq!(cleared_input["description"].as_str(), Some(base_desc));
+
+            rt.update(|s, _| {
+                open_document_mut(s).switch_to_preview();
+            });
+            run_spellcheck_poll_until_done(&mut rt, 1.4);
+            rt.frame(0.0);
+            let cleared_preview_tree = rt.accessibility_json();
+            let bid2 = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("first block");
+            let cleared_block =
+                find_a11y_node(&cleared_preview_tree, &format!("rich-block-{bid2}"))
+                    .expect("cleared rich block node");
+            assert!(
+                cleared_block["description"].is_null(),
+                "expected no misspelling description after ignoring all typos, got {:?}",
+                cleared_block["description"]
+            );
+        }
+    }
+
+    #[test]
+    fn spellcheck_live_status_regions_announce_menu_replacement_and_dictionary_actions_for_en_and_zh()
+     {
+        for lang in [crate::i18n::Language::En, crate::i18n::Language::Zh] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.json");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+                let mut doc = OpenDocument::file(
+                    "A speling mistake and zqxvjkplm.\n".into(),
+                    PathBuf::from("live_status.md"),
+                );
+                doc.switch_to_preview();
+                let bid = doc.blocks.id_at(0).expect("first block");
+                doc.focus_rich_block(bid, Some(4)); // inside "speling"
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+            run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+            // 1. Opening menu enters loading state -> `spellcheck-menu-status` announces loading.
+            let opened = dispatch_key(
+                &mut rt,
+                KeyEvent {
+                    key: Key::Function(10),
+                    mods: Mods {
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+            assert!(opened);
+            rt.frame(0.0);
+            let loading_tree = rt.accessibility_json();
+            let menu_status_loading = find_a11y_node(&loading_tree, "spellcheck-menu-status")
+                .expect("spellcheck-menu-status while loading");
+            assert_eq!(menu_status_loading["role"], "status");
+            assert_eq!(
+                menu_status_loading["name"].as_str(),
+                Some(crate::i18n::strings(lang).spellcheck_loading_suggestions)
+            );
+
+            // 2. Suggestions arrive -> same stable key updates in place with count.
+            rt.state.spellcheck_worker.flush();
+            rt.update(|s, tx| {
+                s.poll_spellcheck(tx.clock() + 0.5, tx);
+            });
+            rt.frame(0.0);
+            let ready_tree = rt.accessibility_json();
+            let menu_status_ready = find_a11y_node(&ready_tree, "spellcheck-menu-status")
+                .expect("spellcheck-menu-status after suggestions arrive");
+            assert_eq!(menu_status_ready["role"], "status");
+            let ready_name = menu_status_ready["name"]
+                .as_str()
+                .expect("suggestions ready status text");
+            assert!(ready_name.contains("speling"), "got {ready_name:?}");
+
+            // 3. Applying a suggestion updates `spellcheck-live-status`.
+            rt.update(|s, tx| {
+                assert!(s.apply_spellcheck_suggestion("spelling", tx));
+            });
+            rt.frame(0.0);
+            let replaced_tree = rt.accessibility_json();
+            let live_replaced = find_a11y_node(&replaced_tree, "spellcheck-live-status")
+                .expect("spellcheck-live-status after replacement");
+            assert_eq!(live_replaced["role"], "status");
+            let replaced_name = live_replaced["name"].as_str().expect("replaced status");
+            assert!(replaced_name.contains("speling"), "got {replaced_name:?}");
+            assert!(replaced_name.contains("spelling"), "got {replaced_name:?}");
+
+            // 4. Empty suggestions state on nonsense word updates `spellcheck-menu-status`.
+            run_spellcheck_poll_until_done(&mut rt, 0.8);
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                let bid = doc.blocks.id_at(0).expect("first block");
+                let offset = doc
+                    .blocks
+                    .with_block_by_id(bid, doc.focused_block, |b| {
+                        b.rich_edit().unwrap().text.find("zqxvjkplm").unwrap() + 2
+                    })
+                    .unwrap();
+                doc.focus_rich_block(bid, Some(offset));
+                assert!(s.open_spellcheck_menu_at_cursor(tx));
+            });
+            rt.state.spellcheck_worker.flush();
+            rt.update(|s, tx| {
+                s.poll_spellcheck(tx.clock() + 0.9, tx);
+            });
+            rt.frame(0.0);
+            let empty_tree = rt.accessibility_json();
+            let menu_status_empty = find_a11y_node(&empty_tree, "spellcheck-menu-status")
+                .expect("spellcheck-menu-status with no suggestions");
+            assert_eq!(menu_status_empty["role"], "status");
+            assert_eq!(
+                menu_status_empty["name"].as_str(),
+                Some(crate::i18n::spellcheck_no_suggestions_status(lang, "zqxvjkplm").as_str())
+            );
+            rt.update(|s, tx| {
+                s.dismiss_spellcheck_menu(tx);
+            });
+
+            // 5. Ignore in document updates `spellcheck-live-status`.
+            rt.update(|s, _| {
+                assert!(s.ignore_word_in_active_document("zqxvjkplm"));
+            });
+            rt.frame(0.0);
+            let ignored_tree = rt.accessibility_json();
+            let live_ignored = find_a11y_node(&ignored_tree, "spellcheck-live-status")
+                .expect("spellcheck-live-status after ignore");
+            assert_eq!(live_ignored["role"], "status");
+            assert_eq!(
+                live_ignored["name"].as_str(),
+                Some(
+                    crate::i18n::spellcheck_ignored_in_document_status(lang, "zqxvjkplm").as_str()
+                )
+            );
+
+            // 6. Settings custom dictionary add & remove update `custom-dict-status`.
+            rt.update(|s, _| {
+                s.open_settings();
+                if let Some(d) = &mut s.settings {
+                    d.section = settings::SettingsSection::General;
+                }
+                assert!(s.add_custom_dictionary_word("Quxblarg"));
+            });
+            rt.frame(0.0);
+            let added_tree = rt.accessibility_json();
+            let dict_added = find_a11y_node(&added_tree, "custom-dict-status")
+                .expect("custom-dict-status after add");
+            assert_eq!(dict_added["role"], "status");
+            assert_eq!(
+                dict_added["name"].as_str(),
+                Some(crate::i18n::spellcheck_added_to_dictionary_status(lang, "Quxblarg").as_str())
+            );
+
+            rt.update(|s, _| {
+                assert!(s.remove_custom_dictionary_word("Quxblarg"));
+            });
+            rt.frame(0.0);
+            let removed_tree = rt.accessibility_json();
+            let dict_removed = find_a11y_node(&removed_tree, "custom-dict-status")
+                .expect("custom-dict-status after remove");
+            assert_eq!(dict_removed["role"], "status");
+            assert_eq!(
+                dict_removed["name"].as_str(),
+                Some(
+                    crate::i18n::spellcheck_removed_from_dictionary_status(lang, "Quxblarg")
+                        .as_str()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn settings_custom_dictionary_remove_chip_moves_focus_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let mut rt = runtime();
+        rt.set_viewport((1200.0, 900.0), 1.0);
+        rt.update(|s, _| {
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            assert!(s.add_custom_dictionary_word("alpha"));
+            assert!(s.add_custom_dictionary_word("beta"));
+            assert!(s.add_custom_dictionary_word("gamma"));
+            s.open_settings();
+            if let Some(d) = &mut s.settings {
+                d.section = settings::SettingsSection::General;
+            }
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.custom_dictionary_words,
+            vec!["alpha", "beta", "gamma"]
+        );
+
+        let focused_key = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        let press_enter = |rt: &mut Runtime<State>| {
+            rt.key(Key::Enter.into());
+            rt.frame(0.0);
+        };
+
+        // 1. Removing chip 0 ("alpha") via keyboard moves focus to the next remaining chip at index 0 ("beta").
+        rt.update(|_, tx| tx.focus("custom-dict-remove-0", true));
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("custom-dict-remove-0"));
+        press_enter(&mut rt);
+        assert_eq!(rt.state.custom_dictionary_words, vec!["beta", "gamma"]);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("custom-dict-remove-0"),
+            "removing non-tail chip should focus next remaining chip remove button"
+        );
+
+        // 2. Removing the tail chip at index 1 ("gamma") via keyboard moves focus to previous chip index 0 ("beta").
+        rt.update(|_, tx| tx.focus("custom-dict-remove-1", true));
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("custom-dict-remove-1"));
+        press_enter(&mut rt);
+        assert_eq!(rt.state.custom_dictionary_words, vec!["beta"]);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("custom-dict-remove-0"),
+            "removing tail chip should focus previous remaining chip remove button"
+        );
+
+        // 3. Removing the final remaining chip ("beta") via keyboard moves focus to `custom-dict-input`.
+        press_enter(&mut rt);
+        assert!(rt.state.custom_dictionary_words.is_empty());
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("custom-dict-input"),
+            "removing final chip should focus custom-dict-input"
+        );
+    }
+
+    #[test]
     fn prose_width_propagates_to_tables_code_editors_mermaid_and_exports() {
         let mut md = String::from(
             "| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 | Col 6 |\n\
