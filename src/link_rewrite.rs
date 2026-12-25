@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -806,12 +807,82 @@ fn find_wikilink_target_range(
     Some((start, end))
 }
 
+pub(crate) struct RenameLookupIndex<'a> {
+    pre_rename_notes: &'a [WorkspaceNote],
+    pre_by_path: HashMap<PathBuf, usize>,
+    post_by_path: HashMap<PathBuf, &'a WorkspaceNote>,
+    renamed_by_old: HashMap<PathBuf, &'a RenamedFile>,
+    pre_by_rel_stem: HashMap<&'a str, usize>,
+    pre_by_rel_stem_lower: HashMap<&'a str, usize>,
+    pre_by_stem: HashMap<&'a str, usize>,
+    pre_by_stem_lower: HashMap<&'a str, usize>,
+    post_stem_counts: HashMap<&'a str, usize>,
+}
+
+impl<'a> RenameLookupIndex<'a> {
+    pub(crate) fn new(
+        pre_rename_notes: &'a [WorkspaceNote],
+        post_rename_notes: &'a [WorkspaceNote],
+        renamed_files: &'a [RenamedFile],
+    ) -> Self {
+        let pre_len = pre_rename_notes.len();
+        let mut pre_by_path = HashMap::with_capacity(pre_len);
+        let mut pre_by_rel_stem = HashMap::with_capacity(pre_len);
+        let mut pre_by_rel_stem_lower = HashMap::with_capacity(pre_len);
+        let mut pre_by_stem = HashMap::with_capacity(pre_len);
+        let mut pre_by_stem_lower = HashMap::with_capacity(pre_len);
+
+        for (idx, note) in pre_rename_notes.iter().enumerate() {
+            pre_by_path.insert(path_key(&note.path), idx);
+            pre_by_rel_stem
+                .entry(note.relative_stem.as_str())
+                .or_insert(idx);
+            pre_by_rel_stem_lower
+                .entry(note.relative_stem_lower.as_str())
+                .or_insert(idx);
+            pre_by_stem.entry(note.stem.as_str()).or_insert(idx);
+            pre_by_stem_lower
+                .entry(note.stem_lower.as_str())
+                .or_insert(idx);
+        }
+
+        let post_len = post_rename_notes.len();
+        let mut post_by_path = HashMap::with_capacity(post_len);
+        let mut post_stem_counts = HashMap::with_capacity(post_len);
+        for note in post_rename_notes {
+            post_by_path.insert(path_key(&note.path), note);
+            *post_stem_counts
+                .entry(note.stem_lower.as_str())
+                .or_insert(0) += 1;
+        }
+
+        let mut renamed_by_old = HashMap::with_capacity(renamed_files.len() * 2);
+        for rf in renamed_files {
+            renamed_by_old.insert(path_key(&rf.old_path), rf);
+            if let Some(oc) = rf.old_canonical.as_deref() {
+                renamed_by_old.insert(path_key(oc), rf);
+            }
+        }
+
+        Self {
+            pre_rename_notes,
+            pre_by_path,
+            post_by_path,
+            renamed_by_old,
+            pre_by_rel_stem,
+            pre_by_rel_stem_lower,
+            pre_by_stem,
+            pre_by_stem_lower,
+            post_stem_counts,
+        }
+    }
+}
+
 fn resolve_wikilink_pre_rename<'a>(
     raw_target: &str,
     source_old_dir: Option<&Path>,
     workspace_root: &Path,
-    pre_rename_notes: &'a [WorkspaceNote],
-    pre_by_path: &HashMap<PathBuf, usize>,
+    index: &RenameLookupIndex<'a>,
 ) -> Option<&'a WorkspaceNote> {
     let (target_part, _heading) = split_target_and_heading(raw_target);
     if target_part.is_empty() || !is_safe_relative_target(target_part) {
@@ -830,8 +901,8 @@ fn resolve_wikilink_pre_rename<'a>(
             candidates.push(dir.join(rel));
         }
         for cand in candidates {
-            if let Some(&idx) = pre_by_path.get(&path_key(&cand)) {
-                return pre_rename_notes.get(idx);
+            if let Some(&idx) = index.pre_by_path.get(&path_key(&cand)) {
+                return index.pre_rename_notes.get(idx);
             }
         }
         None
@@ -852,21 +923,20 @@ fn resolve_wikilink_pre_rename<'a>(
     // 3. Workspace note index lookup (exact relative_stem, case-insensitive relative_stem,
     //    exact stem, case-insensitive stem).
     let normalized = strip_markdown_ext(&target_part.replace('\\', "/"));
+    if let Some(&idx) = index.pre_by_rel_stem.get(normalized.as_str()) {
+        return index.pre_rename_notes.get(idx);
+    }
     let normalized_lower = normalized.to_lowercase();
-    pre_rename_notes
-        .iter()
-        .find(|n| n.relative_stem == normalized)
-        .or_else(|| {
-            pre_rename_notes
-                .iter()
-                .find(|n| n.relative_stem.to_lowercase() == normalized_lower)
-        })
-        .or_else(|| pre_rename_notes.iter().find(|n| n.stem == normalized))
-        .or_else(|| {
-            pre_rename_notes
-                .iter()
-                .find(|n| n.stem.to_lowercase() == normalized_lower)
-        })
+    if let Some(&idx) = index.pre_by_rel_stem_lower.get(normalized_lower.as_str()) {
+        return index.pre_rename_notes.get(idx);
+    }
+    if let Some(&idx) = index.pre_by_stem.get(normalized.as_str()) {
+        return index.pre_rename_notes.get(idx);
+    }
+    index
+        .pre_by_stem_lower
+        .get(normalized_lower.as_str())
+        .and_then(|&idx| index.pre_rename_notes.get(idx))
 }
 
 fn format_new_wikilink_target(
@@ -874,7 +944,7 @@ fn format_new_wikilink_target(
     new_note: &WorkspaceNote,
     source_new_dir: Option<&Path>,
     workspace_root: &Path,
-    post_rename_notes: &[WorkspaceNote],
+    index: &RenameLookupIndex<'_>,
 ) -> String {
     let had_path_sep = old_target.contains('/') || old_target.contains('\\');
     let had_ext = is_markdown_file(Path::new(old_target));
@@ -890,11 +960,11 @@ fn format_new_wikilink_target(
         // Bare stem or filename (e.g. `Note` or `Note.md`).
         // Prefer bare stem unless another note in the workspace shares the same stem
         // and this note is not resolved directly from `source_new_dir` or `workspace_root`.
-        let new_stem_lower = new_note.stem.to_lowercase();
-        let stem_count = post_rename_notes
-            .iter()
-            .filter(|n| n.stem.to_lowercase() == new_stem_lower)
-            .count();
+        let stem_count = index
+            .post_stem_counts
+            .get(new_note.stem_lower.as_str())
+            .copied()
+            .unwrap_or(0);
         let in_source_dir = source_new_dir.is_some_and(|dir| {
             new_note
                 .path
@@ -930,36 +1000,15 @@ fn format_new_wikilink_target(
     }
 }
 
-pub(crate) fn rewrite_markdown_links(
-    source: &str,
+pub(crate) fn rewrite_markdown_links_with_index<'s>(
+    source: &'s str,
     source_old_path: &Path,
     source_new_path: &Path,
     workspace_root: &Path,
-    pre_rename_notes: &[WorkspaceNote],
-    post_rename_notes: &[WorkspaceNote],
-    renamed_files: &[RenamedFile],
-) -> (String, usize) {
-    if source.is_empty() || !source.contains('[') || renamed_files.is_empty() {
-        return (source.to_owned(), 0);
-    }
-
-    let pre_by_path: HashMap<PathBuf, usize> = pre_rename_notes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (path_key(&n.path), i))
-        .collect();
-
-    let post_by_path: HashMap<PathBuf, &WorkspaceNote> = post_rename_notes
-        .iter()
-        .map(|n| (path_key(&n.path), n))
-        .collect();
-
-    let mut renamed_by_old: HashMap<PathBuf, &RenamedFile> = HashMap::new();
-    for rf in renamed_files {
-        renamed_by_old.insert(path_key(&rf.old_path), rf);
-        if let Some(oc) = rf.old_canonical.as_deref() {
-            renamed_by_old.insert(path_key(oc), rf);
-        }
+    index: &RenameLookupIndex<'_>,
+) -> (Cow<'s, str>, usize) {
+    if source.is_empty() || !source.contains('[') || index.renamed_by_old.is_empty() {
+        return (Cow::Borrowed(source), 0);
     }
 
     let source_old_dir = source_old_path.parent();
@@ -979,24 +1028,25 @@ pub(crate) fn rewrite_markdown_links(
                     continue;
                 };
                 let old_target = &source[t_start..t_end];
-                let Some(pre_note) = resolve_wikilink_pre_rename(
-                    old_target,
-                    source_old_dir,
-                    workspace_root,
-                    pre_rename_notes,
-                    &pre_by_path,
-                ) else {
+                let Some(pre_note) =
+                    resolve_wikilink_pre_rename(old_target, source_old_dir, workspace_root, index)
+                else {
                     continue;
                 };
-                let Some(renamed) = renamed_by_old
+                let Some(renamed) = index
+                    .renamed_by_old
                     .get(&path_key(&pre_note.path))
-                    .or_else(|| renamed_by_old.get(&path_key(&pre_note.canonical_path)))
+                    .or_else(|| {
+                        index
+                            .renamed_by_old
+                            .get(&path_key(&pre_note.canonical_path))
+                    })
                     .copied()
                 else {
                     continue;
                 };
                 let new_note_owned;
-                let new_note = match post_by_path.get(&path_key(&renamed.new_path)) {
+                let new_note = match index.post_by_path.get(&path_key(&renamed.new_path)) {
                     Some(n) => *n,
                     None => {
                         new_note_owned = build_workspace_note(
@@ -1015,7 +1065,7 @@ pub(crate) fn rewrite_markdown_links(
                     new_note,
                     source_new_dir,
                     workspace_root,
-                    post_rename_notes,
+                    index,
                 );
                 if new_target != old_target {
                     edits.push((t_start, t_end, new_target));
@@ -1051,7 +1101,8 @@ pub(crate) fn rewrite_markdown_links(
                     continue;
                 };
                 let resolved_old = lexically_normalize_path(&old_dir.join(rel_path));
-                let Some(renamed) = renamed_by_old.get(&path_key(&resolved_old)).copied() else {
+                let Some(renamed) = index.renamed_by_old.get(&path_key(&resolved_old)).copied()
+                else {
                     continue;
                 };
                 let Some(new_dir) = source_new_dir else {
@@ -1078,7 +1129,7 @@ pub(crate) fn rewrite_markdown_links(
     }
 
     if edits.is_empty() {
-        return (source.to_owned(), 0);
+        return (Cow::Borrowed(source), 0);
     }
 
     edits.sort_by_key(|(start, end, _)| (*start, *end));
@@ -1095,7 +1146,32 @@ pub(crate) fn rewrite_markdown_links(
         applied += 1;
     }
     out.push_str(&source[cursor..]);
-    (out, applied)
+    (Cow::Owned(out), applied)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rewrite_markdown_links(
+    source: &str,
+    source_old_path: &Path,
+    source_new_path: &Path,
+    workspace_root: &Path,
+    pre_rename_notes: &[WorkspaceNote],
+    post_rename_notes: &[WorkspaceNote],
+    renamed_files: &[RenamedFile],
+) -> (String, usize) {
+    if source.is_empty() || !source.contains('[') || renamed_files.is_empty() {
+        return (source.to_owned(), 0);
+    }
+
+    let index = RenameLookupIndex::new(pre_rename_notes, post_rename_notes, renamed_files);
+    let (rewritten, count) = rewrite_markdown_links_with_index(
+        source,
+        source_old_path,
+        source_new_path,
+        workspace_root,
+        &index,
+    );
+    (rewritten.into_owned(), count)
 }
 
 fn build_pre_and_post_notes(
@@ -1182,6 +1258,7 @@ fn execute_rename_rewrite(
     }
 
     let (pre_notes, post_notes) = build_pre_and_post_notes(&req.root, post_notes, &renamed_files);
+    let lookup_index = RenameLookupIndex::new(&pre_notes, &post_notes, &renamed_files);
 
     let mut renamed_by_new: HashMap<PathBuf, &RenamedFile> = HashMap::new();
     for rf in &renamed_files {
@@ -1221,7 +1298,7 @@ fn execute_rename_rewrite(
         let Ok(raw_bytes) = std::fs::read(&note.path) else {
             continue;
         };
-        let Ok(content) = String::from_utf8(raw_bytes.clone()) else {
+        let Ok(content) = std::str::from_utf8(&raw_bytes) else {
             // Skip binary / non-UTF-8 files.
             continue;
         };
@@ -1231,18 +1308,17 @@ fn execute_rename_rewrite(
             .or_else(|| renamed_by_new.get(&path_key(&note.canonical_path)))
             .map_or(note.path.as_path(), |rf| rf.old_path.as_path());
 
-        let (rewritten, count) = rewrite_markdown_links(
-            &content,
+        let (rewritten, count) = rewrite_markdown_links_with_index(
+            content,
             source_old_path,
             &note.path,
             &req.root,
-            &pre_notes,
-            &post_notes,
-            &renamed_files,
+            &lookup_index,
         );
-        if count == 0 || rewritten == content {
+        if count == 0 || rewritten.as_ref() == content {
             continue;
         }
+        let rewritten = rewritten.into_owned();
 
         // Verify modification time / size did not change concurrently before writing back.
         let current_meta = DiskMetadata::read_path(&note.path);
@@ -1284,18 +1360,17 @@ fn execute_rename_rewrite(
             })
             .map_or_else(|| tab.path.clone(), |rf| rf.old_path.clone());
 
-        let (rewritten, count) = rewrite_markdown_links(
+        let (rewritten, count) = rewrite_markdown_links_with_index(
             &tab.markdown_text,
             &source_old_path,
             &tab.path,
             &req.root,
-            &pre_notes,
-            &post_notes,
-            &renamed_files,
+            &lookup_index,
         );
-        if count == 0 || rewritten == tab.markdown_text {
+        if count == 0 || rewritten.as_ref() == tab.markdown_text {
             continue;
         }
+        let rewritten = rewritten.into_owned();
 
         let original_bytes = if !tab.is_dirty {
             std::fs::read(&tab.path)
@@ -1592,5 +1667,253 @@ Inline code `[[Note]]` and `[x](Note.md)` stay untouched.
         );
         assert_eq!(count, 2);
         assert_eq!(out, "[enc](New%20Note.md) and [ang](<New Note.md>)");
+    }
+
+    #[test]
+    fn preserves_first_match_tie_breaking_for_shared_and_case_insensitive_stems() {
+        let root = Path::new("/vault");
+        // Sorted by relative_path_lower then relative_path:
+        // 1. a/Guide.md (stem "Guide", stem_lower "guide")
+        // 2. b/guide.md (stem "guide", stem_lower "guide")
+        // 3. c/Guide.md (stem "Guide", stem_lower "guide")
+        // 4. d/Notes.md (relative_stem "d/Notes", relative_stem_lower "d/notes")
+        // 5. D/notes.md (relative_stem "D/notes", relative_stem_lower "d/notes")
+        let mut pre_notes = vec![
+            make_note(root, "index.md"),
+            make_note(root, "c/Guide.md"),
+            make_note(root, "a/Guide.md"),
+            make_note(root, "b/guide.md"),
+            make_note(root, "d/Notes.md"),
+            make_note(root, "D/notes.md"),
+        ];
+        sort_workspace_notes(&mut pre_notes);
+
+        // Verify sorted order puts a/Guide.md before b/guide.md before c/Guide.md,
+        // and D/notes.md ('D' < 'd' in ASCII) before d/Notes.md when relative_path_lower ties.
+        assert_eq!(pre_notes[0].relative_path, "a/Guide.md");
+        assert_eq!(pre_notes[1].relative_path, "b/guide.md");
+        assert_eq!(pre_notes[2].relative_path, "c/Guide.md");
+        assert_eq!(pre_notes[3].relative_path, "D/notes.md");
+        assert_eq!(pre_notes[4].relative_path, "d/Notes.md");
+
+        // Rename only the first-match winners (a/Guide.md, b/guide.md, D/notes.md, d/Notes.md)
+        // to distinct targets so we can observe which note each wikilink resolved to.
+        let renamed = vec![
+            RenamedFile {
+                old_path: root.join("a/Guide.md"),
+                new_path: root.join("a/GuideFirst.md"),
+                old_canonical: Some(root.join("a/Guide.md")),
+                new_canonical: Some(root.join("a/GuideFirst.md")),
+            },
+            RenamedFile {
+                old_path: root.join("b/guide.md"),
+                new_path: root.join("b/GuideLower.md"),
+                old_canonical: Some(root.join("b/guide.md")),
+                new_canonical: Some(root.join("b/GuideLower.md")),
+            },
+            RenamedFile {
+                old_path: root.join("D/notes.md"),
+                new_path: root.join("D/NotesFirst.md"),
+                old_canonical: Some(root.join("D/notes.md")),
+                new_canonical: Some(root.join("D/NotesFirst.md")),
+            },
+            RenamedFile {
+                old_path: root.join("d/Notes.md"),
+                new_path: root.join("d/NotesExact.md"),
+                old_canonical: Some(root.join("d/Notes.md")),
+                new_canonical: Some(root.join("d/NotesExact.md")),
+            },
+        ];
+
+        let mut post_notes = vec![
+            make_note(root, "index.md"),
+            make_note(root, "a/GuideFirst.md"),
+            make_note(root, "b/GuideLower.md"),
+            make_note(root, "c/Guide.md"),
+            make_note(root, "D/NotesFirst.md"),
+            make_note(root, "d/NotesExact.md"),
+        ];
+        sort_workspace_notes(&mut post_notes);
+
+        let index = RenameLookupIndex::new(&pre_notes, &post_notes, &renamed);
+        let src_path = root.join("index.md");
+
+        // Exact stem "Guide" -> first exact stem match is a/Guide.md -> GuideFirst
+        // Exact stem "guide" -> first exact stem match is b/guide.md -> GuideLower
+        // Case-insensitive stem "GUIDE" -> first stem_lower match is a/Guide.md -> GuideFirst
+        // Exact relative_stem "d/Notes" -> d/Notes.md -> d/NotesExact
+        // Case-insensitive relative_stem "D/NOTES" -> first relative_stem_lower match is D/notes.md -> D/NotesFirst
+        let src = "[[Guide]] [[guide]] [[GUIDE]] [[d/Notes]] [[D/NOTES]]";
+        let (out, count) =
+            rewrite_markdown_links_with_index(src, &src_path, &src_path, root, &index);
+        assert_eq!(count, 5);
+        assert_eq!(
+            out.as_ref(),
+            "[[GuideFirst]] [[GuideLower]] [[GuideFirst]] [[d/NotesExact]] [[D/NotesFirst]]"
+        );
+    }
+
+    #[test]
+    fn rewrite_with_index_borrows_unchanged_source_without_cloning() {
+        let root = Path::new("/vault");
+        let renamed = vec![RenamedFile {
+            old_path: root.join("Old.md"),
+            new_path: root.join("New.md"),
+            old_canonical: Some(root.join("Old.md")),
+            new_canonical: Some(root.join("New.md")),
+        }];
+        let pre_notes = vec![
+            make_note(root, "Index.md"),
+            make_note(root, "Old.md"),
+            make_note(root, "Other.md"),
+        ];
+        let post_notes = vec![
+            make_note(root, "Index.md"),
+            make_note(root, "New.md"),
+            make_note(root, "Other.md"),
+        ];
+        let index = RenameLookupIndex::new(&pre_notes, &post_notes, &renamed);
+        let src_path = root.join("Index.md");
+
+        let plain = "No brackets or links here.";
+        let (out_plain, count_plain) =
+            rewrite_markdown_links_with_index(plain, &src_path, &src_path, root, &index);
+        assert_eq!(count_plain, 0);
+        assert!(matches!(out_plain, Cow::Borrowed(_)));
+
+        let unrelated = "See [[Other]] and [ext](https://example.com).";
+        let (out_unrelated, count_unrelated) =
+            rewrite_markdown_links_with_index(unrelated, &src_path, &src_path, root, &index);
+        assert_eq!(count_unrelated, 0);
+        assert!(matches!(out_unrelated, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_rename_rewrite_5000_notes_shared_index_vs_per_file() {
+        use std::time::Instant;
+
+        struct SyntheticWorkspace {
+            root: PathBuf,
+            pre_notes: Vec<WorkspaceNote>,
+            post_notes: Vec<WorkspaceNote>,
+            renamed: Vec<RenamedFile>,
+            docs: Vec<(PathBuf, String)>,
+        }
+
+        fn build_synthetic_workspace(n: usize) -> SyntheticWorkspace {
+            let root = PathBuf::from("/vault");
+            let mut pre_notes = Vec::with_capacity(n);
+            let mut post_notes = Vec::with_capacity(n);
+            let mut docs = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let rel = if i == 0 {
+                    "target/Alpha.md".to_owned()
+                } else {
+                    format!("dir_{:02}/note_{i:04}.md", i % 25)
+                };
+                pre_notes.push(make_note(&root, &rel));
+
+                let post_rel = if i == 0 {
+                    "target/AlphaRenamed.md".to_owned()
+                } else {
+                    rel.clone()
+                };
+                post_notes.push(make_note(&root, &post_rel));
+
+                let body = if i % 10 == 0 {
+                    format!(
+                        "Note {i} links to [[Alpha]] and [[note_{:04}]].\n",
+                        (i + 1) % n
+                    )
+                } else {
+                    format!(
+                        "Note {i} links to [[note_{:04}]] and [other](https://example.com).\n",
+                        (i + 1) % n
+                    )
+                };
+                docs.push((root.join(&post_rel), body));
+            }
+            sort_workspace_notes(&mut pre_notes);
+            sort_workspace_notes(&mut post_notes);
+
+            let renamed = vec![RenamedFile {
+                old_path: root.join("target/Alpha.md"),
+                new_path: root.join("target/AlphaRenamed.md"),
+                old_canonical: Some(root.join("target/Alpha.md")),
+                new_canonical: Some(root.join("target/AlphaRenamed.md")),
+            }];
+
+            SyntheticWorkspace {
+                root,
+                pre_notes,
+                post_notes,
+                renamed,
+                docs,
+            }
+        }
+
+        // Measure linear scaling on 1,000 vs 5,000 notes with shared RenameLookupIndex.
+        let ws_1k = build_synthetic_workspace(1_000);
+        let t_1k = Instant::now();
+        let idx_1k = RenameLookupIndex::new(&ws_1k.pre_notes, &ws_1k.post_notes, &ws_1k.renamed);
+        let mut updates_1k = 0usize;
+        for (path, body) in &ws_1k.docs {
+            let (_out, count) =
+                rewrite_markdown_links_with_index(body, path, path, &ws_1k.root, &idx_1k);
+            updates_1k += count;
+        }
+        let dur_1k = t_1k.elapsed();
+
+        let ws_5k = build_synthetic_workspace(5_000);
+        let t_5k = Instant::now();
+        let idx_5k = RenameLookupIndex::new(&ws_5k.pre_notes, &ws_5k.post_notes, &ws_5k.renamed);
+        let mut updates_5k = 0usize;
+        for (path, body) in &ws_5k.docs {
+            let (_out, count) =
+                rewrite_markdown_links_with_index(body, path, path, &ws_5k.root, &idx_5k);
+            updates_5k += count;
+        }
+        let dur_5k = t_5k.elapsed();
+
+        // Sample per-file rebuild cost (100 files on 5,000-note workspace) to extrapolate baseline O(N^2).
+        let t_baseline_sample = Instant::now();
+        let mut baseline_updates = 0usize;
+        for (path, body) in ws_5k.docs.iter().take(100) {
+            let (_out, count) = rewrite_markdown_links(
+                body,
+                path,
+                path,
+                &ws_5k.root,
+                &ws_5k.pre_notes,
+                &ws_5k.post_notes,
+                &ws_5k.renamed,
+            );
+            baseline_updates += count;
+        }
+        let dur_baseline_100 = t_baseline_sample.elapsed();
+        let estimated_baseline_5k = dur_baseline_100 * 50;
+
+        eprintln!(
+            "RenameLookupIndex 1,000 notes: {:?} ({updates_1k} links updated)",
+            dur_1k
+        );
+        eprintln!(
+            "RenameLookupIndex 5,000 notes: {:?} ({updates_5k} links updated)",
+            dur_5k
+        );
+        eprintln!(
+            "Per-file rebuild (100/5,000 sample): {:?} -> est. 5,000 notes: {:?} ({baseline_updates} links in sample)",
+            dur_baseline_100, estimated_baseline_5k
+        );
+
+        assert_eq!(updates_1k, 100);
+        assert_eq!(updates_5k, 500);
+        assert_eq!(baseline_updates, 10);
+        assert!(
+            dur_5k < estimated_baseline_5k / 5,
+            "shared RenameLookupIndex ({dur_5k:?}) should be dramatically faster than per-file rebuild ({estimated_baseline_5k:?})"
+        );
     }
 }

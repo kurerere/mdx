@@ -8980,6 +8980,7 @@ impl State {
                     let total_skipped = closed_files_skipped;
                     let mut tab_snapshots = Vec::new();
                     let mut clean_writes = Vec::new();
+                    let mut lookup_index: Option<crate::link_rewrite::RenameLookupIndex<'_>> = None;
 
                     // Apply open-tab rewrites across all windows.
                     for out in open_tab_outputs {
@@ -8997,15 +8998,22 @@ impl State {
                                     (out.rewritten_markdown.clone(), out.links_updated)
                                 } else {
                                     let current = doc.markdown_text();
-                                    crate::link_rewrite::rewrite_markdown_links(
-                                        &current,
-                                        &out.source_old_path,
-                                        &out.source_new_path,
-                                        &root,
-                                        &pre_rename_notes,
-                                        &post_rename_notes,
-                                        &renamed_files,
-                                    )
+                                    let index = lookup_index.get_or_insert_with(|| {
+                                        crate::link_rewrite::RenameLookupIndex::new(
+                                            &pre_rename_notes,
+                                            &post_rename_notes,
+                                            &renamed_files,
+                                        )
+                                    });
+                                    let (rewritten, count) =
+                                        crate::link_rewrite::rewrite_markdown_links_with_index(
+                                            &current,
+                                            &out.source_old_path,
+                                            &out.source_new_path,
+                                            &root,
+                                            index,
+                                        );
+                                    (rewritten.into_owned(), count)
                                 };
 
                             if links_count == 0
