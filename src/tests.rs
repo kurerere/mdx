@@ -51275,6 +51275,11 @@ let badident = wrngfn();
 
         rt.drop_files(vec![img_path.clone()], Some((500.0, 360.0)));
         rt.frame(0.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
 
         let target_dir = dir.join("my note.assets");
         let copied_img = target_dir.join("diagram.png");
@@ -51294,6 +51299,11 @@ let badident = wrngfn();
 
         // Dropping an image already in target_dir must not create a duplicate file.
         rt.drop_files(vec![copied_img], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
         rt.frame(0.0);
         let count = std::fs::read_dir(&target_dir).expect("read dir").count();
         assert_eq!(count, 1, "must not duplicate image already in target dir");
@@ -51323,6 +51333,11 @@ let badident = wrngfn();
 
         rt.drop_files(vec![img_path], Some((500.0, 360.0)));
         rt.frame(0.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
 
         assert!(
             !open_document(&rt.state).staged_assets_dirs.is_empty(),
@@ -51347,6 +51362,258 @@ let badident = wrngfn();
             open_document(&rt.state).edit.text,
             expected_link,
             "in-memory source buffer must wrap migrated path containing spaces/parens in angle brackets"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_runs_on_background_worker_without_blocking_ui_and_handles_collisions() {
+        let dir = make_temp_test_dir("drop-copy-async-collision");
+        let doc_path = dir.join("note.md");
+        std::fs::write(&doc_path, "# Note\n").expect("write note");
+        let src_a = dir.join("src-a");
+        let src_b = dir.join("src-b");
+        std::fs::create_dir_all(&src_a).expect("create src-a");
+        std::fs::create_dir_all(&src_b).expect("create src-b");
+        let img_a = src_a.join("photo.png");
+        let img_b = src_b.join("photo.png");
+        std::fs::write(&img_a, b"first-photo").expect("write img_a");
+        std::fs::write(&img_b, b"second-photo").expect("write img_b");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::file("# Note\n".to_owned(), doc_path.clone());
+            doc.switch_to_source();
+            doc.edit.set_caret(doc.edit.text.len());
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        let start = std::time::Instant::now();
+        rt.drop_files(vec![img_a, img_b], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        let drop_elapsed = start.elapsed();
+
+        assert!(
+            drop_elapsed < std::time::Duration::from_millis(50),
+            "UI drop handler blocked for {drop_elapsed:?} (expected return before 60ms worker delay)"
+        );
+        assert!(rt.state.image_save_worker.has_worker());
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Note\n",
+            "markdown links must not insert before background copy completes"
+        );
+        assert!(
+            !dir.join("assets").exists(),
+            "target assets directory should not exist before worker completes"
+        );
+
+        rt.state.image_save_worker.flush();
+        assert_eq!(rt.state.image_save_worker.jobs_completed(), 1);
+        assert_ne!(
+            rt.state.image_save_worker.last_worker_thread_id(),
+            Some(std::thread::current().id()),
+            "dropped image copy must run on the background worker thread"
+        );
+
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        let target_dir = dir.join("assets");
+        assert_eq!(
+            std::fs::read(target_dir.join("photo.png")).expect("read first"),
+            b"first-photo"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("photo-1.png")).expect("read second"),
+            b"second-photo"
+        );
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Note\n![photo](assets/photo.png)\n![photo-1](assets/photo-1.png)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_closed_tab_cleans_up_new_copies_and_preserves_same_dir_source() {
+        let dir = make_temp_test_dir("drop-copy-closed-tab");
+        let doc_path = dir.join("note.md");
+        std::fs::write(&doc_path, "# Note\n").expect("write note");
+        let target_dir = dir.join("assets");
+        std::fs::create_dir_all(&target_dir).expect("create assets");
+        let existing_img = target_dir.join("existing.png");
+        std::fs::write(&existing_img, b"keep-me").expect("write existing");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let new_img = external_dir.join("new_pic.png");
+        std::fs::write(&new_img, b"orphan-copy").expect("write new_pic");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::file("# Note\n".to_owned(), doc_path.clone());
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![existing_img.clone(), new_img], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        // Close the target tab while copying is in flight.
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::empty(2)];
+            s.active = 0;
+        });
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        assert!(
+            !target_dir.join("new_pic.png").exists(),
+            "newly copied file must be cleaned up when target tab is closed"
+        );
+        assert!(
+            existing_img.is_file(),
+            "pre-existing image already in target_dir must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read(&existing_img).expect("read existing"),
+            b"keep-me"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_routes_to_original_tab_after_tab_switch() {
+        let dir = make_temp_test_dir("drop-copy-tab-switch");
+        let doc1_path = dir.join("first.md");
+        let doc2_path = dir.join("second.md");
+        std::fs::write(&doc1_path, "First\n").expect("write first");
+        std::fs::write(&doc2_path, "Second\n").expect("write second");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let img_path = external_dir.join("chart.png");
+        std::fs::write(&img_path, b"chart-bytes").expect("write chart");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("assets");
+            s.set_copy_dropped_images(true);
+            let mut doc1 = OpenDocument::file("First\n".to_owned(), doc1_path.clone());
+            doc1.switch_to_source();
+            doc1.edit.set_caret(doc1.edit.text.len());
+            let mut doc2 = OpenDocument::file("Second\n".to_owned(), doc2_path.clone());
+            doc2.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc1), Tab::document(2, doc2)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        // Switch to tab 2 while copying runs.
+        rt.update(|s, _| {
+            s.active = 1;
+        });
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        let doc1_text = rt.state.tabs[0].as_document().unwrap().edit.text.clone();
+        let doc2_text = rt.state.tabs[1].as_document().unwrap().edit.text.clone();
+        assert_eq!(doc1_text, "First\n![chart](assets/chart.png)");
+        assert_eq!(doc2_text, "Second\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_unsaved_doc_saved_in_flight_preserves_staged_dir_for_migration() {
+        let dir = make_temp_test_dir("drop-copy-saved-in-flight");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let img_path = external_dir.join("shot.png");
+        std::fs::write(&img_path, b"in-flight-png").expect("write shot");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("${filename}.assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::blank();
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        // Save the unsaved document while the staged drop copy is still in flight.
+        let save_path = dir.join("saved-early.md");
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(0.0);
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        assert!(
+            !open_document(&rt.state).staged_assets_dirs.is_empty(),
+            "staged_dir must still be recorded even if the document was saved in flight"
+        );
+
+        // A subsequent save migrates the staged file to the document's attachment folder.
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(0.0);
+
+        let migrated_img = dir.join("saved-early.assets").join("shot.png");
+        assert!(
+            migrated_img.is_file(),
+            "staged image should migrate on subsequent save"
+        );
+        assert_eq!(
+            std::fs::read(&migrated_img).expect("read migrated"),
+            b"in-flight-png"
+        );
+        let expected_link = "![shot](saved-early.assets/shot.png)";
+        assert_eq!(
+            std::fs::read_to_string(&save_path).expect("read saved"),
+            expected_link
         );
 
         let _ = std::fs::remove_dir_all(&dir);

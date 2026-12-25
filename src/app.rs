@@ -2304,25 +2304,48 @@ pub(crate) struct PendingImageSave {
     pub(crate) image: rune::clipboard::ClipboardImage,
 }
 
+pub(crate) enum ImageSavePayload {
+    ClipboardPng {
+        target: ImageSaveTarget,
+        insert_offset: usize,
+        image: rune::clipboard::ClipboardImage,
+    },
+    DroppedImages {
+        images: Vec<PathBuf>,
+    },
+}
+
 pub(crate) struct ImageSaveJob {
     pub(crate) tab_id: u64,
-    pub(crate) target: ImageSaveTarget,
-    pub(crate) insert_offset: usize,
     pub(crate) doc_path: Option<PathBuf>,
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
-    pub(crate) image: rune::clipboard::ClipboardImage,
+    pub(crate) payload: ImageSavePayload,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) struct CopiedDroppedImage {
+    pub(crate) resolved_path: PathBuf,
+    pub(crate) newly_copied: bool,
+}
+
+pub(crate) enum ImageSaveResultPayload {
+    ClipboardPng {
+        target: ImageSaveTarget,
+        insert_offset: usize,
+        outcome: std::io::Result<PathBuf>,
+    },
+    DroppedImages {
+        copied: Vec<CopiedDroppedImage>,
+    },
 }
 
 pub(crate) struct ImageSaveResult {
     pub(crate) tab_id: u64,
-    pub(crate) target: ImageSaveTarget,
-    pub(crate) insert_offset: usize,
     pub(crate) doc_path: Option<PathBuf>,
     pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
-    pub(crate) outcome: std::io::Result<PathBuf>,
+    pub(crate) payload: ImageSaveResultPayload,
 }
 
 pub(crate) struct ImageSavePolicy;
@@ -2341,22 +2364,46 @@ impl WorkerPolicy for ImageSavePolicy {
         queue.push_back(job);
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
-        let (staged_dir, outcome) = execute_image_save_target(
-            job.image.png(),
-            job.doc_path.as_deref(),
-            job.workspace_root.as_deref(),
-            &job.attachments,
-            job.staged_dir,
-        );
         let wake_handle = job.wake_handle;
+        let (staged_dir, payload) = match job.payload {
+            ImageSavePayload::ClipboardPng {
+                target,
+                insert_offset,
+                image,
+            } => {
+                let (staged_dir, outcome) = execute_image_save_target(
+                    image.png(),
+                    job.doc_path.as_deref(),
+                    job.workspace_root.as_deref(),
+                    &job.attachments,
+                    job.staged_dir,
+                );
+                (
+                    staged_dir,
+                    ImageSaveResultPayload::ClipboardPng {
+                        target,
+                        insert_offset,
+                        outcome,
+                    },
+                )
+            }
+            ImageSavePayload::DroppedImages { images } => {
+                let (staged_dir, copied) = execute_dropped_image_copies(
+                    &images,
+                    job.doc_path.as_deref(),
+                    job.workspace_root.as_deref(),
+                    &job.attachments,
+                    job.staged_dir,
+                );
+                (staged_dir, ImageSaveResultPayload::DroppedImages { copied })
+            }
+        };
         Some((
             ImageSaveResult {
                 tab_id: job.tab_id,
-                target: job.target,
-                insert_offset: job.insert_offset,
                 doc_path: job.doc_path,
                 staged_dir,
-                outcome,
+                payload,
             },
             wake_handle,
         ))
@@ -2392,6 +2439,76 @@ fn execute_image_save_target(
         };
         let res = crate::format::save_pasted_png_in_dir(png, dir.path());
         (Some(dir), res)
+    }
+}
+
+fn execute_dropped_image_copies(
+    images: &[PathBuf],
+    doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    attachments: &settings::AttachmentSettings,
+    existing_staged_dir: Option<Arc<tempfile::TempDir>>,
+) -> (Option<Arc<tempfile::TempDir>>, Vec<CopiedDroppedImage>) {
+    if let Some(doc_path) = doc_path {
+        let target_dir =
+            crate::format::resolve_attachment_dir(doc_path, workspace_root, attachments);
+        let copied = images
+            .iter()
+            .map(
+                |src| match crate::format::copy_image_into_dir(src, &target_dir) {
+                    Ok(dst) => {
+                        let newly_copied = dst != *src;
+                        CopiedDroppedImage {
+                            resolved_path: dst,
+                            newly_copied,
+                        }
+                    }
+                    Err(_) => CopiedDroppedImage {
+                        resolved_path: src.clone(),
+                        newly_copied: false,
+                    },
+                },
+            )
+            .collect();
+        (None, copied)
+    } else {
+        let staged_dir = existing_staged_dir.or_else(|| {
+            tempfile::Builder::new()
+                .prefix("mdx-staged-")
+                .tempdir()
+                .ok()
+                .map(Arc::new)
+        });
+        if let Some(dir) = staged_dir {
+            let copied = images
+                .iter()
+                .map(
+                    |src| match crate::format::copy_image_into_dir(src, dir.path()) {
+                        Ok(dst) => {
+                            let newly_copied = dst != *src;
+                            CopiedDroppedImage {
+                                resolved_path: dst,
+                                newly_copied,
+                            }
+                        }
+                        Err(_) => CopiedDroppedImage {
+                            resolved_path: src.clone(),
+                            newly_copied: false,
+                        },
+                    },
+                )
+                .collect();
+            (Some(dir), copied)
+        } else {
+            let copied = images
+                .iter()
+                .map(|src| CopiedDroppedImage {
+                    resolved_path: src.clone(),
+                    newly_copied: false,
+                })
+                .collect();
+            (None, copied)
+        }
     }
 }
 
@@ -6630,13 +6747,45 @@ impl State {
         };
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id: req.tab_id,
-            target: req.target,
-            insert_offset: req.insert_offset,
             doc_path: req.doc_path,
             workspace_root: self.folder_tree.root.clone(),
             attachments: self.attachments.clone(),
             staged_dir,
-            image: req.image,
+            payload: ImageSavePayload::ClipboardPng {
+                target: req.target,
+                insert_offset: req.insert_offset,
+                image: req.image,
+            },
+            wake_handle,
+        });
+        if self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(crate) fn enqueue_dropped_image_copies(&mut self, images: Vec<PathBuf>, tx: &mut Tx) {
+        if images.is_empty() {
+            return;
+        }
+        let Some(doc) = self.active_document() else {
+            return;
+        };
+        let tab_id = self.active_tab().id;
+        let doc_path = doc.path().map(ToOwned::to_owned);
+        let staged_dir = if doc_path.is_none() {
+            doc.staged_assets_dirs.first().cloned()
+        } else {
+            None
+        };
+        self.start_image_save_job(tab_id);
+        let wake_handle = self.primary_handle.clone();
+        self.image_save_worker.enqueue(ImageSaveJob {
+            tab_id,
+            doc_path,
+            workspace_root: self.folder_tree.root.clone(),
+            attachments: self.attachments.clone(),
+            staged_dir,
+            payload: ImageSavePayload::DroppedImages { images },
             wake_handle,
         });
         if self.primary_handle.is_none() {
@@ -6685,173 +6834,217 @@ impl State {
             if self.finish_image_save_job(res.tab_id) {
                 changed = true;
             }
-            match res.outcome {
-                Ok(saved_path) => {
-                    let md = crate::format::markdown_image_for_path(
-                        &saved_path,
-                        res.doc_path.as_deref(),
-                    );
-                    let alt = saved_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("image")
-                        .to_owned();
-                    let url = if let Some(doc_path) = res.doc_path.as_deref() {
-                        crate::format::markdown_image_for_path(&saved_path, Some(doc_path))
-                            .strip_prefix(&format!("![{alt}]("))
-                            .and_then(|rest| rest.strip_suffix(')'))
-                            .map(|u| crate::image_loader::strip_angle_brackets(u).to_owned())
-                            .unwrap_or_else(|| saved_path.to_string_lossy().replace('\\', "/"))
-                    } else {
-                        saved_path.to_string_lossy().replace('\\', "/")
-                    };
-                    let outline_visible =
-                        self.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
-                    let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
-                        self.discard_orphaned_image_save(&saved_path, res.tab_id);
-                        changed = true;
-                        continue;
-                    };
-                    if let Some(dir) = res.staged_dir {
-                        doc.record_staged_assets_dir(dir);
-                    }
-                    match res.target {
-                        ImageSaveTarget::TableCell {
-                            block_id,
-                            cell: (r, c),
-                        } => {
-                            let cell_exists =
-                                crate::table::find_table_mut(&mut doc.blocks, block_id)
-                                    .and_then(|table| table.cell(r, c))
-                                    .is_some();
-                            if !cell_exists {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
-                                changed = true;
-                                continue;
-                            }
-                            doc.ensure_edit_snapshot(block_id, Some((r, c)));
-                            if let Some(table) =
-                                crate::table::find_table_mut(&mut doc.blocks, block_id)
-                            {
-                                if let Some(edit) = table.cell_mut(r, c) {
-                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
-                                    edit.set_caret(clamped);
-                                    edit.insert(&md);
-                                }
-                                table.mark_cell_dirty(r, c);
-                            }
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_single_block_metadata(block_id);
-                            doc.mark_block_modified(block_id);
-                            doc.commit_edit_snapshot(block_id, Some((r, c)), false);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
+            match res.payload {
+                ImageSaveResultPayload::ClipboardPng {
+                    target,
+                    insert_offset,
+                    outcome,
+                } => match outcome {
+                    Ok(saved_path) => {
+                        let md = crate::format::markdown_image_for_path(
+                            &saved_path,
+                            res.doc_path.as_deref(),
+                        );
+                        let alt = saved_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image")
+                            .to_owned();
+                        let url = if let Some(doc_path) = res.doc_path.as_deref() {
+                            crate::format::markdown_image_for_path(&saved_path, Some(doc_path))
+                                .strip_prefix(&format!("![{alt}]("))
+                                .and_then(|rest| rest.strip_suffix(')'))
+                                .map(|u| crate::image_loader::strip_angle_brackets(u).to_owned())
+                                .unwrap_or_else(|| saved_path.to_string_lossy().replace('\\', "/"))
+                        } else {
+                            saved_path.to_string_lossy().replace('\\', "/")
+                        };
+                        let outline_visible =
+                            self.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
+                        let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
+                            self.discard_orphaned_image_save(&saved_path, res.tab_id);
                             changed = true;
+                            continue;
+                        };
+                        if let Some(dir) = res.staged_dir {
+                            doc.record_staged_assets_dir(dir);
                         }
-                        ImageSaveTarget::RichBlock { block_id } => {
-                            if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                        match target {
+                            ImageSaveTarget::TableCell {
+                                block_id,
+                                cell: (r, c),
+                            } => {
+                                let cell_exists =
+                                    crate::table::find_table_mut(&mut doc.blocks, block_id)
+                                        .and_then(|table| table.cell(r, c))
+                                        .is_some();
+                                if !cell_exists {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
+                                doc.ensure_edit_snapshot(block_id, Some((r, c)));
+                                if let Some(table) =
+                                    crate::table::find_table_mut(&mut doc.blocks, block_id)
+                                {
+                                    if let Some(edit) = table.cell_mut(r, c) {
+                                        let clamped = edit.text.floor_char_boundary(insert_offset);
+                                        edit.set_caret(clamped);
+                                        edit.insert(&md);
+                                    }
+                                    table.mark_cell_dirty(r, c);
+                                }
+                                doc.bump_block_rev(block_id);
+                                doc.refresh_single_block_metadata(block_id);
+                                doc.mark_block_modified(block_id);
+                                doc.commit_edit_snapshot(block_id, Some((r, c)), false);
+                                self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
-                                continue;
                             }
-                            let is_empty_paragraph = find_rich_block_mut(&mut doc.blocks, block_id)
-                                .is_some_and(|(_, kind, edit)| {
-                                    *kind == crate::rich_md::RichBlockKind::Paragraph
-                                        && edit.text.trim().is_empty()
-                                });
-                            if is_empty_paragraph {
-                                if let Some(idx) = doc.blocks.position_by_id(block_id) {
-                                    let tok = doc.begin_splice_history(idx, idx + 1);
-                                    doc.blocks.replace_block(
-                                        idx,
-                                        crate::rich_md::EditorBlock::Image {
-                                            id: block_id,
-                                            alt,
-                                            url,
-                                            title: None,
+                            ImageSaveTarget::RichBlock { block_id } => {
+                                if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
+                                let is_empty_paragraph =
+                                    find_rich_block_mut(&mut doc.blocks, block_id).is_some_and(
+                                        |(_, kind, edit)| {
+                                            *kind == crate::rich_md::RichBlockKind::Paragraph
+                                                && edit.text.trim().is_empty()
                                         },
                                     );
-                                    doc.focused_block = None;
+                                if is_empty_paragraph {
+                                    if let Some(idx) = doc.blocks.position_by_id(block_id) {
+                                        let tok = doc.begin_splice_history(idx, idx + 1);
+                                        doc.blocks.replace_block(
+                                            idx,
+                                            crate::rich_md::EditorBlock::Image {
+                                                id: block_id,
+                                                alt,
+                                                url,
+                                                title: None,
+                                            },
+                                        );
+                                        doc.focused_block = None;
+                                        doc.bump_block_rev(block_id);
+                                        doc.refresh_block_metadata();
+                                        doc.mark_block_modified(block_id);
+                                        doc.finish_splice_history(tok, idx + 1);
+                                        self.errors.clear_for_clipboard_image(res.tab_id);
+                                        changed = true;
+                                    }
+                                } else {
+                                    doc.ensure_edit_snapshot(block_id, None);
+                                    let mut full_refresh = false;
+                                    if let Some((_, kind, edit)) =
+                                        find_rich_block_mut(&mut doc.blocks, block_id)
+                                    {
+                                        let clamped = edit.text.floor_char_boundary(insert_offset);
+                                        edit.set_caret(clamped);
+                                        edit.insert(&md);
+                                        let prev_kind = *kind;
+                                        crate::rich_md::apply_block_input_rule(kind, edit);
+                                        full_refresh = *kind != prev_kind;
+                                    }
                                     doc.bump_block_rev(block_id);
-                                    doc.refresh_block_metadata();
+                                    if full_refresh {
+                                        doc.refresh_block_metadata();
+                                    } else {
+                                        doc.refresh_single_block_metadata(block_id);
+                                    }
                                     doc.mark_block_modified(block_id);
-                                    doc.finish_splice_history(tok, idx + 1);
+                                    doc.commit_edit_snapshot(block_id, None, false);
                                     self.errors.clear_for_clipboard_image(res.tab_id);
                                     changed = true;
                                 }
-                            } else {
+                            }
+                            ImageSaveTarget::FootnoteDef { block_id } => {
+                                let footnote_exists = matches!(
+                                    doc.blocks.materialize_by_id_mut(block_id),
+                                    Some(crate::rich_md::EditorBlock::FootnoteDef { .. })
+                                );
+                                if !footnote_exists {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
                                 doc.ensure_edit_snapshot(block_id, None);
-                                let mut full_refresh = false;
-                                if let Some((_, kind, edit)) =
-                                    find_rich_block_mut(&mut doc.blocks, block_id)
+                                if let Some(crate::rich_md::EditorBlock::FootnoteDef {
+                                    edit, ..
+                                }) = doc.blocks.materialize_by_id_mut(block_id)
                                 {
-                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
+                                    let clamped = edit.text.floor_char_boundary(insert_offset);
                                     edit.set_caret(clamped);
                                     edit.insert(&md);
-                                    let prev_kind = *kind;
-                                    crate::rich_md::apply_block_input_rule(kind, edit);
-                                    full_refresh = *kind != prev_kind;
                                 }
                                 doc.bump_block_rev(block_id);
-                                if full_refresh {
-                                    doc.refresh_block_metadata();
-                                } else {
-                                    doc.refresh_single_block_metadata(block_id);
-                                }
+                                doc.refresh_single_block_metadata(block_id);
                                 doc.mark_block_modified(block_id);
                                 doc.commit_edit_snapshot(block_id, None, false);
                                 self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
                             }
-                        }
-                        ImageSaveTarget::FootnoteDef { block_id } => {
-                            let footnote_exists = matches!(
-                                doc.blocks.materialize_by_id_mut(block_id),
-                                Some(crate::rich_md::EditorBlock::FootnoteDef { .. })
-                            );
-                            if !footnote_exists {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                            ImageSaveTarget::Source => {
+                                if doc.mode != DocumentMode::Source {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
+                                doc.ensure_source_snapshot();
+                                let clamped = doc.edit.text.floor_char_boundary(insert_offset);
+                                doc.edit.set_caret(clamped);
+                                doc.edit.insert(&md);
+                                doc.commit_source_snapshot_with_coalesce(false);
+                                doc.flush_source_metadata(outline_visible);
+                                self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
-                                continue;
                             }
-                            doc.ensure_edit_snapshot(block_id, None);
-                            if let Some(crate::rich_md::EditorBlock::FootnoteDef { edit, .. }) =
-                                doc.blocks.materialize_by_id_mut(block_id)
-                            {
-                                let clamped = edit.text.floor_char_boundary(res.insert_offset);
-                                edit.set_caret(clamped);
-                                edit.insert(&md);
-                            }
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_single_block_metadata(block_id);
-                            doc.mark_block_modified(block_id);
-                            doc.commit_edit_snapshot(block_id, None, false);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
-                            changed = true;
-                        }
-                        ImageSaveTarget::Source => {
-                            if doc.mode != DocumentMode::Source {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
-                                changed = true;
-                                continue;
-                            }
-                            doc.ensure_source_snapshot();
-                            let clamped = doc.edit.text.floor_char_boundary(res.insert_offset);
-                            doc.edit.set_caret(clamped);
-                            doc.edit.insert(&md);
-                            doc.commit_source_snapshot_with_coalesce(false);
-                            doc.flush_source_metadata(outline_visible);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
-                            changed = true;
                         }
                     }
-                }
-                Err(err) => {
-                    self.push_error(AppError::save_clipboard_image(
-                        res.doc_path.unwrap_or_default(),
-                        &err,
-                        res.tab_id,
-                    ));
+                    Err(err) => {
+                        self.push_error(AppError::save_clipboard_image(
+                            res.doc_path.unwrap_or_default(),
+                            &err,
+                            res.tab_id,
+                        ));
+                        changed = true;
+                    }
+                },
+                ImageSaveResultPayload::DroppedImages { copied } => {
+                    let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
+                        for item in &copied {
+                            if item.newly_copied
+                                && let Err(err) = std::fs::remove_file(&item.resolved_path)
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                let _ = err;
+                            }
+                        }
+                        changed = true;
+                        continue;
+                    };
+                    let has_staged_dir = res.staged_dir.is_some();
+                    if let Some(dir) = res.staged_dir {
+                        doc.record_staged_assets_dir(dir);
+                    }
+                    let link_doc_path = if has_staged_dir {
+                        None
+                    } else {
+                        doc.path().or(res.doc_path.as_deref())
+                    };
+                    let md = copied
+                        .iter()
+                        .map(|item| {
+                            crate::format::markdown_image_for_path(
+                                &item.resolved_path,
+                                link_doc_path,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    crate::ui::insert_dropped_markdown_into_document(doc, md);
                     changed = true;
                 }
             }
