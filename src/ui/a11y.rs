@@ -281,6 +281,33 @@ pub(crate) fn accessible_tree(el: El, label: impl Into<String>) -> El {
     el.role("tree").label(label)
 }
 
+pub(crate) fn accessible_menu(el: El, label: impl Into<String>) -> El {
+    el.role("menu").label(label)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accessible_popup_trigger<M>(
+    el: El,
+    label: impl Into<String>,
+    expanded: bool,
+    controls: Option<&str>,
+    has_popup: HasPopup,
+    enabled: bool,
+    k: &Kit,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let mut trigger = accessible_expandable_button(el, label, expanded, enabled, k, on_press)
+        .has_popup(has_popup);
+    if let Some(target_key) = controls {
+        trigger = trigger.controls(target_key);
+    }
+    trigger
+}
+
+pub(crate) fn accessible_radio_group(el: El, label: impl Into<String>) -> El {
+    el.role("radiogroup").label(label)
+}
+
 pub(crate) fn accessible_separator(
     el: El,
     label: impl Into<String>,
@@ -1112,5 +1139,86 @@ mod tests {
             Some(true),
             "exit_block_editor_focus must restore keyboard focus ring visibility"
         );
+    }
+
+    #[test]
+    fn shared_menu_popup_trigger_and_radio_group_helpers_emit_expected_semantics() {
+        #[derive(Default)]
+        struct PopupState {
+            open: bool,
+        }
+
+        fn popup_view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
+            let k = crate::kit(false);
+            let mut root = col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(accessible_popup_trigger(
+                    row().key("popup-trigger").child(text("Note").a11y_hidden()),
+                    "Note — Change block type",
+                    s.open,
+                    Some("popup-menu"),
+                    HasPopup::Menu,
+                    true,
+                    &k,
+                    |s: &mut PopupState| s.open = !s.open,
+                ))
+                .child(
+                    accessible_radio_group(row().key("attachment-radiogroup"), "Attachment Folder")
+                        .child(accessible_option_button(
+                            row()
+                                .key("opt-same")
+                                .child(text("Same folder").a11y_hidden()),
+                            "Same folder",
+                            true,
+                            true,
+                            &k,
+                            |_: &mut PopupState| {},
+                        )),
+                );
+            if s.open {
+                root = root.child(accessible_menu(
+                    col().key("popup-menu").child(text("Tip")),
+                    "Change block type",
+                ));
+            }
+            root
+        }
+
+        let mut rt = Runtime::new(
+            PopupState::default(),
+            popup_view,
+            (640.0, 480.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(1.0 / 60.0);
+
+        let closed_tree = rt.accessibility_json();
+        let trigger = find_node(&closed_tree, "popup-trigger").expect("popup trigger");
+        assert_eq!(trigger["role"], "button");
+        assert_eq!(trigger["name"], "Note — Change block type");
+        assert_eq!(trigger["hasPopup"], "menu");
+        assert!(node_states(trigger).contains(&"collapsed"));
+
+        let group = find_node(&closed_tree, "attachment-radiogroup").expect("radio group");
+        assert_eq!(group["role"], "radio-group");
+        assert_eq!(group["name"], "Attachment Folder");
+
+        rt.click("popup-trigger");
+        rt.frame(1.0 / 60.0);
+
+        let open_tree = rt.accessibility_json();
+        let trigger_open = find_node(&open_tree, "popup-trigger").expect("open popup trigger");
+        assert!(node_states(trigger_open).contains(&"expanded"));
+        assert_eq!(trigger_open["hasPopup"], "menu");
+        assert_eq!(trigger_open["controls"], serde_json::json!(["popup-menu"]));
+
+        let menu = find_node(&open_tree, "popup-menu").expect("popup menu");
+        assert_eq!(menu["role"], "menu");
+        assert_eq!(menu["name"], "Change block type");
     }
 }

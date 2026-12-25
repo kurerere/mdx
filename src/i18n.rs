@@ -1961,6 +1961,30 @@ pub fn footnote_def_not_found_notice(lang: Language, label: &str) -> String {
     }
 }
 
+pub fn attachment_subfolder_sanitized(lang: Language, sanitized: &str) -> String {
+    match lang {
+        Language::Zh => format!("子文件夹路径无效，已重置为「{sanitized}」。"),
+        Language::En => format!("Invalid subfolder path; reset to \"{sanitized}\"."),
+    }
+}
+
+pub fn tags_scan_complete(lang: Language, unique_tags: usize) -> String {
+    match lang {
+        Language::Zh => {
+            if unique_tags == 0 {
+                "标签已更新，未找到标签".to_owned()
+            } else {
+                format!("标签已更新，共 {unique_tags} 个标签")
+            }
+        }
+        Language::En => match unique_tags {
+            0 => "Tags updated: no tags found".to_owned(),
+            1 => "Tags updated: 1 tag".to_owned(),
+            n => format!("Tags updated: {n} tags"),
+        },
+    }
+}
+
 pub fn footnote_ref_not_found_notice(lang: Language, label: &str) -> String {
     match lang {
         Language::Zh => format!("正文中未找到脚注 [^{label}] 的引用。"),
