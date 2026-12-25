@@ -1289,6 +1289,7 @@ fn extract_frontmatter_tags(
     source: &str,
     yaml_start: usize,
     yaml_text: &str,
+    line_cursor: &mut LineCursor<'_>,
     out: &mut Vec<TagOccurrence>,
 ) {
     let mut cursor = 0usize;
@@ -1321,7 +1322,7 @@ fn extract_frontmatter_tags(
                 let item_raw = strip_yaml_inline_comment(after_dash.trim());
                 let item_offset =
                     yaml_start + line_rel_start + trimmed_start_len + 1 + item_leading;
-                push_yaml_tag_value(source, item_raw, item_offset, out);
+                push_yaml_tag_value(source, item_raw, item_offset, line_cursor, out);
                 continue;
             }
             // Non-list line ends the block sequence.
@@ -1354,7 +1355,7 @@ fn extract_frontmatter_tags(
             for part in inner.split(',') {
                 let part_leading = part.len() - part.trim_start().len();
                 let part_abs = inner_start_abs + item_cursor + part_leading;
-                push_yaml_tag_value(source, part.trim(), part_abs, out);
+                push_yaml_tag_value(source, part.trim(), part_abs, line_cursor, out);
                 item_cursor += part.len() + 1;
             }
         } else if value.contains(',') {
@@ -1362,11 +1363,11 @@ fn extract_frontmatter_tags(
             for part in value.split(',') {
                 let part_leading = part.len() - part.trim_start().len();
                 let part_abs = val_start_abs + item_cursor + part_leading;
-                push_yaml_tag_value(source, part.trim(), part_abs, out);
+                push_yaml_tag_value(source, part.trim(), part_abs, line_cursor, out);
                 item_cursor += part.len() + 1;
             }
         } else {
-            push_yaml_tag_value(source, value, val_start_abs, out);
+            push_yaml_tag_value(source, value, val_start_abs, line_cursor, out);
         }
     }
 }
@@ -1392,6 +1393,7 @@ fn push_yaml_tag_value(
     source: &str,
     raw_value: &str,
     raw_offset: usize,
+    line_cursor: &mut LineCursor<'_>,
     out: &mut Vec<TagOccurrence>,
 ) {
     let trimmed = raw_value.trim();
@@ -1414,7 +1416,7 @@ fn push_yaml_tag_value(
     };
     let offset = (raw_offset + quote_shift).min(source.len());
     let byte_end = (offset + unquoted.len()).min(source.len());
-    let (line_number, snippet) = line_and_snippet_at(source, offset);
+    let (line_number, snippet) = line_cursor.line_and_snippet_at(offset);
     out.push(TagOccurrence {
         normalized,
         display,
@@ -1429,6 +1431,7 @@ fn extract_inline_tags_from_text_event(
     source: &str,
     text: &str,
     range: std::ops::Range<usize>,
+    line_cursor: &mut LineCursor<'_>,
     out: &mut Vec<TagOccurrence>,
 ) {
     if !text.contains('#') {
@@ -1482,7 +1485,7 @@ fn extract_inline_tags_from_text_event(
                     (safe_start, safe_end)
                 }
             };
-            let (line_number, snippet) = line_and_snippet_at(source, byte_offset);
+            let (line_number, snippet) = line_cursor.line_and_snippet_at(byte_offset);
             out.push(TagOccurrence {
                 normalized,
                 display,
@@ -1496,13 +1499,14 @@ fn extract_inline_tags_from_text_event(
     }
 }
 
-pub(crate) fn extract_links_and_tags_from_markdown(
+fn extract_from_markdown(
     source: &str,
+    extract_links: bool,
 ) -> (Vec<OutgoingLink>, Vec<TagOccurrence>) {
     if source.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let may_have_links = source.contains('[');
+    let may_have_links = extract_links && source.contains('[');
     let may_have_tags = source.contains('#') || source.starts_with("---");
     if !may_have_links && !may_have_tags {
         return (Vec::new(), Vec::new());
@@ -1510,6 +1514,7 @@ pub(crate) fn extract_links_and_tags_from_markdown(
 
     let mut links = Vec::new();
     let mut tags = Vec::new();
+    let mut line_cursor = LineCursor::new(source);
     let mut in_metadata_block = false;
     let mut in_code_block = false;
     let mut in_heading = false;
@@ -1549,7 +1554,7 @@ pub(crate) fn extract_links_and_tags_from_markdown(
                     let raw_target = dest_url.into_string();
                     if is_wikilink || !has_uri_scheme(&raw_target) {
                         let offset = range.start.min(source.len());
-                        let (line_number, snippet) = line_and_snippet_at(source, offset);
+                        let (line_number, snippet) = line_cursor.line_and_snippet_at(offset);
                         links.push(OutgoingLink {
                             raw_target,
                             is_wikilink,
@@ -1563,11 +1568,23 @@ pub(crate) fn extract_links_and_tags_from_markdown(
             Event::End(TagEnd::Link) => {
                 autolink_depth = autolink_depth.saturating_sub(1);
             }
-            Event::Text(text) => {
+            Event::Text(text) if may_have_tags => {
                 if in_metadata_block {
-                    extract_frontmatter_tags(source, range.start, &text, &mut tags);
+                    extract_frontmatter_tags(
+                        source,
+                        range.start,
+                        &text,
+                        &mut line_cursor,
+                        &mut tags,
+                    );
                 } else if !in_code_block && !in_heading && autolink_depth == 0 {
-                    extract_inline_tags_from_text_event(source, &text, range, &mut tags);
+                    extract_inline_tags_from_text_event(
+                        source,
+                        &text,
+                        range,
+                        &mut line_cursor,
+                        &mut tags,
+                    );
                 }
             }
             _ => {}
@@ -1576,26 +1593,71 @@ pub(crate) fn extract_links_and_tags_from_markdown(
     (links, tags)
 }
 
-pub(crate) fn extract_tags_from_markdown(source: &str) -> Vec<TagOccurrence> {
-    extract_links_and_tags_from_markdown(source).1
+pub(crate) fn extract_links_and_tags_from_markdown(
+    source: &str,
+) -> (Vec<OutgoingLink>, Vec<TagOccurrence>) {
+    extract_from_markdown(source, true)
 }
 
-fn line_and_snippet_at(source: &str, byte_offset: usize) -> (usize, String) {
-    let safe_offset = source.floor_char_boundary(byte_offset);
-    let line_start = source[..safe_offset].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = source[safe_offset..]
-        .find('\n')
-        .map_or(source.len(), |i| safe_offset + i);
-    let line_number = source[..line_start].bytes().filter(|&b| b == b'\n').count() + 1;
-    let raw_line = source[line_start..line_end].trim();
-    let snippet = if raw_line.chars().count() > MAX_SNIPPET_CHARS {
-        let mut s: String = raw_line.chars().take(MAX_SNIPPET_CHARS).collect();
-        s.push('…');
-        s
-    } else {
-        raw_line.to_owned()
-    };
-    (line_number, snippet)
+pub(crate) fn extract_tags_from_markdown(source: &str) -> Vec<TagOccurrence> {
+    extract_from_markdown(source, false).1
+}
+
+struct LineCursor<'a> {
+    source: &'a str,
+    last_offset: usize,
+    line_number: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            last_offset: 0,
+            line_number: 1,
+        }
+    }
+
+    fn line_and_snippet_at(&mut self, byte_offset: usize) -> (usize, String) {
+        let safe_offset = self
+            .source
+            .floor_char_boundary(byte_offset.min(self.source.len()));
+        let line_start = self.source[..safe_offset].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = self.source[safe_offset..]
+            .find('\n')
+            .map_or(self.source.len(), |i| safe_offset + i);
+        let line_number = self.line_number_at_line_start(line_start);
+        let raw_line = self.source[line_start..line_end].trim();
+        let snippet = if raw_line.chars().count() > MAX_SNIPPET_CHARS {
+            let mut s: String = raw_line.chars().take(MAX_SNIPPET_CHARS).collect();
+            s.push('…');
+            s
+        } else {
+            raw_line.to_owned()
+        };
+        (line_number, snippet)
+    }
+
+    fn line_number_at_line_start(&mut self, line_start: usize) -> usize {
+        match line_start.cmp(&self.last_offset) {
+            std::cmp::Ordering::Greater => {
+                self.line_number += self.source[self.last_offset..line_start]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                self.last_offset = line_start;
+            }
+            std::cmp::Ordering::Less => {
+                self.line_number -= self.source[line_start..self.last_offset]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                self.last_offset = line_start;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        self.line_number
+    }
 }
 
 fn normalized_relative_path(root: &Path, path: &Path) -> String {
@@ -4656,5 +4718,200 @@ let x = \"#fenced-code-tag\";
         std::fs::remove_file(&target).unwrap();
         assert!(std::fs::canonicalize(&target).is_err());
         assert_eq!(index.backlinks_for(Some(&target), None).len(), 1);
+    }
+
+    fn reference_line_and_snippet_at(source: &str, byte_offset: usize) -> (usize, String) {
+        let safe_offset = source.floor_char_boundary(byte_offset.min(source.len()));
+        let line_start = source[..safe_offset].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = source[safe_offset..]
+            .find('\n')
+            .map_or(source.len(), |i| safe_offset + i);
+        let line_number = source[..line_start].bytes().filter(|&b| b == b'\n').count() + 1;
+        let raw_line = source[line_start..line_end].trim();
+        let snippet = if raw_line.chars().count() > MAX_SNIPPET_CHARS {
+            let mut s: String = raw_line.chars().take(MAX_SNIPPET_CHARS).collect();
+            s.push('…');
+            s
+        } else {
+            raw_line.to_owned()
+        };
+        (line_number, snippet)
+    }
+
+    #[test]
+    fn line_cursor_matches_stateless_forward_backward_same_line_and_utf8() {
+        let long_line = "x".repeat(MAX_SNIPPET_CHARS + 25);
+        let source = format!(
+            "First line #one\nSecond 中文 line 🚀 #two\n\nFourth line\n{long_line}\nSixth line\n"
+        );
+        let mut cursor = LineCursor::new(&source);
+
+        // Exercise forward jumps, same-line lookups, backward jumps (including back to line 1),
+        // mid-UTF-8 byte offsets, and out-of-bounds offsets.
+        let utf8_pos = source.find('中').unwrap();
+        let emoji_pos = source.find('🚀').unwrap();
+        let long_pos = source.find(&long_line).unwrap();
+        let offsets = [
+            0,
+            6,
+            utf8_pos + 1,
+            emoji_pos + 2,
+            long_pos + 10,
+            source.len() + 50,
+            long_pos,
+            utf8_pos,
+            3,
+            0,
+            source.len(),
+        ];
+
+        for offset in offsets {
+            assert_eq!(
+                cursor.line_and_snippet_at(offset),
+                reference_line_and_snippet_at(&source, offset),
+                "mismatch at byte_offset={offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_links_and_tags_matches_stateless_across_frontmatter_escaped_text_and_large_doc() {
+        let mut md = String::from(
+            "---\ntitle: Regression\ntags:\n  - Inbox/To-Read\n  - \"Project/Alpha\"\n---\n\n",
+        );
+        // Include wikilinks, markdown links, autolinks, inline tags, multi-byte UTF-8, and
+        // escaped/entity text events where `exact_slice` is false and fallback `find` runs.
+        md.push_str(
+            "Intro with [[NoteOne]] and [local](docs/a.md) and #alpha #beta and <https://example.com#ignored-frag>.\n",
+        );
+        md.push_str("Escaped \\& #dup and #中文/标签 and #dup again.\n");
+        md.push_str("Entity &amp; #second-tag with [[NoteTwo|Alias]] and <user@example.com>.\n");
+        for i in 0..500 {
+            md.push_str(&format!(
+                "Synthetic line {i:04} with [[Target{i:04}]] and [doc](sub/doc_{i:04}.md) and #batch/tag_{i:04} 中文.\n"
+            ));
+        }
+
+        let (links, tags) = extract_links_and_tags_from_markdown(&md);
+        let tags_only = extract_tags_from_markdown(&md);
+
+        assert_eq!(links.len(), 1_004);
+        assert_eq!(tags.len(), 508);
+        assert_eq!(tags_only, tags);
+
+        for link in &links {
+            let expected = reference_line_and_snippet_at(&md, link.byte_offset);
+            assert_eq!(
+                (link.line_number, link.snippet.as_str()),
+                (expected.0, expected.1.as_str()),
+                "link mismatch for {}",
+                link.raw_target
+            );
+        }
+        for tag in &tags {
+            let expected = reference_line_and_snippet_at(&md, tag.byte_offset);
+            assert_eq!(
+                (tag.line_number, tag.snippet.as_str()),
+                (expected.0, expected.1.as_str()),
+                "tag mismatch for {}",
+                tag.display
+            );
+        }
+
+        // Verify backward-offset fallback directly when `exact_slice` is false across lines.
+        let multi_line_source = "Line 1 #repeat\nLine 2 #repeat and #later\n";
+        let mut fallback_cursor = LineCursor::new(multi_line_source);
+        let mut fallback_tags = Vec::new();
+        // Force `exact_slice == false` by passing slightly different text spanning both lines;
+        // #later advances the cursor to line 2, then #repeat finds line 1 (< last_offset).
+        extract_inline_tags_from_text_event(
+            multi_line_source,
+            "Line 2 #later\nLine 1 #repeat",
+            0..multi_line_source.len(),
+            &mut fallback_cursor,
+            &mut fallback_tags,
+        );
+        assert_eq!(fallback_tags.len(), 2);
+        assert_eq!(fallback_tags[0].normalized, "later");
+        assert_eq!(fallback_tags[0].line_number, 2);
+        assert_eq!(fallback_tags[1].normalized, "repeat");
+        assert_eq!(fallback_tags[1].line_number, 1);
+    }
+
+    #[test]
+    fn extract_tags_fast_path_handles_link_only_frontmatter_only_and_autolinks() {
+        // Link-only document with no `#` and no `---` frontmatter hits the fast-path early return.
+        let link_only = "See [[Alpha]] and [Beta](beta.md) and [[Gamma|Display]].\n";
+        let (links, tags) = extract_links_and_tags_from_markdown(link_only);
+        assert_eq!(links.len(), 3);
+        assert!(tags.is_empty());
+        assert!(extract_tags_from_markdown(link_only).is_empty());
+
+        // Frontmatter-only tags (starts with `---`, contains no `#`) must still be extracted.
+        let frontmatter_only = "---\ntags: [Work, Personal/Notes]\n---\nSee [[Alpha]] here.\n";
+        let (fm_links, fm_tags) = extract_links_and_tags_from_markdown(frontmatter_only);
+        assert_eq!(fm_links.len(), 1);
+        assert_eq!(fm_tags.len(), 2);
+        assert_eq!(extract_tags_from_markdown(frontmatter_only), fm_tags);
+
+        // Autolink fragments must remain excluded in tag-only mode.
+        let autolink_doc = "<https://example.com/a#not-a-tag> and [[Link]] and #real-tag\n";
+        let (al_links, al_tags) = extract_links_and_tags_from_markdown(autolink_doc);
+        assert_eq!(al_links.len(), 1);
+        assert_eq!(al_tags.len(), 1);
+        assert_eq!(al_tags[0].normalized, "real-tag");
+        assert_eq!(extract_tags_from_markdown(autolink_doc), al_tags);
+    }
+
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    #[test]
+    fn benchmark_extract_links_and_tags_large_markdown() {
+        let filler = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat ".repeat(9);
+        let mut mixed_md = String::with_capacity(2 * 1024 * 1024);
+        mixed_md.push_str("---\ntags:\n  - Project/Bench\n  - Perf/LineCursor\n---\n\n");
+        for i in 0..1_000 {
+            mixed_md.push_str(&format!(
+                "Paragraph line {i:05} with [[TargetNote{i:05}]] and [doc](docs/note_{i:05}.md) and #tag/item_{i:05} {filler}end.\n"
+            ));
+        }
+
+        let mut links_only_md = String::with_capacity(2 * 1024 * 1024);
+        for i in 0..1_000 {
+            links_only_md.push_str(&format!(
+                "Paragraph line {i:05} with [[TargetNote{i:05}]] and [doc](docs/note_{i:05}.md) {filler}without tags.\n"
+            ));
+        }
+
+        let t_both = std::time::Instant::now();
+        let (links, tags) = extract_links_and_tags_from_markdown(&mixed_md);
+        let both_elapsed = t_both.elapsed();
+
+        let t_tags_mixed = std::time::Instant::now();
+        let tags_only_mixed = extract_tags_from_markdown(&mixed_md);
+        let tags_mixed_elapsed = t_tags_mixed.elapsed();
+
+        let t_tags_links_only = std::time::Instant::now();
+        let tags_only_none = extract_tags_from_markdown(&links_only_md);
+        let tags_links_only_elapsed = t_tags_links_only.elapsed();
+
+        eprintln!(
+            "mixed_md={} bytes, links={}, tags={}: extract_links_and_tags={:?}, extract_tags={:?}",
+            mixed_md.len(),
+            links.len(),
+            tags.len(),
+            both_elapsed,
+            tags_mixed_elapsed
+        );
+        eprintln!(
+            "links_only_md={} bytes, tags={}: extract_tags={:?}",
+            links_only_md.len(),
+            tags_only_none.len(),
+            tags_links_only_elapsed
+        );
+
+        assert_eq!(links.len(), 2_000);
+        assert_eq!(tags.len(), 1_002);
+        assert_eq!(tags_only_mixed.len(), tags.len());
+        assert!(tags_only_none.is_empty());
     }
 }
