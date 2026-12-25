@@ -2476,7 +2476,17 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(notice_bar).child(horizontal_rule(&k));
     }
     let content = workspace_body(s, s.appearance.language, &k, cx);
-    let mut base = root.child(content).child(settings_button(s, &k));
+    let spellcheck_live_msg = s
+        .spellcheck_status
+        .as_ref()
+        .map(|ev| ev.format(s.appearance.language));
+    let mut base = root
+        .child(content)
+        .child(settings_button(s, &k))
+        .child(live_status_region(
+            "spellcheck-live-status",
+            spellcheck_live_msg.as_deref(),
+        ));
     if s.active_document().is_none() {
         base = base.on_drop_hover(|s: &mut State, over, tx| {
             if s.active_document().is_some() {
@@ -2540,7 +2550,19 @@ fn spellcheck_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let Some(menu_state) = &s.spellcheck_menu else {
         return;
     };
-    let t = strings(s.appearance.language);
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let menu_status = if menu_state.loading_suggestions {
+        t.spellcheck_loading_suggestions.to_owned()
+    } else if menu_state.suggestions.is_empty() {
+        crate::i18n::spellcheck_no_suggestions_status(lang, &menu_state.word)
+    } else {
+        let count = menu_state
+            .suggestions
+            .len()
+            .min(crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS);
+        crate::i18n::spellcheck_suggestions_ready_status(lang, &menu_state.word, count)
+    };
     let mut menu = rune_kit::Menu::new("spellcheck-context")
         .label(t.spellcheck_context_menu)
         .at(menu_state.x, menu_state.y)
@@ -2602,4 +2624,10 @@ fn spellcheck_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 }),
         )
         .build(k, overlays);
+    if let Some(surface) = overlays.pop() {
+        overlays.push(surface.child(live_status_region(
+            "spellcheck-menu-status",
+            Some(&menu_status),
+        )));
+    }
 }

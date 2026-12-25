@@ -3474,6 +3474,113 @@ pub fn link_rewrite_undone_message(
     }
 }
 
+pub fn join_a11y_description(lang: Language, base: &str, extra: &str) -> String {
+    let base = base.trim();
+    let extra = extra.trim();
+    if base.is_empty() {
+        return extra.to_owned();
+    }
+    if extra.is_empty() {
+        return base.to_owned();
+    }
+    match lang {
+        Language::Zh => {
+            if base.ends_with('。') || base.ends_with('；') {
+                format!("{base}{extra}")
+            } else {
+                format!("{base}。{extra}")
+            }
+        }
+        Language::En => {
+            if base.ends_with('.') || base.ends_with(';') {
+                format!("{base} {extra}")
+            } else {
+                format!("{base}. {extra}")
+            }
+        }
+    }
+}
+
+pub fn spellcheck_misspelling_summary(
+    lang: Language,
+    total: usize,
+    preview_words: &[&str],
+    remainder: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            let joined = preview_words.join("、");
+            if remainder > 0 {
+                format!("{total} 处疑似拼写错误：{joined}，另有 {remainder} 处")
+            } else {
+                format!("{total} 处疑似拼写错误：{joined}")
+            }
+        }
+        Language::En => {
+            let joined = preview_words.join(", ");
+            let unit = if total == 1 {
+                "possible misspelling"
+            } else {
+                "possible misspellings"
+            };
+            if remainder > 0 {
+                format!("{total} {unit}: {joined}, and {remainder} more")
+            } else {
+                format!("{total} {unit}: {joined}")
+            }
+        }
+    }
+}
+
+pub fn spellcheck_suggestions_ready_status(lang: Language, word: &str, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("已为“{word}”找到 {count} 个拼写建议"),
+        Language::En => {
+            let unit = if count == 1 {
+                "suggestion"
+            } else {
+                "suggestions"
+            };
+            format!("{count} spelling {unit} for \"{word}\"")
+        }
+    }
+}
+
+pub fn spellcheck_no_suggestions_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("未找到“{word}”的拼写建议"),
+        Language::En => format!("No spelling suggestions for \"{word}\""),
+    }
+}
+
+pub fn spellcheck_replaced_status(lang: Language, original: &str, replacement: &str) -> String {
+    match lang {
+        Language::Zh => format!("已将“{original}”替换为“{replacement}”"),
+        Language::En => format!("Replaced \"{original}\" with \"{replacement}\""),
+    }
+}
+
+pub fn spellcheck_added_to_dictionary_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("已将“{word}”添加到自定义词典"),
+        Language::En => format!("Added \"{word}\" to custom dictionary"),
+    }
+}
+
+pub fn spellcheck_removed_from_dictionary_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("已从自定义词典移除“{word}”"),
+        Language::En => format!("Removed \"{word}\" from custom dictionary"),
+    }
+}
+
+pub fn spellcheck_ignored_in_document_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("已在本文档中忽略“{word}”"),
+        Language::En => format!("Ignored \"{word}\" in this document"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

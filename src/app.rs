@@ -909,6 +909,7 @@ pub(crate) struct State {
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
     pub(crate) spellcheck_menu: Option<crate::spellcheck::SpellcheckContextMenuState>,
+    pub(crate) spellcheck_status: Option<crate::spellcheck::SpellcheckStatusEvent>,
     pub(crate) files_menu: Option<FilesMenuState>,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_mode: SidebarMode,
@@ -2407,6 +2408,7 @@ impl Default for State {
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
             spellcheck_menu: None,
+            spellcheck_status: None,
             files_menu: None,
             sidebar_open: false,
             sidebar_mode: SidebarMode::default(),
@@ -2947,12 +2949,14 @@ impl State {
             return false;
         };
         let mut next = self.custom_dictionary_words.clone();
-        next.push(clean);
+        next.push(clean.clone());
         let normalized = crate::spellcheck::normalize_custom_words(next);
         if normalized == self.custom_dictionary_words {
             return false;
         }
         self.custom_dictionary_words = normalized;
+        self.spellcheck_status =
+            Some(crate::spellcheck::SpellcheckStatusEvent::AddedToDictionary { word: clean });
         self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
         self.invalidate_all_documents_spellcheck(false, true);
         self.persist_config();
@@ -2961,12 +2965,22 @@ impl State {
 
     pub(crate) fn remove_custom_dictionary_word(&mut self, word: &str) -> bool {
         let needle = word.trim().to_lowercase();
+        let removed_word = self
+            .custom_dictionary_words
+            .iter()
+            .find(|w| w.to_lowercase() == needle)
+            .cloned();
         let before = self.custom_dictionary_words.len();
         self.custom_dictionary_words
             .retain(|w| w.to_lowercase() != needle);
         if self.custom_dictionary_words.len() == before {
             return false;
         }
+        self.spellcheck_status = Some(
+            crate::spellcheck::SpellcheckStatusEvent::RemovedFromDictionary {
+                word: removed_word.unwrap_or_else(|| word.trim().to_owned()),
+            },
+        );
         self.spellcheck_settings_epoch = self.spellcheck_settings_epoch.wrapping_add(1);
         self.invalidate_all_documents_spellcheck(false, true);
         self.persist_config();
@@ -3001,6 +3015,8 @@ impl State {
         }
         doc.spellcheck.invalidate();
         doc.spellcheck.debounce_at = Some(0.0);
+        self.spellcheck_status =
+            Some(crate::spellcheck::SpellcheckStatusEvent::IgnoredInDocument { word: clean });
         true
     }
 
@@ -4172,6 +4188,12 @@ impl State {
         } else {
             false
         };
+        if applied {
+            self.spellcheck_status = Some(crate::spellcheck::SpellcheckStatusEvent::Replaced {
+                original: menu.word,
+                replacement: suggestion.to_owned(),
+            });
+        }
         self.restore_overlay_focus(OverlayKind::SpellcheckContextMenu, Some(&fallback), tx);
         applied
     }
@@ -4188,8 +4210,20 @@ impl State {
                     if let Some(menu) = &mut self.spellcheck_menu
                         && menu.suggest_request_id == request_id
                     {
+                        let count = suggestions
+                            .len()
+                            .min(crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS);
+                        let word = menu.word.clone();
                         menu.suggestions = suggestions;
                         menu.loading_suggestions = false;
+                        self.spellcheck_status = Some(if count == 0 {
+                            crate::spellcheck::SpellcheckStatusEvent::NoSuggestions { word }
+                        } else {
+                            crate::spellcheck::SpellcheckStatusEvent::SuggestionsReady {
+                                word,
+                                count,
+                            }
+                        });
                         changed = true;
                     }
                 }

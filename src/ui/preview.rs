@@ -228,6 +228,11 @@ fn rich_unfocused_field(
         .on_layout_tx(move |s: &mut State, rect, tx| {
             record_rich_field_layout(s, doc_tab_id, block_id, rect, tx);
         });
+    if let Some(spell_desc) =
+        crate::spellcheck::misspelling_summary_description(spell_ranges, &edit.text, lang)
+    {
+        box_el = box_el.description(spell_desc);
+    }
     if let Some(h) = kind.heading_level() {
         box_el = box_el.role("heading").level(u32::from(h));
     }
@@ -469,6 +474,11 @@ fn rich_focused_field(
         );
     } else {
         field = field.label(label);
+    }
+    if let Some(spell_desc) =
+        crate::spellcheck::misspelling_summary_description(spell_ranges, &edit.text, lang)
+    {
+        field = field.description(spell_desc);
     }
     let mut hls = crate::spellcheck::spellcheck_highlights_for_ranges(spell_ranges, &edit.text, k);
     hls.extend(highlights_for_ranges(find_ranges, &edit.text, k));
@@ -2018,12 +2028,11 @@ fn slice_segment_spell_highlights(
             let lo = seg.floor_char_boundary(ov_start - abs_start);
             let hi = seg.ceil_char_boundary(ov_end - abs_start);
             if lo < hi {
-                out.push(
-                    TextHighlight::new(lo..hi, bg)
-                        .ring(ring, 1.0)
-                        .pad(1.0)
-                        .radius(3.0),
-                );
+                out.push(crate::spellcheck::spellcheck_text_highlight(
+                    lo..hi,
+                    bg,
+                    ring,
+                ));
             }
         }
     }
@@ -6171,14 +6180,28 @@ fn source_content_inner(
     let max_inner = (height - 2.0 * padding).max(line);
     let min_inner = (28.0 * line).max(min_height - 2.0 * padding).min(max_inner);
     let source_rich_style = rich_style_for_kit(k);
+    let source_spell_desc = crate::spellcheck::misspelling_summary_description(
+        &document.spellcheck.source_errors,
+        &document.edit.text,
+        lang,
+    );
     let mut field = text_input(&document.edit, style)
         .key(scope_key("input"))
         .color(c.text_base)
         .rich_style(source_rich_style)
         .placeholder(t.markdown_placeholder, c.text_faint)
         .caret(c.text_base, k.selection())
-        .label(t.markdown_source)
-        .description_static(t.source_editor_a11y_description)
+        .label(t.markdown_source);
+    field = if let Some(spell_desc) = source_spell_desc {
+        field.description(crate::i18n::join_a11y_description(
+            lang,
+            t.source_editor_a11y_description,
+            &spell_desc,
+        ))
+    } else {
+        field.description_static(t.source_editor_a11y_description)
+    };
+    let mut field = field
         .w_full()
         .on_secondary_press_local(move |s: &mut State, ev, tx| {
             if let Some(pane) = pane_slot {

@@ -801,18 +801,109 @@ pub(crate) fn suggest_with_dict(dict: &spellbook::Dictionary, word: &str) -> Vec
     out
 }
 
-pub(crate) fn spellcheck_highlight_colors(k: &Kit) -> (rune::Color, rune::Color) {
-    if k.dark {
-        (
-            rune::oklch(0.66, 0.19, 22.0).alpha(0.22),
-            rune::oklch(0.70, 0.21, 22.0).alpha(0.78),
-        )
-    } else {
-        (
-            rune::oklch(0.60, 0.20, 22.0).alpha(0.14),
-            rune::oklch(0.55, 0.22, 22.0).alpha(0.72),
+pub(crate) const SPELLCHECK_RING_WIDTH: f32 = 2.0;
+pub(crate) const SPELLCHECK_CORNER_RADIUS: f32 = 0.0;
+pub(crate) const SPELLCHECK_PAD: f32 = 1.5;
+pub(crate) const SPELLCHECK_VPAD: f32 = 0.5;
+pub(crate) const MAX_A11Y_MISSPELLED_PREVIEW: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SpellcheckStatusEvent {
+    SuggestionsReady {
+        word: String,
+        count: usize,
+    },
+    NoSuggestions {
+        word: String,
+    },
+    Replaced {
+        original: String,
+        replacement: String,
+    },
+    AddedToDictionary {
+        word: String,
+    },
+    RemovedFromDictionary {
+        word: String,
+    },
+    IgnoredInDocument {
+        word: String,
+    },
+}
+
+impl SpellcheckStatusEvent {
+    pub(crate) fn format(&self, lang: crate::i18n::Language) -> String {
+        match self {
+            Self::SuggestionsReady { word, count } => {
+                crate::i18n::spellcheck_suggestions_ready_status(lang, word, *count)
+            }
+            Self::NoSuggestions { word } => {
+                crate::i18n::spellcheck_no_suggestions_status(lang, word)
+            }
+            Self::Replaced {
+                original,
+                replacement,
+            } => crate::i18n::spellcheck_replaced_status(lang, original, replacement),
+            Self::AddedToDictionary { word } => {
+                crate::i18n::spellcheck_added_to_dictionary_status(lang, word)
+            }
+            Self::RemovedFromDictionary { word } => {
+                crate::i18n::spellcheck_removed_from_dictionary_status(lang, word)
+            }
+            Self::IgnoredInDocument { word } => {
+                crate::i18n::spellcheck_ignored_in_document_status(lang, word)
+            }
+        }
+    }
+
+    pub(crate) fn is_dictionary_event(&self) -> bool {
+        matches!(
+            self,
+            Self::AddedToDictionary { .. } | Self::RemovedFromDictionary { .. }
         )
     }
+}
+
+pub(crate) fn spellcheck_highlight_colors(k: &Kit) -> (rune::Color, rune::Color) {
+    use crate::settings::ThemePreset;
+    match ThemePreset::from_kit(k) {
+        ThemePreset::Light => (
+            rune::oklch(0.60, 0.20, 22.0).alpha(0.12),
+            rune::oklch(0.50, 0.21, 22.0).alpha(0.95),
+        ),
+        ThemePreset::Sepia => (
+            rune::oklch(0.58, 0.19, 22.0).alpha(0.12),
+            rune::oklch(0.46, 0.20, 22.0).alpha(0.95),
+        ),
+        ThemePreset::SolarizedLight => (
+            rune::oklch(0.58, 0.20, 22.0).alpha(0.12),
+            rune::oklch(0.47, 0.20, 22.0).alpha(0.95),
+        ),
+        ThemePreset::Dark => (
+            rune::oklch(0.66, 0.19, 22.0).alpha(0.18),
+            rune::oklch(0.76, 0.18, 22.0).alpha(0.95),
+        ),
+        ThemePreset::Nord => (
+            rune::oklch(0.66, 0.17, 22.0).alpha(0.16),
+            rune::oklch(0.83, 0.15, 20.0).alpha(0.96),
+        ),
+        ThemePreset::SolarizedDark => (
+            rune::oklch(0.66, 0.19, 22.0).alpha(0.18),
+            rune::oklch(0.78, 0.18, 22.0).alpha(0.96),
+        ),
+    }
+}
+
+pub(crate) fn spellcheck_text_highlight(
+    range: Range<usize>,
+    bg: rune::Color,
+    ring: rune::Color,
+) -> TextHighlight {
+    TextHighlight::new(range, bg)
+        .ring(ring, SPELLCHECK_RING_WIDTH)
+        .pad(SPELLCHECK_PAD)
+        .vpad(SPELLCHECK_VPAD)
+        .radius(SPELLCHECK_CORNER_RADIUS)
 }
 
 pub(crate) fn spellcheck_highlights_for_ranges(
@@ -832,15 +923,42 @@ pub(crate) fn spellcheck_highlights_for_ranges(
             && text.is_char_boundary(r.start)
             && text.is_char_boundary(r.end)
         {
-            out.push(
-                TextHighlight::new(r.clone(), bg)
-                    .ring(ring, 1.0)
-                    .pad(1.0)
-                    .radius(3.0),
-            );
+            out.push(spellcheck_text_highlight(r.clone(), bg, ring));
         }
     }
     out
+}
+
+pub(crate) fn misspelling_summary_description(
+    ranges: &[Range<usize>],
+    text: &str,
+    lang: crate::i18n::Language,
+) -> Option<String> {
+    if ranges.is_empty() || text.is_empty() {
+        return None;
+    }
+    let len = text.len();
+    let mut total = 0usize;
+    let mut preview: Vec<&str> = Vec::with_capacity(MAX_A11Y_MISSPELLED_PREVIEW);
+    for r in ranges {
+        if r.start < r.end
+            && r.end <= len
+            && text.is_char_boundary(r.start)
+            && text.is_char_boundary(r.end)
+        {
+            total += 1;
+            if preview.len() < MAX_A11Y_MISSPELLED_PREVIEW {
+                preview.push(&text[r.clone()]);
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let remainder = total.saturating_sub(preview.len());
+    Some(crate::i18n::spellcheck_misspelling_summary(
+        lang, total, &preview, remainder,
+    ))
 }
 
 #[derive(Clone, Debug, Default)]
