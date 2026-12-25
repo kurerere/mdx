@@ -2999,6 +2999,7 @@ impl State {
         if !doc.spellcheck.ignored_words.insert(lower) {
             return false;
         }
+        doc.spellcheck.ignored_rev = doc.spellcheck.ignored_rev.wrapping_add(1);
         doc.spellcheck.invalidate();
         doc.spellcheck.debounce_at = Some(0.0);
         true
@@ -4198,6 +4199,8 @@ impl State {
                     edit_rev,
                     settings_epoch,
                     mode_tag,
+                    ignored_rev,
+                    checked_blocks,
                     block_errors,
                     source_errors,
                 } => {
@@ -4223,18 +4226,67 @@ impl State {
                             DocumentMode::Source => 2u8,
                             DocumentMode::Split => 3u8,
                         };
-                        if doc.edit_rev == edit_rev && cur_mode_tag == mode_tag {
+                        if doc.edit_rev == edit_rev
+                            && cur_mode_tag == mode_tag
+                            && doc.spellcheck.ignored_rev == ignored_rev
+                        {
                             let mut updated = false;
-                            if let Some(next_blocks) = block_errors
-                                && doc.spellcheck.block_errors != next_blocks
-                            {
-                                doc.spellcheck.block_errors = next_blocks;
-                                updated = true;
+                            if let Some(checked) = checked_blocks {
+                                if doc.spellcheck.checked_blocks_epoch != Some(settings_epoch) {
+                                    doc.spellcheck.checked_block_revs.clear();
+                                    doc.spellcheck.checked_blocks_epoch = Some(settings_epoch);
+                                }
+                                let mut next_blocks = block_errors.unwrap_or_default();
+                                for (block_id, block_rev) in checked {
+                                    doc.spellcheck.in_flight_block_revs.remove(&block_id);
+                                    if !doc.blocks.contains_id(block_id) {
+                                        continue;
+                                    }
+                                    let cur_rev =
+                                        doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                                    if cur_rev != block_rev {
+                                        continue;
+                                    }
+                                    doc.spellcheck
+                                        .checked_block_revs
+                                        .insert(block_id, block_rev);
+                                    if let Some(errs) = next_blocks.remove(&block_id) {
+                                        if doc.spellcheck.block_errors.get(&block_id) != Some(&errs)
+                                        {
+                                            doc.spellcheck.block_errors.insert(block_id, errs);
+                                            updated = true;
+                                        }
+                                    } else if doc
+                                        .spellcheck
+                                        .block_errors
+                                        .remove(&block_id)
+                                        .is_some()
+                                    {
+                                        updated = true;
+                                    }
+                                }
                             }
-                            if let Some(next_source) = source_errors
-                                && doc.spellcheck.source_errors != next_source
-                            {
-                                doc.spellcheck.source_errors = next_source;
+                            if let Some(next_source) = source_errors {
+                                doc.spellcheck.in_flight_source_key = None;
+                                doc.spellcheck.checked_source_key =
+                                    Some((edit_rev, settings_epoch, ignored_rev));
+                                if doc.spellcheck.source_errors != next_source {
+                                    doc.spellcheck.source_errors = next_source;
+                                    updated = true;
+                                }
+                            }
+                            let before_err_len = doc.spellcheck.block_errors.len();
+                            doc.spellcheck
+                                .block_errors
+                                .retain(|id, _| doc.blocks.contains_id(*id));
+                            doc.spellcheck
+                                .checked_block_revs
+                                .retain(|id, _| doc.blocks.contains_id(*id));
+                            doc.spellcheck
+                                .in_flight_block_revs
+                                .retain(|id, _| doc.blocks.contains_id(*id));
+                            doc.spellcheck.pruned_structure_rev = doc.structure_rev;
+                            if doc.spellcheck.block_errors.len() != before_err_len {
                                 updated = true;
                             }
                             if updated {
@@ -4259,12 +4311,16 @@ impl State {
             return changed;
         }
 
+        struct SharedSpellcheckJobConfig {
+            language: String,
+            dicts_dir: Option<PathBuf>,
+            custom_words: Vec<String>,
+            handle: Option<rune::AppHandle<State>>,
+        }
+
         let settings_epoch = self.spellcheck_settings_epoch;
-        let language = self.spellcheck_language.clone();
-        let dicts_dir =
-            crate::spellcheck::dictionaries_dir_from_config(self.config_path.as_deref());
-        let custom_words = self.custom_dictionary_words.clone();
-        let handle = self.primary_handle.clone();
+        let viewport_h = self.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
+        let mut shared_job_cfg: Option<SharedSpellcheckJobConfig> = None;
         let mut next_wake: Option<f64> = None;
 
         for tab in &mut self.tabs {
@@ -4272,19 +4328,79 @@ impl State {
             let Some(doc) = tab.as_document_mut() else {
                 continue;
             };
+            if doc.spellcheck.pruned_structure_rev != doc.structure_rev {
+                let before_err_len = doc.spellcheck.block_errors.len();
+                doc.spellcheck
+                    .block_errors
+                    .retain(|id, _| doc.blocks.contains_id(*id));
+                doc.spellcheck
+                    .checked_block_revs
+                    .retain(|id, _| doc.blocks.contains_id(*id));
+                doc.spellcheck
+                    .in_flight_block_revs
+                    .retain(|id, _| doc.blocks.contains_id(*id));
+                doc.spellcheck.pruned_structure_rev = doc.structure_rev;
+                if doc.spellcheck.block_errors.len() != before_err_len {
+                    doc.spellcheck.results_rev = doc.spellcheck.results_rev.wrapping_add(1);
+                    changed = true;
+                }
+            }
             let mode_tag = match doc.mode {
                 DocumentMode::Preview => 1u8,
                 DocumentMode::Source => 2u8,
                 DocumentMode::Split => 3u8,
             };
-            let desired_key = (doc.edit_rev, settings_epoch, mode_tag);
-            if doc.spellcheck.checked_key == Some(desired_key) {
+            if doc.spellcheck.checked_blocks_epoch != Some(settings_epoch) {
+                doc.spellcheck.checked_block_revs.clear();
+                doc.spellcheck.in_flight_block_revs.clear();
+                doc.spellcheck.checked_blocks_epoch = Some(settings_epoch);
+            }
+            let cur_in_flight_key = (
+                doc.edit_rev,
+                settings_epoch,
+                mode_tag,
+                doc.spellcheck.ignored_rev,
+            );
+            if doc
+                .spellcheck
+                .in_flight_key
+                .is_some_and(|k| k != cur_in_flight_key)
+            {
+                doc.spellcheck.in_flight_block_revs.clear();
+                doc.spellcheck.in_flight_source_key = None;
+                doc.spellcheck.in_flight_key = None;
+            }
+            let vis_range = if doc.mode.shows_preview() {
+                doc.preview_spellcheck_vis_range(viewport_h)
+            } else {
+                0..0
+            };
+            let need_rich = doc.mode.shows_preview()
+                && doc.has_dirty_preview_spellcheck_blocks(vis_range.clone(), settings_epoch);
+            let source_key = (doc.edit_rev, settings_epoch, doc.spellcheck.ignored_rev);
+            let need_source = doc.mode.uses_source_buffer()
+                && doc.spellcheck.checked_source_key != Some(source_key)
+                && doc.spellcheck.in_flight_source_key != Some(source_key);
+            if !need_rich && !need_source {
+                doc.spellcheck.debounce_key = None;
+                doc.spellcheck.debounce_at = None;
                 continue;
             }
+            let desired_key = (
+                doc.edit_rev,
+                settings_epoch,
+                mode_tag,
+                doc.spellcheck.ignored_rev,
+                vis_range.start,
+                vis_range.end,
+                doc.focused_block,
+            );
             if doc.spellcheck.debounce_key != Some(desired_key) {
                 doc.spellcheck.debounce_key = Some(desired_key);
-                doc.spellcheck.debounce_at =
-                    Some(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+                if doc.spellcheck.debounce_at != Some(0.0) {
+                    doc.spellcheck.debounce_at =
+                        Some(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+                }
             }
             let due = doc
                 .spellcheck
@@ -4295,48 +4411,100 @@ impl State {
                 next_wake = Some(next_wake.map_or(rem, |prev| prev.min(rem)));
                 continue;
             }
-            doc.spellcheck.checked_key = Some(desired_key);
             doc.spellcheck.debounce_key = None;
             doc.spellcheck.debounce_at = None;
-            let rich_blocks = if doc.mode.shows_preview() {
+            let rich_blocks = if need_rich {
                 let mut items = Vec::new();
-                for idx in 0..doc.blocks.len() {
-                    if let Some(block_id) = doc.blocks.id_at(idx) {
-                        doc.blocks.with_block(idx, doc.focused_block, |b| {
-                            if let Some(edit) = b.rich_edit()
-                                && !edit.text.is_empty()
-                            {
+                let mut empty_checked: Vec<(u64, u64)> = Vec::new();
+                doc.for_each_preview_spellcheck_block(vis_range, |idx, block_id| {
+                    if !doc.blocks.is_rich_at(idx) {
+                        return;
+                    }
+                    let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                    if doc.spellcheck.checked_block_revs.get(&block_id).copied() == Some(block_rev)
+                        || doc.spellcheck.in_flight_block_revs.get(&block_id).copied()
+                            == Some(block_rev)
+                    {
+                        return;
+                    }
+                    doc.blocks.with_block_uncached(idx, |b| {
+                        if let Some(edit) = b.rich_edit() {
+                            if edit.text.is_empty() {
+                                empty_checked.push((block_id, block_rev));
+                            } else {
                                 items.push(crate::spellcheck::SpellcheckRichBlockInput {
                                     block_id,
+                                    block_rev,
                                     text: edit.text.clone(),
                                     marks: edit.marks().to_vec(),
                                 });
                             }
-                        });
+                        }
+                    });
+                });
+                let mut empty_cleared = false;
+                for (block_id, block_rev) in empty_checked {
+                    doc.spellcheck
+                        .checked_block_revs
+                        .insert(block_id, block_rev);
+                    if doc.spellcheck.block_errors.remove(&block_id).is_some() {
+                        empty_cleared = true;
                     }
                 }
-                Some(items)
+                if empty_cleared {
+                    doc.spellcheck.results_rev = doc.spellcheck.results_rev.wrapping_add(1);
+                    changed = true;
+                }
+                if items.is_empty() { None } else { Some(items) }
             } else {
                 None
             };
-            let source_text = if doc.mode.uses_source_buffer() {
+            let source_text = if need_source {
                 Some(doc.edit.text.clone())
             } else {
                 None
             };
+            if rich_blocks.is_none() && source_text.is_none() {
+                continue;
+            }
+            doc.spellcheck.in_flight_key = Some(cur_in_flight_key);
+            if let Some(items) = &rich_blocks {
+                #[cfg(test)]
+                {
+                    doc.spellcheck.last_enqueued_rich_block_ids =
+                        items.iter().map(|i| i.block_id).collect();
+                }
+                for item in items {
+                    doc.spellcheck
+                        .in_flight_block_revs
+                        .insert(item.block_id, item.block_rev);
+                }
+            }
+            if source_text.is_some() {
+                doc.spellcheck.in_flight_source_key = Some(source_key);
+            }
+            let cfg = shared_job_cfg.get_or_insert_with(|| SharedSpellcheckJobConfig {
+                language: self.spellcheck_language.clone(),
+                dicts_dir: crate::spellcheck::dictionaries_dir_from_config(
+                    self.config_path.as_deref(),
+                ),
+                custom_words: self.custom_dictionary_words.clone(),
+                handle: self.primary_handle.clone(),
+            });
             self.spellcheck_worker
                 .enqueue_check(crate::spellcheck::CheckDocumentJob {
                     tab_id,
                     edit_rev: doc.edit_rev,
                     settings_epoch,
                     mode_tag,
-                    language: language.clone(),
-                    dicts_dir: dicts_dir.clone(),
-                    custom_words: custom_words.clone(),
+                    ignored_rev: doc.spellcheck.ignored_rev,
+                    language: cfg.language.clone(),
+                    dicts_dir: cfg.dicts_dir.clone(),
+                    custom_words: cfg.custom_words.clone(),
                     ignored_words: doc.spellcheck.ignored_words.clone(),
                     rich_blocks,
                     source_text,
-                    handle: handle.clone(),
+                    handle: cfg.handle.clone(),
                 });
         }
 

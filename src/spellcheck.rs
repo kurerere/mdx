@@ -843,23 +843,39 @@ pub(crate) fn spellcheck_highlights_for_ranges(
     out
 }
 
+pub(crate) type SpellcheckDebounceKey = (u64, u64, u8, u64, usize, usize, Option<u64>);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SpellcheckDocumentState {
     pub(crate) block_errors: HashMap<u64, Vec<Range<usize>>>,
+    pub(crate) checked_block_revs: HashMap<u64, u64>,
+    pub(crate) in_flight_block_revs: HashMap<u64, u64>,
+    pub(crate) checked_blocks_epoch: Option<u64>,
+    pub(crate) in_flight_key: Option<(u64, u64, u8, u64)>,
     pub(crate) source_errors: Vec<Range<usize>>,
+    pub(crate) checked_source_key: Option<(u64, u64, u64)>,
+    pub(crate) in_flight_source_key: Option<(u64, u64, u64)>,
     pub(crate) ignored_words: HashSet<String>,
-    pub(crate) checked_key: Option<(u64, u64, u8)>,
-    pub(crate) debounce_key: Option<(u64, u64, u8)>,
+    pub(crate) ignored_rev: u64,
+    pub(crate) pruned_structure_rev: u64,
+    pub(crate) debounce_key: Option<SpellcheckDebounceKey>,
     pub(crate) debounce_at: Option<f64>,
     pub(crate) results_rev: u64,
+    #[cfg(test)]
+    pub(crate) last_enqueued_rich_block_ids: Vec<u64>,
 }
 
 impl SpellcheckDocumentState {
     pub(crate) fn clear_results(&mut self) -> bool {
         let had = !self.block_errors.is_empty() || !self.source_errors.is_empty();
         self.block_errors.clear();
+        self.checked_block_revs.clear();
+        self.in_flight_block_revs.clear();
+        self.checked_blocks_epoch = None;
+        self.in_flight_key = None;
         self.source_errors.clear();
-        self.checked_key = None;
+        self.checked_source_key = None;
+        self.in_flight_source_key = None;
         self.debounce_key = None;
         self.debounce_at = None;
         if had {
@@ -869,7 +885,26 @@ impl SpellcheckDocumentState {
     }
 
     pub(crate) fn invalidate(&mut self) {
-        self.checked_key = None;
+        self.checked_block_revs.clear();
+        self.in_flight_block_revs.clear();
+        self.checked_blocks_epoch = None;
+        self.in_flight_key = None;
+        self.checked_source_key = None;
+        self.in_flight_source_key = None;
+        self.debounce_key = None;
+        self.debounce_at = None;
+    }
+
+    pub(crate) fn invalidate_block(&mut self, block_id: u64) {
+        self.checked_block_revs.remove(&block_id);
+        self.in_flight_block_revs.remove(&block_id);
+        self.debounce_key = None;
+        self.debounce_at = None;
+    }
+
+    pub(crate) fn invalidate_source(&mut self) {
+        self.checked_source_key = None;
+        self.in_flight_source_key = None;
         self.debounce_key = None;
         self.debounce_at = None;
     }
@@ -931,6 +966,7 @@ pub(crate) struct SpellcheckContextMenuState {
 
 pub(crate) struct SpellcheckRichBlockInput {
     pub(crate) block_id: u64,
+    pub(crate) block_rev: u64,
     pub(crate) text: String,
     pub(crate) marks: Vec<MarkRange>,
 }
@@ -940,6 +976,7 @@ pub(crate) struct CheckDocumentJob {
     pub(crate) edit_rev: u64,
     pub(crate) settings_epoch: u64,
     pub(crate) mode_tag: u8,
+    pub(crate) ignored_rev: u64,
     pub(crate) language: String,
     pub(crate) dicts_dir: Option<PathBuf>,
     pub(crate) custom_words: Vec<String>,
@@ -970,6 +1007,8 @@ pub(crate) enum SpellcheckResult {
         edit_rev: u64,
         settings_epoch: u64,
         mode_tag: u8,
+        ignored_rev: u64,
+        checked_blocks: Option<Vec<(u64, u64)>>,
         block_errors: Option<HashMap<u64, Vec<Range<usize>>>>,
         source_errors: Option<Vec<Range<usize>>>,
     },
@@ -1023,7 +1062,33 @@ impl WorkerPolicy for SpellcheckWorkerPolicy {
             SpellcheckJob::Suggest(s) => {
                 queue.suggest = Some(s);
             }
-            SpellcheckJob::Check(c) => {
+            SpellcheckJob::Check(mut c) => {
+                if let Some(prev) = queue.checks.remove(&c.tab_id)
+                    && prev.edit_rev == c.edit_rev
+                    && prev.settings_epoch == c.settings_epoch
+                    && prev.mode_tag == c.mode_tag
+                    && prev.ignored_rev == c.ignored_rev
+                {
+                    if let Some(prev_blocks) = prev.rich_blocks {
+                        match &mut c.rich_blocks {
+                            Some(next_blocks) => {
+                                let existing: HashSet<u64> =
+                                    next_blocks.iter().map(|b| b.block_id).collect();
+                                for item in prev_blocks {
+                                    if !existing.contains(&item.block_id) {
+                                        next_blocks.push(item);
+                                    }
+                                }
+                            }
+                            None => {
+                                c.rich_blocks = Some(prev_blocks);
+                            }
+                        }
+                    }
+                    if c.source_text.is_none() {
+                        c.source_text = prev.source_text;
+                    }
+                }
                 queue.checks.insert(c.tab_id, c);
             }
         }
@@ -1032,29 +1097,34 @@ impl WorkerPolicy for SpellcheckWorkerPolicy {
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
         match job {
             SpellcheckJob::Check(c) => {
-                let (block_errors, source_errors) = with_cached_dictionary(
+                let (checked_blocks, block_errors, source_errors) = with_cached_dictionary(
                     &c.language,
                     c.dicts_dir.as_deref(),
                     c.settings_epoch,
                     &c.custom_words,
                     |dict, custom_lower| {
-                        let blocks = c.rich_blocks.as_ref().map(|items| {
-                            let mut map = HashMap::new();
-                            for item in items {
-                                let skips = collect_rich_skip_ranges(&item.text, &item.marks);
-                                let errs = check_text_ranges_with_dict(
-                                    dict,
-                                    custom_lower,
-                                    &c.ignored_words,
-                                    &item.text,
-                                    &skips,
-                                );
-                                if !errs.is_empty() {
-                                    map.insert(item.block_id, errs);
+                        let (checked, blocks) = match c.rich_blocks.as_ref() {
+                            Some(items) => {
+                                let mut checked = Vec::with_capacity(items.len());
+                                let mut map = HashMap::new();
+                                for item in items {
+                                    checked.push((item.block_id, item.block_rev));
+                                    let skips = collect_rich_skip_ranges(&item.text, &item.marks);
+                                    let errs = check_text_ranges_with_dict(
+                                        dict,
+                                        custom_lower,
+                                        &c.ignored_words,
+                                        &item.text,
+                                        &skips,
+                                    );
+                                    if !errs.is_empty() {
+                                        map.insert(item.block_id, errs);
+                                    }
                                 }
+                                (Some(checked), Some(map))
                             }
-                            map
-                        });
+                            None => (None, None),
+                        };
                         let source = c.source_text.as_deref().map(|src| {
                             let skips = collect_source_skip_ranges(src);
                             check_text_ranges_with_dict(
@@ -1065,16 +1135,18 @@ impl WorkerPolicy for SpellcheckWorkerPolicy {
                                 &skips,
                             )
                         });
-                        (blocks, source)
+                        (checked, blocks, source)
                     },
                 )
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, None));
                 Some((
                     SpellcheckResult::Check {
                         tab_id: c.tab_id,
                         edit_rev: c.edit_rev,
                         settings_epoch: c.settings_epoch,
                         mode_tag: c.mode_tag,
+                        ignored_rev: c.ignored_rev,
+                        checked_blocks,
                         block_errors,
                         source_errors,
                     },

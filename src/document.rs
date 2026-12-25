@@ -2082,6 +2082,84 @@ impl OpenDocument {
         (block_idx > 0).then_some(block_idx)
     }
 
+    pub(crate) fn preview_spellcheck_vis_range(&self, viewport_h: f32) -> Range<usize> {
+        const FALLBACK_WINDOW_ROWS: usize = 64;
+        let vis_len = self.visible_row_count();
+        if vis_len == 0 {
+            return 0..0;
+        }
+        if self.cached_row_offsets.len() < 2 || !self.canvas_y.is_finite() {
+            return 0..vis_len.min(FALLBACK_WINDOW_ROWS);
+        }
+        let vp_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+            viewport_h
+        } else {
+            crate::app::DEFAULT_WINDOW_SIZE.1
+        };
+        let overscan = (vp_h * 0.5).clamp(240.0, 600.0);
+        let viewport_top_doc_y = scaled_titlebar_height(self.cached_text_scale) - self.canvas_y;
+        let min_doc_y = (viewport_top_doc_y - overscan).max(0.0);
+        let max_doc_y = viewport_top_doc_y + vp_h + overscan;
+        let start_split = self
+            .cached_row_offsets
+            .partition_point(|&off| 48.0 + off <= min_doc_y);
+        let start_vis = start_split.saturating_sub(1).min(vis_len);
+        let end_split = self
+            .cached_row_offsets
+            .partition_point(|&off| 48.0 + off < max_doc_y);
+        let end_vis = end_split.min(vis_len).max(start_vis);
+        start_vis..end_vis
+    }
+
+    pub(crate) fn for_each_preview_spellcheck_block(
+        &self,
+        vis_range: Range<usize>,
+        mut f: impl FnMut(usize, u64),
+    ) {
+        let focused_id = self.focused_block;
+        let mut saw_focused = false;
+        for vis_idx in vis_range {
+            let Some(block_idx) = self.visible_block_at(vis_idx) else {
+                continue;
+            };
+            let Some(block_id) = self.blocks.id_at(block_idx) else {
+                continue;
+            };
+            if Some(block_id) == focused_id {
+                saw_focused = true;
+            }
+            f(block_idx, block_id);
+        }
+        if !saw_focused
+            && let Some(fid) = focused_id
+            && let Some(block_idx) = self.blocks.position_by_id(fid)
+        {
+            f(block_idx, fid);
+        }
+    }
+
+    pub(crate) fn has_dirty_preview_spellcheck_blocks(
+        &self,
+        vis_range: Range<usize>,
+        settings_epoch: u64,
+    ) -> bool {
+        let epoch_matches = self.spellcheck.checked_blocks_epoch == Some(settings_epoch);
+        let mut dirty = false;
+        self.for_each_preview_spellcheck_block(vis_range, |block_idx, block_id| {
+            if dirty || !self.blocks.is_rich_at(block_idx) {
+                return;
+            }
+            let block_rev = self.block_revs.get(&block_id).copied().unwrap_or(0);
+            if (!epoch_matches
+                || self.spellcheck.checked_block_revs.get(&block_id).copied() != Some(block_rev))
+                && self.spellcheck.in_flight_block_revs.get(&block_id).copied() != Some(block_rev)
+            {
+                dirty = true;
+            }
+        });
+        dirty
+    }
+
     pub(crate) fn text_stats(&self) -> DocumentTextStats {
         if self.mode.uses_source_buffer()
             && self.cached_source_stats_dirty.get()
@@ -3411,6 +3489,7 @@ impl OpenDocument {
                 self.pending_edit_snapshot = None;
                 self.clear_layout_caches();
                 self.block_revs.clear();
+                self.spellcheck.invalidate();
                 self.refresh_block_metadata();
                 self.mark_blocks_modified();
                 self.history.push(history::HistoryEntry {
@@ -9817,6 +9896,7 @@ impl OpenDocument {
         self.clear_history();
         self.clear_layout_caches();
         self.block_revs.clear();
+        self.spellcheck.clear_results();
         self.mermaid_preview_debounce.clear();
         self.math_preview_debounce.clear();
         self.source_metadata_debounce_at = None;
@@ -10375,7 +10455,7 @@ impl OpenDocument {
             return false;
         }
         self.commit_edit_snapshot(block_id, None, false);
-        self.spellcheck.invalidate();
+        self.spellcheck.invalidate_block(block_id);
         true
     }
 
@@ -10399,7 +10479,7 @@ impl OpenDocument {
             Some(tx) => self.commit_source_snapshot_with_coalesce_and_tx(false, tx),
             None => self.commit_source_snapshot_with_coalesce(false),
         }
-        self.spellcheck.invalidate();
+        self.spellcheck.invalidate_source();
         true
     }
 }
