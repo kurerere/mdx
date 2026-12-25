@@ -54184,7 +54184,7 @@ Keep `[[Note]]` and `[code](Note.md)` unchanged.
         assert!(toc_json.contains("Jump to Alpha"), "got {toc_json}");
         assert!(toc_json.contains("Jump to Beta"), "got {toc_json}");
 
-        // Update the first heading and confirm the live TOC rebuilds via toc_structure_rev.
+        // Update the first heading and confirm the live TOC rebuilds via toc_headings_rev.
         rt.update(|s, _| {
             let doc = s.active_document_mut().expect("active doc");
             if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
@@ -54232,6 +54232,464 @@ Keep `[[Note]]` and `[code](Note.md)` unchanged.
         assert!(
             empty_toc_node.to_string().contains("No headings"),
             "expected empty placeholder in TOC, got {empty_toc_node}"
+        );
+    }
+
+    fn count_toc_option_buttons(node: &serde_json::Value) -> usize {
+        let mut count = usize::from(
+            node["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Jump to ")),
+        );
+        if let Some(children) = node["children"].as_array() {
+            for child in children {
+                count += count_toc_option_buttons(child);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn preview_toc_skips_rebuilds_on_paragraph_splits_deletions_folds_and_layout_metrics() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Alpha\n\nFirst paragraph body.\n\n## Beta\n\nSecond paragraph body.\n"
+                    .into(),
+                PathBuf::from("toc-stability.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (toc_id, h1_id, initial_headings_rev, initial_structure_rev) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).expect("toc id"),
+                doc.blocks.id_at(1).expect("h1 id"),
+                doc.headings_rev,
+                doc.structure_rev,
+            )
+        };
+
+        // 1. Paragraph split (inserts a new paragraph block) bumps structure_rev, not headings_rev.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let new_para_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                3,
+                EditorBlock::Rich {
+                    id: new_para_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Split tail paragraph."),
+                },
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, initial_structure_rev);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "paragraph split must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // 2. Paragraph deletion bumps structure_rev, not headings_rev.
+        let struct_before_delete = open_document(&rt.state).structure_rev;
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.blocks.remove_block(3);
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, struct_before_delete);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "paragraph deletion must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // 3. Section fold toggle bumps structure_rev, not headings_rev.
+        let struct_before_fold = open_document(&rt.state).structure_rev;
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.toggle_fold_block(h1_id));
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, struct_before_fold);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "fold toggle must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // Unfold back and verify TOC is still not rebuilt.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.toggle_fold_block(h1_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).headings_rev, initial_headings_rev);
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "unfold toggle must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // 4. Layout metrics sync bumps structure_rev, not headings_rev.
+        let struct_before_layout = open_document(&rt.state).structure_rev;
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.sync_layout_metrics(
+                1.25,
+                crate::settings::ProseWidth::Wide,
+                crate::settings::LINE_HEIGHT_DEFAULT,
+            ));
+        });
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, struct_before_layout);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+    }
+
+    #[test]
+    fn preview_toc_rebuilds_on_heading_edits_levels_inserts_deletes_reorders_duplicates_and_reload()
+    {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Alpha\n\n## Dup\n\n## Dup\n".into(),
+                PathBuf::from("toc-mutations.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let mut prev_rev = open_document(&rt.state).headings_rev;
+
+        // 1. Heading text edit via single-block fast path.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text = "Alpha Renamed".to_owned();
+            }
+            let h1_id = doc.blocks.id_at(1).expect("h1 id");
+            doc.bump_block_rev(h1_id);
+            doc.refresh_single_block_metadata(h1_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(toc_json.contains("Jump to Alpha Renamed"));
+
+        // 2. Heading level change.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(1) {
+                *kind = RichBlockKind::Heading(2);
+            }
+            let h1_id = doc.blocks.id_at(1).expect("h1 id");
+            doc.bump_block_rev(h1_id);
+            doc.refresh_single_block_metadata(h1_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+
+        // 3. Duplicate heading text edit renumbers later duplicate's key suffix (-1 -> -0).
+        let second_dup_key_before = open_document(&rt.state).cached_headings[2].key.clone();
+        assert!(second_dup_key_before.ends_with("-1"));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(2) {
+                edit.text = "Unique".to_owned();
+            }
+            let h2_id = doc.blocks.id_at(2).expect("h2 id");
+            doc.bump_block_rev(h2_id);
+            doc.refresh_single_block_metadata(h2_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        assert!(
+            open_document(&rt.state).cached_headings[2]
+                .key
+                .ends_with("-0")
+        );
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(toc_json.contains("Jump to Unique"));
+
+        // 4. Heading insertion.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let new_h_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                4,
+                EditorBlock::Rich {
+                    id: new_h_id,
+                    kind: RichBlockKind::Heading(3),
+                    edit: rune::TextEdit::new("Inserted"),
+                },
+            );
+            doc.refresh_block_metadata();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(toc_json.contains("Jump to Inserted"));
+
+        // 5. Heading reorder (move "Inserted" before "Alpha Renamed").
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let moved = doc.blocks.materialize_mut(4).cloned().expect("heading 4");
+            doc.blocks.remove_block(4);
+            doc.blocks.insert_block(1, moved);
+            doc.refresh_block_metadata();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        assert_eq!(open_document(&rt.state).cached_headings[0].text, "Inserted");
+
+        // 6. Heading deletion.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.blocks.remove_block(1);
+            doc.refresh_block_metadata();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(!toc_json.contains("Jump to Inserted"));
+
+        // 7. Reloading to a document without headings increments headings_rev and renders placeholder.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let prepared = crate::document::PreparedReload::from_contents(
+                "[TOC]\n\nOnly plain text now.\n".to_owned(),
+                DocumentMode::Preview,
+                doc.next_block_id,
+                doc.cached_text_scale,
+            );
+            let _ = doc.apply_prepared_reload_for_scale(prepared, doc.cached_text_scale);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        let reloaded_toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{reloaded_toc_id}"))
+            .expect("reloaded toc node")
+            .to_string();
+        assert!(
+            toc_json.contains("No headings"),
+            "expected empty placeholder after reload, got {toc_json}"
+        );
+
+        // 8. Split-mode Source reload clearing non-empty headings to empty must increment headings_rev.
+        rt.update(|_, _| {
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Before Reload\n".into(),
+                PathBuf::from("split-reload-toc.md"),
+            );
+            doc.switch_to_split();
+            let rev_before = doc.headings_rev;
+            let prepared = crate::document::PreparedReload::from_contents(
+                "[TOC]\n\nNo headings left.\n".to_owned(),
+                DocumentMode::Source,
+                doc.next_block_id,
+                doc.cached_text_scale,
+            );
+            let _ = doc.apply_prepared_reload_for_scale(prepared, doc.cached_text_scale);
+            assert_ne!(
+                doc.headings_rev, rev_before,
+                "split reload clearing cached_headings to empty must bump headings_rev"
+            );
+            assert!(doc.cached_headings.is_empty());
+        });
+    }
+
+    #[test]
+    fn preview_toc_virtualizes_large_heading_lists_and_keeps_small_lists_inline() {
+        // Small TOC stays inline without an inner scroll container.
+        let mut rt_small = runtime();
+        rt_small.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# One\n\n## Two\n\n### Three\n\n## Four\n".into(),
+                PathBuf::from("small-toc.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt_small.frame(1.0 / 60.0);
+        let small_toc_id = open_document(&rt_small.state)
+            .blocks
+            .id_at(0)
+            .expect("small toc id");
+        let small_tree = rt_small.accessibility_json();
+        let small_toc_node =
+            find_a11y_node(&small_tree, &format!("rich-toc-{small_toc_id}")).expect("small toc");
+        assert_eq!(count_toc_option_buttons(small_toc_node), 4);
+        assert!(
+            find_a11y_node(&small_tree, &format!("rich-toc-scroll-1-{small_toc_id}")).is_none(),
+            "small TOC should render inline without an inner scroll container"
+        );
+
+        // Large TOC (500 headings) virtualizes inside a bounded scroll container.
+        let mut large_md = String::from("[TOC]\n\n");
+        for i in 0..500 {
+            let hashes = if i % 5 == 0 { "##" } else { "###" };
+            large_md.push_str(&format!("{hashes} Heading {i}\n\nBody {i}.\n\n"));
+        }
+        let mut rt_large = runtime();
+        rt_large.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(large_md, PathBuf::from("large-toc.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt_large.frame(1.0 / 60.0);
+        let large_toc_id = open_document(&rt_large.state)
+            .blocks
+            .id_at(0)
+            .expect("large toc id");
+        let large_tree = rt_large.accessibility_json();
+        let large_toc_node =
+            find_a11y_node(&large_tree, &format!("rich-toc-{large_toc_id}")).expect("large toc");
+        let mounted_buttons = count_toc_option_buttons(large_toc_node);
+        assert!(
+            mounted_buttons > 0 && mounted_buttons < 80,
+            "500-heading TOC should virtualize mounted buttons, got {mounted_buttons}"
+        );
+        assert!(
+            large_toc_node.to_string().contains("Jump to Heading 0"),
+            "expected first heading visible in virtualized TOC"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_toc_500_headings_mount_and_paragraph_edits() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut md = String::from("[TOC]\n\n");
+        for i in 0..500 {
+            let hashes = if i % 4 == 0 { "##" } else { "###" };
+            md.push_str(&format!("{hashes} Section {i}\n\nParagraph {i} body.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(md, PathBuf::from("bench-toc-500.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+
+        let mount_start = std::time::Instant::now();
+        rt.frame(1.0 / 60.0);
+        let mount_elapsed = mount_start.elapsed();
+
+        let toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let tree = rt.accessibility_json();
+        let toc_node = find_a11y_node(&tree, &format!("rich-toc-{toc_id}")).expect("toc node");
+        let mounted_buttons = count_toc_option_buttons(toc_node);
+
+        let edits = 20usize;
+        let mut toc_rebuilds = 0usize;
+        let edits_start = std::time::Instant::now();
+        for i in 0..edits {
+            reset_preview_row_build_counter();
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().expect("active doc");
+                if i % 2 == 0 {
+                    let new_id = doc.alloc_block_id();
+                    doc.blocks.insert_block(
+                        2,
+                        EditorBlock::Rich {
+                            id: new_id,
+                            kind: RichBlockKind::Paragraph,
+                            edit: rune::TextEdit::new(format!("Inserted paragraph {i}")),
+                        },
+                    );
+                } else {
+                    doc.blocks.remove_block(2);
+                }
+                doc.refresh_block_metadata();
+                doc.mark_blocks_modified();
+            });
+            rt.frame(1.0 / 60.0);
+            if preview_built_block_ids().contains(&toc_id) {
+                toc_rebuilds += 1;
+            }
+        }
+        let edits_elapsed = edits_start.elapsed();
+
+        eprintln!(
+            "toc 500-heading bench: initial_mount={mount_elapsed:?}, mounted_buttons={mounted_buttons}/500, {edits}_para_edits={edits_elapsed:?} ({:.2} ms/edit), toc_rebuilds={toc_rebuilds}",
+            edits_elapsed.as_secs_f64() * 1000.0 / edits as f64
+        );
+        assert!(
+            mounted_buttons > 0 && mounted_buttons < 80,
+            "expected bounded mounted TOC buttons, got {mounted_buttons}"
+        );
+        assert_eq!(
+            toc_rebuilds, 0,
+            "paragraph splits/deletions must cause zero TOC rebuilds"
         );
     }
 
