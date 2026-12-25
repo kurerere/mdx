@@ -23,6 +23,12 @@ const MAX_SNIPPET_CHARS: usize = 160;
 const MAX_WIKILINK_CANDIDATES: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedTagCandidate {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceNote {
     pub(crate) path: PathBuf,
     pub(crate) canonical_path: PathBuf,
@@ -765,11 +771,15 @@ impl WorkspaceLinkIndex {
         tree
     }
 
-    pub(crate) fn notes_matching_tag_filters(&self, filters: &[String]) -> HashSet<PathBuf> {
-        let mut matched = HashSet::new();
+    pub(crate) fn notes_matching_tag_filters(
+        &self,
+        filters: &[String],
+    ) -> Vec<IndexedTagCandidate> {
+        let mut matched = Vec::new();
         if filters.is_empty() {
             return matched;
         }
+        let mut seen_canonicals: HashSet<&Path> = HashSet::new();
         for note in &self.notes {
             let Some(tags) = self.file_tags.get(&note.canonical_path) else {
                 continue;
@@ -777,9 +787,12 @@ impl WorkspaceLinkIndex {
             if filters.iter().all(|filter| {
                 tags.iter()
                     .any(|occ| tag_matches_filter(&occ.normalized, filter))
-            }) {
-                matched.insert(note.canonical_path.clone());
-                matched.insert(note.path.clone());
+            }) && seen_canonicals.insert(note.canonical_path.as_path())
+            {
+                matched.push(IndexedTagCandidate {
+                    path: note.path.clone(),
+                    canonical_path: note.canonical_path.clone(),
+                });
             }
         }
         matched
@@ -3209,9 +3222,22 @@ let x = \"#fenced-code-tag\";
         let a_canon = crate::windows::canonicalize_path(&a).unwrap();
         let b_canon = crate::windows::canonicalize_path(&b).unwrap();
         let c_canon = crate::windows::canonicalize_path(&c).unwrap();
-        assert!(inbox_candidates.contains(&a_canon));
-        assert!(inbox_candidates.contains(&b_canon));
-        assert!(!inbox_candidates.contains(&c_canon));
+        assert_eq!(inbox_candidates.len(), 2);
+        assert!(
+            inbox_candidates
+                .iter()
+                .any(|cand| cand.canonical_path == a_canon && cand.path == a)
+        );
+        assert!(
+            inbox_candidates
+                .iter()
+                .any(|cand| cand.canonical_path == b_canon && cand.path == b)
+        );
+        assert!(
+            !inbox_candidates
+                .iter()
+                .any(|cand| cand.canonical_path == c_canon)
+        );
 
         // Saving edits to c.md adding #review and removing #zebra updates tag_tree via apply_file_refresh.
         std::fs::write(&c, "---\ntags: [review]\n---\nUpdated note\n").unwrap();
