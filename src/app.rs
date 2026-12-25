@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
+use crate::doc_store::{BlockStore, ContentFingerprint, FingerprintSnapshot, ParsedRawBlockSlots};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
@@ -984,6 +984,7 @@ pub(crate) struct State {
     pub(crate) tab_tear: Option<TabTearSession>,
     pub(crate) primary_handle: Option<rune::AppHandle<State>>,
     pub(crate) dirty_worker: DirtyReconcileWorker,
+    pub(crate) split_preview_worker: SplitPreviewWorker,
     pub(crate) doc_io_worker: DocumentIoWorker,
     pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) export_worker: ExportWorker,
@@ -1067,6 +1068,64 @@ impl WorkerPolicy for DirtyReconcilePolicy {
 }
 
 pub(crate) type DirtyReconcileWorker = SingleThreadWorker<DirtyReconcilePolicy>;
+
+pub(crate) struct SplitPreviewJob {
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) generation: u64,
+    pub(crate) source: String,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) struct SplitPreviewResult {
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) generation: u64,
+    pub(crate) parsed: ParsedRawBlockSlots,
+}
+
+pub(crate) struct SplitPreviewPolicy;
+
+impl WorkerPolicy for SplitPreviewPolicy {
+    type Queue = BTreeMap<u64, SplitPreviewJob>;
+    type Job = SplitPreviewJob;
+    type EnqueueOutput = ();
+    type Result = SplitPreviewResult;
+    type Wake = Option<rune::AppHandle<State>>;
+
+    const THREAD_NAME: &'static str = "mdx-split-preview";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+    const WAKE_ON_FALLBACK: bool = false;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.insert(job.tab_id, job);
+    }
+
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        let parsed = BlockStore::parse_raw_for_reconcile(job.source);
+        Some((
+            SplitPreviewResult {
+                tab_id: job.tab_id,
+                edit_rev: job.edit_rev,
+                generation: job.generation,
+                parsed,
+            },
+            job.wake_handle,
+        ))
+    }
+
+    fn should_record_result(queue: &Self::Queue, result: &Self::Result) -> bool {
+        !queue.contains_key(&result.tab_id)
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, _tx| s.apply_completed_split_previews());
+        }
+    }
+}
+
+pub(crate) type SplitPreviewWorker = SingleThreadWorker<SplitPreviewPolicy>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenPersistPolicy {
@@ -2482,6 +2541,7 @@ impl Default for State {
             tab_tear: None,
             primary_handle: None,
             dirty_worker: DirtyReconcileWorker::new(),
+            split_preview_worker: SplitPreviewWorker::new(),
             doc_io_worker: DocumentIoWorker::new(),
             doc_save_worker: DocumentSaveWorker::new(),
             export_worker: ExportWorker::new(),
@@ -6961,22 +7021,104 @@ impl State {
         changed
     }
 
-    pub(crate) fn poll_split_preview_debounces(&mut self, now: f64) -> bool {
+    pub(crate) fn apply_completed_split_previews(&mut self) -> bool {
+        let results = self.split_preview_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
         let mut changed = false;
+        for res in results {
+            if let Some(doc) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == res.tab_id)
+                .and_then(Tab::as_document_mut)
+            {
+                if doc.apply_split_preview_result(res.edit_rev, res.generation, res.parsed) {
+                    changed = true;
+                }
+                continue;
+            }
+            for slot in self.other_windows.values_mut() {
+                if let Some(doc) = slot
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == res.tab_id)
+                    .and_then(Tab::as_document_mut)
+                {
+                    if doc.apply_split_preview_result(res.edit_rev, res.generation, res.parsed) {
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn poll_split_preview_debounces(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = self.apply_completed_split_previews();
+        let wake_handle = self.primary_handle.clone();
+        let mut to_enqueue: Vec<SplitPreviewJob> = Vec::new();
+        let primary_active_id = self.tabs.get(self.active).map(|t| t.id);
+        let primary_secondary_id = self.secondary_tab_id;
         for tab in &mut self.tabs {
-            if let Some(doc) = tab.as_document_mut() {
-                changed |= doc.poll_split_preview_debounce(now);
+            let is_visible = Some(tab.id) == primary_active_id
+                || primary_secondary_id.is_some_and(|sec_id| sec_id == tab.id);
+            if !is_visible {
+                continue;
+            }
+            let tab_id = tab.id;
+            if let Some(doc) = tab.as_document_mut()
+                && let Some((edit_rev, generation, source)) =
+                    doc.take_due_split_preview_job(now, Some(tx))
+            {
+                to_enqueue.push(SplitPreviewJob {
+                    tab_id,
+                    edit_rev,
+                    generation,
+                    source,
+                    wake_handle: wake_handle.clone(),
+                });
             }
         }
         for (key, slot) in &mut self.other_windows {
             if !self.window_meta.get(key).is_some_and(|m| m.open) {
                 continue;
             }
+            let slot_active_id = slot.tabs.get(slot.active).map(|t| t.id);
+            let slot_secondary_id = slot.secondary_tab_id;
             for tab in &mut slot.tabs {
-                if let Some(doc) = tab.as_document_mut() {
-                    changed |= doc.poll_split_preview_debounce(now);
+                let is_visible = Some(tab.id) == slot_active_id
+                    || slot_secondary_id.is_some_and(|sec_id| sec_id == tab.id);
+                if !is_visible {
+                    continue;
+                }
+                let tab_id = tab.id;
+                if let Some(doc) = tab.as_document_mut()
+                    && let Some((edit_rev, generation, source)) =
+                        doc.take_due_split_preview_job(now, Some(tx))
+                {
+                    to_enqueue.push(SplitPreviewJob {
+                        tab_id,
+                        edit_rev,
+                        generation,
+                        source,
+                        wake_handle: wake_handle.clone(),
+                    });
                 }
             }
+        }
+        let enqueued_any = !to_enqueue.is_empty();
+        for job in to_enqueue {
+            self.split_preview_worker.enqueue(job);
+        }
+        if enqueued_any && !self.split_preview_worker.has_worker() {
+            changed |= self.apply_completed_split_previews();
+        } else if self.primary_handle.is_none()
+            && self.split_preview_worker.has_pending_or_in_flight()
+        {
+            tx.wake_after(Duration::from_millis(16));
         }
         changed
     }
@@ -12020,7 +12162,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     let math_changed = s.poll_math_preview_debounces(now);
     let source_metadata_changed = s.poll_source_metadata_debounces(now);
-    let split_preview_changed = s.poll_split_preview_debounces(now);
+    let split_preview_changed = s.poll_split_preview_debounces(now, tx);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
