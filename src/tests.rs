@@ -50323,6 +50323,443 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn spellcheck_large_preview_windowed_materialization_and_live_cache() {
+        let mut md = String::with_capacity(48_000);
+        for i in 0..500 {
+            if i == 0 {
+                md.push_str("Opening paragraph has a topvisble typo right here.\n\n");
+            } else if i == 400 {
+                md.push_str("Deep paragraph has an offscren typo right here.\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English words for viewport testing.\n\n"
+                ));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.window_size = Some((1280.0, 800.0));
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("large_spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let (block_0_id, block_400_id, cached_visible_ids): (u64, u64, Vec<u64>) = {
+            let doc = open_document(&rt.state);
+            let b0 = doc.blocks.id_at(0).expect("block 0");
+            let b400 = doc.blocks.id_at(400).expect("block 400");
+            let cached: Vec<u64> = (0..15)
+                .filter_map(|i| doc.blocks.id_at(i))
+                .filter(|id| doc.blocks.live_cache_contains(*id))
+                .collect();
+            assert!(
+                !cached.is_empty(),
+                "initial preview frame should populate live_cache for visible blocks"
+            );
+            doc.blocks.reset_raw_materialization_count();
+            (b0, b400, cached)
+        };
+
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        {
+            let doc = open_document(&rt.state);
+            let mats = doc.blocks.raw_materialization_count();
+            assert!(
+                mats < 100,
+                "poll_spellcheck should materialize only visible/overscan blocks, got {mats}"
+            );
+            for id in &cached_visible_ids {
+                assert!(
+                    doc.blocks.live_cache_contains(*id),
+                    "poll_spellcheck must not evict visible block {id} from live_cache"
+                );
+            }
+            let ranges_0 = doc.spellcheck.block_ranges(block_0_id);
+            let flagged_0: Vec<String> = doc
+                .blocks
+                .with_block_uncached(0, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges_0
+                        .iter()
+                        .map(|r| text[r.clone()].to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged_0, vec!["topvisble"]);
+            assert!(
+                doc.spellcheck.block_ranges(block_400_id).is_empty(),
+                "off-screen block 400 should not be checked before scrolling"
+            );
+        }
+
+        // Scroll down to block 400 and verify incremental spellcheck highlights it at exact byte range.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let y_400 = doc.cached_row_offsets[400];
+            doc.canvas_y = TITLEBAR_HEIGHT - 48.0 - y_400;
+            doc.blocks.reset_raw_materialization_count();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+
+        {
+            let doc = open_document(&rt.state);
+            let mats = doc.blocks.raw_materialization_count();
+            assert!(
+                mats < 100,
+                "scrolled poll_spellcheck should materialize only the new viewport window, got {mats}"
+            );
+            let ranges_400 = doc.spellcheck.block_ranges(block_400_id);
+            assert_eq!(ranges_400.len(), 1);
+            let flagged_400: Vec<String> = doc
+                .blocks
+                .with_block_uncached(400, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges_400
+                        .iter()
+                        .map(|r| text[r.clone()].to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged_400, vec!["offscren"]);
+            let expected_start = "Deep paragraph has an ".len();
+            assert_eq!(
+                ranges_400[0],
+                expected_start..(expected_start + "offscren".len())
+            );
+        }
+
+        // Scroll back to top: previously checked block 0 keeps its cached highlight without re-enqueuing.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.canvas_y = TITLEBAR_HEIGHT + 1.0;
+            doc.spellcheck.last_enqueued_rich_block_ids.clear();
+            doc.blocks.reset_raw_materialization_count();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.5);
+        {
+            let doc = open_document(&rt.state);
+            assert!(
+                doc.spellcheck.last_enqueued_rich_block_ids.is_empty(),
+                "scrolling back to already-checked blocks should not re-enqueue them"
+            );
+            assert_eq!(doc.blocks.raw_materialization_count(), 0);
+            assert_eq!(doc.spellcheck.block_ranges(block_0_id).len(), 1);
+        }
+    }
+
+    #[test]
+    fn spellcheck_single_block_edit_rechecks_only_modified_block() {
+        let mut md = String::with_capacity(48_000);
+        for i in 0..500 {
+            if i == 0 {
+                md.push_str("First paragraph is completely clean.\n\n");
+            } else if i == 1 {
+                md.push_str("Second paragraph has an existng typo.\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English words.\n\n"
+                ));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.window_size = Some((1280.0, 800.0));
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("single_edit_spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        let block_0_id = open_document(&rt.state).blocks.id_at(0).expect("block 0");
+        let block_1_id = open_document(&rt.state).blocks.id_at(1).expect("block 1");
+        assert!(
+            open_document(&rt.state)
+                .spellcheck
+                .block_ranges(block_0_id)
+                .is_empty()
+        );
+        assert_eq!(
+            open_document(&rt.state)
+                .spellcheck
+                .block_ranges(block_1_id)
+                .len(),
+            1
+        );
+
+        // Edit only block 0 to add a misspelling.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                edit.text.push_str(" quxblarg");
+            }
+            doc.bump_block_rev(block_0_id);
+            doc.mark_blocks_modified();
+            doc.spellcheck.last_enqueued_rich_block_ids.clear();
+            doc.blocks.reset_raw_materialization_count();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(
+                doc.spellcheck.last_enqueued_rich_block_ids,
+                vec![block_0_id],
+                "single-block edit must submit only the modified block to SpellcheckWorker"
+            );
+            assert_eq!(doc.blocks.raw_materialization_count(), 0);
+            let ranges_0 = doc.spellcheck.block_ranges(block_0_id);
+            assert_eq!(ranges_0.len(), 1);
+            let flagged_0: Vec<String> = doc
+                .blocks
+                .with_block_uncached(0, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges_0
+                        .iter()
+                        .map(|r| text[r.clone()].to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged_0, vec!["quxblarg"]);
+            // Sibling block 1 keeps its cached misspelling.
+            assert_eq!(doc.spellcheck.block_ranges(block_1_id).len(), 1);
+        }
+
+        // Clearing block 0's text removes its misspelling without re-checking other blocks.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                edit.text.clear();
+            }
+            doc.bump_block_rev(block_0_id);
+            doc.mark_blocks_modified();
+            doc.spellcheck.last_enqueued_rich_block_ids.clear();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.5);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.spellcheck.block_ranges(block_0_id).is_empty());
+            assert!(doc.spellcheck.last_enqueued_rich_block_ids.is_empty());
+            assert_eq!(doc.spellcheck.block_ranges(block_1_id).len(), 1);
+        }
+    }
+
+    #[test]
+    fn spellcheck_settings_and_ignore_invalidate_visible_window_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let mut md = String::with_capacity(48_000);
+        for i in 0..500 {
+            if i == 0 {
+                md.push_str("Visible line with quxblarg and zorgblat words.\n\n");
+            } else if i == 400 {
+                md.push_str("Offscreen line with quxblarg word.\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English words.\n\n"
+                ));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.window_size = Some((1280.0, 800.0));
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("settings_spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        let block_0_id = open_document(&rt.state).blocks.id_at(0).expect("block 0");
+        assert_eq!(
+            open_document(&rt.state)
+                .spellcheck
+                .block_ranges(block_0_id)
+                .len(),
+            2
+        );
+
+        // Ignore "quxblarg": re-checks visible window only without scanning off-screen blocks.
+        rt.update(|s, _| {
+            open_document(s).blocks.reset_raw_materialization_count();
+            assert!(s.ignore_word_in_active_document("quxblarg"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.6);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.raw_materialization_count() < 100);
+            let ranges = doc.spellcheck.block_ranges(block_0_id);
+            let flagged: Vec<String> = doc
+                .blocks
+                .with_block_uncached(0, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges.iter().map(|r| text[r.clone()].to_owned()).collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged, vec!["zorgblat"]);
+        }
+
+        // Add "zorgblat" to custom dictionary: clears remaining visible highlight without full scan.
+        rt.update(|s, _| {
+            open_document(s).blocks.reset_raw_materialization_count();
+            assert!(s.add_custom_dictionary_word("zorgblat"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.7);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.raw_materialization_count() < 100);
+            assert!(doc.spellcheck.block_ranges(block_0_id).is_empty());
+        }
+
+        // Toggle spellcheck off and back on: only visible window is re-checked.
+        rt.update(|s, _| {
+            s.set_spellcheck_enabled(false);
+        });
+        assert!(open_document(&rt.state).spellcheck.block_errors.is_empty());
+        rt.update(|s, _| {
+            open_document(s).blocks.reset_raw_materialization_count();
+            s.set_spellcheck_enabled(true);
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.8);
+        assert!(open_document(&rt.state).blocks.raw_materialization_count() < 100);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_viewport_incremental_spellcheck_large_document() {
+        let mut md = String::with_capacity(220_000);
+        for i in 0..2000 {
+            if i % 10 == 0 {
+                md.push_str(&format!(
+                    "Paragraph {i} contains a deliberate speling mistake and some **bold** prose for testing.\n\n"
+                ));
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English prose with `inline_code` and normal words.\n\n"
+                ));
+            }
+        }
+
+        // Warm up the bundled dictionary cache before timing.
+        let _ = crate::spellcheck::load_dictionary(
+            crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE,
+            None,
+            &[],
+        );
+
+        const SAMPLES: usize = 5;
+        let mut open_poll_us = Vec::with_capacity(SAMPLES);
+        let mut open_flush_us = Vec::with_capacity(SAMPLES);
+        let mut open_mats = Vec::with_capacity(SAMPLES);
+        let mut edit_poll_us = Vec::with_capacity(SAMPLES);
+        let mut edit_flush_us = Vec::with_capacity(SAMPLES);
+        let mut edit_mats = Vec::with_capacity(SAMPLES);
+
+        for _ in 0..SAMPLES {
+            let mut rt = runtime();
+            rt.set_viewport((1280.0, 800.0), 1.0);
+            rt.update(|s, _| {
+                s.window_size = Some((1280.0, 800.0));
+                let mut doc = OpenDocument::file(md.clone(), PathBuf::from("bench_spell.md"));
+                doc.switch_to_preview();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+
+            // Reset materialization counter after initial render so we measure poll_spellcheck itself.
+            open_document(&rt.state)
+                .blocks
+                .reset_raw_materialization_count();
+
+            // First poll arms debounce; second poll past debounce enqueues the job.
+            rt.update(|s, tx| {
+                s.poll_spellcheck(tx.clock(), tx);
+            });
+            let t0 = std::time::Instant::now();
+            rt.update(|s, tx| {
+                let now = tx.clock() + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            let open_poll_elapsed = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            rt.state.spellcheck_worker.flush();
+            let open_flush_elapsed = t1.elapsed();
+            rt.update(|s, tx| {
+                let now = tx.clock() + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            open_poll_us.push(open_poll_elapsed.as_micros());
+            open_flush_us.push(open_flush_elapsed.as_micros());
+            open_mats.push(open_document(&rt.state).blocks.raw_materialization_count());
+
+            // Now perform a single-block edit on block 0.
+            rt.update(|s, _| {
+                let doc = open_document_mut(s);
+                let bid = doc.blocks.id_at(0).expect("first block");
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                    edit.text.push_str(" anothertypo");
+                }
+                doc.bump_block_rev(bid);
+                doc.mark_blocks_modified();
+            });
+            open_document(&rt.state)
+                .blocks
+                .reset_raw_materialization_count();
+
+            rt.update(|s, tx| {
+                let now = tx.clock() + 1.0;
+                s.poll_spellcheck(now, tx);
+            });
+            let t2 = std::time::Instant::now();
+            rt.update(|s, tx| {
+                let now = tx.clock() + 1.0 + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            let edit_poll_elapsed = t2.elapsed();
+            let t3 = std::time::Instant::now();
+            rt.state.spellcheck_worker.flush();
+            let edit_flush_elapsed = t3.elapsed();
+            rt.update(|s, tx| {
+                let now = tx.clock() + 1.0 + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            edit_poll_us.push(edit_poll_elapsed.as_micros());
+            edit_flush_us.push(edit_flush_elapsed.as_micros());
+            edit_mats.push(open_document(&rt.state).blocks.raw_materialization_count());
+        }
+
+        open_poll_us.sort_unstable();
+        open_flush_us.sort_unstable();
+        open_mats.sort_unstable();
+        edit_poll_us.sort_unstable();
+        edit_flush_us.sort_unstable();
+        edit_mats.sort_unstable();
+        let mid = SAMPLES / 2;
+        println!(
+            "BENCHMARK spellcheck 2000 blocks | open: poll={}us flush={}us raw_mats={} | single_edit: poll={}us flush={}us raw_mats={}",
+            open_poll_us[mid],
+            open_flush_us[mid],
+            open_mats[mid],
+            edit_poll_us[mid],
+            edit_flush_us[mid],
+            edit_mats[mid],
+        );
+    }
+
+    #[test]
     fn prose_width_propagates_to_tables_code_editors_mermaid_and_exports() {
         let mut md = String::from(
             "| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 | Col 6 |\n\
