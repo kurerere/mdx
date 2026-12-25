@@ -855,7 +855,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
             *kind = kind.with_list_level(next_lvl);
             doc.bump_block_rev(block_id);
             doc.refresh_block_metadata();
-            doc.mark_blocks_modified();
+            doc.mark_block_modified(block_id);
             doc.record_block_history(snap, false);
             return true;
         }
@@ -886,7 +886,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                     };
                     doc.bump_block_rev(block_id);
                     doc.refresh_block_metadata();
-                    doc.mark_blocks_modified();
+                    doc.mark_block_modified(block_id);
                     doc.record_block_history(snap, false);
                     return true;
                 }
@@ -931,7 +931,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                 doc.format_block_picker = false;
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
-                doc.mark_blocks_modified();
+                doc.mark_block_modified(block_id);
                 doc.record_block_history(snap, false);
                 return true;
             }
@@ -992,7 +992,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                     doc.format_block_picker = false;
                     doc.bump_block_rev(block_id);
                     doc.refresh_single_block_metadata(block_id);
-                    doc.mark_blocks_modified();
+                    doc.mark_block_modified(block_id);
                     doc.record_block_history(snap, false);
                     return true;
                 }
@@ -1001,7 +1001,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                         doc.format_block_picker = false;
                         doc.bump_block_rev(block_id);
                         doc.refresh_single_block_metadata(block_id);
-                        doc.mark_blocks_modified();
+                        doc.mark_block_modified(block_id);
                         doc.record_block_history(snap, false);
                     }
                     return true;
@@ -1129,7 +1129,7 @@ fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
         None => {
             doc.bump_block_rev(block_id);
             doc.refresh_block_metadata();
-            doc.mark_blocks_modified();
+            doc.mark_block_modified(block_id);
             doc.finish_splice_history(tok, idx + 1);
         }
         Some((next_kind, right_edit)) => {
@@ -1411,7 +1411,7 @@ fn wrap_rich_container(
                             *ch = !*ch;
                         }
                         doc.bump_block_rev(block_id);
-                        doc.mark_blocks_modified();
+                        doc.mark_block_modified(block_id);
                         doc.record_block_history(snap, false);
                     }
                 },
