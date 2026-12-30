@@ -885,14 +885,7 @@ impl SpellcheckDocumentState {
     }
 
     pub(crate) fn invalidate(&mut self) {
-        self.checked_block_revs.clear();
-        self.in_flight_block_revs.clear();
-        self.checked_blocks_epoch = None;
-        self.in_flight_key = None;
-        self.checked_source_key = None;
-        self.in_flight_source_key = None;
-        self.debounce_key = None;
-        self.debounce_at = None;
+        let _ = self.clear_results();
     }
 
     pub(crate) fn invalidate_block(&mut self, block_id: u64) {

@@ -50602,6 +50602,10 @@ let badident = wrngfn();
         rt.update(|s, _| {
             open_document(s).blocks.reset_raw_materialization_count();
             assert!(s.ignore_word_in_active_document("quxblarg"));
+            assert!(
+                open_document(s).spellcheck.block_errors.is_empty(),
+                "invalidating must clear stale block errors before re-check"
+            );
         });
         run_spellcheck_poll_until_done(&mut rt, 0.6);
         {

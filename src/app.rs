@@ -4415,7 +4415,11 @@ impl State {
                                 }
                                 let mut next_blocks = block_errors.unwrap_or_default();
                                 for (block_id, block_rev) in checked {
-                                    doc.spellcheck.in_flight_block_revs.remove(&block_id);
+                                    if doc.spellcheck.in_flight_block_revs.get(&block_id)
+                                        == Some(&block_rev)
+                                    {
+                                        doc.spellcheck.in_flight_block_revs.remove(&block_id);
+                                    }
                                     if !doc.blocks.contains_id(block_id) {
                                         continue;
                                     }
