@@ -3441,8 +3441,10 @@ impl OpenDocument {
                     }
                     self.cached_visible_blocks
                         .splice(vis_start..vis_old_end, start..new_end);
-                    self.cached_visible_folded_counts
-                        .splice(vis_start..vis_old_end, std::iter::repeat_n(0, new_end - start));
+                    self.cached_visible_folded_counts.splice(
+                        vis_start..vis_old_end,
+                        std::iter::repeat_n(0, new_end - start),
+                    );
                     for slot in self.cached_block_to_visible[old_end..].iter_mut().flatten() {
                         *slot = (*slot as isize + index_delta) as usize;
                     }
