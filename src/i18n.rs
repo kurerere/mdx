@@ -264,6 +264,7 @@ pub struct Strings {
     pub split_ratio_presets: &'static str,
     pub split_paused_tooltip: &'static str,
     pub split_paused_notice: &'static str,
+    pub dual_pane_paused_notice: &'static str,
     pub split_paused_close_sidebar: &'static str,
     pub narrow_sidebar: &'static str,
     pub widen_sidebar: &'static str,
@@ -498,6 +499,7 @@ pub struct Strings {
     pub table_toolbar: &'static str,
     pub export_table_region_label: &'static str,
     pub export_code_region_label: &'static str,
+    pub export_math_region_label: &'static str,
     pub export_skip_to_content: &'static str,
     pub source_editor_exit_hint: &'static str,
     pub source_editor_a11y_description: &'static str,
@@ -631,6 +633,9 @@ pub struct Strings {
     pub focus_other_pane: &'static str,
     pub close_secondary_pane: &'static str,
     pub close_pane: &'static str,
+    pub primary_pane: &'static str,
+    pub secondary_pane: &'static str,
+    pub focus_empty_pane: &'static str,
     pub focused_pane_badge: &'static str,
     pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
@@ -776,6 +781,7 @@ pub static ZH: Strings = Strings {
     split_ratio_presets: "分屏比例预设",
     split_paused_tooltip: "宽度低于 560 px 时暂停分屏，加宽后自动恢复",
     split_paused_notice: "内容区宽度低于 560 px，分屏已暂停，当前显示源码；空间足够时将自动恢复。",
+    dual_pane_paused_notice: "内容区宽度低于 560 px，双窗格分屏已折叠，当前仅显示焦点窗格；空间足够时将自动恢复。",
     split_paused_close_sidebar: "关闭侧边栏",
     narrow_sidebar: "缩小侧边栏",
     widen_sidebar: "加宽侧边栏",
@@ -1010,6 +1016,7 @@ pub static ZH: Strings = Strings {
     table_toolbar: "表格操作",
     export_table_region_label: "可滚动表格",
     export_code_region_label: "代码块",
+    export_math_region_label: "数学公式",
     export_skip_to_content: "跳至正文",
     source_editor_exit_hint: "Esc 退出",
     source_editor_a11y_description: "按 Esc 退出源码编辑器",
@@ -1143,6 +1150,9 @@ pub static ZH: Strings = Strings {
     focus_other_pane: "切换焦点窗格",
     close_secondary_pane: "关闭侧边窗格",
     close_pane: "关闭窗格",
+    primary_pane: "主窗格",
+    secondary_pane: "侧边窗格",
+    focus_empty_pane: "聚焦此空窗格",
     focused_pane_badge: "当前焦点",
     shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
@@ -1290,6 +1300,7 @@ pub static EN: Strings = Strings {
     split_ratio_presets: "Split ratio presets",
     split_paused_tooltip: "Split View paused below 560 px — resumes automatically when wider",
     split_paused_notice: "Split View paused below 560 px. Showing Source until there is more room.",
+    dual_pane_paused_notice: "Dual-pane split paused below 560 px. Showing focused pane until there is more room.",
     split_paused_close_sidebar: "Close sidebar",
     narrow_sidebar: "Narrow sidebar",
     widen_sidebar: "Widen sidebar",
@@ -1524,6 +1535,7 @@ pub static EN: Strings = Strings {
     table_toolbar: "Table actions",
     export_table_region_label: "Scrollable table",
     export_code_region_label: "Code block",
+    export_math_region_label: "Math equation",
     export_skip_to_content: "Skip to content",
     source_editor_exit_hint: "Esc to exit",
     source_editor_a11y_description: "Press Escape to exit source editor",
@@ -1657,6 +1669,9 @@ pub static EN: Strings = Strings {
     focus_other_pane: "Focus Other Pane",
     close_secondary_pane: "Close Side Pane",
     close_pane: "Close Pane",
+    primary_pane: "Primary pane",
+    secondary_pane: "Secondary pane",
+    focus_empty_pane: "Focus empty pane",
     focused_pane_badge: "Focused",
     shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
@@ -3495,6 +3510,113 @@ pub fn link_rewrite_undone_message(
                 format!("Restored links in {restored_files} {file_unit}")
             }
         }
+    }
+}
+
+pub fn join_a11y_description(lang: Language, base: &str, extra: &str) -> String {
+    let base = base.trim();
+    let extra = extra.trim();
+    if base.is_empty() {
+        return extra.to_owned();
+    }
+    if extra.is_empty() {
+        return base.to_owned();
+    }
+    match lang {
+        Language::Zh => {
+            if base.ends_with('。') || base.ends_with('；') {
+                format!("{base}{extra}")
+            } else {
+                format!("{base}。{extra}")
+            }
+        }
+        Language::En => {
+            if base.ends_with('.') || base.ends_with(';') {
+                format!("{base} {extra}")
+            } else {
+                format!("{base}. {extra}")
+            }
+        }
+    }
+}
+
+pub fn spellcheck_misspelling_summary(
+    lang: Language,
+    total: usize,
+    preview_words: &[&str],
+    remainder: usize,
+) -> String {
+    match lang {
+        Language::Zh => {
+            let joined = preview_words.join("、");
+            if remainder > 0 {
+                format!("{total} 处疑似拼写错误：{joined}，另有 {remainder} 处")
+            } else {
+                format!("{total} 处疑似拼写错误：{joined}")
+            }
+        }
+        Language::En => {
+            let joined = preview_words.join(", ");
+            let unit = if total == 1 {
+                "possible misspelling"
+            } else {
+                "possible misspellings"
+            };
+            if remainder > 0 {
+                format!("{total} {unit}: {joined}, and {remainder} more")
+            } else {
+                format!("{total} {unit}: {joined}")
+            }
+        }
+    }
+}
+
+pub fn spellcheck_suggestions_ready_status(lang: Language, word: &str, count: usize) -> String {
+    match lang {
+        Language::Zh => format!("已为“{word}”找到 {count} 个拼写建议"),
+        Language::En => {
+            let unit = if count == 1 {
+                "suggestion"
+            } else {
+                "suggestions"
+            };
+            format!("{count} spelling {unit} for \"{word}\"")
+        }
+    }
+}
+
+pub fn spellcheck_no_suggestions_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("未找到“{word}”的拼写建议"),
+        Language::En => format!("No spelling suggestions for \"{word}\""),
+    }
+}
+
+pub fn spellcheck_replaced_status(lang: Language, original: &str, replacement: &str) -> String {
+    match lang {
+        Language::Zh => format!("已将“{original}”替换为“{replacement}”"),
+        Language::En => format!("Replaced \"{original}\" with \"{replacement}\""),
+    }
+}
+
+pub fn spellcheck_added_to_dictionary_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("已将“{word}”添加到自定义词典"),
+        Language::En => format!("Added \"{word}\" to custom dictionary"),
+    }
+}
+
+pub fn spellcheck_removed_from_dictionary_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("已从自定义词典移除“{word}”"),
+        Language::En => format!("Removed \"{word}\" from custom dictionary"),
+    }
+}
+
+pub fn spellcheck_ignored_in_document_status(lang: Language, word: &str) -> String {
+    match lang {
+        Language::Zh => format!("已在本文档中忽略“{word}”"),
+        Language::En => format!("Ignored \"{word}\" in this document"),
     }
 }
 

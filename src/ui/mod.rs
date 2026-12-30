@@ -8,7 +8,7 @@ pub(crate) mod preview;
 pub(crate) mod titlebar;
 
 pub(crate) use a11y::*;
-pub(crate) use titlebar::scaled_dialog_width;
+pub(crate) use titlebar::{scaled_dialog_max_height, scaled_dialog_width};
 
 use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
@@ -345,7 +345,40 @@ impl EffectiveViewState {
     }
 }
 
+pub(crate) fn wrapping_banner_actions(children: impl IntoIterator<Item = El>) -> El {
+    let mut actions = row().gap(6.0).center_y().flex_wrap().min_w(0.0).shrink();
+    for child in children {
+        actions = actions.child(child);
+    }
+    actions
+}
+
+pub(crate) fn wrapping_banner_row(lead: El, actions: El) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .child(lead)
+        .child(actions)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitFallbackKind {
+    SingleDocSplit,
+    DualPaneCollapse,
+}
+
+fn dual_pane_collapse_notice_height(pane_w: f32, sidebar_open: bool, k: &Kit) -> f32 {
+    let stack_actions = pane_w < 460.0 || (sidebar_open && pane_w < 520.0);
+    let base_h = if stack_actions { 76.0 } else { 52.0 };
+    scaled_height(k, base_h)
+}
+
 pub(crate) fn split_fallback_notice(
+    kind: SplitFallbackKind,
     sidebar_open: bool,
     pane_w: f32,
     lang: Language,
@@ -353,9 +386,13 @@ pub(crate) fn split_fallback_notice(
 ) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let mut actions = row().gap(6.0).center_y();
+    let notice_text = match kind {
+        SplitFallbackKind::SingleDocSplit => t.split_paused_notice,
+        SplitFallbackKind::DualPaneCollapse => t.dual_pane_paused_notice,
+    };
+    let mut action_items = Vec::new();
     if sidebar_open {
-        actions = actions.child(
+        action_items.push(
             Button::new(t.split_paused_close_sidebar)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -368,16 +405,29 @@ pub(crate) fn split_fallback_notice(
                 .key("split-fallback-close-sidebar"),
         );
     }
-    actions = actions.child(
-        Button::new(t.preview)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                crate::input::toggle_document_mode(s, tx);
-            })
-            .build(k)
-            .key("split-fallback-preview"),
-    );
+    match kind {
+        SplitFallbackKind::SingleDocSplit => action_items.push(
+            Button::new(t.preview)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    crate::input::toggle_document_mode(s, tx);
+                })
+                .build(k)
+                .key("split-fallback-preview"),
+        ),
+        SplitFallbackKind::DualPaneCollapse => action_items.push(
+            Button::new(t.focus_other_pane)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, _: &mut Tx| {
+                    let _ = s.focus_other_pane();
+                })
+                .build(k)
+                .key("split-fallback-focus-other-pane"),
+        ),
+    }
+    let actions = wrapping_banner_actions(action_items);
 
     let message = row()
         .gap(8.0)
@@ -390,7 +440,7 @@ pub(crate) fn split_fallback_notice(
                 .a11y_hidden(),
         )
         .child(
-            text(t.split_paused_notice)
+            text(notice_text)
                 .font(k.ty.small)
                 .color(c.warning.fg)
                 .wrap()
@@ -400,20 +450,19 @@ pub(crate) fn split_fallback_notice(
 
     let stack_actions = pane_w < 460.0 || (sidebar_open && pane_w < 520.0);
     let body = if stack_actions {
-        col().w_full().gap(6.0).child(message).child(actions)
-    } else {
-        row()
+        col()
             .w_full()
-            .gap(8.0)
-            .center_y()
-            .justify_between()
+            .min_w(0.0)
+            .gap(6.0)
             .child(message)
             .child(actions)
+    } else {
+        wrapping_banner_row(message, actions)
     };
 
     status_region(
         body.key("split-fallback-notice")
-            .label(t.split_paused_notice)
+            .label(notice_text)
             .px(12.0)
             .py(8.0)
             .radius(8.0)
@@ -830,6 +879,42 @@ pub(crate) fn markdown_style_fluid_for_width(k: &Kit, prose_max_w: f32) -> Markd
         .code_margin(12.0, 22.0)
 }
 
+fn dual_pane_name(pane: ActivePane, lang: Language) -> &'static str {
+    let t = strings(lang);
+    match pane {
+        ActivePane::Primary => t.primary_pane,
+        ActivePane::Secondary => t.secondary_pane,
+    }
+}
+
+fn dual_pane_region_label(pane: ActivePane, title: &str, dirty: bool, lang: Language) -> String {
+    let t = strings(lang);
+    let pane_name = dual_pane_name(pane, lang);
+    if dirty {
+        format!("{pane_name}: {title}, {}", t.tab_attention)
+    } else {
+        format!("{pane_name}: {title}")
+    }
+}
+
+fn dual_pane_focus_label(
+    pane: ActivePane,
+    title: &str,
+    dirty: bool,
+    is_focused: bool,
+    lang: Language,
+) -> String {
+    let t = strings(lang);
+    let mut parts = vec![format!("{}: {title}", dual_pane_name(pane, lang))];
+    if dirty {
+        parts.push(t.tab_attention.to_owned());
+    }
+    if is_focused {
+        parts.push(t.focused_pane_badge.to_owned());
+    }
+    parts.join(", ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dual_pane_header(
     tab: &Tab,
@@ -863,21 +948,37 @@ fn dual_pane_header(
         c.text_muted
     };
 
-    let mut title_row = row().grow(1.0).min_w(0.0).gap(6.0).center().child(
-        text(title)
-            .font(scaled_text_style(
-                k,
-                12.0,
-                if is_focused { 600.0 } else { 500.0 },
-                16.0,
-            ))
-            .color(title_color)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    let focus_label = dual_pane_focus_label(pane, &title, dirty, is_focused, lang);
+
+    let mut title_row = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .center()
+        .a11y_hidden()
+        .child(
+            text(title)
+                .font(scaled_text_style(
+                    k,
+                    12.0,
+                    if is_focused { 600.0 } else { 500.0 },
+                    16.0,
+                ))
+                .color(title_color)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
     if dirty {
-        title_row = title_row.child(el().w(6.0).h(6.0).radius(999.0).fill(c.border_focus));
+        title_row = title_row.child(
+            el().key(format!("dual-pane-dirty-dot-{pane_tag}"))
+                .w(6.0)
+                .h(6.0)
+                .radius(999.0)
+                .fill(c.border_focus)
+                .a11y_hidden(),
+        );
     }
     if is_focused {
         title_row = title_row.child(
@@ -887,35 +988,60 @@ fn dual_pane_header(
                 .py(1.0)
                 .radius(999.0)
                 .fill(k.alpha(c.border_focus, if k.dark { 0.22 } else { 0.14 }))
+                .a11y_hidden()
                 .child(
                     text(t.focused_pane_badge)
                         .font(scaled_text_style(k, 10.0, 600.0, 14.0))
-                        .color(c.border_focus),
+                        .color(c.border_focus)
+                        .a11y_hidden(),
                 ),
         );
     }
 
-    let mut bar = row()
-        .key(format!("dual-pane-header-{pane_tag}"))
-        .w_full()
-        .h(DUAL_PANE_HEADER_HEIGHT)
-        .pl(pad_left)
-        .pr(pad_right)
-        .gap(8.0)
-        .center()
-        .fill(bg)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State, _tx: &mut Tx| {
+    let focus_btn = accessible_button(
+        row()
+            .key(format!("dual-pane-focus-{pane_tag}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(MIN_TARGET_SIZE)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .child(
+                el().key(format!("dual-pane-indicator-{pane_tag}"))
+                    .w(6.0)
+                    .h(6.0)
+                    .radius(999.0)
+                    .fill(indicator_color)
+                    .a11y_hidden(),
+            )
+            .child(title_row),
+        focus_label,
+        true,
+        k,
+        move |s: &mut State, _tx: &mut Tx| {
             s.focus_pane(pane);
-        })
-        .child(
-            el().key(format!("dual-pane-indicator-{pane_tag}"))
-                .w(6.0)
-                .h(6.0)
-                .radius(999.0)
-                .fill(indicator_color),
-        )
-        .child(title_row);
+        },
+    );
+
+    let mut bar = scaled_row_height(
+        row()
+            .key(format!("dual-pane-header-{pane_tag}"))
+            .w_full()
+            .pl(pad_left)
+            .pr(pad_right)
+            .gap(8.0)
+            .center()
+            .fill(bg)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.focus_pane(pane);
+            })
+            .child(focus_btn),
+        k,
+        DUAL_PANE_HEADER_HEIGHT,
+        4.0,
+    );
 
     if let Some(mode) = doc_mode {
         let is_source = mode == DocumentMode::Source;
@@ -986,11 +1112,16 @@ fn dual_pane_slot_view(
     wikilink_popup: Option<crate::wikilink::ActiveWikiLinkPopup>,
     drawer_spring: Spring,
     reduced_motion: bool,
+    top_notice: Option<El>,
     lang: Language,
     k: &Kit,
 ) -> El {
+    let t = strings(lang);
     let is_focused = s.focused_pane == pane;
     let pane_tag = pane.key_tag();
+    let title = tab.title(lang);
+    let dirty = tab.as_document().is_some_and(OpenDocument::is_dirty);
+    let region_label = dual_pane_region_label(pane, &title, dirty, lang);
     let pane_wikilink = if is_focused { wikilink_popup } else { None };
     let pane_layout = PreviewLayoutSpec {
         wikilink_popup: pane_wikilink,
@@ -1026,26 +1157,76 @@ fn dual_pane_slot_view(
             ),
         }
     } else {
-        el().key(format!("dual-{pane_tag}-empty"))
+        let empty_surface = el()
+            .key(format!("dual-{pane_tag}-empty"))
             .grow(1.0)
             .min_h(0.0)
             .w_full()
             .on_press(move |s: &mut State, _tx: &mut Tx| {
                 s.focus_pane(pane);
             })
-            .child(empty_state(s, k, reduced_motion))
+            .child(empty_state(s, k, reduced_motion));
+        if !is_focused {
+            let pane_name = dual_pane_name(pane, lang);
+            let focus_empty_btn = accessible_button(
+                row()
+                    .key(format!("dual-{pane_tag}-empty-focus"))
+                    .min_h(MIN_TARGET_SIZE)
+                    .px(10.0)
+                    .py(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_01)
+                    .hover(k.c.hover)
+                    .press(k.c.pressed)
+                    .border(1.0, control_border(k))
+                    .child(
+                        text(t.focus_empty_pane)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .a11y_hidden(),
+                    ),
+                format!("{}, {pane_name}", t.focus_empty_pane),
+                true,
+                k,
+                move |s: &mut State, _tx: &mut Tx| {
+                    s.focus_pane(pane);
+                },
+            );
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(
+                    row()
+                        .w_full()
+                        .pt(8.0)
+                        .pl(pad_left)
+                        .pr(pad_right)
+                        .justify_center()
+                        .child(focus_empty_btn),
+                )
+                .child(empty_surface)
+        } else {
+            empty_surface
+        }
     };
 
-    col()
+    let mut slot = col()
         .key(format!("dual-pane-slot-{pane_tag}"))
+        .role("region")
+        .label(region_label)
         .w(slot_w)
         .min_w(0.0)
         .h_full()
         .clip_soft(0.0)
         .child(dual_pane_header(
             tab, pane, is_focused, pad_left, pad_right, lang, k,
-        ))
-        .child(content)
+        ));
+    if let Some(notice) = top_notice {
+        slot = slot.child(row().w_full().pl(12.0).pr(56.0).pt(8.0).child(notice));
+    }
+    slot.child(content)
 }
 
 pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>) -> El {
@@ -1130,9 +1311,10 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         viewport_h: body_h,
         wikilink_popup,
     };
+    let dual_header_h = scaled_height(k, DUAL_PANE_HEADER_HEIGHT);
     let main_pane = if dual_pane_active && let Some(secondary_tab) = s.secondary_tab() {
         let primary_tab = s.primary_tab();
-        let pane_content_h = (height - DUAL_PANE_HEADER_HEIGHT).max(160.0);
+        let pane_content_h = (height - dual_header_h).max(160.0);
         let primary_pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
         row()
             .key("dual-split-pane")
@@ -1151,6 +1333,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 wikilink_popup,
                 drawer_spring,
                 cx.is_reduced_motion(),
+                None,
                 lang,
                 k,
             ))
@@ -1176,12 +1359,14 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 wikilink_popup,
                 drawer_spring,
                 cx.is_reduced_motion(),
+                None,
                 lang,
                 k,
             ))
     } else if dual_pane_configured {
         let focused_tab = s.active_tab();
-        let pane_content_h = (height - DUAL_PANE_HEADER_HEIGHT).max(160.0);
+        let notice_h = dual_pane_collapse_notice_height(pane_w, s.sidebar_open, k);
+        let pane_content_h = (height - dual_header_h - notice_h).max(160.0);
         let pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
         dual_pane_slot_view(
             s,
@@ -1195,6 +1380,13 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             wikilink_popup,
             drawer_spring,
             cx.is_reduced_motion(),
+            Some(split_fallback_notice(
+                SplitFallbackKind::DualPaneCollapse,
+                s.sidebar_open,
+                pane_w,
+                lang,
+                k,
+            )),
             lang,
             k,
         )
@@ -1287,7 +1479,13 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 drawer_spring,
                 cx.is_reduced_motion(),
                 wikilink_popup,
-                Some(split_fallback_notice(s.sidebar_open, pane_w, lang, k)),
+                Some(split_fallback_notice(
+                    SplitFallbackKind::SingleDocSplit,
+                    s.sidebar_open,
+                    pane_w,
+                    lang,
+                    k,
+                )),
             ),
         }
     } else {
@@ -1603,123 +1801,95 @@ pub(crate) fn document_notice_bar(
             disk_fingerprint, ..
         } => {
             let fp = *disk_fingerprint;
-            let actions = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(t.external_change_review_action)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_conflict_diff_for_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-review-changes"),
-                )
-                .child(
-                    Button::new(t.reload_confirm_action)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_reload_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-reload"),
-                )
-                .child(
-                    Button::new(t.save_conflict_save_as)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_save_as_for_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-save-as"),
-                )
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(t.dismiss_notice)
-                        .on_press(move |s: &mut State| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.dismissed_external_fingerprint = Some(fp);
-                                doc.notice = None;
-                            }
-                        })
-                        .build(k)
-                        .key("notice-dismiss"),
-                );
+            let actions = wrapping_banner_actions([
+                Button::new(t.external_change_review_action)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_conflict_diff_for_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-review-changes"),
+                Button::new(t.reload_confirm_action)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_reload_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-reload"),
+                Button::new(t.save_conflict_save_as)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_save_as_for_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-save-as"),
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.dismiss_document_notice(tab_id, Some(fp), tx);
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("notice-dismiss"),
+            ]);
             (t.external_change_notice.to_owned(), actions)
         }
         DocumentNotice::ReloadSkipped => {
-            let actions = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(t.reload_retry_action)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.notice = None;
-                            }
-                            reload_tab_from_disk_force(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-retry-reload"),
-                )
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(t.dismiss_notice)
-                        .on_press(move |s: &mut State| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.notice = None;
-                            }
-                        })
-                        .build(k)
-                        .key("notice-dismiss"),
-                );
+            let actions = wrapping_banner_actions([
+                Button::new(t.reload_retry_action)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                            && let Some(doc) = tab.as_document_mut()
+                        {
+                            doc.notice = None;
+                        }
+                        reload_tab_from_disk_force(s, tab_id, tx);
+                        s.restore_focus_after_banner_dismiss(tx);
+                    })
+                    .build(k)
+                    .key("notice-retry-reload"),
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.dismiss_document_notice(tab_id, None, tx);
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("notice-dismiss"),
+            ]);
             (t.reload_skipped_notice.to_owned(), actions)
         }
         DocumentNotice::DetachedDuplicate { original_path } => {
             let msg = crate::i18n::detached_duplicate_notice(lang, &file_name(original_path));
-            let actions = row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    Button::new(t.save_conflict_save_as)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                            request_save_as_for_tab(s, tab_id, tx);
-                        })
-                        .build(k)
-                        .key("notice-save-as"),
-                )
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(t.dismiss_notice)
-                        .on_press(move |s: &mut State| {
-                            if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                                && let Some(doc) = tab.as_document_mut()
-                            {
-                                doc.notice = None;
-                            }
-                        })
-                        .build(k)
-                        .key("notice-dismiss"),
-                );
+            let actions = wrapping_banner_actions([
+                Button::new(t.save_conflict_save_as)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        request_save_as_for_tab(s, tab_id, tx);
+                    })
+                    .build(k)
+                    .key("notice-save-as"),
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(t.dismiss_notice)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.dismiss_document_notice(tab_id, None, tx);
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("notice-dismiss"),
+            ]);
             (msg, actions)
         }
         DocumentNotice::LinkOpenFailed { .. }
@@ -1737,46 +1907,34 @@ pub(crate) fn document_notice_bar(
                 }
                 _ => unreachable!(),
             };
-            let actions = row().gap(6.0).center_y().child(
-                IconButton::new(k.glyph.close)
-                    .variant(IconButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .label(t.dismiss_notice)
-                    .on_press(move |s: &mut State| {
-                        if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                            && let Some(doc) = tab.as_document_mut()
-                        {
-                            doc.notice = None;
-                        }
-                    })
-                    .build(k)
-                    .key("notice-dismiss"),
-            );
+            let actions = wrapping_banner_actions([IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(t.dismiss_notice)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.dismiss_document_notice(tab_id, None, tx);
+                })
+                .build(k)
+                .press_on_return()
+                .key("notice-dismiss")]);
             (msg, actions)
         }
     };
+    let lead = text(message.clone())
+        .font(k.ty.small)
+        .color(k.c.warning.fg)
+        .wrap()
+        .grow(1.0)
+        .min_w(0.0);
     Some(alert_banner(
-        row()
+        wrapping_banner_row(lead, actions)
             .key("document-notice-bar")
-            .label(message.clone())
-            .w_full()
+            .label(message)
             .min_h(k.text_size(32.0).round())
             .pl(14.0)
             .pr(6.0)
             .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .fill(k.c.warning.bg)
-            .child(
-                text(message)
-                    .font(k.ty.small)
-                    .color(k.c.warning.fg)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(actions),
+            .fill(k.c.warning.bg),
     ))
 }
 
@@ -1899,12 +2057,12 @@ pub(crate) fn link_rewrite_notice_bar(
             .grow(1.0)
             .min_w(0.0),
     );
-    let mut actions = row().gap(6.0).center_y();
+    let mut action_items = Vec::new();
     if matches!(
         notice.kind,
         crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
     ) {
-        actions = actions.child(
+        action_items.push(
             Button::new(t.link_rewrite_undo)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -1915,31 +2073,27 @@ pub(crate) fn link_rewrite_notice_bar(
                 .key("link-rewrite-notice-undo"),
         );
     }
-    actions = actions.child(
+    action_items.push(
         IconButton::new(k.glyph.close)
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .label(t.dismiss_notice)
-            .on_press(|s: &mut State| {
-                s.link_rewrite_notice = None;
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                s.dismiss_link_rewrite_notice(tx);
             })
             .build(k)
+            .press_on_return()
             .key("link-rewrite-notice-close"),
     );
-    let bar = row()
+    let actions = wrapping_banner_actions(action_items);
+    let bar = wrapping_banner_row(lead, actions)
         .key("link-rewrite-notice-bar")
         .label(notice.message.clone())
-        .w_full()
         .min_h(k.text_size(32.0).round())
         .pl(14.0)
         .pr(6.0)
         .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .fill(k.c.layer_02)
-        .child(lead)
-        .child(actions);
+        .fill(k.c.layer_02);
     status_region(bar)
 }
 
@@ -2447,7 +2601,22 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(notice_bar).child(horizontal_rule(&k));
     }
     let content = workspace_body(s, s.appearance.language, &k, cx);
-    let mut base = root.child(content).child(settings_button(s, &k));
+    let dictionary_status_visible = s
+        .settings
+        .as_ref()
+        .is_some_and(|dialog| dialog.section == crate::settings::SettingsSection::General);
+    let spellcheck_live_msg = s
+        .spellcheck_status
+        .as_ref()
+        .filter(|ev| !(ev.is_dictionary_event() && dictionary_status_visible))
+        .map(|ev| ev.format(s.appearance.language));
+    let mut base = root
+        .child(content)
+        .child(settings_button(s, &k))
+        .child(live_status_region(
+            "spellcheck-live-status",
+            spellcheck_live_msg.as_deref(),
+        ));
     if s.active_document().is_none() {
         base = base.on_drop_hover(|s: &mut State, over, tx| {
             if s.active_document().is_some() {
@@ -2511,7 +2680,19 @@ fn spellcheck_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     let Some(menu_state) = &s.spellcheck_menu else {
         return;
     };
-    let t = strings(s.appearance.language);
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let menu_status = if menu_state.loading_suggestions {
+        t.spellcheck_loading_suggestions.to_owned()
+    } else if menu_state.suggestions.is_empty() {
+        crate::i18n::spellcheck_no_suggestions_status(lang, &menu_state.word)
+    } else {
+        let count = menu_state
+            .suggestions
+            .len()
+            .min(crate::spellcheck::MAX_SPELLCHECK_SUGGESTIONS);
+        crate::i18n::spellcheck_suggestions_ready_status(lang, &menu_state.word, count)
+    };
     let mut menu = rune_kit::Menu::new("spellcheck-context")
         .label(t.spellcheck_context_menu)
         .at(menu_state.x, menu_state.y)
@@ -2573,4 +2754,10 @@ fn spellcheck_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 }),
         )
         .build(k, overlays);
+    if let Some(surface) = overlays.pop() {
+        overlays.push(surface.child(live_status_region(
+            "spellcheck-menu-status",
+            Some(&menu_status),
+        )));
+    }
 }

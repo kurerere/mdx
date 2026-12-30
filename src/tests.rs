@@ -21524,10 +21524,18 @@ let c = 3;
                         s.updater.changelog = None;
                     }
                     match mode {
-                        0 => s.request_close_tab_by_id("2"),
-                        1 => s.request_close_other_tabs("2"),
-                        2 => s.request_close_tabs_to_left("2"),
-                        _ => s.request_close_tabs_to_right("2"),
+                        0 => {
+                            s.request_close_tab_by_id("2");
+                        }
+                        1 => {
+                            s.request_close_other_tabs("2");
+                        }
+                        2 => {
+                            s.request_close_tabs_to_left("2");
+                        }
+                        _ => {
+                            s.request_close_tabs_to_right("2");
+                        }
                     }
                 });
                 rt.frame(1.0 / 60.0);
@@ -50627,6 +50635,442 @@ let badident = wrngfn();
     }
 
     #[test]
+    fn spellcheck_highlight_colors_meet_wcag_contrast_across_all_presets() {
+        for preset in settings::ThemePreset::ALL {
+            let k = crate::ui::kit_for_preset(preset);
+            assert_eq!(
+                settings::ThemePreset::from_kit(&k),
+                preset,
+                "ThemePreset::from_kit must resolve {preset:?}"
+            );
+            let (bg, ring) = crate::spellcheck::spellcheck_highlight_colors(&k);
+            let eff_bg = composite_srgb_over(bg, k.c.page);
+
+            let ring_vs_page = wcag_contrast_ratio(composite_srgb_over(ring, k.c.page), k.c.page);
+            assert!(
+                ring_vs_page >= 3.0,
+                "{preset:?} spellcheck ring vs page must be >= 3.0:1, got {ring_vs_page:.2}:1"
+            );
+
+            let ring_vs_fill = wcag_contrast_ratio(composite_srgb_over(ring, eff_bg), eff_bg);
+            assert!(
+                ring_vs_fill >= 3.0,
+                "{preset:?} spellcheck ring vs blended fill must be >= 3.0:1, got {ring_vs_fill:.2}:1"
+            );
+
+            let text_vs_fill =
+                wcag_contrast_ratio(composite_srgb_over(k.c.text_base, eff_bg), eff_bg);
+            assert!(
+                text_vs_fill >= 4.5,
+                "{preset:?} body text over spellcheck fill must be >= 4.5:1, got {text_vs_fill:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn spellcheck_highlights_are_visually_distinct_from_find_pills_without_color() {
+        let k = kit(false);
+        let sample = "speling match";
+        let spell_range = 0..7;
+        let spell_hls = crate::spellcheck::spellcheck_highlights_for_ranges(
+            std::slice::from_ref(&spell_range),
+            sample,
+            &k,
+        );
+        let find_hls = crate::find_replace::highlights_for_ranges(
+            &[(8, 13, false), (8, 13, true)],
+            sample,
+            &k,
+        );
+        assert_eq!(spell_hls.len(), 1);
+        assert_eq!(find_hls.len(), 2);
+
+        let spell = &spell_hls[0];
+        let find_inactive = &find_hls[0];
+        let find_active = &find_hls[1];
+
+        // Non-color geometry: spellcheck uses a sharp-cornered (radius 0) thicker 2pt frame,
+        // while find-in-page uses rounded pills (radius 3) with no ring or a thin 1pt ring.
+        assert_eq!(spell.radius, crate::spellcheck::SPELLCHECK_CORNER_RADIUS);
+        assert_ne!(spell.radius, find_inactive.radius);
+        assert_ne!(spell.radius, find_active.radius);
+        let (_, spell_ring_w) = spell.ring.expect("spellcheck highlight must have a ring");
+        assert_eq!(spell_ring_w, crate::spellcheck::SPELLCHECK_RING_WIDTH);
+        assert!(find_inactive.ring.is_none());
+        let (_, find_active_ring_w) = find_active.ring.expect("active find match has a ring");
+        assert!(
+            spell_ring_w > find_active_ring_w,
+            "spellcheck ring ({spell_ring_w}) must be thicker than find active ring ({find_active_ring_w})"
+        );
+        assert_ne!(spell.pad, find_active.pad);
+        assert_ne!(spell.vpad, find_active.vpad);
+    }
+
+    #[test]
+    fn spellcheck_programmatic_descriptions_update_in_preview_and_source_for_en_and_zh() {
+        for lang in [crate::i18n::Language::En, crate::i18n::Language::Zh] {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                let mut doc = OpenDocument::file(
+                    "Four typos: speling wrd teh mistke.\n".into(),
+                    PathBuf::from("a11y_spell_desc.md"),
+                );
+                doc.switch_to_preview();
+                doc.clear_editor_focus();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+            run_spellcheck_poll_until_done(&mut rt, 0.5);
+            rt.frame(0.0);
+
+            let bid = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("first block");
+            let block_key = format!("rich-block-{bid}");
+
+            // Unfocused rich block exposes capped misspelling summary (3 words + remainder 1).
+            let tree = rt.accessibility_json();
+            let block_node = find_a11y_node(&tree, &block_key).expect("unfocused rich block node");
+            let desc = block_node["description"]
+                .as_str()
+                .expect("unfocused rich block should expose misspelling description");
+            assert!(desc.contains("4"), "expected total count in {desc:?}");
+            assert!(
+                desc.contains("speling"),
+                "expected first preview word in {desc:?}"
+            );
+            assert!(
+                desc.contains("wrd"),
+                "expected second preview word in {desc:?}"
+            );
+            assert!(
+                desc.contains("teh"),
+                "expected third preview word in {desc:?}"
+            );
+            assert!(
+                !desc.contains("mistke"),
+                "4th word should be capped behind remainder count in {desc:?}"
+            );
+            match lang {
+                crate::i18n::Language::En => assert!(desc.contains("1 more"), "got {desc:?}"),
+                crate::i18n::Language::Zh => assert!(desc.contains("另有 1 处"), "got {desc:?}"),
+            }
+
+            // Focused rich block exposes the same localized misspelling description.
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                doc.focus_rich_block(bid, Some(12));
+                tx.focus(block_key.clone(), false);
+            });
+            rt.frame(0.0);
+            let focused_tree = rt.accessibility_json();
+            let focused_node =
+                find_a11y_node(&focused_tree, &block_key).expect("focused rich block node");
+            let focused_desc = focused_node["description"]
+                .as_str()
+                .expect("focused rich block should expose misspelling description");
+            assert_eq!(focused_desc, desc);
+
+            // Switch to Source mode: `input` combines base a11y description with misspelling summary.
+            rt.update(|s, _| {
+                open_document_mut(s).switch_to_source();
+            });
+            run_spellcheck_poll_until_done(&mut rt, 0.8);
+            rt.frame(0.0);
+            let source_tree = rt.accessibility_json();
+            let input_node = find_a11y_node(&source_tree, "input").expect("source input node");
+            let input_desc = input_node["description"]
+                .as_str()
+                .expect("source input should expose description");
+            let base_desc = crate::i18n::strings(lang).source_editor_a11y_description;
+            assert!(input_desc.contains(base_desc), "got {input_desc:?}");
+            assert!(input_desc.contains("speling"), "got {input_desc:?}");
+
+            // Ignore all four misspelled words: descriptions clear in both source and preview.
+            rt.update(|s, _| {
+                for w in ["speling", "wrd", "teh", "mistke"] {
+                    assert!(s.ignore_word_in_active_document(w));
+                }
+            });
+            run_spellcheck_poll_until_done(&mut rt, 1.1);
+            rt.frame(0.0);
+            let cleared_source_tree = rt.accessibility_json();
+            let cleared_input =
+                find_a11y_node(&cleared_source_tree, "input").expect("source input node");
+            assert_eq!(cleared_input["description"].as_str(), Some(base_desc));
+
+            rt.update(|s, _| {
+                open_document_mut(s).switch_to_preview();
+            });
+            run_spellcheck_poll_until_done(&mut rt, 1.4);
+            rt.frame(0.0);
+            let cleared_preview_tree = rt.accessibility_json();
+            let bid2 = open_document(&rt.state)
+                .blocks
+                .id_at(0)
+                .expect("first block");
+            let cleared_block =
+                find_a11y_node(&cleared_preview_tree, &format!("rich-block-{bid2}"))
+                    .expect("cleared rich block node");
+            assert!(
+                cleared_block["description"].is_null(),
+                "expected no misspelling description after ignoring all typos, got {:?}",
+                cleared_block["description"]
+            );
+        }
+    }
+
+    #[test]
+    fn spellcheck_live_status_regions_announce_menu_replacement_and_dictionary_actions_for_en_and_zh()
+     {
+        for lang in [crate::i18n::Language::En, crate::i18n::Language::Zh] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.json");
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.appearance.language = lang;
+                s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+                let mut doc = OpenDocument::file(
+                    "A speling mistake and zqxvjkplm.\n".into(),
+                    PathBuf::from("live_status.md"),
+                );
+                doc.switch_to_preview();
+                let bid = doc.blocks.id_at(0).expect("first block");
+                doc.focus_rich_block(bid, Some(4)); // inside "speling"
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+            run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+            // 1. Opening menu enters loading state -> `spellcheck-menu-status` announces loading.
+            let opened = dispatch_key(
+                &mut rt,
+                KeyEvent {
+                    key: Key::Function(10),
+                    mods: Mods {
+                        shift: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+            assert!(opened);
+            rt.frame(0.0);
+            let loading_tree = rt.accessibility_json();
+            let menu_status_loading = find_a11y_node(&loading_tree, "spellcheck-menu-status")
+                .expect("spellcheck-menu-status while loading");
+            assert_eq!(menu_status_loading["role"], "status");
+            assert_eq!(
+                menu_status_loading["name"].as_str(),
+                Some(crate::i18n::strings(lang).spellcheck_loading_suggestions)
+            );
+
+            // 2. Suggestions arrive -> same stable key updates in place with count.
+            rt.state.spellcheck_worker.flush();
+            rt.update(|s, tx| {
+                s.poll_spellcheck(tx.clock() + 0.5, tx);
+            });
+            rt.frame(0.0);
+            let ready_tree = rt.accessibility_json();
+            let menu_status_ready = find_a11y_node(&ready_tree, "spellcheck-menu-status")
+                .expect("spellcheck-menu-status after suggestions arrive");
+            assert_eq!(menu_status_ready["role"], "status");
+            let ready_name = menu_status_ready["name"]
+                .as_str()
+                .expect("suggestions ready status text");
+            assert!(ready_name.contains("speling"), "got {ready_name:?}");
+            if let Some(root_live) = find_a11y_node(&ready_tree, "spellcheck-live-status") {
+                assert_ne!(root_live["name"].as_str(), Some(ready_name));
+            }
+
+            // 3. Applying a suggestion updates `spellcheck-live-status`.
+            rt.update(|s, tx| {
+                assert!(s.apply_spellcheck_suggestion("spelling", tx));
+            });
+            rt.frame(0.0);
+            let replaced_tree = rt.accessibility_json();
+            let live_replaced = find_a11y_node(&replaced_tree, "spellcheck-live-status")
+                .expect("spellcheck-live-status after replacement");
+            assert_eq!(live_replaced["role"], "status");
+            let replaced_name = live_replaced["name"].as_str().expect("replaced status");
+            assert!(replaced_name.contains("speling"), "got {replaced_name:?}");
+            assert!(replaced_name.contains("spelling"), "got {replaced_name:?}");
+
+            // 4. Empty suggestions state on nonsense word updates `spellcheck-menu-status`.
+            run_spellcheck_poll_until_done(&mut rt, 0.8);
+            rt.update(|s, tx| {
+                let doc = open_document_mut(s);
+                let bid = doc.blocks.id_at(0).expect("first block");
+                let offset = doc
+                    .blocks
+                    .with_block_by_id(bid, doc.focused_block, |b| {
+                        b.rich_edit().unwrap().text.find("zqxvjkplm").unwrap() + 2
+                    })
+                    .unwrap();
+                doc.focus_rich_block(bid, Some(offset));
+                assert!(s.open_spellcheck_menu_at_cursor(tx));
+            });
+            rt.state.spellcheck_worker.flush();
+            rt.update(|s, tx| {
+                s.poll_spellcheck(tx.clock() + 0.9, tx);
+            });
+            rt.frame(0.0);
+            let empty_tree = rt.accessibility_json();
+            let menu_status_empty = find_a11y_node(&empty_tree, "spellcheck-menu-status")
+                .expect("spellcheck-menu-status with no suggestions");
+            assert_eq!(menu_status_empty["role"], "status");
+            assert_eq!(
+                menu_status_empty["name"].as_str(),
+                Some(crate::i18n::spellcheck_no_suggestions_status(lang, "zqxvjkplm").as_str())
+            );
+            rt.update(|s, tx| {
+                s.dismiss_spellcheck_menu(tx);
+            });
+
+            // 5. Ignore in document updates `spellcheck-live-status`.
+            rt.update(|s, _| {
+                assert!(s.ignore_word_in_active_document("zqxvjkplm"));
+            });
+            rt.frame(0.0);
+            let ignored_tree = rt.accessibility_json();
+            let live_ignored = find_a11y_node(&ignored_tree, "spellcheck-live-status")
+                .expect("spellcheck-live-status after ignore");
+            assert_eq!(live_ignored["role"], "status");
+            assert_eq!(
+                live_ignored["name"].as_str(),
+                Some(
+                    crate::i18n::spellcheck_ignored_in_document_status(lang, "zqxvjkplm").as_str()
+                )
+            );
+            rt.update(|s, tx| {
+                let now = tx.clock();
+                s.poll_spellcheck(now, tx);
+                s.poll_spellcheck(now + 3.0, tx);
+            });
+            rt.frame(0.0);
+            let expired_tree = rt.accessibility_json();
+            let live_expired = find_a11y_node(&expired_tree, "spellcheck-live-status")
+                .expect("spellcheck-live-status after expiry");
+            assert!(
+                live_expired["name"].as_str().is_none_or(str::is_empty),
+                "stale live status remained: {:?}",
+                live_expired["name"]
+            );
+
+            // 6. Settings custom dictionary add & remove update `custom-dict-status`.
+            rt.update(|s, _| {
+                s.open_settings();
+                if let Some(d) = &mut s.settings {
+                    d.section = settings::SettingsSection::General;
+                }
+                assert!(s.add_custom_dictionary_word("Quxblarg"));
+            });
+            rt.frame(0.0);
+            let added_tree = rt.accessibility_json();
+            let dict_added = find_a11y_node(&added_tree, "custom-dict-status")
+                .expect("custom-dict-status after add");
+            assert_eq!(dict_added["role"], "status");
+            assert_eq!(
+                dict_added["name"].as_str(),
+                Some(crate::i18n::spellcheck_added_to_dictionary_status(lang, "Quxblarg").as_str())
+            );
+            if let Some(root_live) = find_a11y_node(&added_tree, "spellcheck-live-status") {
+                assert_ne!(
+                    root_live["name"].as_str(),
+                    dict_added["name"].as_str(),
+                    "dictionary status announced by both root and settings regions"
+                );
+            }
+
+            rt.update(|s, _| {
+                assert!(s.remove_custom_dictionary_word("Quxblarg"));
+            });
+            rt.frame(0.0);
+            let removed_tree = rt.accessibility_json();
+            let dict_removed = find_a11y_node(&removed_tree, "custom-dict-status")
+                .expect("custom-dict-status after remove");
+            assert_eq!(dict_removed["role"], "status");
+            assert_eq!(
+                dict_removed["name"].as_str(),
+                Some(
+                    crate::i18n::spellcheck_removed_from_dictionary_status(lang, "Quxblarg")
+                        .as_str()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn settings_custom_dictionary_remove_chip_moves_focus_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let mut rt = runtime();
+        rt.set_viewport((1200.0, 900.0), 1.0);
+        rt.update(|s, _| {
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            assert!(s.add_custom_dictionary_word("alpha"));
+            assert!(s.add_custom_dictionary_word("beta"));
+            assert!(s.add_custom_dictionary_word("gamma"));
+            s.open_settings();
+            if let Some(d) = &mut s.settings {
+                d.section = settings::SettingsSection::General;
+            }
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.custom_dictionary_words,
+            vec!["alpha", "beta", "gamma"]
+        );
+
+        let focused_key = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        let press_enter = |rt: &mut Runtime<State>| {
+            rt.key(Key::Enter.into());
+            rt.frame(0.0);
+        };
+
+        // 1. Removing chip 0 ("alpha") via keyboard moves focus to the next remaining chip at index 0 ("beta").
+        rt.update(|_, tx| tx.focus("custom-dict-remove-0", true));
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("custom-dict-remove-0"));
+        press_enter(&mut rt);
+        assert_eq!(rt.state.custom_dictionary_words, vec!["beta", "gamma"]);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("custom-dict-remove-0"),
+            "removing non-tail chip should focus next remaining chip remove button"
+        );
+
+        // 2. Removing the tail chip at index 1 ("gamma") via keyboard moves focus to previous chip index 0 ("beta").
+        rt.update(|_, tx| tx.focus("custom-dict-remove-1", true));
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("custom-dict-remove-1"));
+        press_enter(&mut rt);
+        assert_eq!(rt.state.custom_dictionary_words, vec!["beta"]);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("custom-dict-remove-0"),
+            "removing tail chip should focus previous remaining chip remove button"
+        );
+
+        // 3. Removing the final remaining chip ("beta") via keyboard moves focus to `custom-dict-input`.
+        press_enter(&mut rt);
+        assert!(rt.state.custom_dictionary_words.is_empty());
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("custom-dict-input"),
+            "removing final chip should focus custom-dict-input"
+        );
+    }
+
+    #[test]
     fn spellcheck_large_preview_windowed_materialization_and_live_cache() {
         let mut md = String::with_capacity(48_000);
         for i in 0..500 {
@@ -51817,9 +52261,10 @@ let badident = wrngfn();
         assert!(wide_rt.find("dual-pane-header-p").is_some());
         assert!(wide_rt.find("dual-pane-header-s").is_some());
         assert!(wide_rt.find("split-resize-handle").is_some());
+        assert!(wide_rt.find("split-fallback-notice").is_none());
 
         // Narrow below SPLIT_MIN_TOTAL_WIDTH (560px): collapses to focused secondary pane only,
-        // without clearing secondary_tab_id.
+        // without clearing secondary_tab_id, and exposes a status notice with recovery actions.
         let mut narrow_rt = Runtime::new(
             make_state(),
             view,
@@ -51837,6 +52282,249 @@ let badident = wrngfn();
         assert!(narrow_rt.find("dual-pane-header-s").is_some());
         assert!(narrow_rt.find("dual-pane-header-p").is_none());
         assert!(narrow_rt.find("split-resize-handle").is_none());
+
+        let t = strings(Language::En);
+        let notice = element_info(&narrow_rt, "split-fallback-notice");
+        assert_eq!(notice.role, "status");
+        assert_eq!(notice.label.as_deref(), Some(t.dual_pane_paused_notice));
+        assert_in_viewport(&notice, (520.0, 760.0));
+        let rail = element_info(&narrow_rt, "document-action-rail");
+        assert!(
+            notice.rect[0] + notice.rect[2] <= rail.rect[0] + 0.5,
+            "dual-pane collapse notice must not overlap document-action-rail: notice={:?}, rail={:?}",
+            notice.rect,
+            rail.rect
+        );
+        assert!(narrow_rt.find("split-fallback-close-sidebar").is_none());
+        assert!(narrow_rt.find("split-fallback-focus-other-pane").is_some());
+
+        // Activating Focus Other Pane switches to Primary pane while keeping dual-pane configured.
+        click(&mut narrow_rt, "split-fallback-focus-other-pane");
+        narrow_rt.frame(1.0 / 60.0);
+        assert_eq!(narrow_rt.state.focused_pane, ActivePane::Primary);
+        assert_eq!(narrow_rt.state.secondary_tab_id, Some(2));
+        assert!(narrow_rt.find("dual-pane-header-p").is_some());
+        assert!(narrow_rt.find("dual-pane-header-s").is_none());
+
+        // With sidebar open in narrow view, Close sidebar recovery action is shown and works.
+        narrow_rt.update(|s, _| {
+            s.sidebar_open = true;
+        });
+        for _ in 0..20 {
+            narrow_rt.frame(1.0 / 60.0);
+        }
+        let close_sidebar_btn = element_info(&narrow_rt, "split-fallback-close-sidebar");
+        let rail_with_sidebar = element_info(&narrow_rt, "document-action-rail");
+        assert!(
+            close_sidebar_btn.rect[0] + close_sidebar_btn.rect[2]
+                <= rail_with_sidebar.rect[0] + 0.5,
+            "close-sidebar button must not overlap document-action-rail: btn={:?}, rail={:?}",
+            close_sidebar_btn.rect,
+            rail_with_sidebar.rect
+        );
+        click(&mut narrow_rt, "split-fallback-close-sidebar");
+        narrow_rt.frame(1.0 / 60.0);
+        assert!(!narrow_rt.state.sidebar_open);
+    }
+
+    #[test]
+    fn dual_pane_accessibility_landmarks_keyboard_focus_and_hidden_dots() {
+        for lang in [Language::En, Language::Zh] {
+            let t = strings(lang);
+            let mut primary_doc = OpenDocument::file(
+                "# Primary Doc\n\nBody 1.\n".into(),
+                PathBuf::from("primary.md"),
+            );
+            primary_doc.cached_dirty = true;
+            assert!(primary_doc.is_dirty());
+
+            let secondary_doc = OpenDocument::file(
+                "# Secondary Doc\n\nBody 2.\n".into(),
+                PathBuf::from("secondary.md"),
+            );
+
+            let mut s = State::default();
+            s.appearance.language = lang;
+            s.tabs = vec![
+                Tab::document(1, primary_doc),
+                Tab::document(2, secondary_doc),
+            ];
+            s.active = 0;
+            s.next_tab_id = 3;
+            assert!(s.open_tab_to_side(2));
+            assert_eq!(s.focused_pane, ActivePane::Secondary);
+
+            let mut rt = Runtime::new(
+                s,
+                view,
+                (1200.0, 760.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(1.0 / 60.0);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+
+            let tree = rt.accessibility_json();
+
+            // Pane slots expose region landmarks with localized pane position, title, and dirty state.
+            let primary_slot = find_a11y_node(&tree, "dual-pane-slot-p").expect("primary slot");
+            assert_eq!(primary_slot["role"], "region");
+            assert_eq!(
+                primary_slot["name"],
+                format!("{}: primary.md, {}", t.primary_pane, t.tab_attention)
+            );
+
+            let secondary_slot = find_a11y_node(&tree, "dual-pane-slot-s").expect("secondary slot");
+            assert_eq!(secondary_slot["role"], "region");
+            assert_eq!(
+                secondary_slot["name"],
+                format!("{}: secondary.md", t.secondary_pane)
+            );
+
+            // Header focus buttons expose combined labels and are siblings of mode/close buttons.
+            let primary_focus =
+                find_a11y_node(&tree, "dual-pane-focus-p").expect("primary focus button");
+            assert_eq!(primary_focus["role"], "button");
+            assert_eq!(
+                primary_focus["name"],
+                format!("{}: primary.md, {}", t.primary_pane, t.tab_attention)
+            );
+            assert!(
+                find_a11y_node(primary_focus, "dual-pane-mode-p-1").is_none(),
+                "mode button must not be nested inside dual-pane-focus-p"
+            );
+            assert!(
+                find_a11y_node(primary_focus, "dual-pane-close-p").is_none(),
+                "close button must not be nested inside dual-pane-focus-p"
+            );
+            assert!(find_a11y_node(&tree, "dual-pane-mode-p-1").is_some());
+            assert!(find_a11y_node(&tree, "dual-pane-close-p").is_some());
+
+            let secondary_focus =
+                find_a11y_node(&tree, "dual-pane-focus-s").expect("secondary focus button");
+            assert_eq!(secondary_focus["role"], "button");
+            assert_eq!(
+                secondary_focus["name"],
+                format!(
+                    "{}: secondary.md, {}",
+                    t.secondary_pane, t.focused_pane_badge
+                )
+            );
+
+            // Decorative indicator dots, dirty dots, and focus badges are hidden from the a11y tree.
+            assert!(rt.find("dual-pane-indicator-p").is_some());
+            assert!(rt.find("dual-pane-indicator-s").is_some());
+            assert!(rt.find("dual-pane-dirty-dot-p").is_some());
+            assert!(rt.find("dual-pane-focus-badge-s").is_some());
+            assert!(find_a11y_node(&tree, "dual-pane-indicator-p").is_none());
+            assert!(find_a11y_node(&tree, "dual-pane-indicator-s").is_none());
+            assert!(find_a11y_node(&tree, "dual-pane-dirty-dot-p").is_none());
+            assert!(find_a11y_node(&tree, "dual-pane-focus-badge-s").is_none());
+
+            // Keyboard focus + Enter on primary focus button switches focused_pane to Primary.
+            focus_and_press(&mut rt, "dual-pane-focus-p", Key::Enter);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.focused_pane, ActivePane::Primary);
+
+            // Empty unfocused pane exposes a sibling keyboard-focusable button without nesting empty_state buttons.
+            rt.update(|s, _| {
+                s.tabs[1] = Tab::empty(2);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.focused_pane, ActivePane::Primary);
+            assert!(rt.find("dual-s-empty").is_some());
+            let empty_tree = rt.accessibility_json();
+            let empty_focus_btn = find_a11y_node(&empty_tree, "dual-s-empty-focus")
+                .expect("unfocused empty pane should expose sibling focus button");
+            assert_eq!(empty_focus_btn["role"], "button");
+            assert_eq!(
+                empty_focus_btn["name"],
+                format!("{}, {}", t.focus_empty_pane, t.secondary_pane)
+            );
+            assert!(
+                find_a11y_node(empty_focus_btn, "open-button").is_none(),
+                "empty_state buttons must not be nested inside dual-s-empty-focus"
+            );
+
+            focus_and_press(&mut rt, "dual-s-empty-focus", Key::Enter);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.focused_pane, ActivePane::Secondary);
+            assert!(
+                rt.find("dual-s-empty-focus").is_none(),
+                "focused empty pane should not render unfocused empty focus button"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_pane_header_scales_at_200_percent_zoom() {
+        let mut s = State::default();
+        s.appearance.language = Language::En;
+        s.tabs = vec![
+            Tab::document(
+                1,
+                OpenDocument::file(
+                    "# Primary Doc\n\nBody 1.\n".into(),
+                    PathBuf::from("primary.md"),
+                ),
+            ),
+            Tab::document(
+                2,
+                OpenDocument::file(
+                    "# Secondary Doc\n\nBody 2.\n".into(),
+                    PathBuf::from("secondary.md"),
+                ),
+            ),
+        ];
+        s.active = 0;
+        s.next_tab_id = 3;
+        assert!(s.open_tab_to_side(2));
+
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1200.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_text_scale(2.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+
+        let k = kit_with_scale(false, 2.0);
+        let expected_min_h = crate::ui::scaled_height(&k, crate::ui::DUAL_PANE_HEADER_HEIGHT);
+        assert!(
+            expected_min_h >= 68.0,
+            "200% zoom header min height should be at least 68px, got {expected_min_h}"
+        );
+
+        let primary_header = element_info(&rt, "dual-pane-header-p");
+        let secondary_header = element_info(&rt, "dual-pane-header-s");
+        assert!(
+            primary_header.rect[3] >= expected_min_h - 0.5,
+            "primary header height should scale at 200% zoom: rect={:?}, expected_min_h={expected_min_h}",
+            primary_header.rect
+        );
+        assert!(
+            secondary_header.rect[3] >= expected_min_h - 0.5,
+            "secondary header height should scale at 200% zoom: rect={:?}, expected_min_h={expected_min_h}",
+            secondary_header.rect
+        );
+        let badge = element_info(&rt, "dual-pane-focus-badge-s");
+        assert!(
+            badge.rect[1] >= secondary_header.rect[1] - 0.5
+                && badge.rect[1] + badge.rect[3]
+                    <= secondary_header.rect[1] + secondary_header.rect[3] + 0.5,
+            "focus badge must fit inside scaled header without clipping: badge={:?}, header={:?}",
+            badge.rect,
+            secondary_header.rect
+        );
     }
 
     #[test]
@@ -57575,6 +58263,462 @@ Second body.
             got_offsets, doc.cached_row_offsets,
             "{label}: cached_row_offsets mismatch"
         );
+    }
+
+    #[test]
+    fn shared_modals_clamp_height_and_scroll_body_at_320x256_and_200_percent_zoom() {
+        assert_eq!(crate::ui::scaled_dialog_max_height([1280.0, 800.0]), 768.0);
+        assert_eq!(crate::ui::scaled_dialog_max_height([320.0, 256.0]), 224.0);
+        assert_eq!(crate::ui::scaled_dialog_max_height([320.0, 140.0]), 140.0);
+
+        let mut rt = runtime();
+        rt.set_viewport((320.0, 256.0), 1.0);
+        rt.update(|s, _| {
+            s.appearance.text_scale = 2.0;
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: (0..30)
+                    .map(|i| format!("Disk line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                truncated: false,
+            };
+            let memory = (0..30)
+                .map(|i| format!("Editor line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut dialog = SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("conflict.md"),
+                Some(&disk),
+                &memory,
+            );
+            dialog.view_mode = SaveConflictDiffView::SideBySide;
+            s.open_save_conflict(dialog);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let panel = element_info(&rt, "save-conflict-dialog");
+        assert!(
+            panel.rect[3] <= 256.0 + 1.0,
+            "save-conflict panel height {} exceeded 256px viewport",
+            panel.rect[3]
+        );
+        assert!(
+            panel.rect[1] >= -1.0 && panel.rect[1] + panel.rect[3] <= 256.0 + 1.0,
+            "save-conflict panel {:?} clipped vertically",
+            panel.rect
+        );
+        let a11y = rt.accessibility_json();
+        assert!(
+            find_a11y_node(&a11y, "save-conflict-body").is_some(),
+            "save-conflict modal should expose accessible scroll region"
+        );
+        for key in [
+            "save-conflict-cancel",
+            "save-conflict-save-as",
+            "save-conflict-reload",
+            "save-conflict-overwrite",
+        ] {
+            rt.update(|_, tx| {
+                tx.scroll_into_view_in("save-conflict-body", key);
+            });
+            rt.frame(1.0 / 60.0);
+            let btn = element_info(&rt, key);
+            assert!(
+                btn.rect[1] + btn.rect[3] <= 256.0 + 1.0,
+                "{key} bottom {} clipped below 256px viewport",
+                btn.rect[1] + btn.rect[3]
+            );
+            assert!(
+                btn.rect[0] + btn.rect[2] <= 320.0 + 1.0,
+                "{key} right {} clipped beyond 320px viewport",
+                btn.rect[0] + btn.rect[2]
+            );
+        }
+
+        // Verify build_standard_modal (recovery_prompt_dialog) also clamps height and keeps footer reachable.
+        rt.update(|s, _| {
+            s.save_conflict = None;
+            s.recovery_prompt = Some(RecoveryPromptState {
+                recovered_tabs: vec![],
+                conflicts: (0..8)
+                    .map(|i| RecoveryConflict {
+                        window_key: crate::windows::PRIMARY_WINDOW_KEY.to_owned(),
+                        tab_id: i + 1,
+                        path: PathBuf::from(format!("draft-{i}.md")),
+                        draft_id: format!("draft-{i}"),
+                        recovered_contents: "# Recovered\n".to_owned(),
+                        disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                    })
+                    .collect(),
+                confirming_discard: false,
+            });
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rec_panel = element_info(&rt, "recovery-prompt-dialog");
+        assert!(
+            rec_panel.rect[3] <= 256.0 + 1.0,
+            "recovery-prompt panel height {} exceeded 256px viewport",
+            rec_panel.rect[3]
+        );
+        let rec_a11y = rt.accessibility_json();
+        assert!(
+            find_a11y_node(&rec_a11y, "recovery-prompt-body").is_some(),
+            "recovery-prompt modal should expose accessible scroll region"
+        );
+        for key in ["recovery-prompt-discard", "recovery-prompt-accept"] {
+            rt.update(|_, tx| {
+                tx.scroll_into_view_in("recovery-prompt-body", key);
+            });
+            rt.frame(1.0 / 60.0);
+            let btn = element_info(&rt, key);
+            assert!(
+                btn.rect[1] + btn.rect[3] <= 256.0 + 1.0,
+                "{key} bottom {} clipped below 256px viewport",
+                btn.rect[1] + btn.rect[3]
+            );
+        }
+    }
+
+    #[test]
+    fn save_conflict_collapses_side_by_side_on_narrow_viewport_and_preserves_preference() {
+        let k = crate::ui::kit_for_preset(crate::settings::ThemePreset::Light);
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k,
+                [320.0, 256.0],
+            ),
+            SaveConflictDiffView::Unified
+        );
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k,
+                [1280.0, 800.0],
+            ),
+            SaveConflictDiffView::SideBySide
+        );
+        let k_200 = crate::ui::kit_with_preset(crate::settings::ThemePreset::Light, 2.0);
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k_200,
+                [1280.0, 800.0],
+            ),
+            SaveConflictDiffView::Unified
+        );
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k_200,
+                [1600.0, 1000.0],
+            ),
+            SaveConflictDiffView::SideBySide
+        );
+
+        let mut rt = runtime();
+        rt.set_viewport((320.0, 480.0), 1.0);
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            let disk = ConflictDiskContent::Utf8 {
+                text: "alpha\nbeta\n".to_owned(),
+                truncated: false,
+            };
+            let mut dialog = SaveConflictDialogState::new(
+                tab_id,
+                PathBuf::from("conflict.md"),
+                Some(&disk),
+                "alpha\ngamma\n",
+            );
+            dialog.view_mode = SaveConflictDiffView::SideBySide;
+            s.open_save_conflict(dialog);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Stored preference stays SideBySide while narrow viewport renders Unified and wraps toolbar.
+        assert_eq!(
+            rt.state.save_conflict.as_ref().map(|c| c.view_mode),
+            Some(SaveConflictDiffView::SideBySide)
+        );
+        let a11y_narrow = rt.accessibility_json();
+        let unified_node =
+            find_a11y_node(&a11y_narrow, "save-conflict-view-unified").expect("unified btn");
+        assert!(a11y_states(unified_node).contains(&"checked"));
+        let side_node_narrow =
+            find_a11y_node(&a11y_narrow, "save-conflict-view-side-by-side").expect("side btn");
+        assert!(a11y_states(side_node_narrow).contains(&"disabled"));
+        assert!(!a11y_states(side_node_narrow).contains(&"checked"));
+        for key in [
+            "save-conflict-toolbar",
+            "save-conflict-view-unified",
+            "save-conflict-view-side-by-side",
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[0] + info.rect[2] <= 320.0 + 1.0,
+                "{key} right edge {} overflowed 320px viewport",
+                info.rect[0] + info.rect[2]
+            );
+        }
+
+        // Widening the window restores SideBySide automatically from the preserved preference.
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+        let a11y_wide = rt.accessibility_json();
+        let side_node =
+            find_a11y_node(&a11y_wide, "save-conflict-view-side-by-side").expect("side btn");
+        assert!(a11y_states(side_node).contains(&"checked"));
+        assert!(!a11y_states(side_node).contains(&"disabled"));
+    }
+
+    #[test]
+    fn banners_and_palette_footer_wrap_cleanly_at_320px_width() {
+        let mut rt = runtime();
+        rt.set_viewport((320.0, 600.0), 1.0);
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file("# Title\n\nBody\n".to_owned(), PathBuf::from("a.md"));
+            doc.mode = DocumentMode::Split;
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("disk"),
+                disk_metadata: None,
+            });
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice {
+                message: "Updated 3 links across 2 files".to_owned(),
+                kind: crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true },
+            });
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        for key in [
+            "document-notice-bar",
+            "notice-review-changes",
+            "notice-reload",
+            "notice-save-as",
+            "notice-dismiss",
+            "link-rewrite-notice-bar",
+            "link-rewrite-notice-undo",
+            "link-rewrite-notice-close",
+            "split-fallback-notice",
+            "split-fallback-preview",
+        ] {
+            let info = element_info(&rt, key);
+            assert!(
+                info.rect[0] + info.rect[2] <= 320.0 + 1.0,
+                "{key} right edge {} overflowed 320px viewport",
+                info.rect[0] + info.rect[2]
+            );
+        }
+
+        rt.update(|s, _| {
+            s.command_palette = Some(crate::palette::CommandPaletteState::new(
+                crate::palette::CommandPaletteMode::Commands,
+            ));
+            s.refresh_command_palette_cache();
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let footer = element_info(&rt, "command-palette-footer");
+        assert!(
+            footer.rect[0] + footer.rect[2] <= 320.0 + 1.0,
+            "command-palette-footer right edge {} overflowed 320px viewport",
+            footer.rect[0] + footer.rect[2]
+        );
+    }
+
+    #[test]
+    fn conflict_diff_and_reload_capture_and_restore_keyboard_focus() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("doc.md");
+        std::fs::write(&path, "# Disk\n").expect("write");
+
+        let mut rt = runtime();
+        let tab_id = 42;
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file("# Editor\n".to_owned(), path.clone());
+            doc.mode = DocumentMode::Source;
+            doc.saved_rev = None;
+            doc.cached_dirty = true;
+            doc.notice = Some(DocumentNotice::ExternalChange {
+                disk_fingerprint: crate::doc_store::ContentFingerprint::of_str("# Disk\n"),
+                disk_metadata: None,
+            });
+            s.tabs = vec![Tab::document(tab_id, doc)];
+            s.active = 0;
+            tx.focus("settings-button", true);
+        });
+        rt.frame(1.0 / 60.0);
+
+        // request_conflict_diff_for_tab captures prior focus for OverlayKind::SaveConflict.
+        rt.update(|s, tx| {
+            assert!(request_conflict_diff_for_tab(s, tab_id, tx));
+            assert!(s.has_overlay_focus(OverlayKind::SaveConflict));
+            let disk = ConflictDiskContent::Utf8 {
+                text: "# Disk\n".to_owned(),
+                truncated: false,
+            };
+            s.open_save_conflict(SaveConflictDialogState::new(
+                tab_id,
+                path.clone(),
+                Some(&disk),
+                "# Editor\n",
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("save-conflict-cancel"));
+        rt.update(|s, tx| {
+            s.close_save_conflict(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+
+        // request_reload_tab captures prior focus and unsaved-confirm-reload restores it.
+        rt.update(|s, tx| {
+            assert!(request_reload_tab(s, tab_id, tx));
+            assert!(s.unsaved_confirm.is_some());
+            assert!(s.has_overlay_focus(OverlayKind::UnsavedConfirm));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("unsaved-confirm-cancel"));
+        rt.click("unsaved-confirm-reload");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+
+        rt.update(|s, tx| {
+            tx.focus("settings-button", true);
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.text.push_str("\nunsaved");
+                doc.update_dirty_flag();
+            }
+            let id = s.active_tab().key_id();
+            assert!(s.request_close_tab_by_id(&id));
+            s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("unsaved-confirm-cancel"));
+        rt.click("unsaved-confirm-cancel");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+    }
+
+    #[test]
+    fn dismissing_notice_banners_transfers_focus_to_editor_or_tab() {
+        let mut rt = runtime();
+        let tab_id = 77;
+        rt.update(|s, tx| {
+            let mut doc = OpenDocument::file("# Doc\n".to_owned(), PathBuf::from("doc.md"));
+            doc.mode = DocumentMode::Source;
+            doc.notice = Some(DocumentNotice::ReloadSkipped);
+            s.tabs = vec![Tab::document(tab_id, doc)];
+            s.active = 0;
+            s.link_rewrite_notice = Some(crate::link_rewrite::LinkRewriteNotice {
+                message: "Updated links".to_owned(),
+                kind: crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: false },
+            });
+            tx.focus("notice-dismiss", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("notice-dismiss"));
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_document().expect("doc").notice.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+        rt.update(|_, tx| {
+            tx.focus("link-rewrite-notice-close", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("link-rewrite-notice-close")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.link_rewrite_notice.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+    }
+
+    #[test]
+    fn empty_recent_item_removal_and_clear_transfer_focus_deterministically() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::empty(1)];
+            s.active = 0;
+            s.recent = vec![
+                PathBuf::from("one.md"),
+                PathBuf::from("two.md"),
+                PathBuf::from("three.md"),
+            ];
+            s.recent_folders = vec![PathBuf::from("folder-a"), PathBuf::from("folder-b")];
+        });
+        rt.frame(1.0 / 60.0);
+
+        // 1. Removing middle item (index 1) focuses next item (shifted into index 1).
+        rt.update(|_, tx| tx.focus("recent-remove-1", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent.len(), 2);
+        assert_eq!(focused_key(&rt).as_deref(), Some("recent-1"));
+
+        // 2. Removing last item (index 1) focuses previous item (index 0).
+        rt.update(|_, tx| tx.focus("recent-remove-1", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.recent.len(), 1);
+        assert_eq!(focused_key(&rt).as_deref(), Some("recent-0"));
+
+        // 3. Clearing remaining recent files transfers focus to adjacent recent-folders section.
+        rt.update(|_, tx| tx.focus("recent-files-clear", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent.is_empty());
+        assert_eq!(focused_key(&rt).as_deref(), Some("recent-folder-0"));
+
+        // 4. Clearing recent folders when both sections are now empty transfers focus to open-button.
+        rt.update(|_, tx| tx.focus("recent-folders-clear", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.recent_folders.is_empty());
+        assert_eq!(focused_key(&rt).as_deref(), Some("open-button"));
     }
 
     #[test]
