@@ -913,7 +913,7 @@ impl FolderTreeState {
             let key_slug = tag_key_slug(&node.full_normalized);
             let expanded = expanded_tags.contains(&node.full_normalized);
             rows.push(FlatTagRow {
-                key: format!("tag-row-wrap-{key_slug}"),
+                key: format!("tag-row-{key_slug}"),
                 depth,
                 kind: FlatTagRowKind::Tag {
                     key_slug: key_slug.clone(),

@@ -47897,17 +47897,12 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let mounted_rows = rt
             .elements()
             .iter()
-            .filter(|e| {
-                e.key
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("tag-row-wrap-"))
-            })
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("tag-row-")))
             .count();
         assert!(
             mounted_rows > 0 && mounted_rows < 500,
             "tags panel should virtualize 520 tags, got {mounted_rows}"
         );
-        assert!(rt.find("tag-row-wrap-tag-000").is_some());
         assert!(rt.find("tag-row-tag-000").is_some());
         assert!(rt.find("tag-search-tag-000").is_some());
         assert!(rt.find("tags-count").is_some());

@@ -117,7 +117,7 @@ fn sidebar_mode_tab(
             .key(key)
             .grow(1.0)
             .min_w(0.0)
-            .min_h(k.text_size(26.0).round())
+            .min_h(crate::ui::scaled_height(k, 26.0))
             .px(if compact { 2.0 } else { 4.0 })
             .py(3.0)
             .center()
@@ -954,7 +954,7 @@ fn files_inline_edit_input(inline: &FileTreeInlineEditState, label: &'static str
         .label(label)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(k.text_size(24.0).round())
+        .min_h(crate::ui::scaled_height(k, 24.0))
         .px(6.0)
         .py(2.0)
         .radius(4.0)
@@ -2159,260 +2159,275 @@ fn tags_panel_body(s: &State, lang: Language, k: &Kit) -> El {
             ))
     } else {
         let panel_kit = k.clone();
-        let row_height = k.text_size(28.0).round();
-        col()
-            .key("tags-tree")
-            .role("tree")
-            .w_full()
-            .gap(2.0)
-            .padding(6.0)
-            .pb(48.0)
-            .growth(GrowthSpec::default())
-            .virtual_overscan(0.5, 0.5)
-            .virtual_rows_version((
-                tag_rows_rev,
-                link_index_rev,
-                lang,
-                dark,
-                preset,
-                text_scale_bits,
-            ))
-            .virtual_rows(
-                flat_tag_rows.len(),
-                row_height,
-                |s: &State, i: usize| -> Cow<'_, str> {
-                    if let Some(r) = s.folder_tree.flat_tag_rows.get(i) {
-                        Cow::Owned(r.key.clone())
-                    } else {
-                        Cow::Borrowed("empty-tag-row")
-                    }
-                },
-                move |s: &State, idx: usize| -> El {
-                    let Some(item) = s.folder_tree.flat_tag_rows.get(idx) else {
-                        return el().key("empty-tag-row");
-                    };
-                    let current_tag_rev = s.folder_tree.tag_rows_rev;
-                    let current_link_rev = s.folder_tree.link_index.rev;
-                    let row_key = item.key.clone();
-                    memo(
-                        row_key,
-                        (
-                            current_tag_rev,
-                            current_link_rev,
-                            lang,
-                            dark,
-                            preset,
-                            text_scale_bits,
-                        ),
-                        || {
-                            #[cfg(test)]
-                            TAGS_PANEL_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
-                            let t = strings(lang);
-                            let c = &panel_kit.c;
-                            let badge_bg =
-                                panel_kit.alpha(c.text_base, if dark { 0.12 } else { 0.08 });
-                            match &item.kind {
-                                FlatTagRowKind::Tag {
-                                    key_slug,
-                                    full_normalized,
-                                    segment,
-                                    full_display,
-                                    total_note_count,
-                                    expanded,
-                                } => {
-                                    let depth = item.depth;
-                                    let is_expanded = *expanded;
-                                    let chevron = if is_expanded {
-                                        &glyphs::CHEVRON_DOWN
-                                    } else {
-                                        &glyphs::CHEVRON_RIGHT
-                                    };
-                                    let indent = 6.0 + (depth as f32) * 12.0;
-                                    let display_label = if depth == 0 {
-                                        format!("#{segment}")
-                                    } else {
-                                        segment.clone()
-                                    };
-                                    let count_text = total_note_count.to_string();
-                                    let a11y_label = format!("#{full_display} ({count_text})");
-                                    let norm_for_toggle = full_normalized.clone();
-                                    let display_for_search = full_display.clone();
-                                    let search_label =
-                                        format!("{}: #{full_display}", t.filter_tag_in_search);
+        let row_height = crate::ui::scaled_height(k, 28.0);
+        crate::ui::accessible_tree(
+            col()
+                .key("tags-tree")
+                .w_full()
+                .gap(2.0)
+                .padding(6.0)
+                .pb(48.0)
+                .growth(GrowthSpec::default())
+                .virtual_overscan(0.5, 0.5)
+                .virtual_rows_version((
+                    tag_rows_rev,
+                    link_index_rev,
+                    lang,
+                    dark,
+                    preset,
+                    text_scale_bits,
+                ))
+                .virtual_rows(
+                    flat_tag_rows.len(),
+                    row_height,
+                    |s: &State, i: usize| -> Cow<'_, str> {
+                        if let Some(r) = s.folder_tree.flat_tag_rows.get(i) {
+                            Cow::Owned(r.key.clone())
+                        } else {
+                            Cow::Borrowed("empty-tag-row")
+                        }
+                    },
+                    move |s: &State, idx: usize| -> El {
+                        let Some(item) = s.folder_tree.flat_tag_rows.get(idx) else {
+                            return el().key("empty-tag-row");
+                        };
+                        let current_tag_rev = s.folder_tree.tag_rows_rev;
+                        let current_link_rev = s.folder_tree.link_index.rev;
+                        let row_key = item.key.clone();
+                        memo(
+                            row_key,
+                            (
+                                current_tag_rev,
+                                current_link_rev,
+                                lang,
+                                dark,
+                                preset,
+                                text_scale_bits,
+                            ),
+                            || {
+                                #[cfg(test)]
+                                TAGS_PANEL_ROWS_REBUILDS.with(|count| count.set(count.get() + 1));
+                                let t = strings(lang);
+                                let c = &panel_kit.c;
+                                let badge_bg =
+                                    panel_kit.alpha(c.text_base, if dark { 0.12 } else { 0.08 });
+                                match &item.kind {
+                                    FlatTagRowKind::Tag {
+                                        key_slug,
+                                        full_normalized,
+                                        segment,
+                                        full_display,
+                                        total_note_count,
+                                        expanded,
+                                    } => {
+                                        let depth = item.depth;
+                                        let is_expanded = *expanded;
+                                        let chevron = if is_expanded {
+                                            &glyphs::CHEVRON_DOWN
+                                        } else {
+                                            &glyphs::CHEVRON_RIGHT
+                                        };
+                                        let indent = 6.0 + (depth as f32) * 12.0;
+                                        let display_label = if depth == 0 {
+                                            format!("#{segment}")
+                                        } else {
+                                            segment.clone()
+                                        };
+                                        let count_text = total_note_count.to_string();
+                                        let a11y_label = format!("#{full_display} ({count_text})");
+                                        let norm_for_toggle = full_normalized.clone();
+                                        let display_for_search = full_display.clone();
+                                        let search_label =
+                                            format!("{}: #{full_display}", t.filter_tag_in_search);
 
-                                    let tag_row_btn = crate::ui::accessible_tree_row(
-                                        row()
-                                            .key(format!("tag-row-{key_slug}"))
-                                            .grow(1.0)
-                                            .min_w(0.0)
-                                            .min_h(row_height)
-                                            .pl(indent)
-                                            .pr(6.0)
-                                            .py(2.0)
-                                            .gap(5.0)
-                                            .center_y()
-                                            .radius(5.0)
-                                            .hover(c.hover)
-                                            .press(c.pressed)
-                                            .child(
-                                                icon(chevron, 12.0)
-                                                    .color(c.icon_muted)
-                                                    .a11y_hidden(),
-                                            )
-                                            .child(
-                                                text(display_label)
-                                                    .font(if depth == 0 {
-                                                        panel_kit.ty.ui_medium
-                                                    } else {
-                                                        panel_kit.ty.ui_compact
-                                                    })
-                                                    .color(c.text_base)
-                                                    .truncate()
-                                                    .grow(1.0)
-                                                    .min_w(0.0)
-                                                    .a11y_hidden(),
-                                            )
-                                            .child(
-                                                row()
-                                                    .px(6.0)
-                                                    .py(1.0)
-                                                    .radius(10.0)
-                                                    .fill(badge_bg)
-                                                    .center()
-                                                    .child(
-                                                        text(count_text)
-                                                            .font(panel_kit.ty.small)
-                                                            .color(c.text_muted)
-                                                            .a11y_hidden(),
-                                                    ),
-                                            ),
-                                        a11y_label,
-                                        crate::ui::TreeRowA11y {
-                                            depth,
-                                            expanded: Some(is_expanded),
-                                            loading: false,
-                                            selected: false,
-                                            enabled: true,
-                                            focusable_when_disabled: false,
-                                        },
-                                        &panel_kit,
-                                        move |s: &mut State| {
-                                            s.toggle_tag_expanded(&norm_for_toggle);
-                                        },
-                                    );
+                                        let search_btn = IconButton::new(&glyphs::SEARCH)
+                                            .variant(IconButtonVariant::GhostMuted)
+                                            .control_size(ControlSize::Regular)
+                                            .label(search_label.clone())
+                                            .help(search_label)
+                                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                                s.search_by_tag(&display_for_search, tx);
+                                            })
+                                            .build(&panel_kit)
+                                            .key(format!("tag-search-{key_slug}"));
 
-                                    let search_btn = IconButton::new(&glyphs::SEARCH)
-                                        .variant(IconButtonVariant::GhostMuted)
-                                        .control_size(ControlSize::Regular)
-                                        .label(search_label.clone())
-                                        .help(search_label)
-                                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                                            s.search_by_tag(&display_for_search, tx);
-                                        })
-                                        .build(&panel_kit)
-                                        .key(format!("tag-search-{key_slug}"));
-
-                                    row()
-                                        .w_full()
-                                        .gap(2.0)
-                                        .center_y()
-                                        .child(tag_row_btn)
-                                        .child(search_btn)
+                                        crate::ui::accessible_tree_row(
+                                            row()
+                                                .w_full()
+                                                .min_w(0.0)
+                                                .min_h(row_height)
+                                                .pl(indent)
+                                                .pr(4.0)
+                                                .py(2.0)
+                                                .gap(5.0)
+                                                .center_y()
+                                                .radius(5.0)
+                                                .hover(c.hover)
+                                                .press(c.pressed)
+                                                .child(
+                                                    icon(chevron, 12.0)
+                                                        .color(c.icon_muted)
+                                                        .a11y_hidden(),
+                                                )
+                                                .child(
+                                                    text(display_label)
+                                                        .font(if depth == 0 {
+                                                            panel_kit.ty.ui_medium
+                                                        } else {
+                                                            panel_kit.ty.ui_compact
+                                                        })
+                                                        .color(c.text_base)
+                                                        .truncate()
+                                                        .grow(1.0)
+                                                        .min_w(0.0)
+                                                        .a11y_hidden(),
+                                                )
+                                                .child(
+                                                    row()
+                                                        .px(6.0)
+                                                        .py(1.0)
+                                                        .radius(10.0)
+                                                        .fill(badge_bg)
+                                                        .center()
+                                                        .child(
+                                                            text(count_text)
+                                                                .font(panel_kit.ty.small)
+                                                                .color(c.text_muted)
+                                                                .a11y_hidden(),
+                                                        ),
+                                                )
+                                                .child(search_btn),
+                                            a11y_label,
+                                            crate::ui::TreeRowA11y {
+                                                depth,
+                                                expanded: Some(is_expanded),
+                                                loading: false,
+                                                selected: false,
+                                                enabled: true,
+                                                focusable_when_disabled: false,
+                                            },
+                                            &panel_kit,
+                                            move |s: &mut State| {
+                                                s.toggle_tag_expanded(&norm_for_toggle);
+                                            },
+                                        )
+                                    }
+                                    FlatTagRowKind::Note {
+                                        note_path,
+                                        note_name,
+                                        note_relative,
+                                        line_number,
+                                        byte_offset,
+                                        snippet,
+                                    } => {
+                                        let depth = item.depth;
+                                        let note_indent = 6.0 + (depth as f32) * 12.0 + 14.0;
+                                        let note_path = note_path.clone();
+                                        let byte_offset = *byte_offset;
+                                        let line_meta = format!("L{line_number}");
+                                        let note_a11y =
+                                            format!("{note_relative} ({line_meta}): {snippet}");
+                                        crate::ui::accessible_tree_row(
+                                            row()
+                                                .w_full()
+                                                .min_h(row_height)
+                                                .pl(note_indent)
+                                                .pr(8.0)
+                                                .py(2.0)
+                                                .gap(6.0)
+                                                .center_y()
+                                                .radius(5.0)
+                                                .hover(c.hover)
+                                                .press(c.pressed)
+                                                .child(
+                                                    icon(&glyphs::FILE_TEXT, 12.0)
+                                                        .color(c.icon_muted)
+                                                        .a11y_hidden(),
+                                                )
+                                                .child(
+                                                    text(note_name.clone())
+                                                        .font(panel_kit.ty.small)
+                                                        .color(c.text_muted)
+                                                        .truncate()
+                                                        .grow(1.0)
+                                                        .min_w(0.0)
+                                                        .a11y_hidden(),
+                                                )
+                                                .child(
+                                                    text(line_meta)
+                                                        .font(panel_kit.ty.small)
+                                                        .color(c.text_faint)
+                                                        .a11y_hidden(),
+                                                ),
+                                            note_a11y,
+                                            crate::ui::TreeRowA11y {
+                                                depth,
+                                                expanded: None,
+                                                loading: false,
+                                                selected: false,
+                                                enabled: true,
+                                                focusable_when_disabled: false,
+                                            },
+                                            &panel_kit,
+                                            move |s: &mut State, tx: &mut Tx| {
+                                                load_file(s, &note_path);
+                                                if let Some(doc) = s.active_document_mut() {
+                                                    doc.jump_to_backlink_offset(byte_offset, tx);
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
-                                FlatTagRowKind::Note {
-                                    note_path,
-                                    note_name,
-                                    note_relative,
-                                    line_number,
-                                    byte_offset,
-                                    snippet,
-                                } => {
-                                    let depth = item.depth;
-                                    let note_indent = 6.0 + (depth as f32) * 12.0 + 14.0;
-                                    let note_path = note_path.clone();
-                                    let byte_offset = *byte_offset;
-                                    let line_meta = format!("L{line_number}");
-                                    let note_a11y =
-                                        format!("{note_relative} ({line_meta}): {snippet}");
-                                    crate::ui::accessible_tree_row(
-                                        row()
-                                            .w_full()
-                                            .min_h(row_height)
-                                            .pl(note_indent)
-                                            .pr(8.0)
-                                            .py(2.0)
-                                            .gap(6.0)
-                                            .center_y()
-                                            .radius(5.0)
-                                            .hover(c.hover)
-                                            .press(c.pressed)
-                                            .child(
-                                                icon(&glyphs::FILE_TEXT, 12.0)
-                                                    .color(c.icon_muted)
-                                                    .a11y_hidden(),
-                                            )
-                                            .child(
-                                                text(note_name.clone())
-                                                    .font(panel_kit.ty.small)
-                                                    .color(c.text_muted)
-                                                    .truncate()
-                                                    .grow(1.0)
-                                                    .min_w(0.0)
-                                                    .a11y_hidden(),
-                                            )
-                                            .child(
-                                                text(line_meta)
-                                                    .font(panel_kit.ty.small)
-                                                    .color(c.text_faint)
-                                                    .a11y_hidden(),
-                                            ),
-                                        note_a11y,
-                                        crate::ui::TreeRowA11y {
-                                            depth,
-                                            expanded: None,
-                                            loading: false,
-                                            selected: false,
-                                            enabled: true,
-                                            focusable_when_disabled: false,
-                                        },
-                                        &panel_kit,
-                                        move |s: &mut State, tx: &mut Tx| {
-                                            load_file(s, &note_path);
-                                            if let Some(doc) = s.active_document_mut() {
-                                                doc.jump_to_backlink_offset(byte_offset, tx);
-                                            }
-                                        },
-                                    )
-                                }
-                            }
-                        },
-                    )
-                },
-            )
+                            },
+                        )
+                    },
+                ),
+            t.tags,
+        )
     };
 
-    crate::ui::accessible_tabpanel(
+    let mut panel = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar)
+        .child(crate::ui::horizontal_rule(k));
+    if has_root && index.loaded {
+        let status = if index.loading {
+            crate::ui::status_region(
+                row()
+                    .key("tags-status")
+                    .label(t.tags_loading)
+                    .w_full()
+                    .px(12.0)
+                    .py(4.0)
+                    .child(text(t.tags_loading).font(k.ty.small).color(c.text_faint)),
+            )
+        } else {
+            let done_msg = crate::i18n::tags_scan_complete(lang, index.total_unique_tags);
+            crate::ui::status_region(
+                el().key("tags-status")
+                    .size(0.0, 0.0)
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .label(done_msg),
+            )
+        };
+        panel = panel.child(status);
+    }
+    panel = panel.child(
         col()
+            .key("tags-scroll")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(toolbar)
-            .child(crate::ui::horizontal_rule(k))
-            .child(
-                col()
-                    .key("tags-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(list)
-                    .scroll_bar(k),
-            ),
-        "tags-panel",
-        t.tags,
-    )
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+            .scroll_bar(k),
+    );
+
+    crate::ui::accessible_tabpanel(panel, "tags-panel", t.tags)
 }
 
 pub(crate) fn outline_panel(s: &State, width: f32, body_w: f32, lang: Language, k: &Kit) -> El {
@@ -3904,5 +3919,198 @@ mod tests {
             );
             prev_right = info.rect[0] + info.rect[2];
         }
+    }
+
+    #[test]
+    fn tags_and_sidebar_controls_preserve_min_target_size_across_text_scales() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let alpha_path = root.join("alpha.md");
+        std::fs::write(&alpha_path, "---\ntags: [Inbox/To-Read]\n---\nAlpha\n")
+            .expect("write alpha");
+
+        for (app_scale, system_scale, expected_effective) in [
+            (1.0_f32, 1.0_f32, 1.0_f32),
+            (0.75, 1.0, 0.75),
+            (0.75, 0.5, 0.5),
+        ] {
+            let mut rt = test_runtime();
+            rt.set_system_text_scale(system_scale);
+            rt.update(|s, _| {
+                s.appearance.text_scale = app_scale;
+                s.sidebar_open = true;
+                s.open_folder(&root);
+                s.set_sidebar_mode(SidebarMode::Tags);
+            });
+            rt.state.link_index_worker.flush();
+            rt.update(|s, _| {
+                s.apply_completed_link_index();
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                (rt.state.effective_text_scale() - expected_effective).abs() < 1e-4,
+                "expected effective scale {expected_effective}, got {}",
+                rt.state.effective_text_scale()
+            );
+
+            rt.click("tag-row-inbox");
+            rt.click("tag-row-inbox--to-read");
+            rt.frame(1.0 / 60.0);
+
+            for key in [
+                "sidebar-tab-tags",
+                "tag-row-inbox",
+                "tag-row-inbox--to-read",
+                "tag-note-inbox--to-read-0",
+            ] {
+                let info = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at scale {expected_effective}"));
+                assert!(
+                    info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1
+                        && info.rect[2] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                    "{key} below 24px target size at scale {expected_effective}: {:?}",
+                    info.rect
+                );
+            }
+
+            // Verify files-inline-edit also preserves >= 24px height at this scale.
+            let row_key = format!("tree-file-{}", alpha_path.display());
+            rt.update(|s, _| {
+                s.sidebar_mode = SidebarMode::Files;
+                s.folder_tree.flat_rows = vec![FlatTreeRow {
+                    key: row_key.clone(),
+                    path: alpha_path.clone(),
+                    canonical_path: None,
+                    name: "alpha.md".to_owned(),
+                    depth: 0,
+                    kind: FlatRowKind::File { is_markdown: true },
+                }];
+                s.folder_tree.tree_rev = s.folder_tree.tree_rev.wrapping_add(1);
+                let mut edit = rune::TextEdit::new("alpha.md".to_owned());
+                edit.focused = true;
+                s.file_tree_inline_edit = Some(FileTreeInlineEditState {
+                    kind: FileTreeInlineEditKind::Rename {
+                        path: alpha_path.clone(),
+                        is_dir: false,
+                        original_name: "alpha.md".to_owned(),
+                    },
+                    edit,
+                    error: None,
+                    rev: 1,
+                    has_focused: true,
+                    trigger_key: row_key.clone(),
+                });
+            });
+            rt.frame(1.0 / 60.0);
+            let inline_info = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("files-inline-edit"))
+                .unwrap_or_else(|| {
+                    panic!("missing files-inline-edit at scale {expected_effective}")
+                });
+            assert!(
+                inline_info.rect[3] >= crate::ui::MIN_TARGET_SIZE - 0.1,
+                "files-inline-edit below 24px height at scale {expected_effective}: {:?}",
+                inline_info.rect
+            );
+        }
+    }
+
+    #[test]
+    fn tags_tree_aria_ownership_and_rescan_live_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        std::fs::write(
+            root.join("alpha.md"),
+            "---\ntags: [Inbox/To-Read]\n---\nAlpha #zebra\n",
+        )
+        .expect("write alpha");
+
+        let mut rt = test_runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.sidebar_open = true;
+            s.open_folder(&root);
+            s.set_sidebar_mode(SidebarMode::Tags);
+        });
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.click("tag-row-inbox");
+        rt.click("tag-row-inbox--to-read");
+        rt.frame(1.0 / 60.0);
+
+        let a11y = rt.accessibility_json();
+        let tags_tree = find_a11y(&a11y, "tags-tree").expect("tags-tree node");
+        assert_eq!(tags_tree["role"], "tree");
+        assert_eq!(tags_tree["name"], crate::i18n::EN.tags);
+        assert!(
+            find_a11y(&a11y, "tag-row-wrap-inbox").is_none(),
+            "tags-tree must not wrap treeitems in unlabeled tag-row-wrap-*"
+        );
+
+        let direct_children = tags_tree["children"]
+            .as_array()
+            .expect("tags-tree children");
+        assert!(
+            !direct_children.is_empty(),
+            "tags-tree should have direct treeitem children"
+        );
+        for child in direct_children {
+            assert_eq!(
+                child["role"], "tree-item",
+                "every direct child of tags-tree must be a tree-item, got {child}"
+            );
+        }
+
+        // Clicking tag-search-* filters Search without toggling expansion of the owning treeitem.
+        assert!(rt.state.folder_tree.expanded_tags.contains("inbox/to-read"));
+        rt.click("tag-search-inbox--to-read");
+        assert_eq!(rt.state.sidebar_mode, SidebarMode::Search);
+        assert_eq!(rt.state.workspace_search.query.text, "tag:#Inbox/To-Read");
+        assert!(
+            rt.state.folder_tree.expanded_tags.contains("inbox/to-read"),
+            "clicking tag-search-* must not toggle parent treeitem expansion"
+        );
+        rt.update(|s, _| s.set_sidebar_mode(SidebarMode::Tags));
+        rt.frame(1.0 / 60.0);
+
+        // Activating tags-refresh on an already-loaded index announces status during & after scan.
+        assert!(rt.state.folder_tree.link_index.loaded);
+        rt.click("tags-refresh");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.link_index.loading);
+        assert!(rt.state.folder_tree.link_index.loaded);
+
+        let loading_a11y = rt.accessibility_json();
+        let status_during =
+            find_a11y(&loading_a11y, "tags-status").expect("tags-status during rescan");
+        assert_eq!(status_during["role"], "status");
+        assert_eq!(status_during["name"], crate::i18n::EN.tags_loading);
+
+        rt.state.link_index_worker.flush();
+        rt.update(|s, _| {
+            s.apply_completed_link_index();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.folder_tree.link_index.loading);
+
+        let done_a11y = rt.accessibility_json();
+        let status_after = find_a11y(&done_a11y, "tags-status").expect("tags-status after rescan");
+        assert_eq!(status_after["role"], "status");
+        assert_eq!(
+            status_after["name"],
+            crate::i18n::tags_scan_complete(
+                Language::En,
+                rt.state.folder_tree.link_index.total_unique_tags,
+            )
+        );
     }
 }
