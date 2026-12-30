@@ -1562,6 +1562,7 @@ pub(crate) struct OpenDocument {
     pub(crate) collapsed_frontmatter: Vec<u64>,
     pub(crate) folded_blocks: HashSet<u64>,
     pub(crate) cached_visible_blocks: Vec<usize>,
+    pub(crate) cached_visible_folded_counts: Vec<usize>,
     pub(crate) cached_block_to_visible: Vec<Option<usize>>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -1718,6 +1719,7 @@ impl OpenDocument {
             collapsed_frontmatter: Vec::new(),
             folded_blocks: HashSet::new(),
             cached_visible_blocks: Vec::new(),
+            cached_visible_folded_counts: Vec::new(),
             cached_block_to_visible: Vec::new(),
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -3361,6 +3363,8 @@ impl OpenDocument {
                     }
                     self.cached_visible_blocks
                         .splice(vis_start..vis_old_end, start..new_end);
+                    self.cached_visible_folded_counts
+                        .splice(vis_start..vis_old_end, std::iter::repeat_n(0, new_end - start));
                     for slot in self.cached_block_to_visible[old_end..].iter_mut().flatten() {
                         *slot = (*slot as isize + index_delta) as usize;
                     }
@@ -3437,6 +3441,10 @@ impl OpenDocument {
             }
             SpliceFoldMode::CleanlyHidden => {
                 if !same_len {
+                    let enc_vis = self.visible_index_or_ancestor(start);
+                    if let Some(count) = self.cached_visible_folded_counts.get_mut(enc_vis) {
+                        *count = (*count as isize + index_delta) as usize;
+                    }
                     let vis_after = self.cached_visible_blocks.partition_point(|&b| b < old_end);
                     for b_idx in &mut self.cached_visible_blocks[vis_after..] {
                         *b_idx = (*b_idx as isize + index_delta) as usize;
@@ -3558,6 +3566,7 @@ impl OpenDocument {
             self.rebuild_visible_rows(false);
         } else {
             self.cached_visible_blocks.clear();
+            self.cached_visible_folded_counts.clear();
             self.cached_block_to_visible.clear();
         }
     }
@@ -6207,6 +6216,18 @@ impl OpenDocument {
     }
 
     #[inline]
+    pub(crate) fn visible_folded_descendant_count_at(&self, vis_idx: usize) -> usize {
+        if self.folded_blocks.is_empty() {
+            0
+        } else {
+            self.cached_visible_folded_counts
+                .get(vis_idx)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    #[inline]
     pub(crate) fn visible_index_for_block(&self, block_idx: usize) -> Option<usize> {
         if self.folded_blocks.is_empty() {
             (block_idx < self.blocks.len()).then_some(block_idx)
@@ -6245,6 +6266,7 @@ impl OpenDocument {
 
         if self.folded_blocks.is_empty() {
             self.cached_visible_blocks.clear();
+            self.cached_visible_folded_counts.clear();
             self.cached_block_to_visible.clear();
             if self.mode.shows_preview() {
                 self.cached_row_heights =
@@ -6258,6 +6280,7 @@ impl OpenDocument {
             }
         } else {
             let mut visible = Vec::with_capacity(len);
+            let mut visible_folded_counts = Vec::with_capacity(len);
             let mut block_to_vis = vec![None; len];
             let mut idx = 0;
             while idx < len {
@@ -6268,12 +6291,15 @@ impl OpenDocument {
                     && self.folded_blocks.contains(&id)
                     && let Some(range) = self.blocks.fold_range_at(idx)
                 {
+                    visible_folded_counts.push(range.len());
                     idx = range.end;
                 } else {
+                    visible_folded_counts.push(0);
                     idx += 1;
                 }
             }
             self.cached_visible_blocks = visible;
+            self.cached_visible_folded_counts = visible_folded_counts;
             self.cached_block_to_visible = block_to_vis;
 
             if self.mode.shows_preview() {
@@ -10257,6 +10283,7 @@ impl OpenDocument {
         self.collapsed_frontmatter.clear();
         self.folded_blocks.clear();
         self.cached_visible_blocks.clear();
+        self.cached_visible_folded_counts.clear();
         self.cached_block_to_visible.clear();
         self.slash_dismissed_block = None;
         self.slash_selected = 0;
