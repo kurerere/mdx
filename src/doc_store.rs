@@ -30,6 +30,7 @@ pub(crate) const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 thread_local! {
     static RECORD_PARSE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
     static RECORD_ALL_ROW_HEIGHTS_ON_THREAD: Cell<usize> = const { Cell::new(0) };
+    static RECORD_SLOT_HEIGHT_ESTIMATES_ON_THREAD: Cell<usize> = const { Cell::new(0) };
     static RECORD_CANONICAL_SERIALIZE_ON_THREAD: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -41,6 +42,11 @@ pub(crate) fn block_store_parse_count_on_current_thread() -> usize {
 #[cfg(test)]
 pub(crate) fn block_store_all_row_heights_count_on_current_thread() -> usize {
     RECORD_ALL_ROW_HEIGHTS_ON_THREAD.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn block_store_slot_height_estimate_count_on_current_thread() -> usize {
+    RECORD_SLOT_HEIGHT_ESTIMATES_ON_THREAD.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -2183,6 +2189,13 @@ impl BlockStore {
     }
 }
 
+pub(crate) struct ParsedRawBlockSlots {
+    raw_source: Arc<str>,
+    ref_defs: String,
+    ref_map: LinkRefMap,
+    slots: Vec<BlockSlot>,
+}
+
 pub(crate) struct ReconciledBlockStore {
     pub(crate) store: BlockStore,
     pub(crate) removed_ids: Vec<u64>,
@@ -2308,14 +2321,37 @@ impl BlockStore {
         }
     }
 
+    pub(crate) fn parse_raw_for_reconcile(source: String) -> ParsedRawBlockSlots {
+        let mut scratch_id = 0u64;
+        let (raw_source, ref_defs, ref_map, slots) = Self::parse_raw_slots(source, &mut scratch_id);
+        ParsedRawBlockSlots {
+            raw_source,
+            ref_defs,
+            ref_map,
+            slots,
+        }
+    }
+
     pub(crate) fn from_markdown_reconciled(
         source: String,
         prev: &Self,
         next_id: &mut u64,
     ) -> ReconciledBlockStore {
-        let mut scratch_id = 0u64;
-        let (raw_source, ref_defs, ref_map, mut slots) =
-            Self::parse_raw_slots(source, &mut scratch_id);
+        let parsed = Self::parse_raw_for_reconcile(source);
+        Self::from_parsed_reconciled(parsed, prev, next_id)
+    }
+
+    pub(crate) fn from_parsed_reconciled(
+        parsed: ParsedRawBlockSlots,
+        prev: &Self,
+        next_id: &mut u64,
+    ) -> ReconciledBlockStore {
+        let ParsedRawBlockSlots {
+            raw_source,
+            ref_defs,
+            ref_map,
+            mut slots,
+        } = parsed;
         let prev_src: &str = &prev.raw_source;
         let new_src: &str = &raw_source;
 
@@ -2982,6 +3018,7 @@ impl BlockStore {
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn folded_descendant_count_at(&self, idx: usize) -> usize {
         self.fold_range_at(idx).map_or(0, |r| r.len())
     }
@@ -3274,6 +3311,8 @@ impl BlockStore {
         prose_width: crate::settings::ProseWidth,
         line_height: f32,
     ) -> f32 {
+        #[cfg(test)]
+        RECORD_SLOT_HEIGHT_ESTIMATES_ON_THREAD.with(|c| c.set(c.get() + 1));
         let Some(slot) = self.slots.get(idx) else {
             return 0.0;
         };
