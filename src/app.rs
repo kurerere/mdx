@@ -5144,6 +5144,15 @@ impl State {
         self.unsaved_confirm = Some(action);
     }
 
+    pub(crate) fn open_unsaved_confirm_with_focus(
+        &mut self,
+        action: UnsavedConfirmAction,
+        tx: &Tx,
+    ) {
+        self.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        self.open_unsaved_confirm(action);
+    }
+
     pub(crate) fn open_save_conflict(&mut self, conflict: SaveConflictDialogState) {
         self.command_palette = None;
         self.clear_overlay_focus(OverlayKind::CommandPalette);
@@ -5247,7 +5256,7 @@ impl State {
         let Some(conflict) = self.save_conflict.take() else {
             return;
         };
-        self.clear_overlay_focus(OverlayKind::SaveConflict);
+        self.restore_overlay_focus(OverlayKind::SaveConflict, None, tx);
         self.resume_paused_pending_after_save_for_save_as();
         request_save_as_for_tab(self, conflict.tab_id, tx);
     }
@@ -6929,6 +6938,9 @@ impl State {
                                 s.push_error(err);
                             }
                         } else if s.save_conflict.is_none() {
+                            if !s.has_overlay_focus(OverlayKind::SaveConflict) {
+                                s.capture_overlay_focus(OverlayKind::SaveConflict, tx);
+                            }
                             let precomputed = diff.unwrap_or_else(|| SaveConflictDiff {
                                 fallback: Some(SaveConflictDiffFallback::Unreadable),
                                 ..SaveConflictDiff::default()
@@ -8945,64 +8957,74 @@ impl State {
             .collect()
     }
 
-    pub(crate) fn request_close_tab_by_id(&mut self, id: &str) {
+    pub(crate) fn request_close_tab_by_id(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseTab(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tab_by_id(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_other_tabs(&mut self, id: &str) {
+    pub(crate) fn request_close_other_tabs(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseOtherTabs(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_other_tabs(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) {
+    pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseTabsToLeft(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_left(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) {
+    pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseTabsToRight(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_right(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_active_tab(&mut self) -> bool {
+    pub(crate) fn request_close_active_tab(&mut self, tx: &Tx) -> bool {
         if self.tabs.len() == 1 && self.tabs[0].is_empty() {
             return false;
         }
         let id = self.active_tab().key_id();
-        self.request_close_tab_by_id(&id);
+        if self.request_close_tab_by_id(&id) {
+            self.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        }
         true
     }
 
@@ -12411,23 +12433,29 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
     match action {
         UnsavedConfirmAction::CloseTab(id) => {
             s.close_tab_by_id(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseOtherTabs(id) => {
             s.close_other_tabs(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseTabsToLeft(id) => {
             s.close_tabs_to_left(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseTabsToRight(id) => {
             s.close_tabs_to_right(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseWindow => {
+            s.clear_overlay_focus(OverlayKind::UnsavedConfirm);
             s.persist_config();
             tx.close_window();
         }
         UnsavedConfirmAction::QuitApp => {
             s.unsaved_confirm = None;
             s.pending_after_save = None;
+            s.clear_overlay_focus(OverlayKind::UnsavedConfirm);
             s.persist_config();
             tx.quit();
         }
@@ -12439,6 +12467,7 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
         }
         UnsavedConfirmAction::ReloadTab(id) => {
             reload_tab_from_disk_force(s, id, tx);
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
     }
 }
@@ -12573,8 +12602,7 @@ pub(crate) fn request_reload_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> boo
         return false;
     };
     if doc.is_dirty() {
-        s.open_unsaved_confirm(UnsavedConfirmAction::ReloadTab(tab_id));
-        s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::ReloadTab(tab_id), tx);
         return true;
     }
     reload_tab_from_disk_force(s, tab_id, tx);
@@ -12648,10 +12676,10 @@ pub(crate) fn continue_pending_save_and_close(
     }
 }
 
-pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
+pub(crate) fn handle_close_request(s: &mut State, tx: &mut Tx) -> CloseResponse {
     s.reconcile_dirty_flags_for(UnsavedConfirmAction::CloseWindow);
     if s.has_unsaved_documents() {
-        s.open_unsaved_confirm(UnsavedConfirmAction::CloseWindow);
+        s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::CloseWindow, tx);
         CloseResponse::Defer
     } else {
         s.persist_config();
@@ -12664,11 +12692,12 @@ pub(crate) fn handle_quit_request(s: &mut State, tx: &mut Tx) -> QuitResponse {
     if !s.dirty_tabs_for(UnsavedConfirmAction::QuitApp).is_empty() {
         let current_key = s.loaded_window.clone();
         if s.is_window_open(&current_key) {
-            s.open_unsaved_confirm(UnsavedConfirmAction::QuitApp);
+            s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::QuitApp, tx);
         } else {
             let target = s.most_recent_open_window().unwrap_or(current_key);
+            let tx_ref: &Tx = tx;
             s.with_window_slot(&target, |s| {
-                s.open_unsaved_confirm(UnsavedConfirmAction::QuitApp);
+                s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::QuitApp, tx_ref);
             });
             s.note_window_focus(&target);
             tx.focus_window(target);

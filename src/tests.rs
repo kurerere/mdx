@@ -21524,10 +21524,18 @@ let c = 3;
                         s.updater.changelog = None;
                     }
                     match mode {
-                        0 => s.request_close_tab_by_id("2"),
-                        1 => s.request_close_other_tabs("2"),
-                        2 => s.request_close_tabs_to_left("2"),
-                        _ => s.request_close_tabs_to_right("2"),
+                        0 => {
+                            s.request_close_tab_by_id("2");
+                        }
+                        1 => {
+                            s.request_close_other_tabs("2");
+                        }
+                        2 => {
+                            s.request_close_tabs_to_left("2");
+                        }
+                        _ => {
+                            s.request_close_tabs_to_right("2");
+                        }
                     }
                 });
                 rt.frame(1.0 / 60.0);
@@ -57965,6 +57973,23 @@ Second body.
             ),
             SaveConflictDiffView::SideBySide
         );
+        let k_200 = crate::ui::kit_with_preset(crate::settings::ThemePreset::Light, 2.0);
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k_200,
+                [1280.0, 800.0],
+            ),
+            SaveConflictDiffView::Unified
+        );
+        assert_eq!(
+            crate::ui::titlebar::effective_save_conflict_diff_view(
+                SaveConflictDiffView::SideBySide,
+                &k_200,
+                [1600.0, 1000.0],
+            ),
+            SaveConflictDiffView::SideBySide
+        );
 
         let mut rt = runtime();
         rt.set_viewport((320.0, 480.0), 1.0);
@@ -57996,6 +58021,10 @@ Second body.
         let unified_node =
             find_a11y_node(&a11y_narrow, "save-conflict-view-unified").expect("unified btn");
         assert!(a11y_states(unified_node).contains(&"checked"));
+        let side_node_narrow =
+            find_a11y_node(&a11y_narrow, "save-conflict-view-side-by-side").expect("side btn");
+        assert!(a11y_states(side_node_narrow).contains(&"disabled"));
+        assert!(!a11y_states(side_node_narrow).contains(&"checked"));
         for key in [
             "save-conflict-toolbar",
             "save-conflict-view-unified",
@@ -58018,6 +58047,7 @@ Second body.
         let side_node =
             find_a11y_node(&a11y_wide, "save-conflict-view-side-by-side").expect("side btn");
         assert!(a11y_states(side_node).contains(&"checked"));
+        assert!(!a11y_states(side_node).contains(&"disabled"));
     }
 
     #[test]
@@ -58134,6 +58164,23 @@ Second body.
         rt.frame(1.0 / 60.0);
         assert_eq!(focused_key(&rt).as_deref(), Some("unsaved-confirm-cancel"));
         rt.click("unsaved-confirm-reload");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.unsaved_confirm.is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));
+
+        rt.update(|s, tx| {
+            tx.focus("settings-button", true);
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.text.push_str("\nunsaved");
+                doc.update_dirty_flag();
+            }
+            let id = s.active_tab().key_id();
+            assert!(s.request_close_tab_by_id(&id));
+            s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("unsaved-confirm-cancel"));
+        rt.click("unsaved-confirm-cancel");
         rt.frame(1.0 / 60.0);
         assert!(rt.state.unsaved_confirm.is_none());
         assert_eq!(focused_key(&rt).as_deref(), Some("settings-button"));

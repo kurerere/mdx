@@ -39,7 +39,8 @@ pub(crate) fn effective_save_conflict_diff_view(
 ) -> SaveConflictDiffView {
     if preferred == SaveConflictDiffView::SideBySide {
         let available_w = scaled_dialog_width(k, 880.0, viewport);
-        if available_w < SAVE_CONFLICT_SIDE_BY_SIDE_MIN_WIDTH {
+        let min_w = crate::ui::scaled_width(k, SAVE_CONFLICT_SIDE_BY_SIDE_MIN_WIDTH);
+        if available_w < min_w {
             return SaveConflictDiffView::Unified;
         }
     }
@@ -248,6 +249,9 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
     let desc = i18n::save_conflict_description(lang, &name);
 
     let view_mode = effective_save_conflict_diff_view(conflict.view_mode, k, viewport);
+    let side_by_side_available =
+        effective_save_conflict_diff_view(SaveConflictDiffView::SideBySide, k, viewport)
+            == SaveConflictDiffView::SideBySide;
     let diff = &conflict.diff;
     let diff_colors = diff_palette(k);
     let added_fg = diff_colors.added_fg;
@@ -334,6 +338,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         ))
         .child(with_pressed_state(
             side_btn
+                .disabled(!side_by_side_available)
                 .on_press(|s: &mut State, _tx: &mut Tx| {
                     if let Some(c) = &mut s.save_conflict {
                         c.view_mode = SaveConflictDiffView::SideBySide;
@@ -1146,7 +1151,11 @@ pub(crate) fn tab_bar(
         .trailing_action(trailing_actions)
         .trailing_width(trailing_width)
         .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
-        .on_close(|s: &mut State, id, _| s.request_close_tab_by_id(id))
+        .on_close(|s: &mut State, id, tx| {
+            if s.request_close_tab_by_id(id) {
+                s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+            }
+        })
         .on_reorder(|s: &mut State, r, _| s.reorder_tab(r))
         .on_tear_move(handle_tab_tear_move)
         .on_tear_out(handle_tab_tear_out)
@@ -1385,26 +1394,42 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             MenuItem::new(t.close_tab)
                 .key("tab-ctx-close")
                 .disabled(!can_close)
-                .on_select(move |s: &mut State| s.request_close_tab_by_id(&id_close)),
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if s.request_close_tab_by_id(&id_close) {
+                        s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+                    }
+                }),
         )
         .separator()
         .item(
             MenuItem::new(t.close_other_tabs)
                 .key("tab-ctx-close-others")
                 .disabled(!can_close_others)
-                .on_select(move |s: &mut State| s.request_close_other_tabs(&id_others)),
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if s.request_close_other_tabs(&id_others) {
+                        s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+                    }
+                }),
         )
         .item(
             MenuItem::new(t.close_left_tabs)
                 .key("tab-ctx-close-left")
                 .disabled(!can_close_left)
-                .on_select(move |s: &mut State| s.request_close_tabs_to_left(&id_left)),
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if s.request_close_tabs_to_left(&id_left) {
+                        s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+                    }
+                }),
         )
         .item(
             MenuItem::new(t.close_right_tabs)
                 .key("tab-ctx-close-right")
                 .disabled(!can_close_right)
-                .on_select(move |s: &mut State| s.request_close_tabs_to_right(&id_right)),
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    if s.request_close_tabs_to_right(&id_right) {
+                        s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+                    }
+                }),
         )
         .build(k, overlays);
 }
