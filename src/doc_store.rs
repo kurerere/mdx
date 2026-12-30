@@ -2183,6 +2183,13 @@ impl BlockStore {
     }
 }
 
+pub(crate) struct ParsedRawBlockSlots {
+    raw_source: Arc<str>,
+    ref_defs: String,
+    ref_map: LinkRefMap,
+    slots: Vec<BlockSlot>,
+}
+
 pub(crate) struct ReconciledBlockStore {
     pub(crate) store: BlockStore,
     pub(crate) removed_ids: Vec<u64>,
@@ -2308,14 +2315,37 @@ impl BlockStore {
         }
     }
 
+    pub(crate) fn parse_raw_for_reconcile(source: String) -> ParsedRawBlockSlots {
+        let mut scratch_id = 0u64;
+        let (raw_source, ref_defs, ref_map, slots) = Self::parse_raw_slots(source, &mut scratch_id);
+        ParsedRawBlockSlots {
+            raw_source,
+            ref_defs,
+            ref_map,
+            slots,
+        }
+    }
+
     pub(crate) fn from_markdown_reconciled(
         source: String,
         prev: &Self,
         next_id: &mut u64,
     ) -> ReconciledBlockStore {
-        let mut scratch_id = 0u64;
-        let (raw_source, ref_defs, ref_map, mut slots) =
-            Self::parse_raw_slots(source, &mut scratch_id);
+        let parsed = Self::parse_raw_for_reconcile(source);
+        Self::from_parsed_reconciled(parsed, prev, next_id)
+    }
+
+    pub(crate) fn from_parsed_reconciled(
+        parsed: ParsedRawBlockSlots,
+        prev: &Self,
+        next_id: &mut u64,
+    ) -> ReconciledBlockStore {
+        let ParsedRawBlockSlots {
+            raw_source,
+            ref_defs,
+            ref_map,
+            mut slots,
+        } = parsed;
         let prev_src: &str = &prev.raw_source;
         let new_src: &str = &raw_source;
 
