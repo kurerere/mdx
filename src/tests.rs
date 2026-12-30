@@ -40875,19 +40875,26 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // Advance less than 200ms: still pending.
         rt.frame(0.05);
         rt.update(|s, tx| {
-            let _ = s.poll_split_preview_debounces(tx.clock());
+            let _ = s.poll_split_preview_debounces(tx.clock(), tx);
         });
         assert!(rt.state.active_document().unwrap().split_preview_dirty);
+        assert!(!rt.state.split_preview_worker.has_worker());
 
-        // Advance past 200ms debounce: preview syncs cleanly.
+        // Advance past 200ms debounce: dispatches parse to background worker and applies on completion.
         rt.frame(0.25);
         rt.update(|s, tx| {
-            let _ = s.poll_split_preview_debounces(tx.clock());
+            let _ = s.poll_split_preview_debounces(tx.clock(), tx);
+        });
+        assert!(rt.state.split_preview_worker.has_worker());
+        rt.state.split_preview_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_split_previews());
         });
         {
             let doc = rt.state.active_document().unwrap();
             assert!(!doc.split_preview_dirty);
             assert!(doc.split_preview_debounce_at.is_none());
+            assert!(doc.split_preview_in_flight.is_none());
             assert!(doc.blocks.to_markdown().contains("Debounced Heading"));
         }
     }
@@ -55871,5 +55878,494 @@ Second body.
         rt.pointer_up(12.0, 12.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.command_palette.is_none());
+    }
+
+    #[test]
+    fn split_preview_worker_parses_off_ui_thread_and_matches_sync_reconcile() {
+        let mut md =
+            String::from("# Root Heading\n\nIntro with [ref link][r1] and footnote[^fn1].\n\n");
+        for i in 0..160 {
+            md.push_str(&format!(
+                "Paragraph {i:03} padding text so the document exceeds eight kilobytes easily.\n\n"
+            ));
+        }
+        md.push_str("## Tail Heading\n\n[r1]: https://example.com/old\n\n[^fn1]: Old footnote.\n");
+        assert!(md.len() > crate::document::INLINE_FINGERPRINT_MAX_BYTES);
+
+        let mut async_doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        async_doc.switch_to_split();
+        let mut sync_doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        sync_doc.switch_to_split();
+
+        let prefix_id_before = async_doc.blocks.id_at(0).unwrap();
+        let ref_block_id_before = async_doc.blocks.id_at(1).unwrap();
+        let ref_block_rev_before = async_doc
+            .block_revs
+            .get(&ref_block_id_before)
+            .copied()
+            .unwrap_or(0);
+
+        // Apply an identical edit to both documents: update middle paragraph, add heading,
+        // update link ref target, and add a new footnote.
+        let edit_target = "Paragraph 080 padding text";
+        let edit_replacement = "Paragraph 080 EDITED text\n\n## Inserted Heading";
+        for doc in [&mut async_doc, &mut sync_doc] {
+            doc.edit.text = doc.edit.text.replace(edit_target, edit_replacement);
+            doc.edit.text = doc
+                .edit
+                .text
+                .replace("https://example.com/old", "https://example.com/new");
+            doc.edit
+                .text
+                .push_str("\nExtra ref[^fn2].\n\n[^fn2]: Second footnote.\n");
+            doc.mark_source_modified();
+        }
+        sync_doc.sync_split_preview_now();
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, async_doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        st.active_document_mut()
+            .unwrap()
+            .schedule_split_preview_sync(Some(&mut tx));
+
+        let ui_parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        let _ = st.poll_split_preview_debounces(due_now, &mut tx);
+        assert!(st.split_preview_worker.has_worker());
+        assert!(
+            st.active_document()
+                .unwrap()
+                .split_preview_in_flight
+                .is_some()
+        );
+
+        st.split_preview_worker.flush();
+        assert!(st.apply_completed_split_previews());
+        let ui_parses_after = crate::doc_store::block_store_parse_count_on_current_thread();
+
+        assert_eq!(
+            ui_parses_after - ui_parses_before,
+            0,
+            "large split preview debounce must parse on background worker, not UI thread"
+        );
+        assert_ne!(
+            st.split_preview_worker.last_worker_thread_id(),
+            Some(std::thread::current().id()),
+            "parse job must execute on the mdx-split-preview worker thread"
+        );
+
+        let async_doc = st.active_document().unwrap();
+        assert!(!async_doc.split_preview_dirty);
+        assert!(async_doc.split_preview_in_flight.is_none());
+        assert_eq!(async_doc.blocks.id_at(0), Some(prefix_id_before));
+        assert!(
+            async_doc
+                .block_revs
+                .get(&ref_block_id_before)
+                .copied()
+                .unwrap_or(0)
+                > ref_block_rev_before,
+            "link ref target change must bump block_rev for referencing block"
+        );
+        assert_eq!(async_doc.blocks.all_ids(), sync_doc.blocks.all_ids());
+        assert_eq!(
+            async_doc.blocks.to_markdown(),
+            sync_doc.blocks.to_markdown()
+        );
+        assert_eq!(async_doc.cached_headings, sync_doc.cached_headings);
+        assert_eq!(
+            async_doc.blocks.footnote_index_rev(),
+            sync_doc.blocks.footnote_index_rev()
+        );
+        assert_eq!(
+            async_doc.blocks.find_footnote_def_id("fn2"),
+            sync_doc.blocks.find_footnote_def_id("fn2")
+        );
+        assert!(async_doc.blocks.footnote_index_matches_rebuild());
+    }
+
+    #[test]
+    fn split_preview_worker_discards_stale_closed_and_non_split_results() {
+        let mut md = String::from("# Base\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for stale split preview worker rejection test.\n\n");
+        }
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc.switch_to_split();
+        doc.block_rects.insert(999, [1.0, 2.0, 3.0, 4.0]);
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // 1. Stale edit_rev: edit happens after job is dispatched.
+        {
+            let doc = st.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## First Edit\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        let _ = st.poll_split_preview_debounces(due_now, &mut tx);
+        st.split_preview_worker.flush();
+
+        // Newer edit arrives before the worker result is applied.
+        {
+            let doc = st.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Second Edit\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        assert!(
+            !st.apply_completed_split_previews(),
+            "stale edit_rev completion must be discarded"
+        );
+        {
+            let doc = st.active_document().unwrap();
+            assert!(doc.block_rects.contains_key(&999));
+            assert!(!doc.blocks.to_markdown().contains("First Edit"));
+        }
+
+        // 2. Stale generation: manually enqueue a job with wrong generation.
+        let (cur_rev, cur_gen) = {
+            let doc = st.active_document_mut().unwrap();
+            let (rev, generation, _) = doc.prepare_async_split_preview();
+            (rev, generation)
+        };
+        st.split_preview_worker.enqueue(SplitPreviewJob {
+            tab_id: 1,
+            edit_rev: cur_rev,
+            generation: cur_gen.wrapping_add(1),
+            source: "# Wrong Gen\n".to_owned(),
+            wake_handle: None,
+        });
+        st.split_preview_worker.flush();
+        assert!(
+            !st.apply_completed_split_previews(),
+            "mismatched generation completion must be discarded"
+        );
+        assert!(st.active_document().unwrap().block_rects.contains_key(&999));
+
+        // 3. Non-split tab: mode switched away from Split before completion applies.
+        st.split_preview_worker.enqueue(SplitPreviewJob {
+            tab_id: 1,
+            edit_rev: cur_rev,
+            generation: cur_gen,
+            source: "# Switched Mode\n".to_owned(),
+            wake_handle: None,
+        });
+        st.split_preview_worker.flush();
+        st.active_document_mut().unwrap().switch_to_source();
+        assert!(
+            !st.apply_completed_split_previews(),
+            "completion for non-split tab must be discarded"
+        );
+
+        // 4. Closed tab: tab removed before completion applies.
+        st.split_preview_worker.enqueue(SplitPreviewJob {
+            tab_id: 42,
+            edit_rev: 1,
+            generation: 1,
+            source: "# Closed Tab\n".to_owned(),
+            wake_handle: None,
+        });
+        st.split_preview_worker.flush();
+        assert!(
+            !st.apply_completed_split_previews(),
+            "completion for closed tab must be discarded"
+        );
+    }
+
+    #[test]
+    fn split_preview_worker_coalesces_pending_jobs_per_tab() {
+        let mut md = String::from("# Coalesce\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for coalescing rapid split edits.\n\n");
+        }
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc.switch_to_split();
+        let mut st = State {
+            tabs: vec![Tab::document(7, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        st.split_preview_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(25)));
+
+        // Enqueue 5 rapid jobs for the same tab while the worker is busy on job 1.
+        let mut last_rev = 0;
+        let mut last_gen = 0;
+        for i in 1..=5 {
+            let (rev, generation, src) = {
+                let doc = st.active_document_mut().unwrap();
+                doc.edit.text.push_str(&format!("\n## Rapid Edit {i}\n"));
+                doc.mark_source_modified();
+                doc.prepare_async_split_preview()
+            };
+            last_rev = rev;
+            last_gen = generation;
+            st.split_preview_worker.enqueue(SplitPreviewJob {
+                tab_id: 7,
+                edit_rev: rev,
+                generation,
+                source: src,
+                wake_handle: None,
+            });
+        }
+
+        st.split_preview_worker.flush();
+        let completed = st.split_preview_worker.jobs_completed();
+        assert!(
+            completed < 5,
+            "pending jobs for the same tab_id should coalesce (completed={completed})"
+        );
+        assert!(st.apply_completed_split_previews());
+        let doc = st.active_document().unwrap();
+        assert_eq!(doc.edit_rev, last_rev);
+        assert_eq!(doc.split_preview_gen, last_gen);
+        assert!(!doc.split_preview_dirty);
+        assert!(doc.blocks.to_markdown().contains("## Rapid Edit 5"));
+    }
+
+    #[test]
+    fn split_preview_debounce_only_polls_active_visible_tabs() {
+        let mut md = String::from("# Multi Tab\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for multi-tab split preview polling test.\n\n");
+        }
+
+        let mut doc1 = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc1.switch_to_split();
+        let mut doc2 = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc2.switch_to_split();
+        let mut win2_active = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        win2_active.switch_to_split();
+        let mut win2_inactive = OpenDocument::new(md, DocumentOrigin::Untitled);
+        win2_inactive.switch_to_split();
+
+        let mut tx = Tx::default();
+        for (doc, label) in [
+            (&mut doc1, "Tab1"),
+            (&mut doc2, "Tab2"),
+            (&mut win2_active, "Win2Active"),
+            (&mut win2_inactive, "Win2Inactive"),
+        ] {
+            doc.edit.text.push_str(&format!("\n## {label}\n"));
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc1), Tab::document(2, doc2)],
+            active: 0,
+            ..Default::default()
+        };
+        st.other_windows.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowSlot::with_tabs(
+                vec![
+                    Tab::document(3, win2_active),
+                    Tab::document(4, win2_inactive),
+                ],
+                0,
+            ),
+        );
+        st.window_meta.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowMeta {
+                open: true,
+                focus_seq: 1,
+                ..Default::default()
+            },
+        );
+
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        let _ = st.poll_split_preview_debounces(due_now, &mut tx);
+        st.split_preview_worker.flush();
+        assert!(st.apply_completed_split_previews());
+
+        // Active tabs in primary and open secondary window synced; inactive tabs stayed deferred.
+        assert!(!st.tabs[0].as_document().unwrap().split_preview_dirty);
+        assert!(st.tabs[1].as_document().unwrap().split_preview_dirty);
+        assert!(
+            !st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .split_preview_dirty
+        );
+        assert!(
+            st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .split_preview_dirty
+        );
+
+        // Activating the previously inactive primary tab triggers its deferred background parse.
+        st.active = 1;
+        let _ = st.poll_split_preview_debounces(due_now + 0.05, &mut tx);
+        st.split_preview_worker.flush();
+        assert!(st.apply_completed_split_previews());
+        let doc2 = st.tabs[1].as_document().unwrap();
+        assert!(!doc2.split_preview_dirty);
+        assert!(doc2.blocks.to_markdown().contains("## Tab2"));
+    }
+
+    #[test]
+    fn split_preview_worker_spawn_failure_fallback_and_sync_override() {
+        let mut md = String::from("# Fallback\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for fallback and sync override test.\n\n");
+        }
+
+        // 1. Spawn failure fallback completes cleanly without crashing.
+        let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc.switch_to_split();
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        st.split_preview_worker.set_force_spawn_failure(true);
+        let mut tx = Tx::default();
+        {
+            let doc = st.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Fallback Heading\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        assert!(st.poll_split_preview_debounces(due_now, &mut tx));
+        assert!(!st.split_preview_worker.has_worker());
+        let doc = st.active_document().unwrap();
+        assert!(!doc.split_preview_dirty);
+        assert!(doc.blocks.to_markdown().contains("## Fallback Heading"));
+
+        // 2. Explicit synchronous outline/save sync while worker job is in flight supersedes it.
+        let mut doc2 = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc2.switch_to_split();
+        let mut st2 = State {
+            tabs: vec![Tab::document(2, doc2)],
+            active: 0,
+            ..Default::default()
+        };
+        st2.split_preview_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(25)));
+        {
+            let doc = st2.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Synced Early Heading\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        let _ = st2.poll_split_preview_debounces(due_now, &mut tx);
+        assert!(
+            st2.active_document()
+                .unwrap()
+                .split_preview_in_flight
+                .is_some()
+        );
+        assert!(st2.active_document().unwrap().split_preview_dirty);
+
+        // Outline refresh synchronizes immediately even while background job is in flight.
+        assert!(
+            st2.active_document_mut()
+                .unwrap()
+                .refresh_source_headings_if_dirty()
+        );
+        assert!(!st2.active_document().unwrap().split_preview_dirty);
+        assert!(
+            st2.active_document()
+                .unwrap()
+                .split_preview_in_flight
+                .is_none()
+        );
+        assert!(
+            st2.active_document()
+                .unwrap()
+                .cached_headings
+                .iter()
+                .any(|h| h.text == "Synced Early Heading")
+        );
+
+        // When the superseded background job finishes, it is safely ignored.
+        st2.split_preview_worker.flush();
+        assert!(!st2.apply_completed_split_previews());
+    }
+
+    #[test]
+    #[ignore = "repeatable 1 MiB split preview before-vs-after UI-thread benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_split_preview_1mib_ui_thread_offload() {
+        let mut md = String::with_capacity(1024 * 1024 + 4096);
+        md.push_str("# 1 MiB Benchmark Document\n\n");
+        let mut section = 0usize;
+        while md.len() < 1024 * 1024 {
+            md.push_str(&format!(
+                "## Section {section:04}\n\nThis is a benchmark paragraph with **bold**, *italic*, and `inline code` in section {section:04}.\n\n"
+            ));
+            section += 1;
+        }
+
+        // Before: synchronous full parse on the UI thread (sync_split_preview_now).
+        let mut sync_doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        sync_doc.switch_to_split();
+        let sync_iterations = 5usize;
+        let sync_start = std::time::Instant::now();
+        for i in 0..sync_iterations {
+            sync_doc.edit.text.push_str(&format!("\nEdit {i}\n"));
+            sync_doc.mark_source_modified();
+            sync_doc.sync_split_preview_now();
+        }
+        let sync_avg_ms = sync_start.elapsed().as_secs_f64() * 1000.0 / sync_iterations as f64;
+
+        // After: UI-thread cost of dispatching debounce + applying completed worker result.
+        let mut async_doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        async_doc.switch_to_split();
+        let mut st = State {
+            tabs: vec![Tab::document(1, async_doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        let mut ui_total = std::time::Duration::ZERO;
+        let mut now = 1.0f64;
+        for i in 0..sync_iterations {
+            {
+                let doc = st.active_document_mut().unwrap();
+                doc.edit.text.push_str(&format!("\nEdit {i}\n"));
+                doc.mark_source_modified();
+                doc.split_preview_debounce_at = Some(now);
+            }
+            let t0 = std::time::Instant::now();
+            let _ = st.poll_split_preview_debounces(now, &mut tx);
+            ui_total += t0.elapsed();
+
+            st.split_preview_worker.flush();
+
+            let t1 = std::time::Instant::now();
+            assert!(st.apply_completed_split_previews());
+            ui_total += t1.elapsed();
+            now += 1.0;
+        }
+        let async_ui_avg_ms = ui_total.as_secs_f64() * 1000.0 / sync_iterations as f64;
+        eprintln!(
+            "[bench_split_preview_1mib_ui_thread_offload] sync_avg={sync_avg_ms:.2}ms async_ui_avg={async_ui_avg_ms:.2}ms"
+        );
+        assert!(
+            async_ui_avg_ms < sync_avg_ms,
+            "offloaded UI-thread work ({async_ui_avg_ms:.2} ms) should be faster than synchronous parse ({sync_avg_ms:.2} ms)"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            async_ui_avg_ms < 16.0,
+            "UI-thread split preview work should stay under 16 ms in release mode (got {async_ui_avg_ms:.2} ms)"
+        );
     }
 }
