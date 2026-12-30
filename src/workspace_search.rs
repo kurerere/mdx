@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -347,6 +348,10 @@ struct WorkspaceSearchWorkerInner {
     last_worker_thread_id: Option<std::thread::ThreadId>,
     #[cfg(test)]
     per_file_delay: Option<std::time::Duration>,
+    #[cfg(test)]
+    last_canonicalize_calls: usize,
+    #[cfg(test)]
+    last_walked_directories: usize,
 }
 
 pub(crate) struct WorkspaceSearchWorker {
@@ -378,6 +383,10 @@ impl WorkspaceSearchWorker {
                     last_worker_thread_id: None,
                     #[cfg(test)]
                     per_file_delay: None,
+                    #[cfg(test)]
+                    last_canonicalize_calls: 0,
+                    #[cfg(test)]
+                    last_walked_directories: 0,
                 }),
                 Condvar::new(),
             )),
@@ -479,6 +488,22 @@ impl WorkspaceSearchWorker {
         lock.lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_worker_thread_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_canonicalize_calls(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_canonicalize_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_walked_directories(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_walked_directories
     }
 }
 
@@ -655,13 +680,26 @@ fn execute_workspace_search_job(
         files_scanned: 0,
         total_matches: 0,
         truncated: false,
+        #[cfg(test)]
+        canonicalize_calls: 0,
+        #[cfg(test)]
+        walked_directories: 0,
     };
 
-    if let Ok(root_canon) = std::fs::canonicalize(&job.root) {
-        ctx.ancestor_canonicals.insert(root_canon);
+    let root_canon = ctx.canonicalize(&job.root).ok();
+    if let Some(ref c) = root_canon {
+        ctx.ancestor_canonicals.insert(c.clone());
     }
 
-    walk_directory(&job.root, &mut ctx);
+    walk_directory(&job.root, root_canon.as_deref(), &mut ctx);
+
+    #[cfg(test)]
+    {
+        let (lock, _) = &**shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_canonicalize_calls = ctx.canonicalize_calls;
+        inner.last_walked_directories = ctx.walked_directories;
+    }
 
     if is_cancelled(&job, shutdown_flag) {
         return;
@@ -697,9 +735,21 @@ struct WalkContext<'a> {
     files_scanned: usize,
     total_matches: usize,
     truncated: bool,
+    #[cfg(test)]
+    canonicalize_calls: usize,
+    #[cfg(test)]
+    walked_directories: usize,
 }
 
 impl WalkContext<'_> {
+    fn canonicalize(&mut self, path: &Path) -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        {
+            self.canonicalize_calls += 1;
+        }
+        std::fs::canonicalize(path)
+    }
+
     fn should_stop(&self) -> bool {
         self.truncated || is_cancelled(self.job, self.shutdown_flag)
     }
@@ -731,14 +781,19 @@ impl WalkContext<'_> {
 
 struct WalkEntry {
     path: PathBuf,
+    file_name: OsString,
     name: String,
     is_dir: bool,
     is_symlink: bool,
 }
 
-fn walk_directory(dir: &Path, ctx: &mut WalkContext<'_>) {
+fn walk_directory(dir: &Path, dir_canonical: Option<&Path>, ctx: &mut WalkContext<'_>) {
     if ctx.should_stop() {
         return;
+    }
+    #[cfg(test)]
+    {
+        ctx.walked_directories += 1;
     }
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
@@ -772,6 +827,7 @@ fn walk_directory(dir: &Path, ctx: &mut WalkContext<'_>) {
         };
         entries.push(WalkEntry {
             path,
+            file_name,
             name,
             is_dir,
             is_symlink,
@@ -791,27 +847,41 @@ fn walk_directory(dir: &Path, ctx: &mut WalkContext<'_>) {
             return;
         }
         if entry.is_dir {
-            let canon = std::fs::canonicalize(&entry.path).ok();
-            if let Some(ref c) = canon
+            let child_canon = if entry.is_symlink {
+                ctx.canonicalize(&entry.path).ok()
+            } else {
+                dir_canonical.map(|c| c.join(&entry.file_name))
+            };
+            if let Some(ref c) = child_canon
                 && ctx.ancestor_canonicals.contains(c)
             {
                 // Skip symlink cycle back to an ancestor directory.
                 continue;
             }
-            let inserted = canon
+            let inserted = child_canon
                 .as_ref()
                 .is_some_and(|c| ctx.ancestor_canonicals.insert(c.clone()));
-            walk_directory(&entry.path, ctx);
-            if inserted && let Some(ref c) = canon {
+            walk_directory(&entry.path, child_canon.as_deref(), ctx);
+            if inserted && let Some(ref c) = child_canon {
                 ctx.ancestor_canonicals.remove(c);
             }
         } else if is_markdown_file(&entry.path) {
-            search_file(&entry.path, entry.is_symlink, ctx);
+            let derived_canonical = if entry.is_symlink {
+                None
+            } else {
+                dir_canonical.map(|c| c.join(&entry.file_name))
+            };
+            search_file(&entry.path, entry.is_symlink, derived_canonical, ctx);
         }
     }
 }
 
-fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
+fn search_file(
+    path: &Path,
+    is_symlink: bool,
+    derived_canonical: Option<PathBuf>,
+    ctx: &mut WalkContext<'_>,
+) {
     if ctx.should_stop() {
         return;
     }
@@ -822,12 +892,10 @@ fn search_file(path: &Path, is_symlink: bool, ctx: &mut WalkContext<'_>) {
         }
     }
 
-    let needs_canon =
-        is_symlink || !ctx.job.dirty_buffers.is_empty() || ctx.job.indexed_tag_candidates.is_some();
-    let canonical_path = if needs_canon {
-        std::fs::canonicalize(path).ok()
+    let canonical_path = if is_symlink {
+        ctx.canonicalize(path).ok()
     } else {
-        None
+        derived_canonical.or_else(|| ctx.canonicalize(path).ok())
     };
 
     let dirty_snapshot = ctx.job.dirty_buffers.get(path).or_else(|| {
@@ -1789,5 +1857,171 @@ mod tests {
             dirty,
         );
         assert_eq!(dirty_res.total_files_matched, 3);
+    }
+
+    fn run_sync_job_with_metrics(
+        root: &Path,
+        query: &str,
+        show_all_files: bool,
+        dirty_buffers: HashMap<PathBuf, Arc<FingerprintSnapshot>>,
+    ) -> (WorkspaceSearchState, usize, usize) {
+        let mut state = WorkspaceSearchState::default();
+        let generation = state.begin_scan(root.to_path_buf());
+        let mut worker = WorkspaceSearchWorker::new();
+        worker.enqueue(WorkspaceSearchJob {
+            window_key: "main".to_owned(),
+            root: root.to_path_buf(),
+            query: query.to_owned(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            show_all_files,
+            generation,
+            cancel_token: Arc::clone(&state.cancel_token),
+            dirty_buffers,
+            indexed_tag_candidates: None,
+            wake_handle: None,
+        });
+        worker.flush();
+        for update in worker.drain_completed() {
+            state.apply_update(update);
+        }
+        (
+            state,
+            worker.last_canonicalize_calls(),
+            worker.last_walked_directories(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_directory_skips_symlink_cycles_without_canonicalizing_regular_dirs_or_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(root.join("d/e")).unwrap();
+        std::fs::write(root.join("root.md"), "needle in root\n").unwrap();
+        std::fs::write(root.join("a/b/c/deep.md"), "needle in deep\n").unwrap();
+        std::fs::write(root.join("d/e/other.md"), "needle in other\n").unwrap();
+
+        // Symlink cycles pointing back to both root and a nested regular directory.
+        symlink(root, root.join("a/b/c/loop_to_root")).unwrap();
+        symlink(root.join("a/b"), root.join("a/b/c/loop_to_nested")).unwrap();
+        // Symlink to a regular markdown file.
+        symlink(root.join("d/e/other.md"), root.join("a/linked_other.md")).unwrap();
+
+        // Include a dirty buffer so any regression to per-file canonicalization is caught.
+        let mut dirty = HashMap::new();
+        dirty.insert(
+            root.join("root.md"),
+            Arc::new(FingerprintSnapshot::Source {
+                text: Arc::from("needle in dirty root\n"),
+                line_ending: crate::doc_store::LineEnding::Lf,
+            }),
+        );
+
+        let (state, canon_calls, walked_dirs) =
+            run_sync_job_with_metrics(root, "needle", false, dirty);
+        assert!(!state.scanning);
+        assert_eq!(state.total_files_matched, 4);
+        assert_eq!(state.total_matches, 4);
+        // 1 canonicalize for root + 2 symlink dir cycles + 1 symlink file = 4.
+        // Zero canonicalize calls for the 5 regular subdirectories or 3 regular markdown files.
+        assert_eq!(canon_calls, 4);
+        assert_eq!(walked_dirs, 6); // root + a + a/b + a/b/c + d + d/e
+
+        // Regular files still get their derived canonical_path populated, and symlinks get resolved.
+        let root_canon = std::fs::canonicalize(root).unwrap();
+        let root_group = state
+            .groups
+            .iter()
+            .find(|g| g.display_path == "root.md")
+            .unwrap();
+        assert_eq!(
+            root_group.canonical_path.as_deref(),
+            Some(root_canon.join("root.md").as_path())
+        );
+        let linked_group = state
+            .groups
+            .iter()
+            .find(|g| g.display_path == "a/linked_other.md")
+            .unwrap();
+        assert_eq!(
+            linked_group.canonical_path.as_deref(),
+            Some(root_canon.join("d/e/other.md").as_path())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirty_tabs_with_symlinked_files_and_symlinked_root_match_accurately() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("real_ws");
+        let link_root = tmp.path().join("link_ws");
+        std::fs::create_dir_all(real_root.join("sub")).unwrap();
+        symlink(&real_root, &link_root).unwrap();
+
+        let real_note = real_root.join("sub/real.md");
+        let link_note = real_root.join("sub/alias.md");
+        std::fs::write(&real_note, "stale disk content\n").unwrap();
+        symlink(&real_note, &link_note).unwrap();
+
+        let canon_note = std::fs::canonicalize(&real_note).unwrap();
+        let snap = Arc::new(FingerprintSnapshot::Source {
+            text: Arc::from("unsaved_symlink_root_needle\n"),
+            line_ending: crate::doc_store::LineEnding::Lf,
+        });
+        // Mirror `snapshot_dirty_buffers`: store under both raw symlink path and canonical path.
+        let mut dirty = HashMap::new();
+        dirty.insert(link_root.join("sub/alias.md"), Arc::clone(&snap));
+        dirty.insert(canon_note.clone(), snap);
+
+        let (state, canon_calls, _walked_dirs) =
+            run_sync_job_with_metrics(&link_root, "unsaved_symlink_root_needle", false, dirty);
+        assert!(!state.scanning);
+        // Both sub/alias.md (symlink) and sub/real.md (regular file whose derived canonical matches)
+        // resolve to the dirty snapshot, matching baseline behavior.
+        let display_paths: Vec<&str> = state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(display_paths, vec!["sub/alias.md", "sub/real.md"]);
+        for g in &state.groups {
+            assert_eq!(g.canonical_path.as_deref(), Some(canon_note.as_path()));
+        }
+        // 1 for root + 1 for symlink file `sub/alias.md` = 2 (0 for `sub` dir or `sub/real.md`).
+        assert_eq!(canon_calls, 2);
+    }
+
+    #[test]
+    fn regular_walk_avoids_per_file_canonicalize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("folder/sub")).unwrap();
+        std::fs::write(root.join("folder/sub/note.md"), "needle on disk\n").unwrap();
+        let mut dirty = HashMap::new();
+        dirty.insert(
+            root.join("folder/sub/note.md"),
+            Arc::new(FingerprintSnapshot::Source {
+                text: Arc::from("needle in dirty buffer\n"),
+                line_ending: crate::doc_store::LineEnding::Lf,
+            }),
+        );
+
+        let (state, canon_calls, walked_dirs) =
+            run_sync_job_with_metrics(root, "needle", false, dirty);
+        assert_eq!(state.total_files_matched, 1);
+        assert_eq!(state.total_matches, 1);
+        assert_eq!(state.groups[0].matches[0].snippet, "needle in dirty buffer");
+        assert_eq!(walked_dirs, 3); // root + folder + folder/sub
+        assert_eq!(
+            canon_calls, 1,
+            "regular files and directories must not be canonicalized"
+        );
     }
 }
