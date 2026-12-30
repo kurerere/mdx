@@ -3056,7 +3056,7 @@ pub fn settings_dialog(
                 ),
             ] {
                 let selected = attachment_mode == mode;
-                let btn = crate::ui::with_selected_state(
+                let btn = crate::ui::with_radio_state(
                     if selected {
                         surface::compact_primary_button(label, &btn_kit, surface)
                     } else {
@@ -4493,6 +4493,13 @@ mod tests {
             .and_then(|children| children.iter().find_map(|c| find_a11y_node(c, key)))
     }
 
+    fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+        node.get("states")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn attachment_mode_radio_group_and_subfolder_sanitization_status_emit_a11y_semantics() {
         let mut rt = rune::Runtime::new(
@@ -4520,6 +4527,14 @@ mod tests {
             find_a11y_node(&a11y, "attachment-mode-group").expect("attachment-mode-group node");
         assert_eq!(group["role"], "radio-group");
         assert_eq!(group["name"], crate::i18n::EN.attachment_folder);
+        let subfolder =
+            find_a11y_node(&a11y, "attachment-mode-subfolder").expect("subfolder radio");
+        assert_eq!(subfolder["role"], "radio-button");
+        assert!(a11y_states(subfolder).contains(&"checked"));
+        let same_folder =
+            find_a11y_node(&a11y, "attachment-mode-same-folder").expect("same-folder radio");
+        assert_eq!(same_folder["role"], "radio-button");
+        assert!(!a11y_states(same_folder).contains(&"checked"));
         assert!(
             find_a11y_node(&a11y, "attachment-subfolder-status").is_none(),
             "no sanitization notice should appear before an invalid path is submitted"

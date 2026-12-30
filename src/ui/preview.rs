@@ -1566,7 +1566,7 @@ pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
             alert: Some(opt),
             continuation: false,
         };
-        list = list.child(crate::ui::accessible_option_button(
+        list = list.child(crate::ui::accessible_menu_radio_item(
             crate::ui::scaled_row_height(
                 row()
                     .key(format!("alert-picker-{}", opt.css_slug()))
@@ -1614,7 +1614,7 @@ pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         alert: None,
         continuation: false,
     };
-    list = list.child(crate::ui::accessible_option_button(
+    list = list.child(crate::ui::accessible_menu_item(
         crate::ui::scaled_row_height(row().key("alert-picker-quote").w_full(), k, 28.0, 3.0)
             .px(8.0)
             .gap(8.0)
@@ -1636,7 +1636,6 @@ pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                     .a11y_hidden(),
             ),
         t.convert_quote,
-        false,
         true,
         k,
         move |s: &mut State, tx: &mut Tx| {
@@ -7273,6 +7272,12 @@ mod wikilink_autocomplete_key_tests {
         let menu = find_a11y_node(&open_tree, "alert-picker-menu").expect("alert-picker-menu");
         assert_eq!(menu["role"], "menu");
         assert_eq!(menu["name"], crate::i18n::EN.change_block_type);
+        let note_item = find_a11y_node(&open_tree, "alert-picker-note").expect("note menu item");
+        assert_eq!(note_item["role"], "menu-item-radio");
+        assert!(a11y_states(note_item).contains(&"checked"));
+        let quote_item = find_a11y_node(&open_tree, "alert-picker-quote").expect("quote menu item");
+        assert_eq!(quote_item["role"], "menu-item");
+        assert!(!a11y_states(quote_item).contains(&"checked"));
 
         // 3. Folding the heading exposes block-folded-pill-* with collapsed (expanded=false).
         rt.update(|s, _| {
