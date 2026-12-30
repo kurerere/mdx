@@ -14,10 +14,7 @@ use crate::app::*;
 use crate::code_lang::code_lang_picker_overlay;
 use crate::document::*;
 use crate::error::ErrorBannerItem;
-use crate::format::{
-    copy_image_into_dir, format_toolbar_overlay, is_image_path, markdown_image_for_path,
-    resolve_attachment_dir,
-};
+use crate::format::{format_toolbar_overlay, is_image_path, markdown_image_for_path};
 use crate::i18n::{
     Language, app_error_message, error_save_config, strings, warning_corrupt_config,
     warning_unreadable_config,
@@ -2177,129 +2174,72 @@ pub(crate) fn view_rebuild_count() -> usize {
     VIEW_REBUILD_COUNT.with(std::cell::Cell::get)
 }
 
-fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
-    let doc_path = s
-        .active_document()
-        .and_then(|d| d.path().map(ToOwned::to_owned));
-    let resolved_paths: Vec<PathBuf> = if s.attachments.copy_dropped_images {
-        if let Some(doc_path) = doc_path.as_deref() {
-            let target_dir =
-                resolve_attachment_dir(doc_path, s.folder_tree.root.as_deref(), &s.attachments);
-            images
-                .iter()
-                .map(|p| copy_image_into_dir(p, &target_dir).unwrap_or_else(|_| p.clone()))
-                .collect()
-        } else {
-            let staged_dir = s
-                .active_document()
-                .and_then(|d| d.staged_assets_dirs.first().cloned())
-                .or_else(|| {
-                    tempfile::Builder::new()
-                        .prefix("mdx-staged-")
-                        .tempdir()
-                        .ok()
-                        .map(std::sync::Arc::new)
-                });
-            if let Some(dir) = staged_dir {
-                if let Some(doc) = s.active_document_mut() {
-                    doc.record_staged_assets_dir(dir.clone());
-                }
-                images
-                    .iter()
-                    .map(|p| copy_image_into_dir(p, dir.path()).unwrap_or_else(|_| p.clone()))
-                    .collect()
-            } else {
-                images.to_vec()
-            }
+pub(crate) fn insert_dropped_markdown_into_document(doc: &mut OpenDocument, md: String) {
+    if doc.mode.uses_source_buffer() {
+        doc.insert_source_text(&md, true);
+        if doc.mode == DocumentMode::Split {
+            doc.schedule_split_preview_sync(None);
         }
-    } else {
-        images.to_vec()
-    };
-    let md = resolved_paths
-        .iter()
-        .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let Some(doc) = s.active_document_mut() {
-        if doc.mode.uses_source_buffer() {
-            doc.insert_source_text(&md, true);
-            if doc.mode == DocumentMode::Split {
-                doc.schedule_split_preview_sync(None);
-            }
-        } else if let Some(fid) = doc.focused_block {
-            let snap = doc.snapshot_block_for_history(fid);
-            let mut insert_after_pos = None;
-            let mut handled = false;
-            if let Some(block) = doc.blocks.materialize_by_id_mut(fid) {
-                match block {
-                    EditorBlock::Rich { edit, .. } => {
-                        edit.insert(&md);
+    } else if let Some(fid) = doc.focused_block {
+        let snap = doc.snapshot_block_for_history(fid);
+        let mut insert_after_pos = None;
+        let mut handled = false;
+        if let Some(block) = doc.blocks.materialize_by_id_mut(fid) {
+            match block {
+                EditorBlock::Rich { edit, .. } => {
+                    edit.insert(&md);
+                    doc.bump_block_rev(fid);
+                    doc.refresh_single_block_metadata(fid);
+                    doc.mark_blocks_modified();
+                    doc.record_block_history(snap, false);
+                    handled = true;
+                }
+                EditorBlock::Table { table, .. } => {
+                    let (ar, ac) = table.active_cell;
+                    if let Some(cell) = table.cell_mut(ar, ac) {
+                        cell.insert(&md);
+                        table.mark_cell_dirty(ar, ac);
                         doc.bump_block_rev(fid);
                         doc.refresh_single_block_metadata(fid);
                         doc.mark_blocks_modified();
                         doc.record_block_history(snap, false);
-                        handled = true;
                     }
-                    EditorBlock::Table { table, .. } => {
-                        let (ar, ac) = table.active_cell;
-                        if let Some(cell) = table.cell_mut(ar, ac) {
-                            cell.insert(&md);
-                            table.mark_cell_dirty(ar, ac);
-                            doc.bump_block_rev(fid);
-                            doc.refresh_single_block_metadata(fid);
-                            doc.mark_blocks_modified();
-                            doc.record_block_history(snap, false);
-                        }
-                        handled = true;
-                    }
-                    EditorBlock::Code { .. }
-                    | EditorBlock::Rule { .. }
-                    | EditorBlock::Toc { .. }
-                    | EditorBlock::Html { .. }
-                    | EditorBlock::Frontmatter { .. }
-                    | EditorBlock::MathBlock { .. }
-                    | EditorBlock::FootnoteDef { .. }
-                    | EditorBlock::Image { .. } => {
-                        insert_after_pos = Some(
-                            doc.blocks
-                                .position_by_id(fid)
-                                .map_or(doc.blocks.len(), |idx| idx + 1),
-                        );
-                        handled = true;
-                    }
+                    handled = true;
+                }
+                EditorBlock::Code { .. }
+                | EditorBlock::Rule { .. }
+                | EditorBlock::Toc { .. }
+                | EditorBlock::Html { .. }
+                | EditorBlock::Frontmatter { .. }
+                | EditorBlock::MathBlock { .. }
+                | EditorBlock::FootnoteDef { .. }
+                | EditorBlock::Image { .. } => {
+                    insert_after_pos = Some(
+                        doc.blocks
+                            .position_by_id(fid)
+                            .map_or(doc.blocks.len(), |idx| idx + 1),
+                    );
+                    handled = true;
                 }
             }
-            if let Some(insert_pos) = insert_after_pos {
-                let tok = doc.begin_splice_history(insert_pos, insert_pos);
-                let new_id = doc.alloc_block_id();
-                doc.blocks.insert_block(
-                    insert_pos,
-                    EditorBlock::Rich {
-                        id: new_id,
-                        kind: RichBlockKind::Paragraph,
-                        edit: new_rich_edit(md, Vec::new()),
-                    },
-                );
-                doc.focused_block = Some(new_id);
-                doc.clear_layout_caches();
-                doc.refresh_block_metadata();
-                doc.mark_blocks_modified();
-                doc.finish_splice_history(tok, insert_pos + 1);
-            } else if !handled {
-                let pos = doc.blocks.len();
-                let tok = doc.begin_splice_history(pos, pos);
-                let new_id = doc.alloc_block_id();
-                doc.blocks.push_block(EditorBlock::Rich {
+        }
+        if let Some(insert_pos) = insert_after_pos {
+            let tok = doc.begin_splice_history(insert_pos, insert_pos);
+            let new_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                insert_pos,
+                EditorBlock::Rich {
                     id: new_id,
                     kind: RichBlockKind::Paragraph,
                     edit: new_rich_edit(md, Vec::new()),
-                });
-                doc.clear_layout_caches();
-                doc.refresh_block_metadata();
-                doc.mark_blocks_modified();
-                doc.finish_splice_history(tok, pos + 1);
-            }
-        } else {
+                },
+            );
+            doc.focused_block = Some(new_id);
+            doc.clear_layout_caches();
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, insert_pos + 1);
+        } else if !handled {
             let pos = doc.blocks.len();
             let tok = doc.begin_splice_history(pos, pos);
             let new_id = doc.alloc_block_id();
@@ -2313,11 +2253,42 @@ fn insert_dropped_images(s: &mut State, images: &[PathBuf]) {
             doc.mark_blocks_modified();
             doc.finish_splice_history(tok, pos + 1);
         }
-        doc.copied_block = None;
+    } else {
+        let pos = doc.blocks.len();
+        let tok = doc.begin_splice_history(pos, pos);
+        let new_id = doc.alloc_block_id();
+        doc.blocks.push_block(EditorBlock::Rich {
+            id: new_id,
+            kind: RichBlockKind::Paragraph,
+            edit: new_rich_edit(md, Vec::new()),
+        });
+        doc.clear_layout_caches();
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok, pos + 1);
+    }
+    doc.copied_block = None;
+}
+
+fn insert_dropped_images(s: &mut State, images: &[PathBuf], tx: &mut Tx) {
+    if s.attachments.copy_dropped_images {
+        s.enqueue_dropped_image_copies(images.to_vec(), tx);
+        return;
+    }
+    let doc_path = s
+        .active_document()
+        .and_then(|d| d.path().map(ToOwned::to_owned));
+    let md = images
+        .iter()
+        .map(|p| markdown_image_for_path(p, doc_path.as_deref()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(doc) = s.active_document_mut() {
+        insert_dropped_markdown_into_document(doc, md);
     }
 }
 
-fn handle_drop_files(s: &mut State, files: &[PathBuf]) {
+fn handle_drop_files(s: &mut State, files: &[PathBuf], tx: &mut Tx) {
     s.drag_over = false;
     if files.is_empty() {
         return;
@@ -2345,7 +2316,7 @@ fn handle_drop_files(s: &mut State, files: &[PathBuf]) {
     let had_active_doc = s.active_document().is_some();
     if !images.is_empty() {
         if had_active_doc {
-            insert_dropped_images(s, &images);
+            insert_dropped_images(s, &images, tx);
             s.errors.clear_drop_image_errors();
         } else if docs.is_empty() {
             s.push_error(crate::error::AppError::DropImageRequiresOpenDoc);
@@ -2489,8 +2460,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         });
     }
-    let base = base.on_drop_files(|s: &mut State, files, _| {
-        handle_drop_files(s, files);
+    let base = base.on_drop_files(|s: &mut State, files, tx| {
+        handle_drop_files(s, files, tx);
     });
     format_toolbar_overlay(s, &k, cx, &mut overlays);
     table_toolbar_overlay(s, &k, &mut overlays);
