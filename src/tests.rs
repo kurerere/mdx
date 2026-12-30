@@ -50887,6 +50887,9 @@ let badident = wrngfn();
                 .as_str()
                 .expect("suggestions ready status text");
             assert!(ready_name.contains("speling"), "got {ready_name:?}");
+            if let Some(root_live) = find_a11y_node(&ready_tree, "spellcheck-live-status") {
+                assert_ne!(root_live["name"].as_str(), Some(ready_name));
+            }
 
             // 3. Applying a suggestion updates `spellcheck-live-status`.
             rt.update(|s, tx| {
@@ -50947,6 +50950,20 @@ let badident = wrngfn();
                     crate::i18n::spellcheck_ignored_in_document_status(lang, "zqxvjkplm").as_str()
                 )
             );
+            rt.update(|s, tx| {
+                let now = tx.clock();
+                s.poll_spellcheck(now, tx);
+                s.poll_spellcheck(now + 3.0, tx);
+            });
+            rt.frame(0.0);
+            let expired_tree = rt.accessibility_json();
+            let live_expired = find_a11y_node(&expired_tree, "spellcheck-live-status")
+                .expect("spellcheck-live-status after expiry");
+            assert!(
+                live_expired["name"].as_str().is_none_or(str::is_empty),
+                "stale live status remained: {:?}",
+                live_expired["name"]
+            );
 
             // 6. Settings custom dictionary add & remove update `custom-dict-status`.
             rt.update(|s, _| {
@@ -50965,6 +50982,13 @@ let badident = wrngfn();
                 dict_added["name"].as_str(),
                 Some(crate::i18n::spellcheck_added_to_dictionary_status(lang, "Quxblarg").as_str())
             );
+            if let Some(root_live) = find_a11y_node(&added_tree, "spellcheck-live-status") {
+                assert_ne!(
+                    root_live["name"].as_str(),
+                    dict_added["name"].as_str(),
+                    "dictionary status announced by both root and settings regions"
+                );
+            }
 
             rt.update(|s, _| {
                 assert!(s.remove_custom_dictionary_word("Quxblarg"));

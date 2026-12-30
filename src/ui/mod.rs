@@ -2601,9 +2601,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(notice_bar).child(horizontal_rule(&k));
     }
     let content = workspace_body(s, s.appearance.language, &k, cx);
+    let dictionary_status_visible = s
+        .settings
+        .as_ref()
+        .is_some_and(|dialog| dialog.section == crate::settings::SettingsSection::General);
     let spellcheck_live_msg = s
         .spellcheck_status
         .as_ref()
+        .filter(|ev| !(ev.is_dictionary_event() && dictionary_status_visible))
         .map(|ev| ev.format(s.appearance.language));
     let mut base = root
         .child(content)

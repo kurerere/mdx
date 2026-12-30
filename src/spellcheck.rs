@@ -809,13 +809,6 @@ pub(crate) const MAX_A11Y_MISSPELLED_PREVIEW: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SpellcheckStatusEvent {
-    SuggestionsReady {
-        word: String,
-        count: usize,
-    },
-    NoSuggestions {
-        word: String,
-    },
     Replaced {
         original: String,
         replacement: String,
@@ -834,12 +827,6 @@ pub(crate) enum SpellcheckStatusEvent {
 impl SpellcheckStatusEvent {
     pub(crate) fn format(&self, lang: crate::i18n::Language) -> String {
         match self {
-            Self::SuggestionsReady { word, count } => {
-                crate::i18n::spellcheck_suggestions_ready_status(lang, word, *count)
-            }
-            Self::NoSuggestions { word } => {
-                crate::i18n::spellcheck_no_suggestions_status(lang, word)
-            }
             Self::Replaced {
                 original,
                 replacement,
