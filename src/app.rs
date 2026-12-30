@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::doc_store::{ContentFingerprint, FingerprintSnapshot};
+use crate::doc_store::{BlockStore, ContentFingerprint, FingerprintSnapshot, ParsedRawBlockSlots};
 use crate::document::*;
 use crate::error::{AppError, ErrorQueue};
 use crate::export::{
@@ -984,6 +984,7 @@ pub(crate) struct State {
     pub(crate) tab_tear: Option<TabTearSession>,
     pub(crate) primary_handle: Option<rune::AppHandle<State>>,
     pub(crate) dirty_worker: DirtyReconcileWorker,
+    pub(crate) split_preview_worker: SplitPreviewWorker,
     pub(crate) doc_io_worker: DocumentIoWorker,
     pub(crate) doc_save_worker: DocumentSaveWorker,
     pub(crate) export_worker: ExportWorker,
@@ -1067,6 +1068,64 @@ impl WorkerPolicy for DirtyReconcilePolicy {
 }
 
 pub(crate) type DirtyReconcileWorker = SingleThreadWorker<DirtyReconcilePolicy>;
+
+pub(crate) struct SplitPreviewJob {
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) generation: u64,
+    pub(crate) source: String,
+    pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) struct SplitPreviewResult {
+    pub(crate) tab_id: u64,
+    pub(crate) edit_rev: u64,
+    pub(crate) generation: u64,
+    pub(crate) parsed: ParsedRawBlockSlots,
+}
+
+pub(crate) struct SplitPreviewPolicy;
+
+impl WorkerPolicy for SplitPreviewPolicy {
+    type Queue = BTreeMap<u64, SplitPreviewJob>;
+    type Job = SplitPreviewJob;
+    type EnqueueOutput = ();
+    type Result = SplitPreviewResult;
+    type Wake = Option<rune::AppHandle<State>>;
+
+    const THREAD_NAME: &'static str = "mdx-split-preview";
+    const CLEAR_PENDING_ON_DROP: bool = true;
+    const WAKE_ON_FALLBACK: bool = false;
+
+    fn enqueue(queue: &mut Self::Queue, job: Self::Job) {
+        queue.insert(job.tab_id, job);
+    }
+
+    fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
+        let parsed = BlockStore::parse_raw_for_reconcile(job.source);
+        Some((
+            SplitPreviewResult {
+                tab_id: job.tab_id,
+                edit_rev: job.edit_rev,
+                generation: job.generation,
+                parsed,
+            },
+            job.wake_handle,
+        ))
+    }
+
+    fn should_record_result(queue: &Self::Queue, result: &Self::Result) -> bool {
+        !queue.contains_key(&result.tab_id)
+    }
+
+    fn wake(wake: Self::Wake) {
+        if let Some(handle) = wake {
+            handle.update_if(|s, _tx| s.apply_completed_split_previews());
+        }
+    }
+}
+
+pub(crate) type SplitPreviewWorker = SingleThreadWorker<SplitPreviewPolicy>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenPersistPolicy {
@@ -2304,25 +2363,48 @@ pub(crate) struct PendingImageSave {
     pub(crate) image: rune::clipboard::ClipboardImage,
 }
 
+pub(crate) enum ImageSavePayload {
+    ClipboardPng {
+        target: ImageSaveTarget,
+        insert_offset: usize,
+        image: rune::clipboard::ClipboardImage,
+    },
+    DroppedImages {
+        images: Vec<PathBuf>,
+    },
+}
+
 pub(crate) struct ImageSaveJob {
     pub(crate) tab_id: u64,
-    pub(crate) target: ImageSaveTarget,
-    pub(crate) insert_offset: usize,
     pub(crate) doc_path: Option<PathBuf>,
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
-    pub(crate) image: rune::clipboard::ClipboardImage,
+    pub(crate) payload: ImageSavePayload,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
+}
+
+pub(crate) struct CopiedDroppedImage {
+    pub(crate) resolved_path: PathBuf,
+    pub(crate) newly_copied: bool,
+}
+
+pub(crate) enum ImageSaveResultPayload {
+    ClipboardPng {
+        target: ImageSaveTarget,
+        insert_offset: usize,
+        outcome: std::io::Result<PathBuf>,
+    },
+    DroppedImages {
+        copied: Vec<CopiedDroppedImage>,
+    },
 }
 
 pub(crate) struct ImageSaveResult {
     pub(crate) tab_id: u64,
-    pub(crate) target: ImageSaveTarget,
-    pub(crate) insert_offset: usize,
     pub(crate) doc_path: Option<PathBuf>,
     pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
-    pub(crate) outcome: std::io::Result<PathBuf>,
+    pub(crate) payload: ImageSaveResultPayload,
 }
 
 pub(crate) struct ImageSavePolicy;
@@ -2341,22 +2423,46 @@ impl WorkerPolicy for ImageSavePolicy {
         queue.push_back(job);
     }
     fn execute(job: Self::Job) -> Option<(Self::Result, Self::Wake)> {
-        let (staged_dir, outcome) = execute_image_save_target(
-            job.image.png(),
-            job.doc_path.as_deref(),
-            job.workspace_root.as_deref(),
-            &job.attachments,
-            job.staged_dir,
-        );
         let wake_handle = job.wake_handle;
+        let (staged_dir, payload) = match job.payload {
+            ImageSavePayload::ClipboardPng {
+                target,
+                insert_offset,
+                image,
+            } => {
+                let (staged_dir, outcome) = execute_image_save_target(
+                    image.png(),
+                    job.doc_path.as_deref(),
+                    job.workspace_root.as_deref(),
+                    &job.attachments,
+                    job.staged_dir,
+                );
+                (
+                    staged_dir,
+                    ImageSaveResultPayload::ClipboardPng {
+                        target,
+                        insert_offset,
+                        outcome,
+                    },
+                )
+            }
+            ImageSavePayload::DroppedImages { images } => {
+                let (staged_dir, copied) = execute_dropped_image_copies(
+                    &images,
+                    job.doc_path.as_deref(),
+                    job.workspace_root.as_deref(),
+                    &job.attachments,
+                    job.staged_dir,
+                );
+                (staged_dir, ImageSaveResultPayload::DroppedImages { copied })
+            }
+        };
         Some((
             ImageSaveResult {
                 tab_id: job.tab_id,
-                target: job.target,
-                insert_offset: job.insert_offset,
                 doc_path: job.doc_path,
                 staged_dir,
-                outcome,
+                payload,
             },
             wake_handle,
         ))
@@ -2392,6 +2498,76 @@ fn execute_image_save_target(
         };
         let res = crate::format::save_pasted_png_in_dir(png, dir.path());
         (Some(dir), res)
+    }
+}
+
+fn execute_dropped_image_copies(
+    images: &[PathBuf],
+    doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    attachments: &settings::AttachmentSettings,
+    existing_staged_dir: Option<Arc<tempfile::TempDir>>,
+) -> (Option<Arc<tempfile::TempDir>>, Vec<CopiedDroppedImage>) {
+    if let Some(doc_path) = doc_path {
+        let target_dir =
+            crate::format::resolve_attachment_dir(doc_path, workspace_root, attachments);
+        let copied = images
+            .iter()
+            .map(
+                |src| match crate::format::copy_image_into_dir(src, &target_dir) {
+                    Ok(dst) => {
+                        let newly_copied = dst != *src;
+                        CopiedDroppedImage {
+                            resolved_path: dst,
+                            newly_copied,
+                        }
+                    }
+                    Err(_) => CopiedDroppedImage {
+                        resolved_path: src.clone(),
+                        newly_copied: false,
+                    },
+                },
+            )
+            .collect();
+        (None, copied)
+    } else {
+        let staged_dir = existing_staged_dir.or_else(|| {
+            tempfile::Builder::new()
+                .prefix("mdx-staged-")
+                .tempdir()
+                .ok()
+                .map(Arc::new)
+        });
+        if let Some(dir) = staged_dir {
+            let copied = images
+                .iter()
+                .map(
+                    |src| match crate::format::copy_image_into_dir(src, dir.path()) {
+                        Ok(dst) => {
+                            let newly_copied = dst != *src;
+                            CopiedDroppedImage {
+                                resolved_path: dst,
+                                newly_copied,
+                            }
+                        }
+                        Err(_) => CopiedDroppedImage {
+                            resolved_path: src.clone(),
+                            newly_copied: false,
+                        },
+                    },
+                )
+                .collect();
+            (Some(dir), copied)
+        } else {
+            let copied = images
+                .iter()
+                .map(|src| CopiedDroppedImage {
+                    resolved_path: src.clone(),
+                    newly_copied: false,
+                })
+                .collect();
+            (None, copied)
+        }
     }
 }
 
@@ -2482,6 +2658,7 @@ impl Default for State {
             tab_tear: None,
             primary_handle: None,
             dirty_worker: DirtyReconcileWorker::new(),
+            split_preview_worker: SplitPreviewWorker::new(),
             doc_io_worker: DocumentIoWorker::new(),
             doc_save_worker: DocumentSaveWorker::new(),
             export_worker: ExportWorker::new(),
@@ -2999,6 +3176,7 @@ impl State {
         if !doc.spellcheck.ignored_words.insert(lower) {
             return false;
         }
+        doc.spellcheck.ignored_rev = doc.spellcheck.ignored_rev.wrapping_add(1);
         doc.spellcheck.invalidate();
         doc.spellcheck.debounce_at = Some(0.0);
         true
@@ -4198,6 +4376,8 @@ impl State {
                     edit_rev,
                     settings_epoch,
                     mode_tag,
+                    ignored_rev,
+                    checked_blocks,
                     block_errors,
                     source_errors,
                 } => {
@@ -4223,18 +4403,71 @@ impl State {
                             DocumentMode::Source => 2u8,
                             DocumentMode::Split => 3u8,
                         };
-                        if doc.edit_rev == edit_rev && cur_mode_tag == mode_tag {
+                        if doc.edit_rev == edit_rev
+                            && cur_mode_tag == mode_tag
+                            && doc.spellcheck.ignored_rev == ignored_rev
+                        {
                             let mut updated = false;
-                            if let Some(next_blocks) = block_errors
-                                && doc.spellcheck.block_errors != next_blocks
-                            {
-                                doc.spellcheck.block_errors = next_blocks;
-                                updated = true;
+                            if let Some(checked) = checked_blocks {
+                                if doc.spellcheck.checked_blocks_epoch != Some(settings_epoch) {
+                                    doc.spellcheck.checked_block_revs.clear();
+                                    doc.spellcheck.checked_blocks_epoch = Some(settings_epoch);
+                                }
+                                let mut next_blocks = block_errors.unwrap_or_default();
+                                for (block_id, block_rev) in checked {
+                                    if doc.spellcheck.in_flight_block_revs.get(&block_id)
+                                        == Some(&block_rev)
+                                    {
+                                        doc.spellcheck.in_flight_block_revs.remove(&block_id);
+                                    }
+                                    if !doc.blocks.contains_id(block_id) {
+                                        continue;
+                                    }
+                                    let cur_rev =
+                                        doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                                    if cur_rev != block_rev {
+                                        continue;
+                                    }
+                                    doc.spellcheck
+                                        .checked_block_revs
+                                        .insert(block_id, block_rev);
+                                    if let Some(errs) = next_blocks.remove(&block_id) {
+                                        if doc.spellcheck.block_errors.get(&block_id) != Some(&errs)
+                                        {
+                                            doc.spellcheck.block_errors.insert(block_id, errs);
+                                            updated = true;
+                                        }
+                                    } else if doc
+                                        .spellcheck
+                                        .block_errors
+                                        .remove(&block_id)
+                                        .is_some()
+                                    {
+                                        updated = true;
+                                    }
+                                }
                             }
-                            if let Some(next_source) = source_errors
-                                && doc.spellcheck.source_errors != next_source
-                            {
-                                doc.spellcheck.source_errors = next_source;
+                            if let Some(next_source) = source_errors {
+                                doc.spellcheck.in_flight_source_key = None;
+                                doc.spellcheck.checked_source_key =
+                                    Some((edit_rev, settings_epoch, ignored_rev));
+                                if doc.spellcheck.source_errors != next_source {
+                                    doc.spellcheck.source_errors = next_source;
+                                    updated = true;
+                                }
+                            }
+                            let before_err_len = doc.spellcheck.block_errors.len();
+                            doc.spellcheck
+                                .block_errors
+                                .retain(|id, _| doc.blocks.contains_id(*id));
+                            doc.spellcheck
+                                .checked_block_revs
+                                .retain(|id, _| doc.blocks.contains_id(*id));
+                            doc.spellcheck
+                                .in_flight_block_revs
+                                .retain(|id, _| doc.blocks.contains_id(*id));
+                            doc.spellcheck.pruned_structure_rev = doc.structure_rev;
+                            if doc.spellcheck.block_errors.len() != before_err_len {
                                 updated = true;
                             }
                             if updated {
@@ -4259,12 +4492,16 @@ impl State {
             return changed;
         }
 
+        struct SharedSpellcheckJobConfig {
+            language: String,
+            dicts_dir: Option<PathBuf>,
+            custom_words: Vec<String>,
+            handle: Option<rune::AppHandle<State>>,
+        }
+
         let settings_epoch = self.spellcheck_settings_epoch;
-        let language = self.spellcheck_language.clone();
-        let dicts_dir =
-            crate::spellcheck::dictionaries_dir_from_config(self.config_path.as_deref());
-        let custom_words = self.custom_dictionary_words.clone();
-        let handle = self.primary_handle.clone();
+        let viewport_h = self.window_size.map_or(DEFAULT_WINDOW_SIZE.1, |(_, h)| h);
+        let mut shared_job_cfg: Option<SharedSpellcheckJobConfig> = None;
         let mut next_wake: Option<f64> = None;
 
         for tab in &mut self.tabs {
@@ -4272,19 +4509,79 @@ impl State {
             let Some(doc) = tab.as_document_mut() else {
                 continue;
             };
+            if doc.spellcheck.pruned_structure_rev != doc.structure_rev {
+                let before_err_len = doc.spellcheck.block_errors.len();
+                doc.spellcheck
+                    .block_errors
+                    .retain(|id, _| doc.blocks.contains_id(*id));
+                doc.spellcheck
+                    .checked_block_revs
+                    .retain(|id, _| doc.blocks.contains_id(*id));
+                doc.spellcheck
+                    .in_flight_block_revs
+                    .retain(|id, _| doc.blocks.contains_id(*id));
+                doc.spellcheck.pruned_structure_rev = doc.structure_rev;
+                if doc.spellcheck.block_errors.len() != before_err_len {
+                    doc.spellcheck.results_rev = doc.spellcheck.results_rev.wrapping_add(1);
+                    changed = true;
+                }
+            }
             let mode_tag = match doc.mode {
                 DocumentMode::Preview => 1u8,
                 DocumentMode::Source => 2u8,
                 DocumentMode::Split => 3u8,
             };
-            let desired_key = (doc.edit_rev, settings_epoch, mode_tag);
-            if doc.spellcheck.checked_key == Some(desired_key) {
+            if doc.spellcheck.checked_blocks_epoch != Some(settings_epoch) {
+                doc.spellcheck.checked_block_revs.clear();
+                doc.spellcheck.in_flight_block_revs.clear();
+                doc.spellcheck.checked_blocks_epoch = Some(settings_epoch);
+            }
+            let cur_in_flight_key = (
+                doc.edit_rev,
+                settings_epoch,
+                mode_tag,
+                doc.spellcheck.ignored_rev,
+            );
+            if doc
+                .spellcheck
+                .in_flight_key
+                .is_some_and(|k| k != cur_in_flight_key)
+            {
+                doc.spellcheck.in_flight_block_revs.clear();
+                doc.spellcheck.in_flight_source_key = None;
+                doc.spellcheck.in_flight_key = None;
+            }
+            let vis_range = if doc.mode.shows_preview() {
+                doc.preview_spellcheck_vis_range(viewport_h)
+            } else {
+                0..0
+            };
+            let need_rich = doc.mode.shows_preview()
+                && doc.has_dirty_preview_spellcheck_blocks(vis_range.clone(), settings_epoch);
+            let source_key = (doc.edit_rev, settings_epoch, doc.spellcheck.ignored_rev);
+            let need_source = doc.mode.uses_source_buffer()
+                && doc.spellcheck.checked_source_key != Some(source_key)
+                && doc.spellcheck.in_flight_source_key != Some(source_key);
+            if !need_rich && !need_source {
+                doc.spellcheck.debounce_key = None;
+                doc.spellcheck.debounce_at = None;
                 continue;
             }
+            let desired_key = (
+                doc.edit_rev,
+                settings_epoch,
+                mode_tag,
+                doc.spellcheck.ignored_rev,
+                vis_range.start,
+                vis_range.end,
+                doc.focused_block,
+            );
             if doc.spellcheck.debounce_key != Some(desired_key) {
                 doc.spellcheck.debounce_key = Some(desired_key);
-                doc.spellcheck.debounce_at =
-                    Some(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+                if doc.spellcheck.debounce_at != Some(0.0) {
+                    doc.spellcheck.debounce_at =
+                        Some(now + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS);
+                }
             }
             let due = doc
                 .spellcheck
@@ -4295,48 +4592,100 @@ impl State {
                 next_wake = Some(next_wake.map_or(rem, |prev| prev.min(rem)));
                 continue;
             }
-            doc.spellcheck.checked_key = Some(desired_key);
             doc.spellcheck.debounce_key = None;
             doc.spellcheck.debounce_at = None;
-            let rich_blocks = if doc.mode.shows_preview() {
+            let rich_blocks = if need_rich {
                 let mut items = Vec::new();
-                for idx in 0..doc.blocks.len() {
-                    if let Some(block_id) = doc.blocks.id_at(idx) {
-                        doc.blocks.with_block(idx, doc.focused_block, |b| {
-                            if let Some(edit) = b.rich_edit()
-                                && !edit.text.is_empty()
-                            {
+                let mut empty_checked: Vec<(u64, u64)> = Vec::new();
+                doc.for_each_preview_spellcheck_block(vis_range, |idx, block_id| {
+                    if !doc.blocks.is_rich_at(idx) {
+                        return;
+                    }
+                    let block_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                    if doc.spellcheck.checked_block_revs.get(&block_id).copied() == Some(block_rev)
+                        || doc.spellcheck.in_flight_block_revs.get(&block_id).copied()
+                            == Some(block_rev)
+                    {
+                        return;
+                    }
+                    doc.blocks.with_block_uncached(idx, |b| {
+                        if let Some(edit) = b.rich_edit() {
+                            if edit.text.is_empty() {
+                                empty_checked.push((block_id, block_rev));
+                            } else {
                                 items.push(crate::spellcheck::SpellcheckRichBlockInput {
                                     block_id,
+                                    block_rev,
                                     text: edit.text.clone(),
                                     marks: edit.marks().to_vec(),
                                 });
                             }
-                        });
+                        }
+                    });
+                });
+                let mut empty_cleared = false;
+                for (block_id, block_rev) in empty_checked {
+                    doc.spellcheck
+                        .checked_block_revs
+                        .insert(block_id, block_rev);
+                    if doc.spellcheck.block_errors.remove(&block_id).is_some() {
+                        empty_cleared = true;
                     }
                 }
-                Some(items)
+                if empty_cleared {
+                    doc.spellcheck.results_rev = doc.spellcheck.results_rev.wrapping_add(1);
+                    changed = true;
+                }
+                if items.is_empty() { None } else { Some(items) }
             } else {
                 None
             };
-            let source_text = if doc.mode.uses_source_buffer() {
+            let source_text = if need_source {
                 Some(doc.edit.text.clone())
             } else {
                 None
             };
+            if rich_blocks.is_none() && source_text.is_none() {
+                continue;
+            }
+            doc.spellcheck.in_flight_key = Some(cur_in_flight_key);
+            if let Some(items) = &rich_blocks {
+                #[cfg(test)]
+                {
+                    doc.spellcheck.last_enqueued_rich_block_ids =
+                        items.iter().map(|i| i.block_id).collect();
+                }
+                for item in items {
+                    doc.spellcheck
+                        .in_flight_block_revs
+                        .insert(item.block_id, item.block_rev);
+                }
+            }
+            if source_text.is_some() {
+                doc.spellcheck.in_flight_source_key = Some(source_key);
+            }
+            let cfg = shared_job_cfg.get_or_insert_with(|| SharedSpellcheckJobConfig {
+                language: self.spellcheck_language.clone(),
+                dicts_dir: crate::spellcheck::dictionaries_dir_from_config(
+                    self.config_path.as_deref(),
+                ),
+                custom_words: self.custom_dictionary_words.clone(),
+                handle: self.primary_handle.clone(),
+            });
             self.spellcheck_worker
                 .enqueue_check(crate::spellcheck::CheckDocumentJob {
                     tab_id,
                     edit_rev: doc.edit_rev,
                     settings_epoch,
                     mode_tag,
-                    language: language.clone(),
-                    dicts_dir: dicts_dir.clone(),
-                    custom_words: custom_words.clone(),
+                    ignored_rev: doc.spellcheck.ignored_rev,
+                    language: cfg.language.clone(),
+                    dicts_dir: cfg.dicts_dir.clone(),
+                    custom_words: cfg.custom_words.clone(),
                     ignored_words: doc.spellcheck.ignored_words.clone(),
                     rich_blocks,
                     source_text,
-                    handle: handle.clone(),
+                    handle: cfg.handle.clone(),
                 });
         }
 
@@ -6630,13 +6979,45 @@ impl State {
         };
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id: req.tab_id,
-            target: req.target,
-            insert_offset: req.insert_offset,
             doc_path: req.doc_path,
             workspace_root: self.folder_tree.root.clone(),
             attachments: self.attachments.clone(),
             staged_dir,
-            image: req.image,
+            payload: ImageSavePayload::ClipboardPng {
+                target: req.target,
+                insert_offset: req.insert_offset,
+                image: req.image,
+            },
+            wake_handle,
+        });
+        if self.primary_handle.is_none() {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(crate) fn enqueue_dropped_image_copies(&mut self, images: Vec<PathBuf>, tx: &mut Tx) {
+        if images.is_empty() {
+            return;
+        }
+        let Some(doc) = self.active_document() else {
+            return;
+        };
+        let tab_id = self.active_tab().id;
+        let doc_path = doc.path().map(ToOwned::to_owned);
+        let staged_dir = if doc_path.is_none() {
+            doc.staged_assets_dirs.first().cloned()
+        } else {
+            None
+        };
+        self.start_image_save_job(tab_id);
+        let wake_handle = self.primary_handle.clone();
+        self.image_save_worker.enqueue(ImageSaveJob {
+            tab_id,
+            doc_path,
+            workspace_root: self.folder_tree.root.clone(),
+            attachments: self.attachments.clone(),
+            staged_dir,
+            payload: ImageSavePayload::DroppedImages { images },
             wake_handle,
         });
         if self.primary_handle.is_none() {
@@ -6685,173 +7066,217 @@ impl State {
             if self.finish_image_save_job(res.tab_id) {
                 changed = true;
             }
-            match res.outcome {
-                Ok(saved_path) => {
-                    let md = crate::format::markdown_image_for_path(
-                        &saved_path,
-                        res.doc_path.as_deref(),
-                    );
-                    let alt = saved_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("image")
-                        .to_owned();
-                    let url = if let Some(doc_path) = res.doc_path.as_deref() {
-                        crate::format::markdown_image_for_path(&saved_path, Some(doc_path))
-                            .strip_prefix(&format!("![{alt}]("))
-                            .and_then(|rest| rest.strip_suffix(')'))
-                            .map(|u| crate::image_loader::strip_angle_brackets(u).to_owned())
-                            .unwrap_or_else(|| saved_path.to_string_lossy().replace('\\', "/"))
-                    } else {
-                        saved_path.to_string_lossy().replace('\\', "/")
-                    };
-                    let outline_visible =
-                        self.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
-                    let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
-                        self.discard_orphaned_image_save(&saved_path, res.tab_id);
-                        changed = true;
-                        continue;
-                    };
-                    if let Some(dir) = res.staged_dir {
-                        doc.record_staged_assets_dir(dir);
-                    }
-                    match res.target {
-                        ImageSaveTarget::TableCell {
-                            block_id,
-                            cell: (r, c),
-                        } => {
-                            let cell_exists =
-                                crate::table::find_table_mut(&mut doc.blocks, block_id)
-                                    .and_then(|table| table.cell(r, c))
-                                    .is_some();
-                            if !cell_exists {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
-                                changed = true;
-                                continue;
-                            }
-                            doc.ensure_edit_snapshot(block_id, Some((r, c)));
-                            if let Some(table) =
-                                crate::table::find_table_mut(&mut doc.blocks, block_id)
-                            {
-                                if let Some(edit) = table.cell_mut(r, c) {
-                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
-                                    edit.set_caret(clamped);
-                                    edit.insert(&md);
-                                }
-                                table.mark_cell_dirty(r, c);
-                            }
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_single_block_metadata(block_id);
-                            doc.mark_block_modified(block_id);
-                            doc.commit_edit_snapshot(block_id, Some((r, c)), false);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
+            match res.payload {
+                ImageSaveResultPayload::ClipboardPng {
+                    target,
+                    insert_offset,
+                    outcome,
+                } => match outcome {
+                    Ok(saved_path) => {
+                        let md = crate::format::markdown_image_for_path(
+                            &saved_path,
+                            res.doc_path.as_deref(),
+                        );
+                        let alt = saved_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image")
+                            .to_owned();
+                        let url = if let Some(doc_path) = res.doc_path.as_deref() {
+                            crate::format::markdown_image_for_path(&saved_path, Some(doc_path))
+                                .strip_prefix(&format!("![{alt}]("))
+                                .and_then(|rest| rest.strip_suffix(')'))
+                                .map(|u| crate::image_loader::strip_angle_brackets(u).to_owned())
+                                .unwrap_or_else(|| saved_path.to_string_lossy().replace('\\', "/"))
+                        } else {
+                            saved_path.to_string_lossy().replace('\\', "/")
+                        };
+                        let outline_visible =
+                            self.sidebar_open && self.sidebar_mode == SidebarMode::Outline;
+                        let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
+                            self.discard_orphaned_image_save(&saved_path, res.tab_id);
                             changed = true;
+                            continue;
+                        };
+                        if let Some(dir) = res.staged_dir {
+                            doc.record_staged_assets_dir(dir);
                         }
-                        ImageSaveTarget::RichBlock { block_id } => {
-                            if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                        match target {
+                            ImageSaveTarget::TableCell {
+                                block_id,
+                                cell: (r, c),
+                            } => {
+                                let cell_exists =
+                                    crate::table::find_table_mut(&mut doc.blocks, block_id)
+                                        .and_then(|table| table.cell(r, c))
+                                        .is_some();
+                                if !cell_exists {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
+                                doc.ensure_edit_snapshot(block_id, Some((r, c)));
+                                if let Some(table) =
+                                    crate::table::find_table_mut(&mut doc.blocks, block_id)
+                                {
+                                    if let Some(edit) = table.cell_mut(r, c) {
+                                        let clamped = edit.text.floor_char_boundary(insert_offset);
+                                        edit.set_caret(clamped);
+                                        edit.insert(&md);
+                                    }
+                                    table.mark_cell_dirty(r, c);
+                                }
+                                doc.bump_block_rev(block_id);
+                                doc.refresh_single_block_metadata(block_id);
+                                doc.mark_block_modified(block_id);
+                                doc.commit_edit_snapshot(block_id, Some((r, c)), false);
+                                self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
-                                continue;
                             }
-                            let is_empty_paragraph = find_rich_block_mut(&mut doc.blocks, block_id)
-                                .is_some_and(|(_, kind, edit)| {
-                                    *kind == crate::rich_md::RichBlockKind::Paragraph
-                                        && edit.text.trim().is_empty()
-                                });
-                            if is_empty_paragraph {
-                                if let Some(idx) = doc.blocks.position_by_id(block_id) {
-                                    let tok = doc.begin_splice_history(idx, idx + 1);
-                                    doc.blocks.replace_block(
-                                        idx,
-                                        crate::rich_md::EditorBlock::Image {
-                                            id: block_id,
-                                            alt,
-                                            url,
-                                            title: None,
+                            ImageSaveTarget::RichBlock { block_id } => {
+                                if find_rich_block_mut(&mut doc.blocks, block_id).is_none() {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
+                                let is_empty_paragraph =
+                                    find_rich_block_mut(&mut doc.blocks, block_id).is_some_and(
+                                        |(_, kind, edit)| {
+                                            *kind == crate::rich_md::RichBlockKind::Paragraph
+                                                && edit.text.trim().is_empty()
                                         },
                                     );
-                                    doc.focused_block = None;
+                                if is_empty_paragraph {
+                                    if let Some(idx) = doc.blocks.position_by_id(block_id) {
+                                        let tok = doc.begin_splice_history(idx, idx + 1);
+                                        doc.blocks.replace_block(
+                                            idx,
+                                            crate::rich_md::EditorBlock::Image {
+                                                id: block_id,
+                                                alt,
+                                                url,
+                                                title: None,
+                                            },
+                                        );
+                                        doc.focused_block = None;
+                                        doc.bump_block_rev(block_id);
+                                        doc.refresh_block_metadata();
+                                        doc.mark_block_modified(block_id);
+                                        doc.finish_splice_history(tok, idx + 1);
+                                        self.errors.clear_for_clipboard_image(res.tab_id);
+                                        changed = true;
+                                    }
+                                } else {
+                                    doc.ensure_edit_snapshot(block_id, None);
+                                    let mut full_refresh = false;
+                                    if let Some((_, kind, edit)) =
+                                        find_rich_block_mut(&mut doc.blocks, block_id)
+                                    {
+                                        let clamped = edit.text.floor_char_boundary(insert_offset);
+                                        edit.set_caret(clamped);
+                                        edit.insert(&md);
+                                        let prev_kind = *kind;
+                                        crate::rich_md::apply_block_input_rule(kind, edit);
+                                        full_refresh = *kind != prev_kind;
+                                    }
                                     doc.bump_block_rev(block_id);
-                                    doc.refresh_block_metadata();
+                                    if full_refresh {
+                                        doc.refresh_block_metadata();
+                                    } else {
+                                        doc.refresh_single_block_metadata(block_id);
+                                    }
                                     doc.mark_block_modified(block_id);
-                                    doc.finish_splice_history(tok, idx + 1);
+                                    doc.commit_edit_snapshot(block_id, None, false);
                                     self.errors.clear_for_clipboard_image(res.tab_id);
                                     changed = true;
                                 }
-                            } else {
+                            }
+                            ImageSaveTarget::FootnoteDef { block_id } => {
+                                let footnote_exists = matches!(
+                                    doc.blocks.materialize_by_id_mut(block_id),
+                                    Some(crate::rich_md::EditorBlock::FootnoteDef { .. })
+                                );
+                                if !footnote_exists {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
                                 doc.ensure_edit_snapshot(block_id, None);
-                                let mut full_refresh = false;
-                                if let Some((_, kind, edit)) =
-                                    find_rich_block_mut(&mut doc.blocks, block_id)
+                                if let Some(crate::rich_md::EditorBlock::FootnoteDef {
+                                    edit, ..
+                                }) = doc.blocks.materialize_by_id_mut(block_id)
                                 {
-                                    let clamped = edit.text.floor_char_boundary(res.insert_offset);
+                                    let clamped = edit.text.floor_char_boundary(insert_offset);
                                     edit.set_caret(clamped);
                                     edit.insert(&md);
-                                    let prev_kind = *kind;
-                                    crate::rich_md::apply_block_input_rule(kind, edit);
-                                    full_refresh = *kind != prev_kind;
                                 }
                                 doc.bump_block_rev(block_id);
-                                if full_refresh {
-                                    doc.refresh_block_metadata();
-                                } else {
-                                    doc.refresh_single_block_metadata(block_id);
-                                }
+                                doc.refresh_single_block_metadata(block_id);
                                 doc.mark_block_modified(block_id);
                                 doc.commit_edit_snapshot(block_id, None, false);
                                 self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
                             }
-                        }
-                        ImageSaveTarget::FootnoteDef { block_id } => {
-                            let footnote_exists = matches!(
-                                doc.blocks.materialize_by_id_mut(block_id),
-                                Some(crate::rich_md::EditorBlock::FootnoteDef { .. })
-                            );
-                            if !footnote_exists {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                            ImageSaveTarget::Source => {
+                                if doc.mode != DocumentMode::Source {
+                                    self.discard_orphaned_image_save(&saved_path, res.tab_id);
+                                    changed = true;
+                                    continue;
+                                }
+                                doc.ensure_source_snapshot();
+                                let clamped = doc.edit.text.floor_char_boundary(insert_offset);
+                                doc.edit.set_caret(clamped);
+                                doc.edit.insert(&md);
+                                doc.commit_source_snapshot_with_coalesce(false);
+                                doc.flush_source_metadata(outline_visible);
+                                self.errors.clear_for_clipboard_image(res.tab_id);
                                 changed = true;
-                                continue;
                             }
-                            doc.ensure_edit_snapshot(block_id, None);
-                            if let Some(crate::rich_md::EditorBlock::FootnoteDef { edit, .. }) =
-                                doc.blocks.materialize_by_id_mut(block_id)
-                            {
-                                let clamped = edit.text.floor_char_boundary(res.insert_offset);
-                                edit.set_caret(clamped);
-                                edit.insert(&md);
-                            }
-                            doc.bump_block_rev(block_id);
-                            doc.refresh_single_block_metadata(block_id);
-                            doc.mark_block_modified(block_id);
-                            doc.commit_edit_snapshot(block_id, None, false);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
-                            changed = true;
-                        }
-                        ImageSaveTarget::Source => {
-                            if doc.mode != DocumentMode::Source {
-                                self.discard_orphaned_image_save(&saved_path, res.tab_id);
-                                changed = true;
-                                continue;
-                            }
-                            doc.ensure_source_snapshot();
-                            let clamped = doc.edit.text.floor_char_boundary(res.insert_offset);
-                            doc.edit.set_caret(clamped);
-                            doc.edit.insert(&md);
-                            doc.commit_source_snapshot_with_coalesce(false);
-                            doc.flush_source_metadata(outline_visible);
-                            self.errors.clear_for_clipboard_image(res.tab_id);
-                            changed = true;
                         }
                     }
-                }
-                Err(err) => {
-                    self.push_error(AppError::save_clipboard_image(
-                        res.doc_path.unwrap_or_default(),
-                        &err,
-                        res.tab_id,
-                    ));
+                    Err(err) => {
+                        self.push_error(AppError::save_clipboard_image(
+                            res.doc_path.unwrap_or_default(),
+                            &err,
+                            res.tab_id,
+                        ));
+                        changed = true;
+                    }
+                },
+                ImageSaveResultPayload::DroppedImages { copied } => {
+                    let Some(doc) = self.find_document_by_tab_id_mut(res.tab_id) else {
+                        for item in &copied {
+                            if item.newly_copied
+                                && let Err(err) = std::fs::remove_file(&item.resolved_path)
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                let _ = err;
+                            }
+                        }
+                        changed = true;
+                        continue;
+                    };
+                    let has_staged_dir = res.staged_dir.is_some();
+                    if let Some(dir) = res.staged_dir {
+                        doc.record_staged_assets_dir(dir);
+                    }
+                    let link_doc_path = if has_staged_dir {
+                        None
+                    } else {
+                        doc.path().or(res.doc_path.as_deref())
+                    };
+                    let md = copied
+                        .iter()
+                        .map(|item| {
+                            crate::format::markdown_image_for_path(
+                                &item.resolved_path,
+                                link_doc_path,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    crate::ui::insert_dropped_markdown_into_document(doc, md);
                     changed = true;
                 }
             }
@@ -6961,22 +7386,104 @@ impl State {
         changed
     }
 
-    pub(crate) fn poll_split_preview_debounces(&mut self, now: f64) -> bool {
+    pub(crate) fn apply_completed_split_previews(&mut self) -> bool {
+        let results = self.split_preview_worker.drain_completed();
+        if results.is_empty() {
+            return false;
+        }
         let mut changed = false;
+        for res in results {
+            if let Some(doc) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == res.tab_id)
+                .and_then(Tab::as_document_mut)
+            {
+                if doc.apply_split_preview_result(res.edit_rev, res.generation, res.parsed) {
+                    changed = true;
+                }
+                continue;
+            }
+            for slot in self.other_windows.values_mut() {
+                if let Some(doc) = slot
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == res.tab_id)
+                    .and_then(Tab::as_document_mut)
+                {
+                    if doc.apply_split_preview_result(res.edit_rev, res.generation, res.parsed) {
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn poll_split_preview_debounces(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = self.apply_completed_split_previews();
+        let wake_handle = self.primary_handle.clone();
+        let mut to_enqueue: Vec<SplitPreviewJob> = Vec::new();
+        let primary_active_id = self.tabs.get(self.active).map(|t| t.id);
+        let primary_secondary_id = self.secondary_tab_id;
         for tab in &mut self.tabs {
-            if let Some(doc) = tab.as_document_mut() {
-                changed |= doc.poll_split_preview_debounce(now);
+            let is_visible = Some(tab.id) == primary_active_id
+                || primary_secondary_id.is_some_and(|sec_id| sec_id == tab.id);
+            if !is_visible {
+                continue;
+            }
+            let tab_id = tab.id;
+            if let Some(doc) = tab.as_document_mut()
+                && let Some((edit_rev, generation, source)) =
+                    doc.take_due_split_preview_job(now, Some(tx))
+            {
+                to_enqueue.push(SplitPreviewJob {
+                    tab_id,
+                    edit_rev,
+                    generation,
+                    source,
+                    wake_handle: wake_handle.clone(),
+                });
             }
         }
         for (key, slot) in &mut self.other_windows {
             if !self.window_meta.get(key).is_some_and(|m| m.open) {
                 continue;
             }
+            let slot_active_id = slot.tabs.get(slot.active).map(|t| t.id);
+            let slot_secondary_id = slot.secondary_tab_id;
             for tab in &mut slot.tabs {
-                if let Some(doc) = tab.as_document_mut() {
-                    changed |= doc.poll_split_preview_debounce(now);
+                let is_visible = Some(tab.id) == slot_active_id
+                    || slot_secondary_id.is_some_and(|sec_id| sec_id == tab.id);
+                if !is_visible {
+                    continue;
+                }
+                let tab_id = tab.id;
+                if let Some(doc) = tab.as_document_mut()
+                    && let Some((edit_rev, generation, source)) =
+                        doc.take_due_split_preview_job(now, Some(tx))
+                {
+                    to_enqueue.push(SplitPreviewJob {
+                        tab_id,
+                        edit_rev,
+                        generation,
+                        source,
+                        wake_handle: wake_handle.clone(),
+                    });
                 }
             }
+        }
+        let enqueued_any = !to_enqueue.is_empty();
+        for job in to_enqueue {
+            self.split_preview_worker.enqueue(job);
+        }
+        if enqueued_any && !self.split_preview_worker.has_worker() {
+            changed |= self.apply_completed_split_previews();
+        } else if self.primary_handle.is_none()
+            && self.split_preview_worker.has_pending_or_in_flight()
+        {
+            tx.wake_after(Duration::from_millis(16));
         }
         changed
     }
@@ -8793,6 +9300,7 @@ impl State {
                 .expanded_tags
                 .insert(normalized_tag.to_owned());
         }
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn toggle_tag_sort_order(&mut self) {
@@ -8800,6 +9308,7 @@ impl State {
             crate::wikilink::TagSortOrder::NameAsc => crate::wikilink::TagSortOrder::CountDesc,
             crate::wikilink::TagSortOrder::CountDesc => crate::wikilink::TagSortOrder::NameAsc,
         };
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn search_by_tag(&mut self, display_tag: &str, tx: &mut Tx) {
@@ -8861,14 +9370,26 @@ impl State {
                 if s.folder_tree.link_index.loading {
                     s.enqueue_link_index_full_scan();
                 } else if s.folder_tree.link_index.loaded {
-                    s.folder_tree
+                    let pruned = s
+                        .folder_tree
                         .link_index
                         .prune_deleted_path(path, path_canonical);
-                    s.link_index_worker.prune_deleted_path(
-                        &win_key,
-                        path.to_path_buf(),
-                        path_canonical.map(Path::to_path_buf),
-                    );
+                    if pruned
+                        && s.folder_tree.link_index.tag_tree.is_empty()
+                        && !s.folder_tree.flat_tag_rows.is_empty()
+                    {
+                        s.folder_tree.rebuild_flat_tag_rows();
+                    }
+                    if let Some(root) = s.folder_tree.link_index.root.clone() {
+                        s.link_index_worker.prune_deleted_path(
+                            &win_key,
+                            root,
+                            s.folder_tree.link_index.index_gen,
+                            path.to_path_buf(),
+                            path_canonical.map(Path::to_path_buf),
+                            s.primary_handle.clone(),
+                        );
+                    }
                 }
             });
         }
@@ -8980,6 +9501,7 @@ impl State {
                     let total_skipped = closed_files_skipped;
                     let mut tab_snapshots = Vec::new();
                     let mut clean_writes = Vec::new();
+                    let mut lookup_index: Option<crate::link_rewrite::RenameLookupIndex<'_>> = None;
 
                     // Apply open-tab rewrites across all windows.
                     for out in open_tab_outputs {
@@ -8997,15 +9519,22 @@ impl State {
                                     (out.rewritten_markdown.clone(), out.links_updated)
                                 } else {
                                     let current = doc.markdown_text();
-                                    crate::link_rewrite::rewrite_markdown_links(
-                                        &current,
-                                        &out.source_old_path,
-                                        &out.source_new_path,
-                                        &root,
-                                        &pre_rename_notes,
-                                        &post_rename_notes,
-                                        &renamed_files,
-                                    )
+                                    let index = lookup_index.get_or_insert_with(|| {
+                                        crate::link_rewrite::RenameLookupIndex::new(
+                                            &pre_rename_notes,
+                                            &post_rename_notes,
+                                            &renamed_files,
+                                        )
+                                    });
+                                    let (rewritten, count) =
+                                        crate::link_rewrite::rewrite_markdown_links_with_index(
+                                            &current,
+                                            &out.source_old_path,
+                                            &out.source_new_path,
+                                            &root,
+                                            index,
+                                        );
+                                    (rewritten.into_owned(), count)
                                 };
 
                             if links_count == 0
@@ -9288,6 +9817,8 @@ impl State {
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 } => {
                     if !self.is_window_open(&window_key) {
@@ -9295,7 +9826,7 @@ impl State {
                         continue;
                     }
                     let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_full_scan_retiring(
+                        let (applied, retired) = s.folder_tree.link_index.apply_full_scan_retiring(
                             root,
                             root_canonical,
                             index_gen,
@@ -9303,8 +9834,14 @@ impl State {
                             outgoing,
                             backlinks,
                             file_tags,
+                            tag_tree,
+                            total_unique_tags,
                             truncated,
-                        )
+                        );
+                        if applied {
+                            s.folder_tree.rebuild_flat_tag_rows();
+                        }
+                        (applied, retired)
                     });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -9323,25 +9860,72 @@ impl State {
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 } => {
                     if !self.is_window_open(&window_key) {
                         self.link_index_worker.clear_window(&window_key);
                         continue;
                     }
-                    let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_file_refresh_retiring(
-                            &root,
-                            index_gen,
-                            note,
-                            removed_path,
-                            removed_canonical,
-                            links,
-                            backlinks,
-                            tags,
-                        )
-                    });
+                    let (applied, retired, needs_full_scan) =
+                        self.with_window_slot(&window_key, |s| {
+                            let (applied, retired, needs_full_scan) =
+                                s.folder_tree.link_index.apply_file_refresh_retiring(
+                                    &root,
+                                    index_gen,
+                                    note,
+                                    removed_path,
+                                    removed_canonical,
+                                    links,
+                                    backlinks,
+                                    tags,
+                                    tag_tree,
+                                );
+                            if applied {
+                                s.folder_tree.rebuild_flat_tag_rows();
+                            }
+                            (applied, retired, needs_full_scan)
+                        });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
+                    }
+                    if needs_full_scan {
+                        self.with_window_slot(&window_key, |s| {
+                            s.enqueue_link_index_full_scan();
+                        });
+                    }
+                    if applied {
+                        any_applied = true;
+                    }
+                }
+                crate::wikilink::LinkIndexResult::PruneDeletedPath {
+                    window_key,
+                    root,
+                    index_gen,
+                    backlinks,
+                    tag_tree,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        self.link_index_worker.clear_window(&window_key);
+                        continue;
+                    }
+                    let (applied, retired, needs_full_scan) =
+                        self.with_window_slot(&window_key, |s| {
+                            let (applied, retired, needs_full_scan) = s
+                                .folder_tree
+                                .link_index
+                                .apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree);
+                            if applied {
+                                s.folder_tree.rebuild_flat_tag_rows();
+                            }
+                            (applied, retired, needs_full_scan)
+                        });
+                    if let Some(retired) = retired {
+                        self.link_index_worker.retire_data(retired);
+                    }
+                    if needs_full_scan {
+                        self.with_window_slot(&window_key, |s| {
+                            s.enqueue_link_index_full_scan();
+                        });
                     }
                     if applied {
                         any_applied = true;
@@ -12020,7 +12604,7 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mermaid_changed = s.poll_mermaid_preview_debounces(now);
     let math_changed = s.poll_math_preview_debounces(now);
     let source_metadata_changed = s.poll_source_metadata_debounces(now);
-    let split_preview_changed = s.poll_split_preview_debounces(now);
+    let split_preview_changed = s.poll_split_preview_debounces(now, tx);
     s.poll_stale_tab_tear();
     let default_editor_changed = s.poll_default_editor(tx);
     let updater_changed = updater::poll_updater(s, now, tx);
@@ -12967,6 +13551,7 @@ mod watcher_tests {
                 .iter()
                 .any(|n| n.path == dup_sub_note)
         );
+        flush_link_index(&mut state);
         assert_eq!(
             state
                 .folder_tree

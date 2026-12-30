@@ -9,8 +9,9 @@ use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
     BlockSlotSnapshot, BlockStore, ContentFingerprint, DocumentTextStats, FingerprintSnapshot,
-    LineEnding, MetadataSparseDelta, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock,
-    count_text_stats, fingerprint_str_with_ending,
+    LineEnding, MetadataSparseDelta, MetadataSpliceDelta, ParsedRawBlockSlots,
+    PendingMetadataDelta, ReconciledBlockStore, SearchableBlock, count_text_stats,
+    fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -522,6 +523,16 @@ pub(crate) struct Heading {
     pub(crate) block_index: usize,
 }
 
+fn headings_identity_equal(a: &[Heading], b: &[Heading]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            lhs.level == rhs.level
+                && lhs.text == rhs.text
+                && lhs.block_id == rhs.block_id
+                && lhs.key == rhs.key
+        })
+}
+
 pub(crate) struct ParsedHeading {
     pub(crate) level: usize,
     pub(crate) text: String,
@@ -959,6 +970,26 @@ pub(crate) fn compute_block_metadata_with_layout(
     prose_width: crate::settings::ProseWidth,
     line_height: f32,
 ) -> BlockMetadata {
+    compute_block_metadata_internal(blocks, scale, prose_width, line_height, true)
+}
+
+fn compute_block_metadata_without_row_layout(blocks: &BlockStore) -> BlockMetadata {
+    compute_block_metadata_internal(
+        blocks,
+        1.0,
+        crate::settings::ProseWidth::Standard,
+        crate::settings::LINE_HEIGHT_DEFAULT,
+        false,
+    )
+}
+
+fn compute_block_metadata_internal(
+    blocks: &BlockStore,
+    scale: f32,
+    prose_width: crate::settings::ProseWidth,
+    line_height: f32,
+    include_row_layout: bool,
+) -> BlockMetadata {
     let len = blocks.len();
     let mut occurrences: HashMap<(usize, u64), usize> = HashMap::new();
     let mut headings = Vec::new();
@@ -1004,9 +1035,14 @@ pub(crate) fn compute_block_metadata_with_layout(
     }
 
     let ordered_nums = blocks.compute_ordered_numbers();
-    let row_heights = blocks.all_row_heights_with_layout(scale, prose_width, line_height);
-    let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
-    recompute_row_offsets_from(&mut row_offsets, &row_heights, 0);
+    let (row_heights, row_offsets) = if include_row_layout {
+        let row_heights = blocks.all_row_heights_with_layout(scale, prose_width, line_height);
+        let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
+        recompute_row_offsets_from(&mut row_offsets, &row_heights, 0);
+        (row_heights, row_offsets)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let (block_text_stats, total_text_stats) = blocks.all_block_text_stats();
 
     BlockMetadata {
@@ -1526,6 +1562,7 @@ pub(crate) struct OpenDocument {
     pub(crate) collapsed_frontmatter: Vec<u64>,
     pub(crate) folded_blocks: HashSet<u64>,
     pub(crate) cached_visible_blocks: Vec<usize>,
+    pub(crate) cached_visible_folded_counts: Vec<usize>,
     pub(crate) cached_block_to_visible: Vec<Option<usize>>,
     pub(crate) slash_dismissed_block: Option<u64>,
     pub(crate) slash_selected: usize,
@@ -1551,6 +1588,7 @@ pub(crate) struct OpenDocument {
     pub(crate) selection_drag: Option<selection::SelectionDrag>,
     pub(crate) block_menu: Option<usize>,
     pub(crate) structure_rev: u64,
+    pub(crate) headings_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) mermaid_preview_debounce: HashMap<u64, MermaidPreviewDebounce>,
     pub(crate) math_preview_debounce: HashMap<u64, MathPreviewDebounce>,
@@ -1570,6 +1608,8 @@ pub(crate) struct OpenDocument {
     pub(crate) source_metadata_debounce_at: Option<f64>,
     pub(crate) split_preview_dirty: bool,
     pub(crate) split_preview_debounce_at: Option<f64>,
+    pub(crate) split_preview_in_flight: Option<(u64, u64)>,
+    pub(crate) split_preview_gen: u64,
     pub(crate) source_scroll_y: f32,
     pub(crate) source_scroll_origin_y: Option<f32>,
     pub(crate) split_scroll_lock: Option<SplitScrollLock>,
@@ -1679,6 +1719,7 @@ impl OpenDocument {
             collapsed_frontmatter: Vec::new(),
             folded_blocks: HashSet::new(),
             cached_visible_blocks: Vec::new(),
+            cached_visible_folded_counts: Vec::new(),
             cached_block_to_visible: Vec::new(),
             slash_dismissed_block: None,
             slash_selected: 0,
@@ -1704,6 +1745,7 @@ impl OpenDocument {
             selection_drag: None,
             block_menu: None,
             structure_rev: 1,
+            headings_rev: 1,
             block_revs: HashMap::new(),
             mermaid_preview_debounce: HashMap::new(),
             math_preview_debounce: HashMap::new(),
@@ -1723,6 +1765,8 @@ impl OpenDocument {
             source_metadata_debounce_at: None,
             split_preview_dirty: false,
             split_preview_debounce_at: None,
+            split_preview_in_flight: None,
+            split_preview_gen: 0,
             source_scroll_y: 0.0,
             source_scroll_origin_y: None,
             split_scroll_lock: None,
@@ -1808,9 +1852,13 @@ impl OpenDocument {
         let parsed = headings(&self.edit.text);
         self.cached_source_headings_dirty = false;
         if self.cached_headings != parsed {
+            let headings_changed = !headings_identity_equal(&self.cached_headings, &parsed);
             self.cached_heading_keys = parsed.iter().map(|h| h.key.clone()).collect();
             self.cached_headings = parsed;
             self.structure_rev = self.structure_rev.wrapping_add(1);
+            if headings_changed {
+                self.headings_rev = self.headings_rev.wrapping_add(1);
+            }
         }
     }
 
@@ -1835,17 +1883,7 @@ impl OpenDocument {
         }
     }
 
-    pub(crate) fn sync_split_preview_now(&mut self) {
-        if self.mode != DocumentMode::Split {
-            self.split_preview_dirty = false;
-            self.split_preview_debounce_at = None;
-            return;
-        }
-        let reconciled = BlockStore::from_markdown_reconciled(
-            self.edit.text.clone(),
-            &self.blocks,
-            &mut self.next_block_id,
-        );
+    fn apply_reconciled_split_preview(&mut self, reconciled: ReconciledBlockStore) {
         self.blocks = reconciled.store;
         for id in reconciled.removed_ids {
             self.block_revs.remove(&id);
@@ -1860,13 +1898,30 @@ impl OpenDocument {
         self.refresh_split_heading_offsets();
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.cached_preview_snapshot = None;
+    }
+
+    pub(crate) fn sync_split_preview_now(&mut self) {
+        if self.mode != DocumentMode::Split {
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
+            return;
+        }
+        let reconciled = BlockStore::from_markdown_reconciled(
+            self.edit.text.clone(),
+            &self.blocks,
+            &mut self.next_block_id,
+        );
+        self.apply_reconciled_split_preview(reconciled);
     }
 
     pub(crate) fn schedule_split_preview_sync(&mut self, tx: Option<&mut Tx>) {
         if self.mode != DocumentMode::Split {
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
             return;
         }
         if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -1874,6 +1929,7 @@ impl OpenDocument {
             return;
         }
         self.split_preview_dirty = true;
+        self.split_preview_in_flight = None;
         if let Some(tx) = tx {
             let due = tx.clock() + SPLIT_PREVIEW_DEBOUNCE_SECS;
             self.split_preview_debounce_at = Some(due);
@@ -1881,25 +1937,66 @@ impl OpenDocument {
         }
     }
 
-    pub(crate) fn poll_split_preview_debounce(&mut self, now: f64) -> bool {
+    pub(crate) fn prepare_async_split_preview(&mut self) -> (u64, u64, String) {
+        self.split_preview_gen = self.split_preview_gen.wrapping_add(1);
+        let edit_rev = self.edit_rev;
+        let generation = self.split_preview_gen;
+        self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = Some((edit_rev, generation));
+        (edit_rev, generation, self.edit.text.clone())
+    }
+
+    pub(crate) fn take_due_split_preview_job(
+        &mut self,
+        now: f64,
+        tx: Option<&mut Tx>,
+    ) -> Option<(u64, u64, String)> {
         if self.mode != DocumentMode::Split {
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
+            return None;
+        }
+        if !self.split_preview_dirty {
+            self.split_preview_debounce_at = None;
+            return None;
+        }
+        if self
+            .split_preview_in_flight
+            .is_some_and(|(rev, _)| rev == self.edit_rev)
+        {
+            return None;
+        }
+        match self.split_preview_debounce_at {
+            None => {
+                let due = now + SPLIT_PREVIEW_DEBOUNCE_SECS;
+                self.split_preview_debounce_at = Some(due);
+                if let Some(tx) = tx {
+                    tx.wake_at(due);
+                }
+                None
+            }
+            Some(due) if now >= due => Some(self.prepare_async_split_preview()),
+            Some(_) => None,
+        }
+    }
+
+    pub(crate) fn apply_split_preview_result(
+        &mut self,
+        edit_rev: u64,
+        generation: u64,
+        parsed: ParsedRawBlockSlots,
+    ) -> bool {
+        if self.mode != DocumentMode::Split
+            || self.edit_rev != edit_rev
+            || self.split_preview_in_flight != Some((edit_rev, generation))
+        {
             return false;
         }
-        let Some(due) = self.split_preview_debounce_at else {
-            return false;
-        };
-        if now < due {
-            return false;
-        }
-        self.split_preview_debounce_at = None;
-        if self.split_preview_dirty {
-            self.sync_split_preview_now();
-            true
-        } else {
-            false
-        }
+        let reconciled =
+            BlockStore::from_parsed_reconciled(parsed, &self.blocks, &mut self.next_block_id);
+        self.apply_reconciled_split_preview(reconciled);
+        true
     }
 
     fn set_cached_text_scale(&mut self, scale: f32) {
@@ -2080,6 +2177,84 @@ impl OpenDocument {
         let vis_idx = split.saturating_sub(1).min(vis_len - 1);
         let block_idx = self.visible_block_at(vis_idx)?;
         (block_idx > 0).then_some(block_idx)
+    }
+
+    pub(crate) fn preview_spellcheck_vis_range(&self, viewport_h: f32) -> Range<usize> {
+        const FALLBACK_WINDOW_ROWS: usize = 64;
+        let vis_len = self.visible_row_count();
+        if vis_len == 0 {
+            return 0..0;
+        }
+        if self.cached_row_offsets.len() < 2 || !self.canvas_y.is_finite() {
+            return 0..vis_len.min(FALLBACK_WINDOW_ROWS);
+        }
+        let vp_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+            viewport_h
+        } else {
+            crate::app::DEFAULT_WINDOW_SIZE.1
+        };
+        let overscan = (vp_h * 0.5).clamp(240.0, 600.0);
+        let viewport_top_doc_y = scaled_titlebar_height(self.cached_text_scale) - self.canvas_y;
+        let min_doc_y = (viewport_top_doc_y - overscan).max(0.0);
+        let max_doc_y = viewport_top_doc_y + vp_h + overscan;
+        let start_split = self
+            .cached_row_offsets
+            .partition_point(|&off| 48.0 + off <= min_doc_y);
+        let start_vis = start_split.saturating_sub(1).min(vis_len);
+        let end_split = self
+            .cached_row_offsets
+            .partition_point(|&off| 48.0 + off < max_doc_y);
+        let end_vis = end_split.min(vis_len).max(start_vis);
+        start_vis..end_vis
+    }
+
+    pub(crate) fn for_each_preview_spellcheck_block(
+        &self,
+        vis_range: Range<usize>,
+        mut f: impl FnMut(usize, u64),
+    ) {
+        let focused_id = self.focused_block;
+        let mut saw_focused = false;
+        for vis_idx in vis_range {
+            let Some(block_idx) = self.visible_block_at(vis_idx) else {
+                continue;
+            };
+            let Some(block_id) = self.blocks.id_at(block_idx) else {
+                continue;
+            };
+            if Some(block_id) == focused_id {
+                saw_focused = true;
+            }
+            f(block_idx, block_id);
+        }
+        if !saw_focused
+            && let Some(fid) = focused_id
+            && let Some(block_idx) = self.blocks.position_by_id(fid)
+        {
+            f(block_idx, fid);
+        }
+    }
+
+    pub(crate) fn has_dirty_preview_spellcheck_blocks(
+        &self,
+        vis_range: Range<usize>,
+        settings_epoch: u64,
+    ) -> bool {
+        let epoch_matches = self.spellcheck.checked_blocks_epoch == Some(settings_epoch);
+        let mut dirty = false;
+        self.for_each_preview_spellcheck_block(vis_range, |block_idx, block_id| {
+            if dirty || !self.blocks.is_rich_at(block_idx) {
+                return;
+            }
+            let block_rev = self.block_revs.get(&block_id).copied().unwrap_or(0);
+            if (!epoch_matches
+                || self.spellcheck.checked_block_revs.get(&block_id).copied() != Some(block_rev))
+                && self.spellcheck.in_flight_block_revs.get(&block_id).copied() != Some(block_rev)
+            {
+                dirty = true;
+            }
+        });
+        dirty
     }
 
     pub(crate) fn text_stats(&self) -> DocumentTextStats {
@@ -2402,6 +2577,7 @@ impl OpenDocument {
                 }
                 let key = format!("h{level}-{new_digest:016x}-0");
                 let key_changed = self.cached_row_keys[idx] != key;
+                let heading_changed = key_changed || self.cached_headings[h_pos].text != new_text;
                 if key_changed {
                     self.cached_heading_keys
                         .remove(&self.cached_headings[h_pos].key);
@@ -2412,6 +2588,9 @@ impl OpenDocument {
                 self.cached_row_keys[idx] = key;
                 if key_changed {
                     self.structure_rev = self.structure_rev.wrapping_add(1);
+                }
+                if heading_changed {
+                    self.headings_rev = self.headings_rev.wrapping_add(1);
                 }
                 self.blocks.clear_matching_single_block_delta(idx);
             }
@@ -2428,11 +2607,18 @@ impl OpenDocument {
         let delta = self.blocks.take_pending_metadata_delta();
         let old_len = self.cached_row_keys.len();
         let new_len = self.blocks.len();
-        let caches_consistent = self.folded_blocks.is_empty()
+        let old_vis_len = if self.folded_blocks.is_empty() {
+            old_len
+        } else {
+            self.visible_row_count()
+        };
+        let fold_caches_consistent =
+            self.folded_blocks.is_empty() || self.cached_block_to_visible.len() == old_len;
+        let caches_consistent = fold_caches_consistent
             && self.cached_ordered_nums.len() == old_len
             && self.cached_code_indices.len() == old_len
-            && self.cached_row_heights.len() == old_len
-            && self.cached_row_offsets.len() == old_len + 1
+            && self.cached_row_heights.len() == old_vis_len
+            && self.cached_row_offsets.len() == old_vis_len + 1
             && self.cached_block_text_stats.len() == old_len;
 
         match delta {
@@ -2470,12 +2656,16 @@ impl OpenDocument {
                 {
                     self.full_block_metadata_compute_count += 1;
                 }
-                let metadata = compute_block_metadata_with_layout(
-                    &self.blocks,
-                    self.cached_text_scale,
-                    self.cached_prose_width,
-                    self.cached_line_height,
-                );
+                let metadata = if self.folded_blocks.is_empty() {
+                    compute_block_metadata_with_layout(
+                        &self.blocks,
+                        self.cached_text_scale,
+                        self.cached_prose_width,
+                        self.cached_line_height,
+                    )
+                } else {
+                    compute_block_metadata_without_row_layout(&self.blocks)
+                };
                 self.apply_block_metadata(metadata);
             }
         }
@@ -2488,8 +2678,12 @@ impl OpenDocument {
         let new_len = self.blocks.len();
 
         if indices.is_empty() {
+            let mut removed_folded = false;
             for id in sparse.removed_ids {
                 if !self.blocks.contains_id(id) {
+                    if self.folded_blocks.contains(&id) {
+                        removed_folded = true;
+                    }
                     self.block_revs.remove(&id);
                     self.mermaid_preview_debounce.remove(&id);
                     self.math_preview_debounce.remove(&id);
@@ -2500,11 +2694,62 @@ impl OpenDocument {
                     self.block_doc_y.remove(&id);
                 }
             }
+            if removed_folded {
+                self.rebuild_visible_rows(false);
+            }
             return;
         }
 
+        let fold_structure_changed = if self.folded_blocks.is_empty() {
+            false
+        } else {
+            let removed_folded = sparse
+                .removed_ids
+                .iter()
+                .any(|id| !self.blocks.contains_id(*id) && self.folded_blocks.contains(id));
+            removed_folded
+                || indices.iter().any(|&idx| {
+                    let old_h = self
+                        .cached_headings
+                        .binary_search_by_key(&idx, |h| h.block_index)
+                        .ok()
+                        .map(|pos| {
+                            let h = &self.cached_headings[pos];
+                            (h.block_id, h.level)
+                        });
+                    let new_h = self
+                        .blocks
+                        .heading_info_at(idx)
+                        .map(|(id, level, _)| (id, level));
+                    if old_h != new_h {
+                        return true;
+                    }
+                    if self
+                        .blocks
+                        .id_at(idx)
+                        .is_some_and(|id| self.folded_blocks.contains(&id))
+                    {
+                        return true;
+                    }
+                    if self.cached_block_to_visible[idx].is_none() {
+                        let enc_vis = self.visible_index_or_ancestor(idx);
+                        if self
+                            .cached_visible_blocks
+                            .get(enc_vis)
+                            .is_some_and(|&enc_b| self.blocks.is_list_at(enc_b))
+                        {
+                            return true;
+                        }
+                    }
+                    idx > 0
+                        && self.cached_block_to_visible[idx - 1].is_none()
+                        && self.blocks.is_list_at(idx)
+                })
+        };
+
         // 1. Update cached_headings, cached_heading_keys, and cached_row_keys.
         let mut keys_changed = false;
+        let mut headings_changed = false;
         let touches_heading = indices.iter().any(|&idx| {
             self.blocks.heading_info_at(idx).is_some()
                 || self
@@ -2551,21 +2796,34 @@ impl OpenDocument {
                             .or_insert(0);
                         if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
                         {
+                            let same_identity = old_h.block_id == id
+                                && old_h.level == level
+                                && old_h.text == heading_text;
+                            if !same_identity {
+                                headings_changed = true;
+                            }
                             dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
                             updated_headings.push(Heading {
                                 level,
                                 text: heading_text.to_owned(),
                                 offset: 0,
-                                key: String::new(),
+                                key: if same_identity {
+                                    old_h.key
+                                } else {
+                                    String::new()
+                                },
                                 block_id: id,
                                 block_index: t_idx,
                             });
+                        } else {
+                            headings_changed = true;
                         }
                         i_pos += 1;
                     }
                     (_, Some(t_idx)) => {
                         if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
                         {
+                            headings_changed = true;
                             dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
                             updated_headings.push(Heading {
                                 level,
@@ -2610,6 +2868,7 @@ impl OpenDocument {
                         self.cached_heading_keys.insert(key.clone());
                         if h.key != key {
                             h.key = key;
+                            headings_changed = true;
                         }
                         if self.cached_row_keys[h.block_index] != h.key {
                             self.cached_row_keys[h.block_index] = h.key.clone();
@@ -2721,41 +2980,46 @@ impl OpenDocument {
             }
         }
 
-        // 4. Update cached_row_heights for touched indices (and adjacent gap neighbor)
-        // and recompute cached_row_offsets once from the earliest height-changed block.
-        let scale = self.cached_text_scale;
-        let prose_width = self.cached_prose_width;
-        let line_height = self.cached_line_height;
-        let mut earliest_height_change: Option<usize> = None;
-        let mut last_height_idx: Option<usize> = None;
-        for &idx in &indices {
-            let candidates = [Some(idx), (idx + 1 < new_len).then_some(idx + 1)];
-            for cand in candidates.into_iter().flatten() {
-                if last_height_idx.is_some_and(|prev| cand <= prev) {
-                    continue;
-                }
-                last_height_idx = Some(cand);
-                let new_h = self.blocks.estimate_slot_height_with_layout(
-                    cand,
-                    false,
-                    scale,
-                    prose_width,
-                    line_height,
-                );
-                if self.cached_row_heights[cand].to_bits() != new_h.to_bits() {
-                    self.cached_row_heights[cand] = new_h;
-                    if earliest_height_change.is_none() {
-                        earliest_height_change = Some(cand);
+        // 4. Update cached_row_heights for visible touched indices (and adjacent gap neighbor)
+        // and recompute cached_row_offsets once from the earliest height-changed visible row.
+        if !fold_structure_changed {
+            let scale = self.cached_text_scale;
+            let prose_width = self.cached_prose_width;
+            let line_height = self.cached_line_height;
+            let mut earliest_height_change: Option<usize> = None;
+            let mut last_height_idx: Option<usize> = None;
+            for &idx in &indices {
+                let candidates = [Some(idx), (idx + 1 < new_len).then_some(idx + 1)];
+                for cand in candidates.into_iter().flatten() {
+                    if last_height_idx.is_some_and(|prev| cand <= prev) {
+                        continue;
+                    }
+                    last_height_idx = Some(cand);
+                    let Some(vis_idx) = self.visible_index_for_block(cand) else {
+                        continue;
+                    };
+                    let new_h = self.blocks.estimate_slot_height_with_layout(
+                        cand,
+                        false,
+                        scale,
+                        prose_width,
+                        line_height,
+                    );
+                    if self.cached_row_heights[vis_idx].to_bits() != new_h.to_bits() {
+                        self.cached_row_heights[vis_idx] = new_h;
+                        if earliest_height_change.is_none() {
+                            earliest_height_change = Some(vis_idx);
+                        }
                     }
                 }
             }
-        }
-        if let Some(first_changed) = earliest_height_change {
-            recompute_row_offsets_from(
-                &mut self.cached_row_offsets,
-                &self.cached_row_heights,
-                first_changed,
-            );
+            if let Some(first_changed) = earliest_height_change {
+                recompute_row_offsets_from(
+                    &mut self.cached_row_offsets,
+                    &self.cached_row_heights,
+                    first_changed,
+                );
+            }
         }
 
         // 4b. Update cached_block_text_stats and cached_text_stats for touched indices only.
@@ -2772,9 +3036,12 @@ impl OpenDocument {
         self.cached_text_stats.set(total_stats);
         self.cached_source_stats_dirty.set(false);
 
-        // 5. Update structure_rev and prune only removed block IDs.
+        // 5. Update structure_rev, headings_rev, and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
         }
         for id in sparse.removed_ids {
             if !self.blocks.contains_id(id) {
@@ -2788,12 +3055,23 @@ impl OpenDocument {
                 self.block_doc_y.remove(&id);
             }
         }
+        if fold_structure_changed {
+            self.rebuild_visible_rows(false);
+        }
     }
 
     fn apply_metadata_splice(&mut self, splice: MetadataSpliceDelta) {
+        enum SpliceFoldMode {
+            Unfolded,
+            CleanlyVisible { vis_start: usize },
+            CleanlyHidden,
+            Rebuild,
+        }
+
         let start = splice.start;
         let old_end = splice.old_end;
         let new_end = splice.new_end;
+        let old_len = self.cached_row_keys.len();
         let new_len = self.blocks.len();
         let index_delta = new_end as isize - old_end as isize;
         let same_len = old_end == new_end;
@@ -2827,6 +3105,111 @@ impl OpenDocument {
                     block_id: id,
                     block_index: idx,
                 });
+            }
+        }
+
+        let splice_fold_mode = if self.folded_blocks.is_empty() {
+            SpliceFoldMode::Unfolded
+        } else {
+            let removed_folded = splice
+                .removed_ids
+                .iter()
+                .any(|id| !self.blocks.contains_id(*id) && self.folded_blocks.contains(id));
+            let touches_heading = h_start != h_old_end || !new_headings.is_empty();
+            let touches_folded_block = (start..new_end).any(|idx| {
+                self.blocks
+                    .id_at(idx)
+                    .is_some_and(|id| self.folded_blocks.contains(&id))
+            });
+            let immediately_after_folded_header = start > 0
+                && self
+                    .blocks
+                    .id_at(start - 1)
+                    .is_some_and(|id| self.folded_blocks.contains(&id));
+
+            if removed_folded
+                || touches_heading
+                || touches_folded_block
+                || immediately_after_folded_header
+            {
+                SpliceFoldMode::Rebuild
+            } else if start < old_end {
+                let all_visible = self.cached_block_to_visible[start..old_end]
+                    .iter()
+                    .all(Option::is_some);
+                let all_hidden = self.cached_block_to_visible[start..old_end]
+                    .iter()
+                    .all(Option::is_none);
+                if all_visible {
+                    let after_hidden_fold =
+                        start > 0 && self.cached_block_to_visible[start - 1].is_none();
+                    if after_hidden_fold
+                        && (start == new_end
+                            || (start..new_end).any(|idx| self.blocks.is_list_at(idx)))
+                    {
+                        SpliceFoldMode::Rebuild
+                    } else if let Some(vis_start) = self.cached_block_to_visible[start] {
+                        SpliceFoldMode::CleanlyVisible { vis_start }
+                    } else {
+                        SpliceFoldMode::Rebuild
+                    }
+                } else if all_hidden {
+                    let enc_vis = self.visible_index_or_ancestor(start);
+                    if self
+                        .cached_visible_blocks
+                        .get(enc_vis)
+                        .is_some_and(|&enc_b| self.blocks.is_list_at(enc_b))
+                    {
+                        SpliceFoldMode::Rebuild
+                    } else {
+                        SpliceFoldMode::CleanlyHidden
+                    }
+                } else {
+                    SpliceFoldMode::Rebuild
+                }
+            } else {
+                // Pure insertion at `start == old_end`.
+                let prev_hidden = start > 0 && self.cached_block_to_visible[start - 1].is_none();
+                let next_hidden = start < old_len && self.cached_block_to_visible[start].is_none();
+                if next_hidden {
+                    let enc_vis = self.visible_index_or_ancestor(start);
+                    if self
+                        .cached_visible_blocks
+                        .get(enc_vis)
+                        .is_some_and(|&enc_b| self.blocks.is_list_at(enc_b))
+                    {
+                        SpliceFoldMode::Rebuild
+                    } else {
+                        SpliceFoldMode::CleanlyHidden
+                    }
+                } else if prev_hidden {
+                    SpliceFoldMode::Rebuild
+                } else {
+                    let vis_start = if start < old_len {
+                        self.cached_block_to_visible[start]
+                            .unwrap_or(self.cached_visible_blocks.len())
+                    } else {
+                        self.cached_visible_blocks.len()
+                    };
+                    SpliceFoldMode::CleanlyVisible { vis_start }
+                }
+            }
+        };
+
+        let mut headings_changed = (h_old_end - h_start) != new_headings.len();
+        if !headings_changed {
+            for (old_h, new_h) in self.cached_headings[h_start..h_old_end]
+                .iter()
+                .zip(new_headings.iter_mut())
+            {
+                if old_h.level == new_h.level
+                    && old_h.text == new_h.text
+                    && old_h.block_id == new_h.block_id
+                {
+                    new_h.key = old_h.key.clone();
+                } else {
+                    headings_changed = true;
+                }
             }
         }
 
@@ -2886,6 +3269,7 @@ impl OpenDocument {
                     self.cached_heading_keys.insert(key.clone());
                     if h.key != key {
                         h.key = key;
+                        headings_changed = true;
                     }
                     if self.cached_row_keys[h.block_index] != h.key {
                         self.cached_row_keys[h.block_index] = h.key.clone();
@@ -2993,56 +3377,182 @@ impl OpenDocument {
         self.blocks
             .update_ordered_numbers_range(&mut self.cached_ordered_nums, start, new_end);
 
-        // 4. Update cached_row_heights for start..=(new_end) and recompute cached_row_offsets from start.
+        // 4. Update visible fold caches, cached_row_heights, and cached_row_offsets.
         let scale = self.cached_text_scale;
         let prose_width = self.cached_prose_width;
         let line_height = self.cached_line_height;
-        let height_end = (new_end + 1).min(new_len);
-        let mut heights_changed = !same_len;
-        if same_len {
-            for idx in start..height_end {
-                let new_h = self.blocks.estimate_slot_height_with_layout(
-                    idx,
-                    false,
-                    scale,
-                    prose_width,
-                    line_height,
-                );
-                if self.cached_row_heights[idx].to_bits() != new_h.to_bits() {
-                    self.cached_row_heights[idx] = new_h;
-                    heights_changed = true;
+        match splice_fold_mode {
+            SpliceFoldMode::Unfolded => {
+                let height_end = (new_end + 1).min(new_len);
+                let mut heights_changed = !same_len;
+                if same_len {
+                    for idx in start..height_end {
+                        let new_h = self.blocks.estimate_slot_height_with_layout(
+                            idx,
+                            false,
+                            scale,
+                            prose_width,
+                            line_height,
+                        );
+                        if self.cached_row_heights[idx].to_bits() != new_h.to_bits() {
+                            self.cached_row_heights[idx] = new_h;
+                            heights_changed = true;
+                        }
+                    }
+                } else {
+                    let new_heights: Vec<f32> = (start..new_end)
+                        .map(|idx| {
+                            self.blocks.estimate_slot_height_with_layout(
+                                idx,
+                                false,
+                                scale,
+                                prose_width,
+                                line_height,
+                            )
+                        })
+                        .collect();
+                    self.cached_row_heights.splice(start..old_end, new_heights);
+                    if new_end < new_len {
+                        self.cached_row_heights[new_end] =
+                            self.blocks.estimate_slot_height_with_layout(
+                                new_end,
+                                false,
+                                scale,
+                                prose_width,
+                                line_height,
+                            );
+                    }
+                }
+
+                if heights_changed {
+                    recompute_row_offsets_from(
+                        &mut self.cached_row_offsets,
+                        &self.cached_row_heights,
+                        start,
+                    );
                 }
             }
-        } else {
-            let new_heights: Vec<f32> = (start..new_end)
-                .map(|idx| {
-                    self.blocks.estimate_slot_height_with_layout(
-                        idx,
+            SpliceFoldMode::CleanlyVisible { vis_start } => {
+                let vis_old_end = vis_start + (old_end - start);
+                let vis_new_end = vis_start + (new_end - start);
+                if !same_len {
+                    for b_idx in &mut self.cached_visible_blocks[vis_old_end..] {
+                        *b_idx = (*b_idx as isize + index_delta) as usize;
+                    }
+                    self.cached_visible_blocks
+                        .splice(vis_start..vis_old_end, start..new_end);
+                    self.cached_visible_folded_counts.splice(
+                        vis_start..vis_old_end,
+                        std::iter::repeat_n(0, new_end - start),
+                    );
+                    for slot in self.cached_block_to_visible[old_end..].iter_mut().flatten() {
+                        *slot = (*slot as isize + index_delta) as usize;
+                    }
+                    self.cached_block_to_visible
+                        .splice(start..old_end, (vis_start..vis_new_end).map(Some));
+                }
+
+                let mut heights_changed = !same_len;
+                if same_len {
+                    for idx in start..new_end {
+                        let vis_idx = vis_start + (idx - start);
+                        let new_h = self.blocks.estimate_slot_height_with_layout(
+                            idx,
+                            false,
+                            scale,
+                            prose_width,
+                            line_height,
+                        );
+                        if self.cached_row_heights[vis_idx].to_bits() != new_h.to_bits() {
+                            self.cached_row_heights[vis_idx] = new_h;
+                            heights_changed = true;
+                        }
+                    }
+                    if new_end < new_len
+                        && let Some(vis_next) = self.visible_index_for_block(new_end)
+                    {
+                        let new_h = self.blocks.estimate_slot_height_with_layout(
+                            new_end,
+                            false,
+                            scale,
+                            prose_width,
+                            line_height,
+                        );
+                        if self.cached_row_heights[vis_next].to_bits() != new_h.to_bits() {
+                            self.cached_row_heights[vis_next] = new_h;
+                            heights_changed = true;
+                        }
+                    }
+                } else {
+                    let new_heights: Vec<f32> = (start..new_end)
+                        .map(|idx| {
+                            self.blocks.estimate_slot_height_with_layout(
+                                idx,
+                                false,
+                                scale,
+                                prose_width,
+                                line_height,
+                            )
+                        })
+                        .collect();
+                    self.cached_row_heights
+                        .splice(vis_start..vis_old_end, new_heights);
+                    if new_end < new_len
+                        && let Some(vis_next) = self.visible_index_for_block(new_end)
+                    {
+                        self.cached_row_heights[vis_next] =
+                            self.blocks.estimate_slot_height_with_layout(
+                                new_end,
+                                false,
+                                scale,
+                                prose_width,
+                                line_height,
+                            );
+                    }
+                }
+
+                if heights_changed {
+                    recompute_row_offsets_from(
+                        &mut self.cached_row_offsets,
+                        &self.cached_row_heights,
+                        vis_start,
+                    );
+                }
+            }
+            SpliceFoldMode::CleanlyHidden => {
+                if !same_len {
+                    let enc_vis = self.visible_index_or_ancestor(start);
+                    if let Some(count) = self.cached_visible_folded_counts.get_mut(enc_vis) {
+                        *count = (*count as isize + index_delta) as usize;
+                    }
+                    let vis_after = self.cached_visible_blocks.partition_point(|&b| b < old_end);
+                    for b_idx in &mut self.cached_visible_blocks[vis_after..] {
+                        *b_idx = (*b_idx as isize + index_delta) as usize;
+                    }
+                    self.cached_block_to_visible
+                        .splice(start..old_end, std::iter::repeat_n(None, new_end - start));
+                }
+                if new_end < new_len
+                    && let Some(vis_next) = self.visible_index_for_block(new_end)
+                {
+                    let new_h = self.blocks.estimate_slot_height_with_layout(
+                        new_end,
                         false,
                         scale,
                         prose_width,
                         line_height,
-                    )
-                })
-                .collect();
-            self.cached_row_heights.splice(start..old_end, new_heights);
-            if new_end < new_len {
-                self.cached_row_heights[new_end] = self.blocks.estimate_slot_height_with_layout(
-                    new_end,
-                    false,
-                    scale,
-                    prose_width,
-                    line_height,
-                );
+                    );
+                    if self.cached_row_heights[vis_next].to_bits() != new_h.to_bits() {
+                        self.cached_row_heights[vis_next] = new_h;
+                        recompute_row_offsets_from(
+                            &mut self.cached_row_offsets,
+                            &self.cached_row_heights,
+                            vis_next,
+                        );
+                    }
+                }
             }
-        }
-
-        if heights_changed {
-            recompute_row_offsets_from(
-                &mut self.cached_row_offsets,
-                &self.cached_row_heights,
-                start,
-            );
+            SpliceFoldMode::Rebuild => {}
         }
 
         // 4b. Update cached_block_text_stats and cached_text_stats for start..old_end -> start..new_end.
@@ -3069,9 +3579,12 @@ impl OpenDocument {
         self.cached_text_stats.set(total_stats);
         self.cached_source_stats_dirty.set(false);
 
-        // 5. Update structure_rev and prune only removed block IDs.
+        // 5. Update structure_rev, headings_rev, and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
         }
         for id in splice.removed_ids {
             if !self.blocks.contains_id(id) {
@@ -3085,11 +3598,15 @@ impl OpenDocument {
                 self.block_doc_y.remove(&id);
             }
         }
+        if matches!(splice_fold_mode, SpliceFoldMode::Rebuild) {
+            self.rebuild_visible_rows(false);
+        }
     }
 
     pub(crate) fn apply_block_metadata(&mut self, metadata: BlockMetadata) {
         self.blocks.clear_pending_metadata_delta();
         let keys_changed = self.cached_row_keys != metadata.row_keys;
+        let headings_changed = !headings_identity_equal(&self.cached_headings, &metadata.headings);
         self.cached_headings = metadata.headings;
         self.cached_heading_keys = metadata.heading_keys;
         self.cached_row_keys = metadata.row_keys;
@@ -3104,6 +3621,9 @@ impl OpenDocument {
         self.cached_source_stats_dirty.set(false);
         self.cached_source_headings_dirty = false;
         self.source_metadata_debounce_at = None;
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
+        }
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
@@ -3126,6 +3646,7 @@ impl OpenDocument {
             self.rebuild_visible_rows(false);
         } else {
             self.cached_visible_blocks.clear();
+            self.cached_visible_folded_counts.clear();
             self.cached_block_to_visible.clear();
         }
     }
@@ -3159,12 +3680,17 @@ impl OpenDocument {
         self.block_doc_y.clear();
         self.last_prune_canvas_y = None;
         if self.mode.shows_preview() {
-            let row_heights =
-                self.blocks
-                    .all_row_heights_with_layout(scale, prose_width, line_height);
-            self.cached_row_heights = row_heights;
-            recompute_row_offsets_from(&mut self.cached_row_offsets, &self.cached_row_heights, 0);
-            if !self.folded_blocks.is_empty() {
+            if self.folded_blocks.is_empty() {
+                let row_heights =
+                    self.blocks
+                        .all_row_heights_with_layout(scale, prose_width, line_height);
+                self.cached_row_heights = row_heights;
+                recompute_row_offsets_from(
+                    &mut self.cached_row_offsets,
+                    &self.cached_row_heights,
+                    0,
+                );
+            } else {
                 self.rebuild_visible_rows(false);
             }
             self.structure_rev = self.structure_rev.wrapping_add(1);
@@ -3411,6 +3937,7 @@ impl OpenDocument {
                 self.pending_edit_snapshot = None;
                 self.clear_layout_caches();
                 self.block_revs.clear();
+                self.spellcheck.invalidate();
                 self.refresh_block_metadata();
                 self.mark_blocks_modified();
                 self.history.push(history::HistoryEntry {
@@ -4457,6 +4984,7 @@ impl OpenDocument {
         self.cached_preview_snapshot = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.split_scroll_lock = None;
         self.invalidate_source_line_starts();
         match target_mode {
@@ -5019,6 +5547,7 @@ impl OpenDocument {
             let caret = self.edit.focus.min(self.edit.text.len());
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
             self.split_scroll_lock = None;
             self.source_metadata_debounce_at = None;
             self.cached_preview_snapshot = None;
@@ -5060,6 +5589,7 @@ impl OpenDocument {
             self.cached_preview_snapshot = None;
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
             self.split_scroll_lock = None;
             self.cached_block_text_stats.clear();
             self.cached_image_blocks.clear();
@@ -5188,6 +5718,7 @@ impl OpenDocument {
                 self.cached_preview_snapshot = None;
                 self.split_preview_dirty = false;
                 self.split_preview_debounce_at = None;
+                self.split_preview_in_flight = None;
                 self.split_scroll_lock = None;
                 self.source_scroll_origin_y = None;
                 self.edit = TextEdit::new(text);
@@ -5219,6 +5750,7 @@ impl OpenDocument {
                 self.cached_preview_snapshot = None;
                 self.split_preview_dirty = false;
                 self.split_preview_debounce_at = None;
+                self.split_preview_in_flight = None;
                 self.split_scroll_lock = None;
                 self.source_scroll_origin_y = None;
                 self.blocks =
@@ -5342,6 +5874,7 @@ impl OpenDocument {
         self.source_metadata_debounce_at = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.split_scroll_lock = None;
         self.cached_source_headings_dirty = false;
         self.cached_preview_snapshot = None;
@@ -5764,6 +6297,18 @@ impl OpenDocument {
     }
 
     #[inline]
+    pub(crate) fn visible_folded_descendant_count_at(&self, vis_idx: usize) -> usize {
+        if self.folded_blocks.is_empty() {
+            0
+        } else {
+            self.cached_visible_folded_counts
+                .get(vis_idx)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    #[inline]
     pub(crate) fn visible_index_for_block(&self, block_idx: usize) -> Option<usize> {
         if self.folded_blocks.is_empty() {
             (block_idx < self.blocks.len()).then_some(block_idx)
@@ -5802,6 +6347,7 @@ impl OpenDocument {
 
         if self.folded_blocks.is_empty() {
             self.cached_visible_blocks.clear();
+            self.cached_visible_folded_counts.clear();
             self.cached_block_to_visible.clear();
             if self.mode.shows_preview() {
                 self.cached_row_heights =
@@ -5815,6 +6361,7 @@ impl OpenDocument {
             }
         } else {
             let mut visible = Vec::with_capacity(len);
+            let mut visible_folded_counts = Vec::with_capacity(len);
             let mut block_to_vis = vec![None; len];
             let mut idx = 0;
             while idx < len {
@@ -5825,12 +6372,15 @@ impl OpenDocument {
                     && self.folded_blocks.contains(&id)
                     && let Some(range) = self.blocks.fold_range_at(idx)
                 {
+                    visible_folded_counts.push(range.len());
                     idx = range.end;
                 } else {
+                    visible_folded_counts.push(0);
                     idx += 1;
                 }
             }
             self.cached_visible_blocks = visible;
+            self.cached_visible_folded_counts = visible_folded_counts;
             self.cached_block_to_visible = block_to_vis;
 
             if self.mode.shows_preview() {
@@ -9764,6 +10314,7 @@ impl OpenDocument {
         self.cached_source_stats_dirty.set(false);
         self.cached_source_headings_dirty = false;
         self.cached_image_key_index = None;
+        let headings_changed = !headings_identity_equal(&self.cached_headings, &metadata.headings);
         let retired = RetiredReloadData {
             _blocks: old_blocks,
             _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
@@ -9789,6 +10340,9 @@ impl OpenDocument {
         }
         self.refresh_split_heading_offsets();
         self.structure_rev = self.structure_rev.wrapping_add(1);
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
+        }
         retired
     }
 
@@ -9810,6 +10364,7 @@ impl OpenDocument {
         self.collapsed_frontmatter.clear();
         self.folded_blocks.clear();
         self.cached_visible_blocks.clear();
+        self.cached_visible_folded_counts.clear();
         self.cached_block_to_visible.clear();
         self.slash_dismissed_block = None;
         self.slash_selected = 0;
@@ -9817,11 +10372,13 @@ impl OpenDocument {
         self.clear_history();
         self.clear_layout_caches();
         self.block_revs.clear();
+        self.spellcheck.clear_results();
         self.mermaid_preview_debounce.clear();
         self.math_preview_debounce.clear();
         self.source_metadata_debounce_at = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.split_scroll_lock = None;
         self.active_heading = None;
 
@@ -9834,6 +10391,7 @@ impl OpenDocument {
                     self.edit = *edit;
                     self.invalidate_source_line_starts();
                     self.set_cached_text_scale(target_scale);
+                    let had_headings = !self.cached_headings.is_empty();
                     let retired = RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
@@ -9846,6 +10404,9 @@ impl OpenDocument {
                         _row_offsets: std::mem::take(&mut self.cached_row_offsets),
                         _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
                     };
+                    if had_headings {
+                        self.headings_rev = self.headings_rev.wrapping_add(1);
+                    }
                     self.cached_image_key_index = None;
                     self.refresh_block_metadata();
                     self.refresh_split_heading_offsets();
@@ -9863,6 +10424,10 @@ impl OpenDocument {
                     let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                     self.set_cached_text_scale(target_scale);
                     self.cached_image_key_index = None;
+                    let had_headings = !self.cached_headings.is_empty();
+                    if had_headings {
+                        self.headings_rev = self.headings_rev.wrapping_add(1);
+                    }
                     Some(RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
@@ -10375,7 +10940,7 @@ impl OpenDocument {
             return false;
         }
         self.commit_edit_snapshot(block_id, None, false);
-        self.spellcheck.invalidate();
+        self.spellcheck.invalidate_block(block_id);
         true
     }
 
@@ -10399,7 +10964,7 @@ impl OpenDocument {
             Some(tx) => self.commit_source_snapshot_with_coalesce_and_tx(false, tx),
             None => self.commit_source_snapshot_with_coalesce(false),
         }
-        self.spellcheck.invalidate();
+        self.spellcheck.invalidate_source();
         true
     }
 }
