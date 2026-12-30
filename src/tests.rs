@@ -43721,7 +43721,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // 1. Direct external edit on clean tab -> auto-reloads via CheckFreshness.
         std::fs::write(&clean_path, "externally updated clean\n").expect("direct write");
         assert!(
-            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            s.file_watcher
+                .wait_for_event_where(Duration::from_secs(3), |event| {
+                    event.path.file_name() == clean_path.file_name() && event.exists
+                }),
             "watcher should emit debounced event after direct edit"
         );
         assert!(s.apply_file_watcher_events(&mut tx));
@@ -43742,7 +43745,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         std::fs::write(&tmp_path, "atomically replaced dirty\n").expect("write tmp");
         std::fs::rename(&tmp_path, &dirty_path).expect("atomic rename");
         assert!(
-            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            s.file_watcher
+                .wait_for_event_where(Duration::from_secs(3), |event| {
+                    event.path.file_name() == dirty_path.file_name() && event.exists
+                }),
             "watcher should emit debounced event after atomic rename"
         );
         assert!(s.apply_file_watcher_events(&mut tx));
@@ -43783,7 +43789,11 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let _ = s.apply_completed_folder_scans();
         let folder_jobs_after_manual_save = s.folder_scan_worker.jobs_completed();
         assert!(folder_jobs_after_manual_save >= folder_jobs_before_self_save);
-        if s.file_watcher.wait_for_events(Duration::from_secs(2)) {
+        if s.file_watcher
+            .wait_for_event_where(Duration::from_secs(2), |event| {
+                event.path.file_name() == dirty_path.file_name() && event.exists
+            })
+        {
             let _ = s.apply_file_watcher_events(&mut tx);
             s.doc_io_worker.flush();
             let _ = s.apply_completed_document_io(&mut tx);
@@ -43811,7 +43821,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let new_file = dir.path().join("added-externally.md");
         std::fs::write(&new_file, "# New\n").expect("create new file");
         assert!(
-            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            s.file_watcher
+                .wait_for_event_where(Duration::from_secs(3), |event| {
+                    event.path.file_name() == new_file.file_name() && event.exists
+                }),
             "watcher should emit debounced event when a file is created in watched folder root"
         );
         assert!(s.apply_file_watcher_events(&mut tx));
@@ -43828,7 +43841,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // 5. External deletion of a listed file triggers folder tree refresh.
         std::fs::remove_file(&new_file).expect("remove externally created file");
         assert!(
-            s.file_watcher.wait_for_events(Duration::from_secs(3)),
+            s.file_watcher
+                .wait_for_event_where(Duration::from_secs(3), |event| {
+                    event.path.file_name() == new_file.file_name() && !event.exists
+                }),
             "watcher should emit debounced event when a file is removed from watched folder root"
         );
         assert!(s.apply_file_watcher_events(&mut tx));
