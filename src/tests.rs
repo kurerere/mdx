@@ -55274,6 +55274,7 @@ Body after empty sibling.
     }
 
     #[test]
+    #[ignore = "performance benchmark"]
     fn preview_folding_large_folded_document_render_benchmark() {
         use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
         use std::time::Instant;
@@ -56805,6 +56806,7 @@ Second body.
     fn assert_fold_caches_match_fresh_rebuild(doc: &mut OpenDocument, label: &str) {
         let got_folded = doc.folded_blocks.clone();
         let got_visible = doc.cached_visible_blocks.clone();
+        let got_counts = doc.cached_visible_folded_counts.clone();
         let got_b2v = doc.cached_block_to_visible.clone();
         let got_heights = doc.cached_row_heights.clone();
         let got_offsets = doc.cached_row_offsets.clone();
@@ -56818,6 +56820,10 @@ Second body.
         assert_eq!(
             got_visible, doc.cached_visible_blocks,
             "{label}: cached_visible_blocks mismatch"
+        );
+        assert_eq!(
+            got_counts, doc.cached_visible_folded_counts,
+            "{label}: cached_visible_folded_counts mismatch"
         );
         assert_eq!(
             got_b2v, doc.cached_block_to_visible,

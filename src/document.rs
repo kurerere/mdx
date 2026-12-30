@@ -3363,6 +3363,8 @@ impl OpenDocument {
                     }
                     self.cached_visible_blocks
                         .splice(vis_start..vis_old_end, start..new_end);
+                    self.cached_visible_folded_counts
+                        .splice(vis_start..vis_old_end, std::iter::repeat_n(0, new_end - start));
                     for slot in self.cached_block_to_visible[old_end..].iter_mut().flatten() {
                         *slot = (*slot as isize + index_delta) as usize;
                     }
@@ -3439,6 +3441,10 @@ impl OpenDocument {
             }
             SpliceFoldMode::CleanlyHidden => {
                 if !same_len {
+                    let enc_vis = self.visible_index_or_ancestor(start);
+                    if let Some(count) = self.cached_visible_folded_counts.get_mut(enc_vis) {
+                        *count = (*count as isize + index_delta) as usize;
+                    }
                     let vis_after = self.cached_visible_blocks.partition_point(|&b| b < old_end);
                     for b_idx in &mut self.cached_visible_blocks[vis_after..] {
                         *b_idx = (*b_idx as isize + index_delta) as usize;
