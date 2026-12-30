@@ -3796,6 +3796,24 @@ impl State {
         });
     }
 
+    pub(crate) fn capture_overlay_focus(&mut self, kind: OverlayKind, tx: &Tx) {
+        let keyboard_triggered = tx.by_keys() || tx.focus_visible();
+        let prior = tx
+            .focused()
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                (
+                    k.to_owned(),
+                    keyboard_triggered && !Self::is_text_input_focus_key(k),
+                )
+            })
+            .or_else(|| self.current_find_replace_editor_focus())
+            .or_else(|| self.fallback_focus_target());
+        if let Some((key, keyboard)) = prior {
+            self.push_overlay_focus(kind, key, keyboard);
+        }
+    }
+
     pub(crate) fn remove_overlay_focus(&mut self, kind: OverlayKind) -> Option<OverlayFocusEntry> {
         let idx = self
             .overlay_focus_stack
@@ -3875,6 +3893,79 @@ impl State {
         }
         if key == "update-indicator" {
             return !matches!(self.updater.phase, updater::UpdatePhase::Idle);
+        }
+        if matches!(
+            key,
+            "notice-review-changes"
+                | "notice-reload"
+                | "notice-save-as"
+                | "notice-retry-reload"
+                | "notice-dismiss"
+        ) {
+            return self.active_document().is_some_and(|doc| {
+                matches!(
+                    (key, doc.notice.as_ref()),
+                    (
+                        "notice-review-changes" | "notice-reload",
+                        Some(DocumentNotice::ExternalChange { .. }),
+                    ) | (
+                        "notice-save-as",
+                        Some(
+                            DocumentNotice::ExternalChange { .. }
+                                | DocumentNotice::DetachedDuplicate { .. },
+                        ),
+                    ) | ("notice-retry-reload", Some(DocumentNotice::ReloadSkipped))
+                        | ("notice-dismiss", Some(_))
+                )
+            });
+        }
+        if key == "link-rewrite-notice-undo" {
+            return self.link_rewrite_notice.as_ref().is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    crate::link_rewrite::LinkRewriteNoticeKind::Completed { can_undo: true }
+                )
+            });
+        }
+        if key == "link-rewrite-notice-close" {
+            return self.link_rewrite_notice.is_some();
+        }
+        if key == "open-button" {
+            return self.active_document().is_none();
+        }
+        if key == "recent-files-clear" {
+            return self.active_document().is_none() && !self.recent.is_empty();
+        }
+        if key == "recent-folders-clear" {
+            return self.active_document().is_none() && !self.recent_folders.is_empty();
+        }
+        if let Some(rest) = key.strip_prefix("recent-folder-remove-") {
+            return self.active_document().is_none()
+                && rest
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|idx| idx < self.recent_folders.len());
+        }
+        if let Some(rest) = key.strip_prefix("recent-folder-") {
+            return self.active_document().is_none()
+                && rest
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|idx| idx < self.recent_folders.len());
+        }
+        if let Some(rest) = key.strip_prefix("recent-remove-") {
+            return self.active_document().is_none()
+                && rest
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|idx| idx < self.recent.len());
+        }
+        if let Some(rest) = key.strip_prefix("recent-") {
+            return self.active_document().is_none()
+                && rest
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|idx| idx < self.recent.len());
         }
         if let Some(rest) = key.strip_prefix("t-") {
             return rest
@@ -4087,6 +4178,66 @@ impl State {
         if let Some((key, keyboard)) = candidate {
             self.focus_validated_target(key, keyboard, tx);
         }
+    }
+
+    pub(crate) fn restore_focus_after_banner_dismiss(&mut self, tx: &mut Tx) {
+        let keyboard = tx.by_keys() || tx.focus_visible();
+        if let Some((target, default_kb)) = self.fallback_focus_target() {
+            self.focus_validated_target(target, keyboard && default_kb, tx);
+        }
+    }
+
+    pub(crate) fn dismiss_document_notice(
+        &mut self,
+        tab_id: u64,
+        dismissed_fingerprint: Option<ContentFingerprint>,
+        tx: &mut Tx,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+            && let Some(doc) = tab.as_document_mut()
+        {
+            if let Some(fp) = dismissed_fingerprint {
+                doc.dismissed_external_fingerprint = Some(fp);
+            }
+            doc.notice = None;
+        }
+        self.restore_focus_after_banner_dismiss(tx);
+    }
+
+    pub(crate) fn dismiss_link_rewrite_notice(&mut self, tx: &mut Tx) {
+        self.link_rewrite_notice = None;
+        self.restore_focus_after_banner_dismiss(tx);
+    }
+
+    pub(crate) fn restore_focus_after_recent_change(
+        &mut self,
+        removed_from_files: bool,
+        removed_idx: Option<usize>,
+        tx: &mut Tx,
+    ) {
+        let keyboard = tx.by_keys() || tx.focus_visible();
+        let target = if removed_from_files {
+            if let Some(idx) = removed_idx
+                && !self.recent.is_empty()
+            {
+                let next_idx = idx.min(self.recent.len() - 1);
+                format!("recent-{next_idx}")
+            } else if !self.recent_folders.is_empty() {
+                "recent-folder-0".to_owned()
+            } else {
+                "open-button".to_owned()
+            }
+        } else if let Some(idx) = removed_idx
+            && !self.recent_folders.is_empty()
+        {
+            let next_idx = idx.min(self.recent_folders.len() - 1);
+            format!("recent-folder-{next_idx}")
+        } else if !self.recent.is_empty() {
+            "recent-0".to_owned()
+        } else {
+            "open-button".to_owned()
+        };
+        self.focus_validated_target(target, keyboard, tx);
     }
 
     fn current_find_replace_editor_focus(&self) -> Option<(String, bool)> {
@@ -5027,6 +5178,15 @@ impl State {
         self.unsaved_confirm = Some(action);
     }
 
+    pub(crate) fn open_unsaved_confirm_with_focus(
+        &mut self,
+        action: UnsavedConfirmAction,
+        tx: &Tx,
+    ) {
+        self.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        self.open_unsaved_confirm(action);
+    }
+
     pub(crate) fn open_save_conflict(&mut self, conflict: SaveConflictDialogState) {
         self.command_palette = None;
         self.clear_overlay_focus(OverlayKind::CommandPalette);
@@ -5104,7 +5264,6 @@ impl State {
         let Some(conflict) = self.save_conflict.take() else {
             return;
         };
-        self.clear_overlay_focus(OverlayKind::SaveConflict);
         if let Some(job_id) =
             enqueue_document_save_for_tab_with_options(self, conflict.tab_id, conflict.path, true)
         {
@@ -5115,22 +5274,23 @@ impl State {
         } else {
             self.clear_paused_pending_after_save();
         }
+        self.restore_overlay_focus(OverlayKind::SaveConflict, None, tx);
     }
 
     pub(crate) fn resolve_save_conflict_reload(&mut self, tx: &mut Tx) {
         let Some(conflict) = self.save_conflict.take() else {
             return;
         };
-        self.clear_overlay_focus(OverlayKind::SaveConflict);
         self.clear_paused_pending_after_save();
         reload_tab_from_disk_force(self, conflict.tab_id, tx);
+        self.restore_overlay_focus(OverlayKind::SaveConflict, None, tx);
     }
 
     pub(crate) fn resolve_save_conflict_save_as(&mut self, tx: &mut Tx) {
         let Some(conflict) = self.save_conflict.take() else {
             return;
         };
-        self.clear_overlay_focus(OverlayKind::SaveConflict);
+        self.restore_overlay_focus(OverlayKind::SaveConflict, None, tx);
         self.resume_paused_pending_after_save_for_save_as();
         request_save_as_for_tab(self, conflict.tab_id, tx);
     }
@@ -6812,6 +6972,9 @@ impl State {
                                 s.push_error(err);
                             }
                         } else if s.save_conflict.is_none() {
+                            if !s.has_overlay_focus(OverlayKind::SaveConflict) {
+                                s.capture_overlay_focus(OverlayKind::SaveConflict, tx);
+                            }
                             let precomputed = diff.unwrap_or_else(|| SaveConflictDiff {
                                 fallback: Some(SaveConflictDiffFallback::Unreadable),
                                 ..SaveConflictDiff::default()
@@ -8828,64 +8991,74 @@ impl State {
             .collect()
     }
 
-    pub(crate) fn request_close_tab_by_id(&mut self, id: &str) {
+    pub(crate) fn request_close_tab_by_id(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseTab(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tab_by_id(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_other_tabs(&mut self, id: &str) {
+    pub(crate) fn request_close_other_tabs(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseOtherTabs(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_other_tabs(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) {
+    pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseTabsToLeft(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_left(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) {
+    pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
-            return;
+            return false;
         };
         let action = UnsavedConfirmAction::CloseTabsToRight(tab_id);
         self.reconcile_dirty_flags_for(action);
         if self.dirty_tabs_for(action).is_empty() {
             self.close_tabs_to_right(id);
+            false
         } else {
             self.open_unsaved_confirm(action);
+            true
         }
     }
 
-    pub(crate) fn request_close_active_tab(&mut self) -> bool {
+    pub(crate) fn request_close_active_tab(&mut self, tx: &Tx) -> bool {
         if self.tabs.len() == 1 && self.tabs[0].is_empty() {
             return false;
         }
         let id = self.active_tab().key_id();
-        self.request_close_tab_by_id(&id);
+        if self.request_close_tab_by_id(&id) {
+            self.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
+        }
         true
     }
 
@@ -9104,29 +9277,35 @@ impl State {
         }
     }
 
-    pub(crate) fn remove_recent_file(&mut self, path: &Path) {
+    pub(crate) fn remove_recent_file_with_focus(&mut self, path: &Path, tx: &mut Tx) {
+        let removed_idx = self.recent.iter().position(|p| p == path);
         if prune_recent_path(&mut self.recent, path) {
             self.persist_config();
+            self.restore_focus_after_recent_change(true, removed_idx, tx);
         }
     }
 
-    pub(crate) fn clear_recent_files(&mut self) {
+    pub(crate) fn clear_recent_files_with_focus(&mut self, tx: &mut Tx) {
         if !self.recent.is_empty() {
             self.recent.clear();
             self.persist_config();
+            self.restore_focus_after_recent_change(true, None, tx);
         }
     }
 
-    pub(crate) fn remove_recent_folder(&mut self, path: &Path) {
+    pub(crate) fn remove_recent_folder_with_focus(&mut self, path: &Path, tx: &mut Tx) {
+        let removed_idx = self.recent_folders.iter().position(|p| p == path);
         if prune_recent_path(&mut self.recent_folders, path) {
             self.persist_config();
+            self.restore_focus_after_recent_change(false, removed_idx, tx);
         }
     }
 
-    pub(crate) fn clear_recent_folders(&mut self) {
+    pub(crate) fn clear_recent_folders_with_focus(&mut self, tx: &mut Tx) {
         if !self.recent_folders.is_empty() {
             self.recent_folders.clear();
             self.persist_config();
+            self.restore_focus_after_recent_change(false, None, tx);
         }
     }
 
@@ -9334,6 +9513,7 @@ impl State {
                 .expanded_tags
                 .insert(normalized_tag.to_owned());
         }
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn toggle_tag_sort_order(&mut self) {
@@ -9341,6 +9521,7 @@ impl State {
             crate::wikilink::TagSortOrder::NameAsc => crate::wikilink::TagSortOrder::CountDesc,
             crate::wikilink::TagSortOrder::CountDesc => crate::wikilink::TagSortOrder::NameAsc,
         };
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn search_by_tag(&mut self, display_tag: &str, tx: &mut Tx) {
@@ -9402,9 +9583,16 @@ impl State {
                 if s.folder_tree.link_index.loading {
                     s.enqueue_link_index_full_scan();
                 } else if s.folder_tree.link_index.loaded {
-                    s.folder_tree
+                    let pruned = s
+                        .folder_tree
                         .link_index
                         .prune_deleted_path(path, path_canonical);
+                    if pruned
+                        && s.folder_tree.link_index.tag_tree.is_empty()
+                        && !s.folder_tree.flat_tag_rows.is_empty()
+                    {
+                        s.folder_tree.rebuild_flat_tag_rows();
+                    }
                     if let Some(root) = s.folder_tree.link_index.root.clone() {
                         s.link_index_worker.prune_deleted_path(
                             &win_key,
@@ -9851,7 +10039,7 @@ impl State {
                         continue;
                     }
                     let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_full_scan_retiring(
+                        let (applied, retired) = s.folder_tree.link_index.apply_full_scan_retiring(
                             root,
                             root_canonical,
                             index_gen,
@@ -9862,7 +10050,11 @@ impl State {
                             tag_tree,
                             total_unique_tags,
                             truncated,
-                        )
+                        );
+                        if applied {
+                            s.folder_tree.rebuild_flat_tag_rows();
+                        }
+                        (applied, retired)
                     });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -9889,17 +10081,22 @@ impl State {
                     }
                     let (applied, retired, needs_full_scan) =
                         self.with_window_slot(&window_key, |s| {
-                            s.folder_tree.link_index.apply_file_refresh_retiring(
-                                &root,
-                                index_gen,
-                                note,
-                                removed_path,
-                                removed_canonical,
-                                links,
-                                backlinks,
-                                tags,
-                                tag_tree,
-                            )
+                            let (applied, retired, needs_full_scan) =
+                                s.folder_tree.link_index.apply_file_refresh_retiring(
+                                    &root,
+                                    index_gen,
+                                    note,
+                                    removed_path,
+                                    removed_canonical,
+                                    links,
+                                    backlinks,
+                                    tags,
+                                    tag_tree,
+                                );
+                            if applied {
+                                s.folder_tree.rebuild_flat_tag_rows();
+                            }
+                            (applied, retired, needs_full_scan)
                         });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -9926,9 +10123,14 @@ impl State {
                     }
                     let (applied, retired, needs_full_scan) =
                         self.with_window_slot(&window_key, |s| {
-                            s.folder_tree
+                            let (applied, retired, needs_full_scan) = s
+                                .folder_tree
                                 .link_index
-                                .apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree)
+                                .apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree);
+                            if applied {
+                                s.folder_tree.rebuild_flat_tag_rows();
+                            }
+                            (applied, retired, needs_full_scan)
                         });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -12265,23 +12467,29 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
     match action {
         UnsavedConfirmAction::CloseTab(id) => {
             s.close_tab_by_id(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseOtherTabs(id) => {
             s.close_other_tabs(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseTabsToLeft(id) => {
             s.close_tabs_to_left(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseTabsToRight(id) => {
             s.close_tabs_to_right(&id.to_string());
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseWindow => {
+            s.clear_overlay_focus(OverlayKind::UnsavedConfirm);
             s.persist_config();
             tx.close_window();
         }
         UnsavedConfirmAction::QuitApp => {
             s.unsaved_confirm = None;
             s.pending_after_save = None;
+            s.clear_overlay_focus(OverlayKind::UnsavedConfirm);
             s.persist_config();
             tx.quit();
         }
@@ -12293,6 +12501,7 @@ pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAc
         }
         UnsavedConfirmAction::ReloadTab(id) => {
             reload_tab_from_disk_force(s, id, tx);
+            s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
     }
 }
@@ -12389,6 +12598,7 @@ pub(crate) fn request_conflict_diff_for_tab(s: &mut State, tab_id: u64, tx: &mut
     }) else {
         return false;
     };
+    s.capture_overlay_focus(OverlayKind::SaveConflict, tx);
     s.doc_io_worker.enqueue(DocumentIoJob::ComputeConflictDiff {
         tab_id,
         path,
@@ -12426,7 +12636,7 @@ pub(crate) fn request_reload_tab(s: &mut State, tab_id: u64, tx: &mut Tx) -> boo
         return false;
     };
     if doc.is_dirty() {
-        s.open_unsaved_confirm(UnsavedConfirmAction::ReloadTab(tab_id));
+        s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::ReloadTab(tab_id), tx);
         return true;
     }
     reload_tab_from_disk_force(s, tab_id, tx);
@@ -12500,10 +12710,10 @@ pub(crate) fn continue_pending_save_and_close(
     }
 }
 
-pub(crate) fn handle_close_request(s: &mut State, _tx: &mut Tx) -> CloseResponse {
+pub(crate) fn handle_close_request(s: &mut State, tx: &mut Tx) -> CloseResponse {
     s.reconcile_dirty_flags_for(UnsavedConfirmAction::CloseWindow);
     if s.has_unsaved_documents() {
-        s.open_unsaved_confirm(UnsavedConfirmAction::CloseWindow);
+        s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::CloseWindow, tx);
         CloseResponse::Defer
     } else {
         s.persist_config();
@@ -12516,11 +12726,12 @@ pub(crate) fn handle_quit_request(s: &mut State, tx: &mut Tx) -> QuitResponse {
     if !s.dirty_tabs_for(UnsavedConfirmAction::QuitApp).is_empty() {
         let current_key = s.loaded_window.clone();
         if s.is_window_open(&current_key) {
-            s.open_unsaved_confirm(UnsavedConfirmAction::QuitApp);
+            s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::QuitApp, tx);
         } else {
             let target = s.most_recent_open_window().unwrap_or(current_key);
+            let tx_ref: &Tx = tx;
             s.with_window_slot(&target, |s| {
-                s.open_unsaved_confirm(UnsavedConfirmAction::QuitApp);
+                s.open_unsaved_confirm_with_focus(UnsavedConfirmAction::QuitApp, tx_ref);
             });
             s.note_window_focus(&target);
             tx.focus_window(target);

@@ -193,7 +193,7 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             s.new_empty_tab();
             true
         }
-        ShortcutAction::CloseTab => s.request_close_active_tab(),
+        ShortcutAction::CloseTab => s.request_close_active_tab(tx),
         ShortcutAction::ToggleMode => {
             if s.active_document().is_some() {
                 toggle_document_mode(s, tx);
