@@ -1209,20 +1209,6 @@ fn is_valid_svg_aria_label(val: &str) -> bool {
     !val.is_empty() && val.chars().all(|c| !c.is_control())
 }
 
-fn is_valid_svg_id_token(token: &str) -> bool {
-    let mut chars = token.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
-}
-
-fn is_valid_svg_id_list(val: &str) -> bool {
-    let mut tokens = val.split_ascii_whitespace();
-    tokens.next().is_some_and(is_valid_svg_id_token) && tokens.all(is_valid_svg_id_token)
-}
-
 fn validate_svg_attr(tag: &str, name: &str, raw_value: &str) -> Option<String> {
     let decoded = decode_basic_xml_entities(raw_value);
     let value = decoded.trim();
@@ -1246,7 +1232,6 @@ fn validate_svg_attr(tag: &str, name: &str, raw_value: &str) -> Option<String> {
         ("svg", "viewBox") => is_valid_svg_viewbox(value),
         ("svg", "role") => matches!(value, "img" | "graphics-document"),
         ("svg", "aria-label") => is_valid_svg_aria_label(value),
-        ("svg", "aria-labelledby") => is_valid_svg_id_list(value),
         ("g", "transform") => is_valid_svg_transform(value),
         ("path", "d") => is_valid_svg_path_d(value),
         ("path" | "rect", "fill" | "stroke") => is_valid_svg_color(value),
@@ -4697,7 +4682,7 @@ mod tests {
         let cleaned = sanitize_mermaid_svg(valid_svg).expect("accessible svg should sanitize");
         assert!(cleaned.contains("role=\"img\""));
         assert!(cleaned.contains("aria-label=\"Flow &amp; Overview\""));
-        assert!(cleaned.contains("aria-labelledby=\"diag_title diag-desc\""));
+        assert!(!cleaned.contains("aria-labelledby="));
         assert!(cleaned.contains("<title>System &lt;Flow&gt;</title>"));
         assert!(cleaned.contains("<desc>Shows steps</desc>"));
         assert!(!cleaned.contains("onclick"));
