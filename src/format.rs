@@ -1844,6 +1844,15 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     };
 
     let max_overlay_w = (win_w - 32.0).max(180.0);
+    let link_max_w = (win_w - crate::ui::scaled_width(k, 80.0) - 16.0)
+        .max(180.0)
+        .min(max_overlay_w);
+    let link_controls_stacked = link_input_w < crate::ui::scaled_width(k, 210.0) - 0.01;
+    let link_field_w = if link_controls_stacked {
+        (link_max_w - 12.0).max(160.0)
+    } else {
+        link_input_w
+    };
     let mut link_hint_visible = false;
 
     if let Some(lp) = &doc.link_popover {
@@ -1853,7 +1862,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 .single_line()
                 .key("link-url-input")
                 .label(t.link_url)
-                .w(link_input_w),
+                .w(link_field_w),
             k,
             26.0,
             3.0,
@@ -1960,12 +1969,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let mut controls_row = row()
-            .gap(6.0)
-            .center_y()
-            .child(url_field)
-            .child(apply_btn)
-            .child(open_btn);
+        let mut action_items = vec![apply_btn, open_btn];
 
         if lp.has_existing_link {
             let remove_btn = crate::ui::accessible_button(
@@ -1990,12 +1994,31 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     }
                 },
             );
-            controls_row = controls_row.child(remove_btn);
+            action_items.push(remove_btn);
         }
+
+        let controls_row = if link_controls_stacked {
+            let mut actions = row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .min_w(0.0)
+                .max_w(link_field_w);
+            for item in action_items {
+                actions = actions.child(item);
+            }
+            col().gap(6.0).child(url_field).child(actions)
+        } else {
+            let mut row = row().gap(6.0).center_y().child(url_field);
+            for item in action_items {
+                row = row.child(item);
+            }
+            row
+        };
 
         let mut pop_card = col()
             .key("link-popover")
-            .max_w(max_overlay_w)
+            .max_w(link_max_w)
             .padding(6.0)
             .gap(4.0)
             .radius(10.0)
@@ -2007,8 +2030,8 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         {
             link_hint_visible = true;
             let hint_msg = crate::i18n::link_target_error_message(s.appearance.language, &err);
-            let hint_max_w = (link_input_w + crate::ui::scaled_width(k, 160.0))
-                .min((max_overlay_w - 12.0).max(160.0));
+            let hint_max_w = (link_field_w + crate::ui::scaled_width(k, 160.0))
+                .min((link_max_w - 12.0).max(160.0));
             pop_card = pop_card.child(crate::ui::status_region(
                 row()
                     .key("link-url-hint")
@@ -2040,7 +2063,12 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             crate::ui::scaled_width(k, if rich_kind.is_some() { 230.0 } else { 180.0 })
                 .min(max_overlay_w);
         let est_w = if doc.link_popover.is_some() {
-            bar_w.max((link_input_w + crate::ui::scaled_width(k, 194.0)).min(max_overlay_w))
+            let popover_w = if link_controls_stacked {
+                link_max_w
+            } else {
+                (link_input_w + crate::ui::scaled_width(k, 194.0)).min(link_max_w)
+            };
+            bar_w.max(popover_w)
         } else {
             bar_w
         };
@@ -2052,7 +2080,12 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             } else {
                 0.0
             };
-            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0 + hint_h
+            let extra_row = if link_controls_stacked {
+                crate::ui::scaled_height(k, 26.0) + 6.0
+            } else {
+                0.0
+            };
+            bar_h + 6.0 + crate::ui::scaled_height(k, 26.0) + 14.0 + extra_row + hint_h
         } else {
             bar_h
         };
