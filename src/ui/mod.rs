@@ -351,6 +351,12 @@ pub(crate) enum SplitFallbackKind {
     DualPaneCollapse,
 }
 
+fn dual_pane_collapse_notice_height(pane_w: f32, sidebar_open: bool, k: &Kit) -> f32 {
+    let stack_actions = pane_w < 460.0 || (sidebar_open && pane_w < 520.0);
+    let base_h = if stack_actions { 76.0 } else { 52.0 };
+    scaled_height(k, base_h)
+}
+
 pub(crate) fn split_fallback_notice(
     kind: SplitFallbackKind,
     sidebar_open: bool,
@@ -1007,6 +1013,10 @@ fn dual_pane_header(
             .gap(8.0)
             .center()
             .fill(bg)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.focus_pane(pane);
+            })
             .child(focus_btn),
         k,
         DUAL_PANE_HEADER_HEIGHT,
@@ -1335,7 +1345,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             ))
     } else if dual_pane_configured {
         let focused_tab = s.active_tab();
-        let pane_content_h = (height - dual_header_h).max(160.0);
+        let notice_h = dual_pane_collapse_notice_height(pane_w, s.sidebar_open, k);
+        let pane_content_h = (height - dual_header_h - notice_h).max(160.0);
         let pad_left = if s.sidebar_open { 12.0 } else { 48.0 };
         dual_pane_slot_view(
             s,
