@@ -4707,7 +4707,7 @@ pub(crate) fn markdown_document_with_options(
                 let foldable_here = doc.blocks.is_foldable_at(idx);
                 let folded_here = foldable_here && doc.is_block_folded(block_id);
                 let folded_count_here = if folded_here {
-                    doc.blocks.folded_descendant_count_at(idx)
+                    doc.visible_folded_descendant_count_at(vis_idx)
                 } else {
                     0
                 };
@@ -6005,6 +6005,9 @@ pub(crate) fn preview_content_with_options(
                             let mut synced_split = false;
                             let active_prose_width = s.appearance.prose_width;
                             let active_line_height = s.appearance.line_height;
+                            let spellcheck_enabled = s.spellcheck_enabled;
+                            let spellcheck_epoch = s.spellcheck_settings_epoch;
+                            let mut schedule_spellcheck_wake = false;
                             let changed = s.document_by_tab_id_mut(tab_id).is_some_and(|doc| {
                                 let scale_changed = doc.sync_layout_metrics(
                                     preview_text_scale,
@@ -6019,6 +6022,18 @@ pub(crate) fn preview_content_with_options(
                                         synced_split = doc.sync_source_scroll_from_preview(now, tx);
                                     }
                                 }
+                                if spellcheck_enabled
+                                    && (scale_changed || y_changed)
+                                    && doc.mode.shows_preview()
+                                {
+                                    let vis_range = doc.preview_spellcheck_vis_range(viewport_h);
+                                    if doc.has_dirty_preview_spellcheck_blocks(
+                                        vis_range,
+                                        spellcheck_epoch,
+                                    ) {
+                                        schedule_spellcheck_wake = true;
+                                    }
+                                }
                                 if scale_changed || y_changed {
                                     let table_window_changed = doc.sync_table_windows_from_scroll(
                                         viewport_h,
@@ -6031,6 +6046,11 @@ pub(crate) fn preview_content_with_options(
                                     false
                                 }
                             });
+                            if schedule_spellcheck_wake {
+                                tx.wake_after(std::time::Duration::from_secs_f64(
+                                    crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS,
+                                ));
+                            }
                             if !changed && !synced_split {
                                 tx.live_only();
                             }

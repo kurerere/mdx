@@ -47679,6 +47679,303 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         );
     }
 
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn benchmark_tags_sidebar_typing_frames_1000_tags_5000_notes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let active_path = root.join("Active.md");
+        std::fs::write(&active_path, "# Active Note\n\nTyping benchmark.\n").unwrap();
+        let active_canon =
+            std::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+
+        let mut notes = Vec::with_capacity(5_000);
+        let mut file_tags = std::collections::HashMap::with_capacity(5_000);
+        for i in 0..5_000usize {
+            let rel = format!("notes/note-{i:04}.md");
+            let path = root.join(&rel);
+            let canon = path.clone();
+            let stem = format!("note-{i:04}");
+            let rel_stem = format!("notes/{stem}");
+            notes.push(crate::wikilink::WorkspaceNote {
+                path,
+                canonical_path: canon.clone(),
+                relative_path: rel.clone(),
+                stem: stem.clone(),
+                relative_stem: rel_stem.clone(),
+                stem_lower: stem,
+                relative_stem_lower: rel_stem,
+                relative_path_lower: rel,
+            });
+            let tag_idx = i % 1_000;
+            let group = tag_idx / 10;
+            let leaf = tag_idx % 10;
+            let (norm, disp) = if leaf == 0 {
+                (format!("topic-{group:03}"), format!("Topic-{group:03}"))
+            } else {
+                (
+                    format!("topic-{group:03}/sub-{leaf}"),
+                    format!("Topic-{group:03}/Sub-{leaf}"),
+                )
+            };
+            file_tags.insert(
+                canon,
+                vec![crate::wikilink::TagOccurrence {
+                    normalized: norm,
+                    display: disp,
+                    line_number: 1,
+                    byte_offset: 0,
+                    byte_end: 16,
+                    snippet: format!("Tag occurrence in note {i:04}"),
+                }],
+            );
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.link_index.root = Some(root.clone());
+            s.folder_tree.link_index.loaded = true;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.rev = 1;
+            s.folder_tree.link_index.notes = notes;
+            s.folder_tree.link_index.file_tags = file_tags;
+            s.folder_tree.link_index.rebuild_tags();
+            s.folder_tree.rebuild_flat_tag_rows();
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file_with_canonical_path(
+                    "# Active Note\n\nTyping benchmark.\n".to_owned(),
+                    active_path.clone(),
+                    Some(active_canon.clone()),
+                    1.0,
+                ),
+            )];
+            s.active = 0;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Tags;
+        });
+        assert_eq!(rt.state.folder_tree.link_index.total_unique_tags, 1_000);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let frames = 30usize;
+        let start = std::time::Instant::now();
+        for step in 0..frames {
+            rt.update(|s, _| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.edit.insert(if step % 2 == 0 { "a" } else { " " });
+                }
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let elapsed = start.elapsed();
+        let per_frame_ms = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+        eprintln!(
+            "tags_sidebar_typing_frames_1000_tags_5000_notes: {frames} frames in {:.2} ms ({per_frame_ms:.3} ms/frame)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn tags_panel_virtualizes_large_tree_and_memos_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let active_path = root.join("Active.md");
+        std::fs::write(&active_path, "# Active\n\nBody.\n").unwrap();
+        let active_canon =
+            std::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+
+        let mut notes = Vec::with_capacity(550);
+        let mut file_tags = std::collections::HashMap::with_capacity(550);
+        // Create 520 root tags; tag-000 has a nested child + direct notes, and tag-519 has
+        // 4 notes so CountDesc brings it to the top.
+        for i in 0..520usize {
+            let rel = format!("note-{i:03}.md");
+            let path = root.join(&rel);
+            let canon = path.clone();
+            let stem = format!("note-{i:03}");
+            notes.push(crate::wikilink::WorkspaceNote {
+                path,
+                canonical_path: canon.clone(),
+                relative_path: rel.clone(),
+                stem: stem.clone(),
+                relative_stem: stem.clone(),
+                stem_lower: stem.clone(),
+                relative_stem_lower: stem,
+                relative_path_lower: rel,
+            });
+            let mut tags = vec![crate::wikilink::TagOccurrence {
+                normalized: format!("tag-{i:03}"),
+                display: format!("Tag-{i:03}"),
+                line_number: 1,
+                byte_offset: 0,
+                byte_end: 8,
+                snippet: format!("Snippet for tag-{i:03}"),
+            }];
+            if i == 0 {
+                tags.push(crate::wikilink::TagOccurrence {
+                    normalized: "tag-000/child".to_owned(),
+                    display: "Tag-000/Child".to_owned(),
+                    line_number: 2,
+                    byte_offset: 10,
+                    byte_end: 24,
+                    snippet: "Nested child snippet".to_owned(),
+                });
+            }
+            file_tags.insert(canon, tags);
+        }
+        // Add 3 extra notes tagged with `tag-519` so it sorts first under CountDesc.
+        for extra in 0..3usize {
+            let rel = format!("popular-{extra}.md");
+            let path = root.join(&rel);
+            let canon = path.clone();
+            let stem = format!("popular-{extra}");
+            notes.push(crate::wikilink::WorkspaceNote {
+                path,
+                canonical_path: canon.clone(),
+                relative_path: rel.clone(),
+                stem: stem.clone(),
+                relative_stem: stem.clone(),
+                stem_lower: stem.clone(),
+                relative_stem_lower: stem,
+                relative_path_lower: rel,
+            });
+            file_tags.insert(
+                canon,
+                vec![crate::wikilink::TagOccurrence {
+                    normalized: "tag-519".to_owned(),
+                    display: "Tag-519".to_owned(),
+                    line_number: 1,
+                    byte_offset: 0,
+                    byte_end: 8,
+                    snippet: format!("Popular snippet #{extra}"),
+                }],
+            );
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            s.folder_tree.root = Some(root.clone());
+            s.folder_tree.link_index.root = Some(root.clone());
+            s.folder_tree.link_index.loaded = true;
+            s.folder_tree.link_index.loading = false;
+            s.folder_tree.link_index.rev = 1;
+            s.folder_tree.link_index.notes = notes;
+            s.folder_tree.link_index.file_tags = file_tags;
+            s.folder_tree.link_index.rebuild_tags();
+            s.folder_tree.rebuild_flat_tag_rows();
+            s.tabs = vec![Tab::document(
+                1,
+                OpenDocument::file_with_canonical_path(
+                    "# Active\n\nBody.\n".to_owned(),
+                    active_path.clone(),
+                    Some(active_canon.clone()),
+                    1.0,
+                ),
+            )];
+            s.active = 0;
+            s.sidebar_open = true;
+            s.sidebar_mode = crate::folder_tree::SidebarMode::Tags;
+        });
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Virtualizes 520+ tags so only visible + overscan rows mount.
+        let mounted_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("tag-row-")))
+            .count();
+        assert!(
+            mounted_rows > 0 && mounted_rows < 500,
+            "tags panel should virtualize 520 tags, got {mounted_rows}"
+        );
+        assert!(rt.find("tag-row-tag-000").is_some());
+        assert!(rt.find("tag-search-tag-000").is_some());
+        assert!(rt.find("tags-count").is_some());
+
+        // 2. Unrelated editing frames rebuild zero tag rows.
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            if let Some(doc) = s.active_document_mut() {
+                doc.edit.insert("\nMore prose.\n");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let edit_rebuilds = tags_panel_rebuild_count();
+        assert_eq!(
+            edit_rebuilds, 0,
+            "unrelated editing frame should rebuild 0 tag rows, got {edit_rebuilds}"
+        );
+
+        // 3. Expanding a tag rebuilds only visible rows and shows child tag + direct note.
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            s.toggle_tag_expanded("tag-000");
+        });
+        rt.frame(1.0 / 60.0);
+        let expand_rebuilds = tags_panel_rebuild_count();
+        assert!(
+            expand_rebuilds > 0 && expand_rebuilds < 500,
+            "toggling tag expansion should rebuild only visible rows, got {expand_rebuilds}"
+        );
+        assert!(rt.find("tag-row-tag-000--child").is_some());
+        assert!(rt.find("tag-note-tag-000-0").is_some());
+
+        // 4. Toggling sort order to CountDesc rebuilds only visible rows and promotes `tag-519`.
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            s.toggle_tag_sort_order();
+        });
+        rt.frame(1.0 / 60.0);
+        let sort_rebuilds = tags_panel_rebuild_count();
+        assert!(
+            sort_rebuilds > 0 && sort_rebuilds < 500,
+            "toggling tag sort order should rebuild only visible rows, got {sort_rebuilds}"
+        );
+        assert!(
+            rt.find("tag-row-tag-519").is_some(),
+            "expected highest-count tag-519 to appear at top under CountDesc"
+        );
+
+        // 5. Removing an expanded tag during a link_index refresh drops stale rows cleanly
+        // and rebuilds only visible rows.
+        rt.update(|s, _| {
+            s.toggle_tag_sort_order(); // back to NameAsc so tag-000 is at top
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.folder_tree.expanded_tags.contains("tag-000"));
+        assert!(rt.find("tag-row-tag-000").is_some());
+
+        reset_tags_panel_rebuild_count();
+        rt.update(|s, _| {
+            let note0 = root.join("note-000.md");
+            s.folder_tree.link_index.file_tags.remove(&note0);
+            s.folder_tree.link_index.rev = s.folder_tree.link_index.rev.wrapping_add(1);
+            s.folder_tree.link_index.rebuild_tags();
+            s.folder_tree.rebuild_flat_tag_rows();
+        });
+        rt.frame(1.0 / 60.0);
+        let refresh_rebuilds = tags_panel_rebuild_count();
+        assert!(
+            refresh_rebuilds > 0 && refresh_rebuilds < 500,
+            "link_index refresh should rebuild only visible rows, got {refresh_rebuilds}"
+        );
+        assert!(
+            rt.find("tag-row-tag-000").is_none(),
+            "removed expanded tag-000 should not render stale rows"
+        );
+        assert!(
+            rt.find("tag-note-tag-000-0").is_none(),
+            "removed expanded tag-000 note should not render stale rows"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wikilink_open_link_rejects_symlink_escape_without_creating_external_files() {
@@ -50327,6 +50624,447 @@ let badident = wrngfn();
         assert!(!open_document(&rt.state).spellcheck.source_errors.is_empty());
         rt.update(|s, _| s.set_spellcheck_enabled(false));
         assert!(open_document(&rt.state).spellcheck.source_errors.is_empty());
+    }
+
+    #[test]
+    fn spellcheck_large_preview_windowed_materialization_and_live_cache() {
+        let mut md = String::with_capacity(48_000);
+        for i in 0..500 {
+            if i == 0 {
+                md.push_str("Opening paragraph has a topvisble typo right here.\n\n");
+            } else if i == 400 {
+                md.push_str("Deep paragraph has an offscren typo right here.\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English words for viewport testing.\n\n"
+                ));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.window_size = Some((1280.0, 800.0));
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("large_spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+
+        let (block_0_id, block_400_id, cached_visible_ids): (u64, u64, Vec<u64>) = {
+            let doc = open_document(&rt.state);
+            let b0 = doc.blocks.id_at(0).expect("block 0");
+            let b400 = doc.blocks.id_at(400).expect("block 400");
+            let cached: Vec<u64> = (0..15)
+                .filter_map(|i| doc.blocks.id_at(i))
+                .filter(|id| doc.blocks.live_cache_contains(*id))
+                .collect();
+            assert!(
+                !cached.is_empty(),
+                "initial preview frame should populate live_cache for visible blocks"
+            );
+            doc.blocks.reset_raw_materialization_count();
+            (b0, b400, cached)
+        };
+
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        {
+            let doc = open_document(&rt.state);
+            let mats = doc.blocks.raw_materialization_count();
+            assert!(
+                mats < 100,
+                "poll_spellcheck should materialize only visible/overscan blocks, got {mats}"
+            );
+            for id in &cached_visible_ids {
+                assert!(
+                    doc.blocks.live_cache_contains(*id),
+                    "poll_spellcheck must not evict visible block {id} from live_cache"
+                );
+            }
+            let ranges_0 = doc.spellcheck.block_ranges(block_0_id);
+            let flagged_0: Vec<String> = doc
+                .blocks
+                .with_block_uncached(0, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges_0
+                        .iter()
+                        .map(|r| text[r.clone()].to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged_0, vec!["topvisble"]);
+            assert!(
+                doc.spellcheck.block_ranges(block_400_id).is_empty(),
+                "off-screen block 400 should not be checked before scrolling"
+            );
+        }
+
+        // Scroll down to block 400 and verify incremental spellcheck highlights it at exact byte range.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let y_400 = doc.cached_row_offsets[400];
+            doc.canvas_y = TITLEBAR_HEIGHT - 48.0 - y_400;
+            doc.blocks.reset_raw_materialization_count();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+
+        {
+            let doc = open_document(&rt.state);
+            let mats = doc.blocks.raw_materialization_count();
+            assert!(
+                mats < 100,
+                "scrolled poll_spellcheck should materialize only the new viewport window, got {mats}"
+            );
+            let ranges_400 = doc.spellcheck.block_ranges(block_400_id);
+            assert_eq!(ranges_400.len(), 1);
+            let flagged_400: Vec<String> = doc
+                .blocks
+                .with_block_uncached(400, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges_400
+                        .iter()
+                        .map(|r| text[r.clone()].to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged_400, vec!["offscren"]);
+            let expected_start = "Deep paragraph has an ".len();
+            assert_eq!(
+                ranges_400[0],
+                expected_start..(expected_start + "offscren".len())
+            );
+        }
+
+        // Scroll back to top: previously checked block 0 keeps its cached highlight without re-enqueuing.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.canvas_y = TITLEBAR_HEIGHT + 1.0;
+            doc.spellcheck.last_enqueued_rich_block_ids.clear();
+            doc.blocks.reset_raw_materialization_count();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.5);
+        {
+            let doc = open_document(&rt.state);
+            assert!(
+                doc.spellcheck.last_enqueued_rich_block_ids.is_empty(),
+                "scrolling back to already-checked blocks should not re-enqueue them"
+            );
+            assert_eq!(doc.blocks.raw_materialization_count(), 0);
+            assert_eq!(doc.spellcheck.block_ranges(block_0_id).len(), 1);
+        }
+    }
+
+    #[test]
+    fn spellcheck_single_block_edit_rechecks_only_modified_block() {
+        let mut md = String::with_capacity(48_000);
+        for i in 0..500 {
+            if i == 0 {
+                md.push_str("First paragraph is completely clean.\n\n");
+            } else if i == 1 {
+                md.push_str("Second paragraph has an existng typo.\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English words.\n\n"
+                ));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.window_size = Some((1280.0, 800.0));
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("single_edit_spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        let block_0_id = open_document(&rt.state).blocks.id_at(0).expect("block 0");
+        let block_1_id = open_document(&rt.state).blocks.id_at(1).expect("block 1");
+        assert!(
+            open_document(&rt.state)
+                .spellcheck
+                .block_ranges(block_0_id)
+                .is_empty()
+        );
+        assert_eq!(
+            open_document(&rt.state)
+                .spellcheck
+                .block_ranges(block_1_id)
+                .len(),
+            1
+        );
+
+        // Edit only block 0 to add a misspelling.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                edit.text.push_str(" quxblarg");
+            }
+            doc.bump_block_rev(block_0_id);
+            doc.mark_blocks_modified();
+            doc.spellcheck.last_enqueued_rich_block_ids.clear();
+            doc.blocks.reset_raw_materialization_count();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(
+                doc.spellcheck.last_enqueued_rich_block_ids,
+                vec![block_0_id],
+                "single-block edit must submit only the modified block to SpellcheckWorker"
+            );
+            assert_eq!(doc.blocks.raw_materialization_count(), 0);
+            let ranges_0 = doc.spellcheck.block_ranges(block_0_id);
+            assert_eq!(ranges_0.len(), 1);
+            let flagged_0: Vec<String> = doc
+                .blocks
+                .with_block_uncached(0, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges_0
+                        .iter()
+                        .map(|r| text[r.clone()].to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged_0, vec!["quxblarg"]);
+            // Sibling block 1 keeps its cached misspelling.
+            assert_eq!(doc.spellcheck.block_ranges(block_1_id).len(), 1);
+        }
+
+        // Clearing block 0's text removes its misspelling without re-checking other blocks.
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                edit.text.clear();
+            }
+            doc.bump_block_rev(block_0_id);
+            doc.mark_blocks_modified();
+            doc.spellcheck.last_enqueued_rich_block_ids.clear();
+        });
+        run_spellcheck_poll_until_done(&mut rt, 1.5);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.spellcheck.block_ranges(block_0_id).is_empty());
+            assert!(doc.spellcheck.last_enqueued_rich_block_ids.is_empty());
+            assert_eq!(doc.spellcheck.block_ranges(block_1_id).len(), 1);
+        }
+    }
+
+    #[test]
+    fn spellcheck_settings_and_ignore_invalidate_visible_window_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let mut md = String::with_capacity(48_000);
+        for i in 0..500 {
+            if i == 0 {
+                md.push_str("Visible line with quxblarg and zorgblat words.\n\n");
+            } else if i == 400 {
+                md.push_str("Offscreen line with quxblarg word.\n\n");
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English words.\n\n"
+                ));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.update(|s, _| {
+            s.window_size = Some((1280.0, 800.0));
+            s.apply_loaded_config(cfg_path.clone(), settings::ConfigLoadOutcome::Missing, None);
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("settings_spell.md"));
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(0.0);
+        run_spellcheck_poll_until_done(&mut rt, 0.5);
+
+        let block_0_id = open_document(&rt.state).blocks.id_at(0).expect("block 0");
+        assert_eq!(
+            open_document(&rt.state)
+                .spellcheck
+                .block_ranges(block_0_id)
+                .len(),
+            2
+        );
+
+        // Ignore "quxblarg": re-checks visible window only without scanning off-screen blocks.
+        rt.update(|s, _| {
+            open_document(s).blocks.reset_raw_materialization_count();
+            assert!(s.ignore_word_in_active_document("quxblarg"));
+            assert!(
+                open_document(s).spellcheck.block_errors.is_empty(),
+                "invalidating must clear stale block errors before re-check"
+            );
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.6);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.raw_materialization_count() < 100);
+            let ranges = doc.spellcheck.block_ranges(block_0_id);
+            let flagged: Vec<String> = doc
+                .blocks
+                .with_block_uncached(0, |b| {
+                    let text = &b.rich_edit().expect("rich block").text;
+                    ranges.iter().map(|r| text[r.clone()].to_owned()).collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(flagged, vec!["zorgblat"]);
+        }
+
+        // Add "zorgblat" to custom dictionary: clears remaining visible highlight without full scan.
+        rt.update(|s, _| {
+            open_document(s).blocks.reset_raw_materialization_count();
+            assert!(s.add_custom_dictionary_word("zorgblat"));
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.7);
+        {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.raw_materialization_count() < 100);
+            assert!(doc.spellcheck.block_ranges(block_0_id).is_empty());
+        }
+
+        // Toggle spellcheck off and back on: only visible window is re-checked.
+        rt.update(|s, _| {
+            s.set_spellcheck_enabled(false);
+        });
+        assert!(open_document(&rt.state).spellcheck.block_errors.is_empty());
+        rt.update(|s, _| {
+            open_document(s).blocks.reset_raw_materialization_count();
+            s.set_spellcheck_enabled(true);
+        });
+        run_spellcheck_poll_until_done(&mut rt, 0.8);
+        assert!(open_document(&rt.state).blocks.raw_materialization_count() < 100);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_viewport_incremental_spellcheck_large_document() {
+        let mut md = String::with_capacity(220_000);
+        for i in 0..2000 {
+            if i % 10 == 0 {
+                md.push_str(&format!(
+                    "Paragraph {i} contains a deliberate speling mistake and some **bold** prose for testing.\n\n"
+                ));
+            } else {
+                md.push_str(&format!(
+                    "Paragraph {i} contains ordinary English prose with `inline_code` and normal words.\n\n"
+                ));
+            }
+        }
+
+        // Warm up the bundled dictionary cache before timing.
+        let _ = crate::spellcheck::load_dictionary(
+            crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE,
+            None,
+            &[],
+        );
+
+        const SAMPLES: usize = 5;
+        let mut open_poll_us = Vec::with_capacity(SAMPLES);
+        let mut open_flush_us = Vec::with_capacity(SAMPLES);
+        let mut open_mats = Vec::with_capacity(SAMPLES);
+        let mut edit_poll_us = Vec::with_capacity(SAMPLES);
+        let mut edit_flush_us = Vec::with_capacity(SAMPLES);
+        let mut edit_mats = Vec::with_capacity(SAMPLES);
+
+        for _ in 0..SAMPLES {
+            let mut rt = runtime();
+            rt.set_viewport((1280.0, 800.0), 1.0);
+            rt.update(|s, _| {
+                s.window_size = Some((1280.0, 800.0));
+                let mut doc = OpenDocument::file(md.clone(), PathBuf::from("bench_spell.md"));
+                doc.switch_to_preview();
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            rt.frame(0.0);
+
+            // Reset materialization counter after initial render so we measure poll_spellcheck itself.
+            open_document(&rt.state)
+                .blocks
+                .reset_raw_materialization_count();
+
+            // First poll arms debounce; second poll past debounce enqueues the job.
+            rt.update(|s, tx| {
+                s.poll_spellcheck(tx.clock(), tx);
+            });
+            let t0 = std::time::Instant::now();
+            rt.update(|s, tx| {
+                let now = tx.clock() + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            let open_poll_elapsed = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            rt.state.spellcheck_worker.flush();
+            let open_flush_elapsed = t1.elapsed();
+            rt.update(|s, tx| {
+                let now = tx.clock() + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            open_poll_us.push(open_poll_elapsed.as_micros());
+            open_flush_us.push(open_flush_elapsed.as_micros());
+            open_mats.push(open_document(&rt.state).blocks.raw_materialization_count());
+
+            // Now perform a single-block edit on block 0.
+            rt.update(|s, _| {
+                let doc = open_document_mut(s);
+                let bid = doc.blocks.id_at(0).expect("first block");
+                if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(0) {
+                    edit.text.push_str(" anothertypo");
+                }
+                doc.bump_block_rev(bid);
+                doc.mark_blocks_modified();
+            });
+            open_document(&rt.state)
+                .blocks
+                .reset_raw_materialization_count();
+
+            rt.update(|s, tx| {
+                let now = tx.clock() + 1.0;
+                s.poll_spellcheck(now, tx);
+            });
+            let t2 = std::time::Instant::now();
+            rt.update(|s, tx| {
+                let now = tx.clock() + 1.0 + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            let edit_poll_elapsed = t2.elapsed();
+            let t3 = std::time::Instant::now();
+            rt.state.spellcheck_worker.flush();
+            let edit_flush_elapsed = t3.elapsed();
+            rt.update(|s, tx| {
+                let now = tx.clock() + 1.0 + crate::spellcheck::SPELLCHECK_DEBOUNCE_SECS + 0.05;
+                s.poll_spellcheck(now, tx);
+            });
+            edit_poll_us.push(edit_poll_elapsed.as_micros());
+            edit_flush_us.push(edit_flush_elapsed.as_micros());
+            edit_mats.push(open_document(&rt.state).blocks.raw_materialization_count());
+        }
+
+        open_poll_us.sort_unstable();
+        open_flush_us.sort_unstable();
+        open_mats.sort_unstable();
+        edit_poll_us.sort_unstable();
+        edit_flush_us.sort_unstable();
+        edit_mats.sort_unstable();
+        let mid = SAMPLES / 2;
+        println!(
+            "BENCHMARK spellcheck 2000 blocks | open: poll={}us flush={}us raw_mats={} | single_edit: poll={}us flush={}us raw_mats={}",
+            open_poll_us[mid],
+            open_flush_us[mid],
+            open_mats[mid],
+            edit_poll_us[mid],
+            edit_flush_us[mid],
+            edit_mats[mid],
+        );
     }
 
     #[test]
@@ -55136,6 +55874,204 @@ Ending paragraph.
     }
 
     #[test]
+    fn preview_folding_cached_descendant_counts_nested_empty_edits_and_resets() {
+        let md = "\
+# H1 Outer
+
+Intro.
+
+## H2 Inner
+
+Inner body 1.
+
+### H3 Deep
+
+Deep body.
+
+## H2 Empty Sibling
+
+## H2 Trailing Body
+
+Body after empty sibling.
+
+# H1 Empty EOF
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("folded-counts.md"));
+        // Block layout:
+        // 0: # H1 Outer
+        // 1: Intro.
+        // 2: ## H2 Inner
+        // 3: Inner body 1.
+        // 4: ### H3 Deep
+        // 5: Deep body.
+        // 6: ## H2 Empty Sibling
+        // 7: ## H2 Trailing Body
+        // 8: Body after empty sibling.
+        // 9: # H1 Empty EOF
+        assert_eq!(doc.blocks.len(), 10);
+
+        let assert_parity = |doc: &OpenDocument| {
+            if doc.folded_blocks.is_empty() {
+                assert!(doc.cached_visible_folded_counts.is_empty());
+                for vis_idx in 0..doc.visible_row_count() {
+                    assert_eq!(doc.visible_folded_descendant_count_at(vis_idx), 0);
+                }
+            } else {
+                assert_eq!(
+                    doc.cached_visible_folded_counts.len(),
+                    doc.cached_visible_blocks.len()
+                );
+                for vis_idx in 0..doc.visible_row_count() {
+                    let block_idx = doc.visible_block_at(vis_idx).unwrap();
+                    let block_id = doc.blocks.id_at(block_idx).unwrap();
+                    let expected = if doc.is_block_folded(block_id) {
+                        doc.blocks.folded_descendant_count_at(block_idx)
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        doc.visible_folded_descendant_count_at(vis_idx),
+                        expected,
+                        "mismatch at vis_idx={vis_idx} block_idx={block_idx}"
+                    );
+                }
+            }
+            // Out-of-bounds lookup safely returns 0.
+            assert_eq!(
+                doc.visible_folded_descendant_count_at(doc.visible_row_count() + 10),
+                0
+            );
+        };
+
+        // Initially unfolded: cache is empty and lookups return 0.
+        assert_parity(&doc);
+
+        let h1_outer = doc.blocks.id_at(0).unwrap();
+        let h2_inner = doc.blocks.id_at(2).unwrap();
+        let h2_empty_sibling = doc.blocks.id_at(6).unwrap();
+        let h1_empty_eof = doc.blocks.id_at(9).unwrap();
+
+        // Empty folds: heading before sibling heading and heading at EOF store 0 and advance idx.
+        assert!(doc.toggle_fold_block(h2_empty_sibling));
+        assert!(doc.toggle_fold_block(h1_empty_eof));
+        assert_eq!(doc.cached_visible_blocks, (0..10).collect::<Vec<_>>());
+        assert_eq!(doc.cached_visible_folded_counts, vec![0; 10]);
+        assert_parity(&doc);
+
+        // Nested folds: fold inner H2 (hides blocks 3, 4, 5 -> count 3).
+        assert!(doc.toggle_fold_block(h2_inner));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![0, 0, 3, 0, 0, 0, 0]);
+        assert_parity(&doc);
+
+        // Fold outer H1 (hides blocks 1..9 -> count 8, swallowing folded H2 Inner & H2 Empty Sibling).
+        assert!(doc.toggle_fold_block(h1_outer));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 9]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![8, 0]);
+        assert_parity(&doc);
+
+        // Unfold outer H1: H2 Inner remains folded with count 3, empty folds remain 0.
+        assert!(doc.toggle_fold_block(h1_outer));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 1, 2, 6, 7, 8, 9]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![0, 0, 3, 0, 0, 0, 0]);
+        assert_parity(&doc);
+
+        // Edits while folded: insert a new block inside H2 Trailing Body (at index 8)
+        // and refresh block metadata, then fold H1 Outer and verify count increased from 8 to 9.
+        let inserted_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            8,
+            EditorBlock::Rich {
+                id: inserted_id,
+                kind: RichBlockKind::Paragraph,
+                edit: new_rich_edit("Inserted body.", Vec::new()),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.blocks.len(), 11);
+        assert_parity(&doc);
+
+        assert!(doc.toggle_fold_block(h1_outer));
+        assert_eq!(doc.cached_visible_blocks, vec![0, 10]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![9, 0]);
+        assert_parity(&doc);
+
+        // Deleting a visible block after a folded section keeps counts accurate.
+        assert!(doc.delete_editor_block(10));
+        assert_eq!(doc.blocks.len(), 10);
+        assert_eq!(doc.cached_visible_blocks, vec![0]);
+        assert_eq!(doc.cached_visible_folded_counts, vec![9]);
+        assert_parity(&doc);
+
+        // Unfold all resets cached_visible_folded_counts and returns 0 for all rows.
+        assert!(doc.unfold_all());
+        assert!(doc.folded_blocks.is_empty());
+        assert!(doc.cached_visible_blocks.is_empty());
+        assert!(doc.cached_visible_folded_counts.is_empty());
+        assert_parity(&doc);
+    }
+
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn preview_folding_large_folded_document_render_benchmark() {
+        use crate::ui::preview::{preview_row_build_count, reset_preview_row_build_counter};
+        use std::time::Instant;
+
+        let section_count = 40usize;
+        let paras_per_section = 400usize;
+        let mut md = String::with_capacity(section_count * paras_per_section * 32);
+        for s in 0..section_count {
+            md.push_str(&format!("# Section {s}\n\n"));
+            for p in 0..paras_per_section {
+                md.push_str(&format!("Body paragraph {s}.{p}.\n\n"));
+            }
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::file(md.clone(), PathBuf::from("folded-bench.md"));
+            doc.fold_all();
+            assert_eq!(doc.visible_row_count(), section_count);
+            for vis_idx in 0..section_count {
+                let block_idx = doc.visible_block_at(vis_idx).unwrap();
+                assert_eq!(
+                    doc.visible_folded_descendant_count_at(vis_idx),
+                    doc.blocks.folded_descendant_count_at(block_idx)
+                );
+                assert_eq!(
+                    doc.visible_folded_descendant_count_at(vis_idx),
+                    paras_per_section
+                );
+            }
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+
+        // Prime initial layout frames and memo cache until steady state.
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+
+        reset_preview_row_build_counter();
+        let frames = 60usize;
+        let t_start = Instant::now();
+        for _ in 0..frames {
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        let elapsed = t_start.elapsed();
+        eprintln!(
+            "large folded document render benchmark ({section_count} folded headings x {paras_per_section} hidden blocks, {frames} frames): total={elapsed:?}, per_frame={:?}",
+            elapsed / frames as u32
+        );
+        assert_eq!(
+            preview_row_build_count(),
+            0,
+            "expected steady-state folded rows to hit row memoization"
+        );
+    }
+
+    #[test]
     fn preview_folding_nested_list_levels_bullet_numbered_task() {
         let md = "\
 - Bullet parent
@@ -56605,6 +57541,42 @@ Second body.
         assert!(rt.state.command_palette.is_none());
     }
 
+    fn assert_fold_caches_match_fresh_rebuild(doc: &mut OpenDocument, label: &str) {
+        let got_folded = doc.folded_blocks.clone();
+        let got_visible = doc.cached_visible_blocks.clone();
+        let got_counts = doc.cached_visible_folded_counts.clone();
+        let got_b2v = doc.cached_block_to_visible.clone();
+        let got_heights = doc.cached_row_heights.clone();
+        let got_offsets = doc.cached_row_offsets.clone();
+
+        doc.rebuild_visible_rows(false);
+
+        assert_eq!(
+            got_folded, doc.folded_blocks,
+            "{label}: folded_blocks mismatch"
+        );
+        assert_eq!(
+            got_visible, doc.cached_visible_blocks,
+            "{label}: cached_visible_blocks mismatch"
+        );
+        assert_eq!(
+            got_counts, doc.cached_visible_folded_counts,
+            "{label}: cached_visible_folded_counts mismatch"
+        );
+        assert_eq!(
+            got_b2v, doc.cached_block_to_visible,
+            "{label}: cached_block_to_visible mismatch"
+        );
+        assert_eq!(
+            got_heights, doc.cached_row_heights,
+            "{label}: cached_row_heights mismatch"
+        );
+        assert_eq!(
+            got_offsets, doc.cached_row_offsets,
+            "{label}: cached_row_offsets mismatch"
+        );
+    }
+
     #[test]
     fn split_preview_worker_parses_off_ui_thread_and_matches_sync_reconcile() {
         let mut md =
@@ -56806,6 +57778,415 @@ Second body.
         assert!(
             !st.apply_completed_split_previews(),
             "completion for closed tab must be discarded"
+        );
+    }
+
+    #[test]
+    fn fold_aware_incremental_metadata_structural_edits_and_undo_redo() {
+        let md = "\
+# Folded Section
+
+Hidden paragraph 1.
+
+Hidden paragraph 2.
+
+# Active Section
+
+Alpha Beta
+
+- First item
+- Second item
+
+# Trailing Section
+
+Trailing body.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("fold-incremental.md"));
+        let folded_h1_id = doc.blocks.id_at(0).unwrap();
+        assert!(doc.toggle_fold_block(folded_h1_id));
+        assert_eq!(doc.visible_row_count(), 7);
+
+        let full_before = doc.full_block_metadata_compute_count;
+        let all_heights_before =
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+        // 1. Enter split on "Alpha Beta" (block 4) in unfolded section -> Splice (+1 visible row).
+        let para_idx = 4;
+        let para_id = doc.blocks.id_at(para_idx).unwrap();
+        doc.focus_rich_block(para_id, Some(5));
+        let tok = doc.begin_splice_history(para_idx, para_idx + 1);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(para_idx) {
+            edit.text = "Alpha".to_owned();
+            edit.anchor = 5;
+            edit.focus = 5;
+        }
+        let split_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            para_idx + 1,
+            EditorBlock::Rich {
+                id: split_id,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new(" Beta"),
+            },
+        );
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok, para_idx + 2);
+
+        assert_eq!(
+            doc.full_block_metadata_compute_count, full_before,
+            "Enter split while another heading is folded must stay incremental"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before,
+            "Enter split while folded must not call all_row_heights_with_layout"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Enter split");
+
+        // 2. Tab indent on "- Second item" (block 7) -> Sparse.
+        let list_idx = 7;
+        let list_id = doc.blocks.id_at(list_idx).unwrap();
+        let snap = doc.snapshot_block_for_history(list_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+            *kind = kind.with_list_level(1);
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap, false);
+
+        assert_eq!(
+            doc.full_block_metadata_compute_count, full_before,
+            "Tab indent while another heading is folded must stay incremental"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Tab indent");
+
+        // 3. Shift+Tab outdent on block 7 -> Sparse.
+        let snap2 = doc.snapshot_block_for_history(list_id);
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+            *kind = kind.with_list_level(0);
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.record_block_history(snap2, false);
+
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Shift+Tab outdent");
+
+        // 4. Backspace merge of split block back into "Alpha" -> Splice (-1 visible row).
+        let tok_merge = doc.begin_splice_history(para_idx, para_idx + 2);
+        let _removed = doc.blocks.remove_block_taking(para_idx + 1);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(para_idx) {
+            edit.text = "Alpha Beta".to_owned();
+        }
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok_merge, para_idx + 1);
+
+        assert_eq!(
+            doc.full_block_metadata_compute_count, full_before,
+            "Backspace merge while another heading is folded must stay incremental"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_heights_before
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after Backspace merge");
+
+        // 5. Undo and Redo all structural edits while folded.
+        let mut tx = Tx::default();
+        for step in 0..4 {
+            assert!(doc.apply_undo(&mut tx), "undo step {step} should succeed");
+            assert_eq!(
+                doc.full_block_metadata_compute_count, full_before,
+                "undo step {step} must stay incremental while folded"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                all_heights_before
+            );
+            assert_fold_caches_match_fresh_rebuild(&mut doc, &format!("after undo {step}"));
+        }
+        for step in 0..4 {
+            assert!(doc.apply_redo(&mut tx), "redo step {step} should succeed");
+            assert_eq!(
+                doc.full_block_metadata_compute_count, full_before,
+                "redo step {step} must stay incremental while folded"
+            );
+            assert_eq!(
+                crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+                all_heights_before
+            );
+            assert_fold_caches_match_fresh_rebuild(&mut doc, &format!("after redo {step}"));
+        }
+    }
+
+    #[test]
+    fn fold_aware_incremental_metadata_fold_structure_changes_match_full_rebuild() {
+        let md = "\
+# Section 1
+
+Body 1A.
+
+Body 1B.
+
+## Subheading
+
+Sub body.
+
+# Section 2
+
+- Parent item
+  - Child item
+- Sibling item
+
+Trailing paragraph.
+";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("fold-structure.md"));
+        let h1_id = doc.blocks.id_at(0).unwrap();
+        let list_parent_id = doc.blocks.id_at(6).unwrap();
+        assert!(doc.toggle_fold_block(h1_id));
+        assert!(doc.toggle_fold_block(list_parent_id));
+
+        let full_before = doc.full_block_metadata_compute_count;
+
+        // 1. Cleanly hidden splice inside folded heading (# Section 1): insert a paragraph at block 2.
+        let hidden_id = doc.alloc_block_id();
+        doc.blocks.insert_block(
+            2,
+            EditorBlock::Rich {
+                id: hidden_id,
+                kind: RichBlockKind::Paragraph,
+                edit: rune::TextEdit::new("Inserted hidden paragraph."),
+            },
+        );
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after cleanly hidden splice");
+
+        // 2. Sparse edit indenting "- Sibling item" right after folded "- Parent item":
+        //    must detect list fold boundary change and rebuild visible rows once.
+        let sibling_idx = doc
+            .blocks
+            .position_by_id(doc.blocks.id_at(9).unwrap())
+            .unwrap();
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(sibling_idx) {
+            *kind = kind.with_list_level(1);
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            doc.visible_index_for_block(sibling_idx),
+            None,
+            "indented sibling right after folded list must become hidden"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after indenting list sibling");
+
+        // 3. Sparse heading level change on "# Section 2" (block 6) -> H2, which is now nested
+        //    under folded "# Section 1" and becomes hidden!
+        let h2_idx = 6;
+        if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(h2_idx) {
+            *kind = RichBlockKind::Heading(2);
+        }
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            doc.visible_index_for_block(h2_idx),
+            None,
+            "demoting # Section 2 to ## under folded # Section 1 must hide it"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after heading level change");
+
+        // 4. Splice deleting folded "# Section 1" (block 0): must prune folded_blocks and reveal
+        //    all blocks except the still-folded list parent's children.
+        doc.blocks.remove_block(0);
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert!(!doc.is_block_folded(h1_id));
+        assert!(doc.is_block_folded(list_parent_id));
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after deleting folded heading");
+    }
+
+    #[test]
+    fn fold_aware_single_pass_layout_in_sync_layout_metrics_and_full_fallback() {
+        let mut md = String::from("# Folded Huge Section\n\n");
+        for i in 0..80 {
+            md.push_str(&format!("Hidden paragraph {i} with enough words.\n\n"));
+        }
+        md.push_str("# Visible Section\n\n");
+        for i in 0..10 {
+            md.push_str(&format!("Visible paragraph {i}.\n\n"));
+        }
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("single-pass-layout.md"));
+        let folded_h1_id = doc.blocks.id_at(0).unwrap();
+        assert!(doc.toggle_fold_block(folded_h1_id));
+        let vis_count = doc.visible_row_count();
+        assert_eq!(vis_count, 12);
+        assert!(doc.blocks.len() > 90);
+
+        // 1. sync_layout_metrics while folded: zero all_row_heights_with_layout calls,
+        //    and exactly `vis_count` slot height estimates.
+        let all_before = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let slot_before =
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread();
+        assert!(doc.sync_layout_metrics(1.25, crate::settings::ProseWidth::Wide, 1.8));
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread() - all_before,
+            0,
+            "sync_layout_metrics while folded must not call all_row_heights_with_layout"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread()
+                - slot_before,
+            vis_count,
+            "sync_layout_metrics while folded must estimate height once per visible block only"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after sync_layout_metrics");
+
+        // 2. Full metadata fallback while folded: zero all_row_heights_with_layout calls,
+        //    and exactly `vis_count` slot height estimates.
+        doc.cached_ordered_nums.clear();
+        let full_before = doc.full_block_metadata_compute_count;
+        let all_before = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+        let slot_before =
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread();
+        doc.refresh_block_metadata();
+        assert_eq!(doc.full_block_metadata_compute_count, full_before + 1);
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread() - all_before,
+            0,
+            "full metadata fallback while folded must not call all_row_heights_with_layout"
+        );
+        assert_eq!(
+            crate::doc_store::block_store_slot_height_estimate_count_on_current_thread()
+                - slot_before,
+            vis_count,
+            "full metadata fallback while folded must estimate height once per visible block only"
+        );
+        assert_fold_caches_match_fresh_rebuild(&mut doc, "after full metadata fallback");
+    }
+
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn benchmark_fold_aware_structural_edits_large_document() {
+        let mut md = String::new();
+        for s in 0..30 {
+            md.push_str(&format!("# Section {s}\n\n"));
+            for p in 0..100 {
+                md.push_str(&format!(
+                    "Paragraph {s}.{p} with realistic markdown content for benchmarking.\n\n"
+                ));
+            }
+        }
+        md.push_str("# Active Section\n\nAlpha Beta\n\n- List item 1\n- List item 2\n");
+
+        let mut doc = OpenDocument::file(md, PathBuf::from("bench-folded.md"));
+        let total_blocks = doc.blocks.len();
+        assert!(total_blocks > 3000);
+
+        // Fold the first 20 sections (~2000 hidden blocks).
+        let to_fold: Vec<u64> = doc
+            .cached_headings
+            .iter()
+            .take(20)
+            .map(|h| h.block_id)
+            .collect();
+        for id in to_fold {
+            assert!(doc.toggle_fold_block(id));
+        }
+
+        let para_idx = total_blocks - 3;
+        let list_idx = total_blocks - 1;
+        let list_id = doc.blocks.id_at(list_idx).unwrap();
+        let full_before = doc.full_block_metadata_compute_count;
+        let all_before = crate::doc_store::block_store_all_row_heights_count_on_current_thread();
+
+        let t0 = std::time::Instant::now();
+        let iters = 50;
+        let mut tx = Tx::default();
+        for _ in 0..iters {
+            // Enter split (Splice +1)
+            let tok = doc.begin_splice_history(para_idx, para_idx + 1);
+            let split_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                para_idx + 1,
+                EditorBlock::Rich {
+                    id: split_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Split tail"),
+                },
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, para_idx + 2);
+
+            // Undo (Splice -1)
+            assert!(doc.apply_undo(&mut tx));
+
+            // Tab indent (Sparse)
+            let snap = doc.snapshot_block_for_history(list_id);
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+                *kind = kind.with_list_level(1);
+            }
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.record_block_history(snap, false);
+
+            // Undo (Sparse)
+            assert!(doc.apply_undo(&mut tx));
+        }
+        let folded_elapsed = t0.elapsed();
+
+        assert_eq!(doc.full_block_metadata_compute_count, full_before);
+        assert_eq!(
+            crate::doc_store::block_store_all_row_heights_count_on_current_thread(),
+            all_before
+        );
+
+        // Measure unfolded incremental baseline on the same document for comparison.
+        assert!(doc.unfold_all());
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let tok = doc.begin_splice_history(para_idx, para_idx + 1);
+            let split_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                para_idx + 1,
+                EditorBlock::Rich {
+                    id: split_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Split tail"),
+                },
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, para_idx + 2);
+            assert!(doc.apply_undo(&mut tx));
+
+            let snap = doc.snapshot_block_for_history(list_id);
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(list_idx) {
+                *kind = kind.with_list_level(1);
+            }
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.record_block_history(snap, false);
+            assert!(doc.apply_undo(&mut tx));
+        }
+        let unfolded_elapsed = t1.elapsed();
+
+        eprintln!(
+            "fold_aware_structural_edits_large_document: blocks={total_blocks}, folded={:.3} ms/op, unfolded={:.3} ms/op ({}x4 ops)",
+            folded_elapsed.as_secs_f64() * 1000.0 / (iters as f64 * 4.0),
+            unfolded_elapsed.as_secs_f64() * 1000.0 / (iters as f64 * 4.0),
+            iters,
         );
     }
 
