@@ -809,8 +809,11 @@ fn find_wikilink_target_range(
 
 pub(crate) struct RenameLookupIndex<'a> {
     pre_rename_notes: &'a [WorkspaceNote],
+    pre_by_path_exact: HashMap<PathBuf, usize>,
     pre_by_path: HashMap<PathBuf, usize>,
+    post_by_path_exact: HashMap<PathBuf, &'a WorkspaceNote>,
     post_by_path: HashMap<PathBuf, &'a WorkspaceNote>,
+    renamed_by_old_exact: HashMap<PathBuf, &'a RenamedFile>,
     renamed_by_old: HashMap<PathBuf, &'a RenamedFile>,
     pre_by_rel_stem: HashMap<&'a str, usize>,
     pre_by_rel_stem_lower: HashMap<&'a str, usize>,
@@ -826,6 +829,7 @@ impl<'a> RenameLookupIndex<'a> {
         renamed_files: &'a [RenamedFile],
     ) -> Self {
         let pre_len = pre_rename_notes.len();
+        let mut pre_by_path_exact = HashMap::with_capacity(pre_len);
         let mut pre_by_path = HashMap::with_capacity(pre_len);
         let mut pre_by_rel_stem = HashMap::with_capacity(pre_len);
         let mut pre_by_rel_stem_lower = HashMap::with_capacity(pre_len);
@@ -833,7 +837,10 @@ impl<'a> RenameLookupIndex<'a> {
         let mut pre_by_stem_lower = HashMap::with_capacity(pre_len);
 
         for (idx, note) in pre_rename_notes.iter().enumerate() {
-            pre_by_path.insert(path_key(&note.path), idx);
+            pre_by_path_exact
+                .entry(lexically_normalize_path(&note.path))
+                .or_insert(idx);
+            pre_by_path.entry(path_key(&note.path)).or_insert(idx);
             pre_by_rel_stem
                 .entry(note.relative_stem.as_str())
                 .or_insert(idx);
@@ -847,27 +854,41 @@ impl<'a> RenameLookupIndex<'a> {
         }
 
         let post_len = post_rename_notes.len();
+        let mut post_by_path_exact = HashMap::with_capacity(post_len);
         let mut post_by_path = HashMap::with_capacity(post_len);
         let mut post_stem_counts = HashMap::with_capacity(post_len);
         for note in post_rename_notes {
-            post_by_path.insert(path_key(&note.path), note);
+            post_by_path_exact
+                .entry(lexically_normalize_path(&note.path))
+                .or_insert(note);
+            post_by_path.entry(path_key(&note.path)).or_insert(note);
             *post_stem_counts
                 .entry(note.stem_lower.as_str())
                 .or_insert(0) += 1;
         }
 
+        let mut renamed_by_old_exact = HashMap::with_capacity(renamed_files.len() * 2);
         let mut renamed_by_old = HashMap::with_capacity(renamed_files.len() * 2);
         for rf in renamed_files {
-            renamed_by_old.insert(path_key(&rf.old_path), rf);
+            renamed_by_old_exact
+                .entry(lexically_normalize_path(&rf.old_path))
+                .or_insert(rf);
+            renamed_by_old.entry(path_key(&rf.old_path)).or_insert(rf);
             if let Some(oc) = rf.old_canonical.as_deref() {
-                renamed_by_old.insert(path_key(oc), rf);
+                renamed_by_old_exact
+                    .entry(lexically_normalize_path(oc))
+                    .or_insert(rf);
+                renamed_by_old.entry(path_key(oc)).or_insert(rf);
             }
         }
 
         Self {
             pre_rename_notes,
+            pre_by_path_exact,
             pre_by_path,
+            post_by_path_exact,
             post_by_path,
+            renamed_by_old_exact,
             renamed_by_old,
             pre_by_rel_stem,
             pre_by_rel_stem_lower,
@@ -876,6 +897,16 @@ impl<'a> RenameLookupIndex<'a> {
             post_stem_counts,
         }
     }
+}
+
+fn lookup_path<'m, V>(
+    exact: &'m HashMap<PathBuf, V>,
+    folded: &'m HashMap<PathBuf, V>,
+    path: &Path,
+) -> Option<&'m V> {
+    exact
+        .get(&lexically_normalize_path(path))
+        .or_else(|| folded.get(&path_key(path)))
 }
 
 fn resolve_wikilink_pre_rename<'a>(
@@ -901,7 +932,8 @@ fn resolve_wikilink_pre_rename<'a>(
             candidates.push(dir.join(rel));
         }
         for cand in candidates {
-            if let Some(&idx) = index.pre_by_path.get(&path_key(&cand)) {
+            let idx = lookup_path(&index.pre_by_path_exact, &index.pre_by_path, &cand);
+            if let Some(&idx) = idx {
                 return index.pre_rename_notes.get(idx);
             }
         }
@@ -1033,20 +1065,27 @@ pub(crate) fn rewrite_markdown_links_with_index<'s>(
                 else {
                     continue;
                 };
-                let Some(renamed) = index
-                    .renamed_by_old
-                    .get(&path_key(&pre_note.path))
-                    .or_else(|| {
-                        index
-                            .renamed_by_old
-                            .get(&path_key(&pre_note.canonical_path))
-                    })
-                    .copied()
-                else {
+                let Some(renamed) = lookup_path(
+                    &index.renamed_by_old_exact,
+                    &index.renamed_by_old,
+                    &pre_note.path,
+                )
+                .or_else(|| {
+                    lookup_path(
+                        &index.renamed_by_old_exact,
+                        &index.renamed_by_old,
+                        &pre_note.canonical_path,
+                    )
+                })
+                .copied() else {
                     continue;
                 };
                 let new_note_owned;
-                let new_note = match index.post_by_path.get(&path_key(&renamed.new_path)) {
+                let new_note = match lookup_path(
+                    &index.post_by_path_exact,
+                    &index.post_by_path,
+                    &renamed.new_path,
+                ) {
                     Some(n) => *n,
                     None => {
                         new_note_owned = build_workspace_note(
@@ -1101,8 +1140,12 @@ pub(crate) fn rewrite_markdown_links_with_index<'s>(
                     continue;
                 };
                 let resolved_old = lexically_normalize_path(&old_dir.join(rel_path));
-                let Some(renamed) = index.renamed_by_old.get(&path_key(&resolved_old)).copied()
-                else {
+                let Some(renamed) = lookup_path(
+                    &index.renamed_by_old_exact,
+                    &index.renamed_by_old,
+                    &resolved_old,
+                )
+                .copied() else {
                     continue;
                 };
                 let Some(new_dir) = source_new_dir else {
