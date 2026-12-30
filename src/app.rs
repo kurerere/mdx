@@ -9199,11 +9199,16 @@ impl State {
                     s.folder_tree
                         .link_index
                         .prune_deleted_path(path, path_canonical);
-                    s.link_index_worker.prune_deleted_path(
-                        &win_key,
-                        path.to_path_buf(),
-                        path_canonical.map(Path::to_path_buf),
-                    );
+                    if let Some(root) = s.folder_tree.link_index.root.clone() {
+                        s.link_index_worker.prune_deleted_path(
+                            &win_key,
+                            root,
+                            s.folder_tree.link_index.index_gen,
+                            path.to_path_buf(),
+                            path_canonical.map(Path::to_path_buf),
+                            s.primary_handle.clone(),
+                        );
+                    }
                 }
             });
         }
@@ -9631,6 +9636,8 @@ impl State {
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 } => {
                     if !self.is_window_open(&window_key) {
@@ -9646,6 +9653,8 @@ impl State {
                             outgoing,
                             backlinks,
                             file_tags,
+                            tag_tree,
+                            total_unique_tags,
                             truncated,
                         )
                     });
@@ -9666,25 +9675,62 @@ impl State {
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 } => {
                     if !self.is_window_open(&window_key) {
                         self.link_index_worker.clear_window(&window_key);
                         continue;
                     }
-                    let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_file_refresh_retiring(
-                            &root,
-                            index_gen,
-                            note,
-                            removed_path,
-                            removed_canonical,
-                            links,
-                            backlinks,
-                            tags,
-                        )
-                    });
+                    let (applied, retired, needs_full_scan) =
+                        self.with_window_slot(&window_key, |s| {
+                            s.folder_tree.link_index.apply_file_refresh_retiring(
+                                &root,
+                                index_gen,
+                                note,
+                                removed_path,
+                                removed_canonical,
+                                links,
+                                backlinks,
+                                tags,
+                                tag_tree,
+                            )
+                        });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
+                    }
+                    if needs_full_scan {
+                        self.with_window_slot(&window_key, |s| {
+                            s.enqueue_link_index_full_scan();
+                        });
+                    }
+                    if applied {
+                        any_applied = true;
+                    }
+                }
+                crate::wikilink::LinkIndexResult::PruneDeletedPath {
+                    window_key,
+                    root,
+                    index_gen,
+                    backlinks,
+                    tag_tree,
+                } => {
+                    if !self.is_window_open(&window_key) {
+                        self.link_index_worker.clear_window(&window_key);
+                        continue;
+                    }
+                    let (applied, retired, needs_full_scan) =
+                        self.with_window_slot(&window_key, |s| {
+                            s.folder_tree
+                                .link_index
+                                .apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree)
+                        });
+                    if let Some(retired) = retired {
+                        self.link_index_worker.retire_data(retired);
+                    }
+                    if needs_full_scan {
+                        self.with_window_slot(&window_key, |s| {
+                            s.enqueue_link_index_full_scan();
+                        });
                     }
                     if applied {
                         any_applied = true;
@@ -13310,6 +13356,7 @@ mod watcher_tests {
                 .iter()
                 .any(|n| n.path == dup_sub_note)
         );
+        flush_link_index(&mut state);
         assert_eq!(
             state
                 .folder_tree
