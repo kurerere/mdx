@@ -9198,9 +9198,16 @@ impl State {
                 if s.folder_tree.link_index.loading {
                     s.enqueue_link_index_full_scan();
                 } else if s.folder_tree.link_index.loaded {
-                    s.folder_tree
+                    let pruned = s
+                        .folder_tree
                         .link_index
                         .prune_deleted_path(path, path_canonical);
+                    if pruned
+                        && s.folder_tree.link_index.tag_tree.is_empty()
+                        && !s.folder_tree.flat_tag_rows.is_empty()
+                    {
+                        s.folder_tree.rebuild_flat_tag_rows();
+                    }
                     if let Some(root) = s.folder_tree.link_index.root.clone() {
                         s.link_index_worker.prune_deleted_path(
                             &win_key,
