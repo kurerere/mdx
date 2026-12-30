@@ -7,6 +7,17 @@ pub(crate) fn status_region(el: El) -> El {
     el.role("status")
 }
 
+pub(crate) fn live_status_region(key: impl Into<String>, message: Option<&str>) -> El {
+    let mut live = el()
+        .key(key.into())
+        .size(0.0, 0.0)
+        .pin(Some(0.0), Some(0.0), None, None);
+    if let Some(msg) = message.filter(|m| !m.is_empty()) {
+        live = live.label(msg.to_owned());
+    }
+    status_region(live)
+}
+
 pub(crate) fn alert_banner(el: El) -> El {
     el.role("alert")
 }

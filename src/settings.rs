@@ -2914,10 +2914,20 @@ pub fn settings_dialog(
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .label(format!("{}: {word}", t.spellcheck_remove_word))
-                        .on_press(move |s: &mut State| {
-                            s.remove_custom_dictionary_word(&word_for_remove);
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if s.remove_custom_dictionary_word(&word_for_remove) {
+                                let remaining = s.custom_dictionary_words.len();
+                                let target_key = if remaining == 0 {
+                                    "custom-dict-input".to_owned()
+                                } else {
+                                    let next_idx = idx.min(remaining - 1);
+                                    format!("custom-dict-remove-{next_idx}")
+                                };
+                                crate::ui::focus_after_action(tx, target_key);
+                            }
                         })
                         .build(k)
+                        .press_on_return()
                         .key(format!("custom-dict-remove-{idx}"));
                     chips = chips.child(
                         row()
@@ -2990,7 +3000,15 @@ pub fn settings_dialog(
                                 .child(custom_input_box)
                                 .child(add_custom_btn),
                         )
-                        .child(custom_words_view),
+                        .child(custom_words_view)
+                        .child(crate::ui::live_status_region(
+                            "custom-dict-status",
+                            s.spellcheck_status
+                                .as_ref()
+                                .filter(|ev| ev.is_dictionary_event())
+                                .map(|ev| ev.format(lang))
+                                .as_deref(),
+                        )),
                 );
 
             let auto_update_links = s.auto_update_links_on_rename;
