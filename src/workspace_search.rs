@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -13,7 +14,9 @@ use crate::app::State;
 use crate::doc_store::FingerprintSnapshot;
 use crate::find_replace::{PreparedQuery, RegexError};
 use crate::folder_tree::{is_hidden_name, is_markdown_file};
-use crate::wikilink::{extract_tags_from_markdown, normalize_tag_name, tag_matches_filter};
+use crate::wikilink::{
+    IndexedTagCandidate, extract_tags_from_markdown, normalize_tag_name, tag_matches_filter,
+};
 
 pub(crate) const WORKSPACE_SEARCH_DEBOUNCE_SECS: f64 = 0.15;
 pub(crate) const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -314,7 +317,7 @@ pub(crate) struct WorkspaceSearchJob {
     pub(crate) generation: u64,
     pub(crate) cancel_token: Arc<AtomicU64>,
     pub(crate) dirty_buffers: HashMap<PathBuf, Arc<FingerprintSnapshot>>,
-    pub(crate) indexed_tag_candidates: Option<HashSet<PathBuf>>,
+    pub(crate) indexed_tag_candidates: Option<Vec<IndexedTagCandidate>>,
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
@@ -691,7 +694,42 @@ fn execute_workspace_search_job(
         ctx.ancestor_canonicals.insert(c.clone());
     }
 
-    walk_directory(&job.root, root_canon.as_deref(), &mut ctx);
+    let mut candidates = if !parsed.tag_filters.is_empty()
+        && let Some(indexed_candidates) = job.indexed_tag_candidates.as_deref()
+    {
+        collect_indexed_tag_candidates(
+            indexed_candidates,
+            &job.root,
+            root_canon.as_deref(),
+            &mut ctx,
+        )
+    } else {
+        let mut candidates = Vec::new();
+        collect_walk_candidates(
+            &job.root,
+            root_canon.as_deref(),
+            &job.root,
+            root_canon.as_deref(),
+            &mut ctx,
+            &mut candidates,
+        );
+        candidates
+    };
+    candidates.sort_by(compare_walk_order);
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if ctx.should_stop() {
+            break;
+        }
+        let key = candidate
+            .canonical_path
+            .clone()
+            .unwrap_or_else(|| candidate.path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        search_file(&candidate.path, candidate.canonical_path, &mut ctx);
+    }
 
     #[cfg(test)]
     {
@@ -787,7 +825,121 @@ struct WalkEntry {
     is_symlink: bool,
 }
 
-fn walk_directory(dir: &Path, dir_canonical: Option<&Path>, ctx: &mut WalkContext<'_>) {
+struct SearchCandidate {
+    path: PathBuf,
+    canonical_path: Option<PathBuf>,
+    segments: Vec<String>,
+    segments_lower: Vec<String>,
+}
+
+fn relative_candidate_segments(
+    rel: &Path,
+    show_all_files: bool,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut segments = Vec::new();
+    let mut segments_lower = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let seg = os.to_string_lossy().into_owned();
+                if !show_all_files && is_hidden_name(&seg) {
+                    return None;
+                }
+                segments_lower.push(seg.to_lowercase());
+                segments.push(seg);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some((segments, segments_lower))
+}
+
+fn normalize_search_candidate(
+    root: &Path,
+    root_canon: Option<&Path>,
+    path: &Path,
+    canonical_path: Option<&Path>,
+    show_all_files: bool,
+) -> Option<SearchCandidate> {
+    let canonical_rel = canonical_path
+        .and_then(|canonical| root_canon.and_then(|rc| canonical.strip_prefix(rc).ok()));
+    let raw_rel = path
+        .strip_prefix(root)
+        .ok()
+        .or_else(|| root_canon.and_then(|rc| path.strip_prefix(rc).ok()));
+
+    let mut forms: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(crel) = canonical_rel {
+        let real = root.join(crel);
+        if is_markdown_file(&real) {
+            forms.push((crel.to_path_buf(), real));
+        }
+    }
+    if let Some(rrel) = raw_rel {
+        let display = if path.starts_with(root) {
+            path.to_path_buf()
+        } else {
+            root.join(rrel)
+        };
+        if is_markdown_file(&display) {
+            forms.push((rrel.to_path_buf(), display));
+        }
+    }
+    for (rel, display_path) in forms {
+        if let Some((segments, segments_lower)) = relative_candidate_segments(&rel, show_all_files)
+        {
+            return Some(SearchCandidate {
+                path: display_path,
+                canonical_path: canonical_path.map(Path::to_path_buf),
+                segments,
+                segments_lower,
+            });
+        }
+    }
+    None
+}
+
+fn compare_walk_order(a: &SearchCandidate, b: &SearchCandidate) -> CmpOrdering {
+    let min_len = a.segments.len().min(b.segments.len());
+    for i in 0..min_len {
+        let a_is_dir = i + 1 < a.segments.len();
+        let b_is_dir = i + 1 < b.segments.len();
+        let ord = a_is_dir
+            .cmp(&b_is_dir)
+            .then_with(|| a.segments_lower[i].cmp(&b.segments_lower[i]))
+            .then_with(|| a.segments[i].cmp(&b.segments[i]));
+        if ord != CmpOrdering::Equal {
+            return ord;
+        }
+    }
+    a.segments.len().cmp(&b.segments.len())
+}
+
+fn path_has_symlink_component(root: &Path, rel: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(os) = comp {
+            current.push(os);
+            if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_walk_candidates(
+    dir: &Path,
+    dir_canonical: Option<&Path>,
+    root: &Path,
+    root_canon: Option<&Path>,
+    ctx: &mut WalkContext<'_>,
+    out: &mut Vec<SearchCandidate>,
+) {
     if ctx.should_stop() {
         return;
     }
@@ -861,27 +1013,111 @@ fn walk_directory(dir: &Path, dir_canonical: Option<&Path>, ctx: &mut WalkContex
             let inserted = child_canon
                 .as_ref()
                 .is_some_and(|c| ctx.ancestor_canonicals.insert(c.clone()));
-            walk_directory(&entry.path, child_canon.as_deref(), ctx);
+            collect_walk_candidates(
+                &entry.path,
+                child_canon.as_deref(),
+                root,
+                root_canon,
+                ctx,
+                out,
+            );
             if inserted && let Some(ref c) = child_canon {
                 ctx.ancestor_canonicals.remove(c);
             }
         } else if is_markdown_file(&entry.path) {
-            let derived_canonical = if entry.is_symlink {
-                None
+            let canonical_path = if entry.is_symlink {
+                ctx.canonicalize(&entry.path).ok()
             } else {
-                dir_canonical.map(|c| c.join(&entry.file_name))
+                dir_canonical
+                    .map(|c| c.join(&entry.file_name))
+                    .or_else(|| ctx.canonicalize(&entry.path).ok())
             };
-            search_file(&entry.path, entry.is_symlink, derived_canonical, ctx);
+            if let Some(candidate) = normalize_search_candidate(
+                root,
+                root_canon,
+                &entry.path,
+                canonical_path.as_deref(),
+                ctx.job.show_all_files,
+            ) {
+                out.push(candidate);
+            }
         }
     }
 }
 
-fn search_file(
-    path: &Path,
-    is_symlink: bool,
-    derived_canonical: Option<PathBuf>,
+fn collect_indexed_tag_candidates(
+    indexed_candidates: &[IndexedTagCandidate],
+    root: &Path,
+    root_canon: Option<&Path>,
     ctx: &mut WalkContext<'_>,
-) {
+) -> Vec<SearchCandidate> {
+    if ctx.should_stop() {
+        return Vec::new();
+    }
+
+    let show_all_files = ctx.job.show_all_files;
+    let mut candidates = Vec::with_capacity(indexed_candidates.len() + ctx.job.dirty_buffers.len());
+
+    for cand in indexed_candidates {
+        if ctx.should_stop() {
+            return Vec::new();
+        }
+        if let Some(candidate) = normalize_search_candidate(
+            root,
+            root_canon,
+            &cand.path,
+            Some(cand.canonical_path.as_path()),
+            show_all_files,
+        ) {
+            candidates.push(candidate);
+        }
+    }
+
+    if !ctx.job.dirty_buffers.is_empty() {
+        // Sort dirty buffer keys deterministically, preferring paths already rooted under `root`.
+        let mut dirty_paths: Vec<&PathBuf> = ctx.job.dirty_buffers.keys().collect();
+        dirty_paths.sort_by(|a, b| {
+            let a_in_root = a.starts_with(root);
+            let b_in_root = b.starts_with(root);
+            b_in_root.cmp(&a_in_root).then_with(|| a.cmp(b))
+        });
+
+        for dirty_path in dirty_paths {
+            if ctx.should_stop() {
+                return Vec::new();
+            }
+            let (raw_rel, canonical_path) = if let Ok(rel) = dirty_path.strip_prefix(root) {
+                let canonical = if path_has_symlink_component(root, rel) {
+                    ctx.canonicalize(dirty_path).ok()
+                } else {
+                    root_canon.map(|rc| rc.join(rel))
+                };
+                (rel.to_path_buf(), canonical)
+            } else if let Some(rel) = root_canon.and_then(|rc| dirty_path.strip_prefix(rc).ok()) {
+                (rel.to_path_buf(), Some(dirty_path.clone()))
+            } else {
+                continue;
+            };
+            let raw_path = root.join(&raw_rel);
+            if !std::fs::metadata(&raw_path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            if let Some(candidate) = normalize_search_candidate(
+                root,
+                root_canon,
+                &raw_path,
+                canonical_path.as_deref(),
+                show_all_files,
+            ) {
+                candidates.push(candidate);
+            }
+        }
+    }
+
+    candidates
+}
+
+fn search_file(path: &Path, canonical_path: Option<PathBuf>, ctx: &mut WalkContext<'_>) {
     if ctx.should_stop() {
         return;
     }
@@ -892,32 +1128,11 @@ fn search_file(
         }
     }
 
-    let canonical_path = if is_symlink {
-        ctx.canonicalize(path).ok()
-    } else {
-        derived_canonical.or_else(|| ctx.canonicalize(path).ok())
-    };
-
     let dirty_snapshot = ctx.job.dirty_buffers.get(path).or_else(|| {
         canonical_path
             .as_ref()
             .and_then(|c| ctx.job.dirty_buffers.get(c))
     });
-
-    // When the workspace tag index is loaded and not truncated, skip non-dirty files
-    // that do not match the requested `tag:` filters before reading them from disk.
-    if dirty_snapshot.is_none()
-        && !ctx.tag_filters.is_empty()
-        && let Some(candidates) = ctx.job.indexed_tag_candidates.as_ref()
-    {
-        let in_candidates = candidates.contains(path)
-            || canonical_path
-                .as_ref()
-                .is_some_and(|c| candidates.contains(c));
-        if !in_candidates {
-            return;
-        }
-    }
 
     let buffer: Cow<'_, str> = if let Some(snapshot) = dirty_snapshot {
         let text = snapshot.markdown_text();
@@ -1864,6 +2079,7 @@ mod tests {
         query: &str,
         show_all_files: bool,
         dirty_buffers: HashMap<PathBuf, Arc<FingerprintSnapshot>>,
+        indexed_tag_candidates: Option<Vec<IndexedTagCandidate>>,
     ) -> (WorkspaceSearchState, usize, usize) {
         let mut state = WorkspaceSearchState::default();
         let generation = state.begin_scan(root.to_path_buf());
@@ -1879,7 +2095,7 @@ mod tests {
             generation,
             cancel_token: Arc::clone(&state.cancel_token),
             dirty_buffers,
-            indexed_tag_candidates: None,
+            indexed_tag_candidates,
             wake_handle: None,
         });
         worker.flush();
@@ -1923,16 +2139,17 @@ mod tests {
         );
 
         let (state, canon_calls, walked_dirs) =
-            run_sync_job_with_metrics(root, "needle", false, dirty);
+            run_sync_job_with_metrics(root, "needle", false, dirty, None);
         assert!(!state.scanning);
-        assert_eq!(state.total_files_matched, 4);
-        assert_eq!(state.total_matches, 4);
+        assert_eq!(state.total_files_matched, 3);
+        assert_eq!(state.total_matches, 3);
         // 1 canonicalize for root + 2 symlink dir cycles + 1 symlink file = 4.
         // Zero canonicalize calls for the 5 regular subdirectories or 3 regular markdown files.
         assert_eq!(canon_calls, 4);
         assert_eq!(walked_dirs, 6); // root + a + a/b + a/b/c + d + d/e
 
-        // Regular files still get their derived canonical_path populated, and symlinks get resolved.
+        // Regular files still get their derived canonical_path populated, and symlink aliases
+        // collapse onto the real workspace path.
         let root_canon = std::fs::canonicalize(root).unwrap();
         let root_group = state
             .groups
@@ -1943,14 +2160,20 @@ mod tests {
             root_group.canonical_path.as_deref(),
             Some(root_canon.join("root.md").as_path())
         );
-        let linked_group = state
+        let other_group = state
             .groups
             .iter()
-            .find(|g| g.display_path == "a/linked_other.md")
+            .find(|g| g.display_path == "d/e/other.md")
             .unwrap();
         assert_eq!(
-            linked_group.canonical_path.as_deref(),
+            other_group.canonical_path.as_deref(),
             Some(root_canon.join("d/e/other.md").as_path())
+        );
+        assert!(
+            state
+                .groups
+                .iter()
+                .all(|g| g.display_path != "a/linked_other.md")
         );
     }
 
@@ -1980,22 +2203,566 @@ mod tests {
         dirty.insert(link_root.join("sub/alias.md"), Arc::clone(&snap));
         dirty.insert(canon_note.clone(), snap);
 
-        let (state, canon_calls, _walked_dirs) =
-            run_sync_job_with_metrics(&link_root, "unsaved_symlink_root_needle", false, dirty);
+        let (state, canon_calls, _walked_dirs) = run_sync_job_with_metrics(
+            &link_root,
+            "unsaved_symlink_root_needle",
+            false,
+            dirty,
+            None,
+        );
         assert!(!state.scanning);
-        // Both sub/alias.md (symlink) and sub/real.md (regular file whose derived canonical matches)
-        // resolve to the dirty snapshot, matching baseline behavior.
+        // The symlink alias and the real file resolve to one canonical file, reported once
+        // under the real workspace-relative path.
         let display_paths: Vec<&str> = state
             .groups
             .iter()
             .map(|g| g.display_path.as_str())
             .collect();
-        assert_eq!(display_paths, vec!["sub/alias.md", "sub/real.md"]);
+        assert_eq!(display_paths, vec!["sub/real.md"]);
+        assert_eq!(state.total_files_matched, 1);
+        assert_eq!(state.total_matches, 1);
         for g in &state.groups {
             assert_eq!(g.canonical_path.as_deref(), Some(canon_note.as_path()));
         }
         // 1 for root + 1 for symlink file `sub/alias.md` = 2 (0 for `sub` dir or `sub/real.md`).
         assert_eq!(canon_calls, 2);
+    }
+
+    #[test]
+    fn indexed_tag_scan_bypasses_walk_handles_dirty_add_remove_order_and_dedup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("Beta")).unwrap();
+        std::fs::create_dir_all(root.join("alpha/nested")).unwrap();
+        std::fs::create_dir_all(root.join("unrelated_dir")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+
+        let root_z = root.join("z.md");
+        let alpha_file = root.join("alpha/file.md");
+        let alpha_nested = root.join("alpha/nested/deep.md");
+        let beta_file = root.join("Beta/note.md");
+        let removed_tag_file = root.join("removed.md");
+        let added_tag_file = root.join("added.md");
+        let hidden_file = root.join(".hidden/secret.md");
+
+        std::fs::write(&root_z, "Root note #work\n").unwrap();
+        std::fs::write(&alpha_file, "Alpha note #work\n").unwrap();
+        std::fs::write(&alpha_nested, "Deep note #work\n").unwrap();
+        std::fs::write(&beta_file, "Beta note #work\n").unwrap();
+        std::fs::write(&removed_tag_file, "Had tag on disk #work\n").unwrap();
+        std::fs::write(&added_tag_file, "Untagged on disk\n").unwrap();
+        std::fs::write(&hidden_file, "Hidden #work\n").unwrap();
+        for i in 0..25 {
+            std::fs::write(
+                root.join(format!("unrelated_dir/u{i:02}.md")),
+                "Unrelated note\n",
+            )
+            .unwrap();
+        }
+
+        let make_cand = |p: &Path| IndexedTagCandidate {
+            path: p.to_path_buf(),
+            canonical_path: std::fs::canonicalize(p).unwrap(),
+        };
+        // Intentionally unsorted and containing a duplicate entry to verify sorting & deduplication.
+        let indexed_candidates = vec![
+            make_cand(&beta_file),
+            make_cand(&alpha_nested),
+            make_cand(&removed_tag_file),
+            make_cand(&root_z),
+            make_cand(&alpha_file),
+            make_cand(&root_z),
+        ];
+
+        let mut dirty = HashMap::new();
+        // Dirty buffer adds `#work` to `added.md` (not in indexed_candidates).
+        let added_snap = Arc::new(FingerprintSnapshot::Source {
+            text: Arc::from("Now has #work in memory\n"),
+            line_ending: crate::doc_store::LineEnding::Lf,
+        });
+        dirty.insert(added_tag_file.clone(), Arc::clone(&added_snap));
+        dirty.insert(std::fs::canonicalize(&added_tag_file).unwrap(), added_snap);
+
+        // Dirty buffer removes `#work` from `removed.md` (present in indexed_candidates).
+        let removed_snap = Arc::new(FingerprintSnapshot::Source {
+            text: Arc::from("Tag removed in memory\n"),
+            line_ending: crate::doc_store::LineEnding::Lf,
+        });
+        dirty.insert(removed_tag_file.clone(), Arc::clone(&removed_snap));
+        dirty.insert(
+            std::fs::canonicalize(&removed_tag_file).unwrap(),
+            removed_snap,
+        );
+
+        // Dirty hidden file with `#work` should still be excluded when `show_all_files = false`.
+        dirty.insert(
+            hidden_file.clone(),
+            Arc::new(FingerprintSnapshot::Source {
+                text: Arc::from("Dirty hidden #work\n"),
+                line_ending: crate::doc_store::LineEnding::Lf,
+            }),
+        );
+
+        let (direct_state, canon_calls, walked_dirs) = run_sync_job_with_metrics(
+            root,
+            "tag:#work",
+            false,
+            dirty.clone(),
+            Some(indexed_candidates),
+        );
+        let (walk_state, _, full_walked_dirs) =
+            run_sync_job_with_metrics(root, "tag:#work", false, dirty, None);
+
+        assert_eq!(
+            walked_dirs, 0,
+            "indexed tag query must bypass walk_directory"
+        );
+        assert!(full_walked_dirs >= 4);
+        assert_eq!(
+            canon_calls, 1,
+            "only root should be canonicalized for regular indexed candidates and dirty buffers"
+        );
+
+        let direct_paths: Vec<&str> = direct_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        let walk_paths: Vec<&str> = walk_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        // Root files before subdirectories, sorted case-insensitively by path segments.
+        assert_eq!(
+            direct_paths,
+            vec![
+                "added.md",
+                "z.md",
+                "alpha/file.md",
+                "alpha/nested/deep.md",
+                "Beta/note.md",
+            ]
+        );
+        assert_eq!(direct_paths, walk_paths);
+        assert_eq!(direct_state.total_files_matched, 5);
+        assert_eq!(direct_state.total_matches, walk_state.total_matches);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_tag_scan_deduplicates_symlinked_dirty_buffer_aliasing_indexed_note() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let real = root.join("real.md");
+        let link = root.join("link.md");
+        std::fs::write(&real, "Disk #work\n").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let real_canon = std::fs::canonicalize(&real).unwrap();
+        let indexed_candidates = vec![IndexedTagCandidate {
+            path: real.clone(),
+            canonical_path: real_canon.clone(),
+        }];
+
+        let snap = Arc::new(FingerprintSnapshot::Source {
+            text: Arc::from("Dirty #work updated\n"),
+            line_ending: crate::doc_store::LineEnding::Lf,
+        });
+        let mut dirty = HashMap::new();
+        dirty.insert(link.clone(), Arc::clone(&snap));
+        dirty.insert(real_canon.clone(), snap);
+
+        let (state, _canon_calls, walked_dirs) =
+            run_sync_job_with_metrics(root, "tag:#work", false, dirty, Some(indexed_candidates));
+        assert_eq!(walked_dirs, 0);
+        assert_eq!(state.total_files_matched, 1);
+        assert_eq!(state.groups[0].display_path, "real.md");
+        assert_eq!(state.groups[0].matches[0].snippet, "Dirty #work updated");
+    }
+
+    #[test]
+    fn regression_non_symlink_canon_and_direct_tag_scan_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut matched_candidates = Vec::new();
+        for dir_idx in 0..10 {
+            let dir = root.join(format!("folder_{dir_idx:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for file_idx in 0..20 {
+                let path = dir.join(format!("note_{file_idx:02}.md"));
+                if dir_idx == 0 && file_idx < 3 {
+                    std::fs::write(&path, "# Tagged\nBody #target needle\n").unwrap();
+                    matched_candidates.push(IndexedTagCandidate {
+                        canonical_path: std::fs::canonicalize(&path).unwrap(),
+                        path,
+                    });
+                } else {
+                    std::fs::write(&path, "# Plain\nBody needle\n").unwrap();
+                }
+            }
+        }
+
+        let mut dirty = HashMap::new();
+        dirty.insert(
+            root.join("folder_09/note_19.md"),
+            Arc::new(FingerprintSnapshot::Source {
+                text: Arc::from("# Dirty\nBody needle\n"),
+                line_ending: crate::doc_store::LineEnding::Lf,
+            }),
+        );
+
+        // Full walk with dirty tabs must not canonicalize any regular dirs or files.
+        let (walk_state, walk_canon_calls, walk_dirs) =
+            run_sync_job_with_metrics(root, "needle", false, dirty.clone(), None);
+        assert_eq!(walk_state.total_files_matched, 200);
+        assert_eq!(walk_dirs, 11);
+        assert_eq!(
+            walk_canon_calls, 1,
+            "expected only 1 canonicalize call (root) for 200 regular files and 10 regular dirs"
+        );
+
+        // Indexed tag query must bypass walk_directory completely.
+        let (tag_state, tag_canon_calls, tag_dirs) =
+            run_sync_job_with_metrics(root, "tag:#target", false, dirty, Some(matched_candidates));
+        assert_eq!(tag_state.total_files_matched, 3);
+        assert_eq!(tag_dirs, 0);
+        assert_eq!(tag_canon_calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_and_tag_search_share_real_path_canonical_dedup() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("z.md"), "#work needle in z\n").unwrap();
+        symlink(root.join("z.md"), root.join("a-link.md")).unwrap();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/note.md"), "#work needle in dir\n").unwrap();
+        symlink(root.join("dir"), root.join("alias")).unwrap();
+
+        let real_canon = std::fs::canonicalize(root.join("z.md")).unwrap();
+        let note_canon = std::fs::canonicalize(root.join("dir/note.md")).unwrap();
+        let indexed_candidates = vec![
+            IndexedTagCandidate {
+                path: root.join("a-link.md"),
+                canonical_path: real_canon.clone(),
+            },
+            IndexedTagCandidate {
+                path: root.join("z.md"),
+                canonical_path: real_canon,
+            },
+            IndexedTagCandidate {
+                path: root.join("alias/note.md"),
+                canonical_path: note_canon,
+            },
+        ];
+
+        let (full_state, full_canon_calls, _) =
+            run_sync_job_with_metrics(root, "needle", false, HashMap::new(), None);
+        let (tag_state, tag_canon_calls, tag_dirs) = run_sync_job_with_metrics(
+            root,
+            "tag:#work",
+            false,
+            HashMap::new(),
+            Some(indexed_candidates),
+        );
+
+        let full_paths: Vec<&str> = full_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        let tag_paths: Vec<&str> = tag_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(full_paths, vec!["z.md", "dir/note.md"]);
+        assert_eq!(tag_paths, full_paths);
+        assert_eq!(full_state.total_files_matched, 2);
+        assert_eq!(tag_state.total_files_matched, 2);
+        assert_eq!(tag_state.total_matches, full_state.total_matches);
+        assert_eq!(full_canon_calls, 3);
+        assert_eq!(tag_canon_calls, 1);
+        assert_eq!(tag_dirs, 0);
+        assert!(
+            full_state
+                .groups
+                .iter()
+                .all(|g| g.display_path != "a-link.md" && g.display_path != "alias/note.md")
+        );
+        assert!(
+            tag_state
+                .groups
+                .iter()
+                .all(|g| g.display_path != "a-link.md" && g.display_path != "alias/note.md")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_symlink_aliases_collapse_to_real_workspace_paths() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("z.md"), "#work needle in z\n").unwrap();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/note.md"), "#work needle in dir\n").unwrap();
+        if symlink_file(root.join("z.md"), root.join("a-link.md")).is_err() {
+            return;
+        }
+        if symlink_dir(root.join("dir"), root.join("alias")).is_err() {
+            return;
+        }
+
+        let real_canon = std::fs::canonicalize(root.join("z.md")).unwrap();
+        let note_canon = std::fs::canonicalize(root.join("dir/note.md")).unwrap();
+        let indexed_candidates = vec![
+            IndexedTagCandidate {
+                path: root.join("a-link.md"),
+                canonical_path: real_canon.clone(),
+            },
+            IndexedTagCandidate {
+                path: root.join("z.md"),
+                canonical_path: real_canon,
+            },
+            IndexedTagCandidate {
+                path: root.join("alias/note.md"),
+                canonical_path: note_canon,
+            },
+        ];
+
+        let (full_state, full_canon_calls, _) =
+            run_sync_job_with_metrics(root, "needle", false, HashMap::new(), None);
+        let (tag_state, tag_canon_calls, tag_dirs) = run_sync_job_with_metrics(
+            root,
+            "tag:#work",
+            false,
+            HashMap::new(),
+            Some(indexed_candidates),
+        );
+
+        let full_paths: Vec<&str> = full_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        let tag_paths: Vec<&str> = tag_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(full_paths, vec!["z.md", "dir/note.md"]);
+        assert_eq!(tag_paths, full_paths);
+        assert_eq!(full_state.total_files_matched, 2);
+        assert_eq!(tag_state.total_files_matched, 2);
+        assert_eq!(full_canon_calls, 3);
+        assert_eq!(tag_canon_calls, 1);
+        assert_eq!(tag_dirs, 0);
+    }
+
+    #[test]
+    fn tag_direct_scan_skips_dirty_buffers_for_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let real = root.join("real.md");
+        std::fs::write(&real, "#work disk\n").unwrap();
+        std::fs::write(root.join("existing.md"), "plain disk\n").unwrap();
+
+        let snap = |text: &str| {
+            Arc::new(FingerprintSnapshot::Source {
+                text: Arc::from(text),
+                line_ending: crate::doc_store::LineEnding::Lf,
+            })
+        };
+        let mut dirty = HashMap::new();
+        dirty.insert(root.join("ghost.md"), snap("Ghost #work in memory\n"));
+        dirty.insert(root.join("existing.md"), snap("Now #work in memory\n"));
+
+        let indexed_candidates = vec![IndexedTagCandidate {
+            path: real.clone(),
+            canonical_path: std::fs::canonicalize(&real).unwrap(),
+        }];
+        let (direct_state, _, _) = run_sync_job_with_metrics(
+            root,
+            "tag:#work",
+            false,
+            dirty.clone(),
+            Some(indexed_candidates),
+        );
+        let direct_paths: Vec<&str> = direct_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(direct_paths, vec!["existing.md", "real.md"]);
+        assert_eq!(direct_state.total_files_matched, 2);
+        assert!(
+            direct_state
+                .groups
+                .iter()
+                .all(|g| g.display_path != "ghost.md")
+        );
+
+        let walk_state = run_sync_job(root, "tag:#work", false, false, false, false, dirty);
+        let walk_paths: Vec<&str> = walk_state
+            .groups
+            .iter()
+            .map(|g| g.display_path.as_str())
+            .collect();
+        assert_eq!(walk_paths, direct_paths);
+    }
+
+    #[ignore]
+    #[test]
+    fn benchmark_workspace_search_symlink_only_canon_and_direct_tag_scan_5000_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut tag_candidates = Vec::new();
+        for dir_idx in 0..100 {
+            let dir = root.join(format!("group_{dir_idx:03}/sub"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for file_idx in 0..50 {
+                let path = dir.join(format!("doc_{file_idx:02}.md"));
+                if dir_idx == 42 && file_idx < 10 {
+                    std::fs::write(
+                        &path,
+                        "# Note\nContent with #benchtag and selective_needle.\n",
+                    )
+                    .unwrap();
+                    tag_candidates.push(IndexedTagCandidate {
+                        canonical_path: std::fs::canonicalize(&path).unwrap(),
+                        path,
+                    });
+                } else {
+                    std::fs::write(&path, "# Note\nRegular workspace content without match.\n")
+                        .unwrap();
+                }
+            }
+        }
+
+        let mut dirty = HashMap::new();
+        dirty.insert(
+            root.join("group_000/sub/doc_00.md"),
+            Arc::new(FingerprintSnapshot::Source {
+                text: Arc::from("# Dirty Note\nRegular workspace content without match.\n"),
+                line_ending: crate::doc_store::LineEnding::Lf,
+            }),
+        );
+
+        // Simulated baseline: full walk calling std::fs::canonicalize on every directory and file.
+        fn baseline_canonicalizing_walk(
+            dir: &Path,
+            prepared: &PreparedQuery,
+            tag_set: Option<&HashSet<PathBuf>>,
+        ) -> (usize, usize) {
+            let mut files = 0usize;
+            let mut canons = 0usize;
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return (0, 0);
+            };
+            for item in rd.flatten() {
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                let p = item.path();
+                if ft.is_dir() {
+                    let _ = std::fs::canonicalize(&p);
+                    canons += 1;
+                    let (f, c) = baseline_canonicalizing_walk(&p, prepared, tag_set);
+                    files += f;
+                    canons += c;
+                } else if is_markdown_file(&p) {
+                    let canon = std::fs::canonicalize(&p).ok();
+                    canons += 1;
+                    if let Some(set) = tag_set
+                        && !set.contains(&p)
+                        && !canon.as_ref().is_some_and(|c| set.contains(c))
+                    {
+                        continue;
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&p)
+                        && !prepared.find_matches(&text).is_empty()
+                    {
+                        files += 1;
+                    }
+                }
+            }
+            (files, canons)
+        }
+
+        let prepared = PreparedQuery::new("selective_needle", false, false, false);
+
+        // 1. Full-text search with dirty tab: baseline vs post-fix.
+        let t_base_full = Instant::now();
+        let (base_full_files, base_full_canons) =
+            baseline_canonicalizing_walk(root, &prepared, None);
+        let base_full_elapsed = t_base_full.elapsed();
+
+        let t_post_full = Instant::now();
+        let (post_full_state, post_full_canons, _post_full_dirs) =
+            run_sync_job_with_metrics(root, "selective_needle", false, dirty.clone(), None);
+        let post_full_elapsed = t_post_full.elapsed();
+
+        assert_eq!(base_full_files, 10);
+        assert_eq!(post_full_state.total_files_matched, 10);
+        assert!(base_full_canons > 5000);
+        assert_eq!(post_full_canons, 1);
+
+        // 2. Indexed `tag:` query: baseline walk+canonicalize vs direct indexed tag scan.
+        let mut tag_set = HashSet::new();
+        for c in &tag_candidates {
+            tag_set.insert(c.path.clone());
+            tag_set.insert(c.canonical_path.clone());
+        }
+        let t_base_tag = Instant::now();
+        let (base_tag_files, base_tag_canons) =
+            baseline_canonicalizing_walk(root, &prepared, Some(&tag_set));
+        let base_tag_elapsed = t_base_tag.elapsed();
+
+        let t_post_tag = Instant::now();
+        let (post_tag_state, post_tag_canons, post_tag_dirs) = run_sync_job_with_metrics(
+            root,
+            "tag:#benchtag selective_needle",
+            false,
+            dirty,
+            Some(tag_candidates),
+        );
+        let post_tag_elapsed = t_post_tag.elapsed();
+
+        assert_eq!(base_tag_files, 10);
+        assert_eq!(post_tag_state.total_files_matched, 10);
+        assert!(base_tag_canons > 5000);
+        assert_eq!(post_tag_canons, 1);
+        assert_eq!(post_tag_dirs, 0);
+        assert!(
+            post_tag_elapsed < base_tag_elapsed,
+            "direct indexed tag scan ({post_tag_elapsed:?}) should be faster than full walk ({base_tag_elapsed:?})"
+        );
+
+        eprintln!(
+            "5,000-file full search (dirty tab): baseline={:?} ({} canon calls), post={:?} ({} canon calls), speedup={:.2}x",
+            base_full_elapsed,
+            base_full_canons,
+            post_full_elapsed,
+            post_full_canons,
+            base_full_elapsed.as_secs_f64() / post_full_elapsed.as_secs_f64().max(1e-9),
+        );
+        eprintln!(
+            "5,000-file indexed tag search: baseline={:?} ({} canon calls), post={:?} ({} canon calls, {} dirs walked), speedup={:.2}x",
+            base_tag_elapsed,
+            base_tag_canons,
+            post_tag_elapsed,
+            post_tag_canons,
+            post_tag_dirs,
+            base_tag_elapsed.as_secs_f64() / post_tag_elapsed.as_secs_f64().max(1e-9),
+        );
     }
 
     #[test]
@@ -2014,7 +2781,7 @@ mod tests {
         );
 
         let (state, canon_calls, walked_dirs) =
-            run_sync_job_with_metrics(root, "needle", false, dirty);
+            run_sync_job_with_metrics(root, "needle", false, dirty, None);
         assert_eq!(state.total_files_matched, 1);
         assert_eq!(state.total_matches, 1);
         assert_eq!(state.groups[0].matches[0].snippet, "needle in dirty buffer");
