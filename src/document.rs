@@ -9,8 +9,9 @@ use crate::blocks::{self, FenceKind};
 use crate::code_lang::CodeLangPickerState;
 use crate::doc_store::{
     BlockSlotSnapshot, BlockStore, ContentFingerprint, DocumentTextStats, FingerprintSnapshot,
-    LineEnding, MetadataSparseDelta, MetadataSpliceDelta, PendingMetadataDelta, SearchableBlock,
-    count_text_stats, fingerprint_str_with_ending,
+    LineEnding, MetadataSparseDelta, MetadataSpliceDelta, ParsedRawBlockSlots,
+    PendingMetadataDelta, ReconciledBlockStore, SearchableBlock, count_text_stats,
+    fingerprint_str_with_ending,
 };
 use crate::find_replace::{FindReplaceState, MatchLocation, PreparedQuery};
 use crate::format::{LinkPopoverState, rich_target_edit_mut, selection_range};
@@ -520,6 +521,16 @@ pub(crate) struct Heading {
     pub(crate) key: String,
     pub(crate) block_id: u64,
     pub(crate) block_index: usize,
+}
+
+fn headings_identity_equal(a: &[Heading], b: &[Heading]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            lhs.level == rhs.level
+                && lhs.text == rhs.text
+                && lhs.block_id == rhs.block_id
+                && lhs.key == rhs.key
+        })
 }
 
 pub(crate) struct ParsedHeading {
@@ -1576,6 +1587,7 @@ pub(crate) struct OpenDocument {
     pub(crate) selection_drag: Option<selection::SelectionDrag>,
     pub(crate) block_menu: Option<usize>,
     pub(crate) structure_rev: u64,
+    pub(crate) headings_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) mermaid_preview_debounce: HashMap<u64, MermaidPreviewDebounce>,
     pub(crate) math_preview_debounce: HashMap<u64, MathPreviewDebounce>,
@@ -1595,6 +1607,8 @@ pub(crate) struct OpenDocument {
     pub(crate) source_metadata_debounce_at: Option<f64>,
     pub(crate) split_preview_dirty: bool,
     pub(crate) split_preview_debounce_at: Option<f64>,
+    pub(crate) split_preview_in_flight: Option<(u64, u64)>,
+    pub(crate) split_preview_gen: u64,
     pub(crate) source_scroll_y: f32,
     pub(crate) source_scroll_origin_y: Option<f32>,
     pub(crate) split_scroll_lock: Option<SplitScrollLock>,
@@ -1729,6 +1743,7 @@ impl OpenDocument {
             selection_drag: None,
             block_menu: None,
             structure_rev: 1,
+            headings_rev: 1,
             block_revs: HashMap::new(),
             mermaid_preview_debounce: HashMap::new(),
             math_preview_debounce: HashMap::new(),
@@ -1748,6 +1763,8 @@ impl OpenDocument {
             source_metadata_debounce_at: None,
             split_preview_dirty: false,
             split_preview_debounce_at: None,
+            split_preview_in_flight: None,
+            split_preview_gen: 0,
             source_scroll_y: 0.0,
             source_scroll_origin_y: None,
             split_scroll_lock: None,
@@ -1833,9 +1850,13 @@ impl OpenDocument {
         let parsed = headings(&self.edit.text);
         self.cached_source_headings_dirty = false;
         if self.cached_headings != parsed {
+            let headings_changed = !headings_identity_equal(&self.cached_headings, &parsed);
             self.cached_heading_keys = parsed.iter().map(|h| h.key.clone()).collect();
             self.cached_headings = parsed;
             self.structure_rev = self.structure_rev.wrapping_add(1);
+            if headings_changed {
+                self.headings_rev = self.headings_rev.wrapping_add(1);
+            }
         }
     }
 
@@ -1860,17 +1881,7 @@ impl OpenDocument {
         }
     }
 
-    pub(crate) fn sync_split_preview_now(&mut self) {
-        if self.mode != DocumentMode::Split {
-            self.split_preview_dirty = false;
-            self.split_preview_debounce_at = None;
-            return;
-        }
-        let reconciled = BlockStore::from_markdown_reconciled(
-            self.edit.text.clone(),
-            &self.blocks,
-            &mut self.next_block_id,
-        );
+    fn apply_reconciled_split_preview(&mut self, reconciled: ReconciledBlockStore) {
         self.blocks = reconciled.store;
         for id in reconciled.removed_ids {
             self.block_revs.remove(&id);
@@ -1885,13 +1896,30 @@ impl OpenDocument {
         self.refresh_split_heading_offsets();
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.cached_preview_snapshot = None;
+    }
+
+    pub(crate) fn sync_split_preview_now(&mut self) {
+        if self.mode != DocumentMode::Split {
+            self.split_preview_dirty = false;
+            self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
+            return;
+        }
+        let reconciled = BlockStore::from_markdown_reconciled(
+            self.edit.text.clone(),
+            &self.blocks,
+            &mut self.next_block_id,
+        );
+        self.apply_reconciled_split_preview(reconciled);
     }
 
     pub(crate) fn schedule_split_preview_sync(&mut self, tx: Option<&mut Tx>) {
         if self.mode != DocumentMode::Split {
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
             return;
         }
         if self.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -1899,6 +1927,7 @@ impl OpenDocument {
             return;
         }
         self.split_preview_dirty = true;
+        self.split_preview_in_flight = None;
         if let Some(tx) = tx {
             let due = tx.clock() + SPLIT_PREVIEW_DEBOUNCE_SECS;
             self.split_preview_debounce_at = Some(due);
@@ -1906,25 +1935,66 @@ impl OpenDocument {
         }
     }
 
-    pub(crate) fn poll_split_preview_debounce(&mut self, now: f64) -> bool {
+    pub(crate) fn prepare_async_split_preview(&mut self) -> (u64, u64, String) {
+        self.split_preview_gen = self.split_preview_gen.wrapping_add(1);
+        let edit_rev = self.edit_rev;
+        let generation = self.split_preview_gen;
+        self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = Some((edit_rev, generation));
+        (edit_rev, generation, self.edit.text.clone())
+    }
+
+    pub(crate) fn take_due_split_preview_job(
+        &mut self,
+        now: f64,
+        tx: Option<&mut Tx>,
+    ) -> Option<(u64, u64, String)> {
         if self.mode != DocumentMode::Split {
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
+            return None;
+        }
+        if !self.split_preview_dirty {
+            self.split_preview_debounce_at = None;
+            return None;
+        }
+        if self
+            .split_preview_in_flight
+            .is_some_and(|(rev, _)| rev == self.edit_rev)
+        {
+            return None;
+        }
+        match self.split_preview_debounce_at {
+            None => {
+                let due = now + SPLIT_PREVIEW_DEBOUNCE_SECS;
+                self.split_preview_debounce_at = Some(due);
+                if let Some(tx) = tx {
+                    tx.wake_at(due);
+                }
+                None
+            }
+            Some(due) if now >= due => Some(self.prepare_async_split_preview()),
+            Some(_) => None,
+        }
+    }
+
+    pub(crate) fn apply_split_preview_result(
+        &mut self,
+        edit_rev: u64,
+        generation: u64,
+        parsed: ParsedRawBlockSlots,
+    ) -> bool {
+        if self.mode != DocumentMode::Split
+            || self.edit_rev != edit_rev
+            || self.split_preview_in_flight != Some((edit_rev, generation))
+        {
             return false;
         }
-        let Some(due) = self.split_preview_debounce_at else {
-            return false;
-        };
-        if now < due {
-            return false;
-        }
-        self.split_preview_debounce_at = None;
-        if self.split_preview_dirty {
-            self.sync_split_preview_now();
-            true
-        } else {
-            false
-        }
+        let reconciled =
+            BlockStore::from_parsed_reconciled(parsed, &self.blocks, &mut self.next_block_id);
+        self.apply_reconciled_split_preview(reconciled);
+        true
     }
 
     fn set_cached_text_scale(&mut self, scale: f32) {
@@ -2427,6 +2497,7 @@ impl OpenDocument {
                 }
                 let key = format!("h{level}-{new_digest:016x}-0");
                 let key_changed = self.cached_row_keys[idx] != key;
+                let heading_changed = key_changed || self.cached_headings[h_pos].text != new_text;
                 if key_changed {
                     self.cached_heading_keys
                         .remove(&self.cached_headings[h_pos].key);
@@ -2437,6 +2508,9 @@ impl OpenDocument {
                 self.cached_row_keys[idx] = key;
                 if key_changed {
                     self.structure_rev = self.structure_rev.wrapping_add(1);
+                }
+                if heading_changed {
+                    self.headings_rev = self.headings_rev.wrapping_add(1);
                 }
                 self.blocks.clear_matching_single_block_delta(idx);
             }
@@ -2595,6 +2669,7 @@ impl OpenDocument {
 
         // 1. Update cached_headings, cached_heading_keys, and cached_row_keys.
         let mut keys_changed = false;
+        let mut headings_changed = false;
         let touches_heading = indices.iter().any(|&idx| {
             self.blocks.heading_info_at(idx).is_some()
                 || self
@@ -2641,21 +2716,34 @@ impl OpenDocument {
                             .or_insert(0);
                         if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
                         {
+                            let same_identity = old_h.block_id == id
+                                && old_h.level == level
+                                && old_h.text == heading_text;
+                            if !same_identity {
+                                headings_changed = true;
+                            }
                             dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
                             updated_headings.push(Heading {
                                 level,
                                 text: heading_text.to_owned(),
                                 offset: 0,
-                                key: String::new(),
+                                key: if same_identity {
+                                    old_h.key
+                                } else {
+                                    String::new()
+                                },
                                 block_id: id,
                                 block_index: t_idx,
                             });
+                        } else {
+                            headings_changed = true;
                         }
                         i_pos += 1;
                     }
                     (_, Some(t_idx)) => {
                         if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
                         {
+                            headings_changed = true;
                             dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
                             updated_headings.push(Heading {
                                 level,
@@ -2700,6 +2788,7 @@ impl OpenDocument {
                         self.cached_heading_keys.insert(key.clone());
                         if h.key != key {
                             h.key = key;
+                            headings_changed = true;
                         }
                         if self.cached_row_keys[h.block_index] != h.key {
                             self.cached_row_keys[h.block_index] = h.key.clone();
@@ -2867,9 +2956,12 @@ impl OpenDocument {
         self.cached_text_stats.set(total_stats);
         self.cached_source_stats_dirty.set(false);
 
-        // 5. Update structure_rev and prune only removed block IDs.
+        // 5. Update structure_rev, headings_rev, and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
         }
         for id in sparse.removed_ids {
             if !self.blocks.contains_id(id) {
@@ -3024,6 +3116,23 @@ impl OpenDocument {
             }
         };
 
+        let mut headings_changed = (h_old_end - h_start) != new_headings.len();
+        if !headings_changed {
+            for (old_h, new_h) in self.cached_headings[h_start..h_old_end]
+                .iter()
+                .zip(new_headings.iter_mut())
+            {
+                if old_h.level == new_h.level
+                    && old_h.text == new_h.text
+                    && old_h.block_id == new_h.block_id
+                {
+                    new_h.key = old_h.key.clone();
+                } else {
+                    headings_changed = true;
+                }
+            }
+        }
+
         if index_delta != 0 {
             for h in &mut self.cached_headings[h_old_end..] {
                 h.block_index = (h.block_index as isize + index_delta) as usize;
@@ -3080,6 +3189,7 @@ impl OpenDocument {
                     self.cached_heading_keys.insert(key.clone());
                     if h.key != key {
                         h.key = key;
+                        headings_changed = true;
                     }
                     if self.cached_row_keys[h.block_index] != h.key {
                         self.cached_row_keys[h.block_index] = h.key.clone();
@@ -3381,9 +3491,12 @@ impl OpenDocument {
         self.cached_text_stats.set(total_stats);
         self.cached_source_stats_dirty.set(false);
 
-        // 5. Update structure_rev and prune only removed block IDs.
+        // 5. Update structure_rev, headings_rev, and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
         }
         for id in splice.removed_ids {
             if !self.blocks.contains_id(id) {
@@ -3405,6 +3518,7 @@ impl OpenDocument {
     pub(crate) fn apply_block_metadata(&mut self, metadata: BlockMetadata) {
         self.blocks.clear_pending_metadata_delta();
         let keys_changed = self.cached_row_keys != metadata.row_keys;
+        let headings_changed = !headings_identity_equal(&self.cached_headings, &metadata.headings);
         self.cached_headings = metadata.headings;
         self.cached_heading_keys = metadata.heading_keys;
         self.cached_row_keys = metadata.row_keys;
@@ -3419,6 +3533,9 @@ impl OpenDocument {
         self.cached_source_stats_dirty.set(false);
         self.cached_source_headings_dirty = false;
         self.source_metadata_debounce_at = None;
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
+        }
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
@@ -4777,6 +4894,7 @@ impl OpenDocument {
         self.cached_preview_snapshot = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.split_scroll_lock = None;
         self.invalidate_source_line_starts();
         match target_mode {
@@ -5339,6 +5457,7 @@ impl OpenDocument {
             let caret = self.edit.focus.min(self.edit.text.len());
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
             self.split_scroll_lock = None;
             self.source_metadata_debounce_at = None;
             self.cached_preview_snapshot = None;
@@ -5380,6 +5499,7 @@ impl OpenDocument {
             self.cached_preview_snapshot = None;
             self.split_preview_dirty = false;
             self.split_preview_debounce_at = None;
+            self.split_preview_in_flight = None;
             self.split_scroll_lock = None;
             self.cached_block_text_stats.clear();
             self.cached_image_blocks.clear();
@@ -5508,6 +5628,7 @@ impl OpenDocument {
                 self.cached_preview_snapshot = None;
                 self.split_preview_dirty = false;
                 self.split_preview_debounce_at = None;
+                self.split_preview_in_flight = None;
                 self.split_scroll_lock = None;
                 self.source_scroll_origin_y = None;
                 self.edit = TextEdit::new(text);
@@ -5539,6 +5660,7 @@ impl OpenDocument {
                 self.cached_preview_snapshot = None;
                 self.split_preview_dirty = false;
                 self.split_preview_debounce_at = None;
+                self.split_preview_in_flight = None;
                 self.split_scroll_lock = None;
                 self.source_scroll_origin_y = None;
                 self.blocks =
@@ -5662,6 +5784,7 @@ impl OpenDocument {
         self.source_metadata_debounce_at = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.split_scroll_lock = None;
         self.cached_source_headings_dirty = false;
         self.cached_preview_snapshot = None;
@@ -10084,6 +10207,7 @@ impl OpenDocument {
         self.cached_source_stats_dirty.set(false);
         self.cached_source_headings_dirty = false;
         self.cached_image_key_index = None;
+        let headings_changed = !headings_identity_equal(&self.cached_headings, &metadata.headings);
         let retired = RetiredReloadData {
             _blocks: old_blocks,
             _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
@@ -10109,6 +10233,9 @@ impl OpenDocument {
         }
         self.refresh_split_heading_offsets();
         self.structure_rev = self.structure_rev.wrapping_add(1);
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
+        }
         retired
     }
 
@@ -10142,6 +10269,7 @@ impl OpenDocument {
         self.source_metadata_debounce_at = None;
         self.split_preview_dirty = false;
         self.split_preview_debounce_at = None;
+        self.split_preview_in_flight = None;
         self.split_scroll_lock = None;
         self.active_heading = None;
 
@@ -10154,6 +10282,7 @@ impl OpenDocument {
                     self.edit = *edit;
                     self.invalidate_source_line_starts();
                     self.set_cached_text_scale(target_scale);
+                    let had_headings = !self.cached_headings.is_empty();
                     let retired = RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
@@ -10166,6 +10295,9 @@ impl OpenDocument {
                         _row_offsets: std::mem::take(&mut self.cached_row_offsets),
                         _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
                     };
+                    if had_headings {
+                        self.headings_rev = self.headings_rev.wrapping_add(1);
+                    }
                     self.cached_image_key_index = None;
                     self.refresh_block_metadata();
                     self.refresh_split_heading_offsets();
@@ -10183,6 +10315,10 @@ impl OpenDocument {
                     let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                     self.set_cached_text_scale(target_scale);
                     self.cached_image_key_index = None;
+                    let had_headings = !self.cached_headings.is_empty();
+                    if had_headings {
+                        self.headings_rev = self.headings_rev.wrapping_add(1);
+                    }
                     Some(RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
