@@ -3328,7 +3328,80 @@ pub(crate) fn block_handle_top_offset(block: &EditorBlock) -> f32 {
     }
 }
 
-fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit) -> El {
+const TOC_VIRTUALIZE_THRESHOLD: usize = 16;
+const TOC_MAX_VISIBLE_ROWS: usize = 12;
+
+fn render_toc_heading_button(
+    doc_tab_id: u64,
+    h: &Heading,
+    min_level: usize,
+    row_height: f32,
+    lang: Language,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let indent = 6.0 + (h.level.saturating_sub(min_level) as f32) * 14.0;
+    let key_for_state = h.key.clone();
+    let key = h.key.clone();
+    let label = crate::i18n::jump_to_heading(lang, &h.text);
+    let is_top = h.level == min_level;
+    crate::ui::accessible_option_button(
+        row()
+            .w_full()
+            .min_h(row_height)
+            .pl(indent)
+            .pr(8.0)
+            .py(3.0)
+            .center_y()
+            .radius(5.0)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                text(h.text.clone())
+                    .font(if is_top {
+                        k.ty.ui_medium
+                    } else {
+                        k.ty.ui_compact
+                    })
+                    .color(if is_top { c.text_base } else { c.text_muted })
+                    .truncate()
+                    .a11y_hidden(),
+            ),
+        label,
+        false,
+        true,
+        k,
+        move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.document_by_tab_id_mut(doc_tab_id) {
+                doc.active_heading = Some(key_for_state.clone());
+                if doc.mode == DocumentMode::Split {
+                    let now = tx.clock();
+                    doc.lock_split_scroll(ScrollOrigin::Source, now);
+                    if let Some(offset) = doc
+                        .cached_headings
+                        .iter()
+                        .find(|h| h.key == key_for_state)
+                        .map(|h| h.offset)
+                    {
+                        doc.source_scroll_y = doc.source_scroll_y_for_offset(offset);
+                        doc.jump_to_source_offset(offset, tx);
+                    }
+                }
+                doc.unfold_ancestors_of_heading_key(&key_for_state);
+            }
+            tx.scroll_key_to(key.clone(), 24.0);
+        },
+    )
+}
+
+fn render_toc_block(
+    doc_tab_id: u64,
+    block_id: u64,
+    headings_rev: u64,
+    headings: &[Heading],
+    lang: Language,
+    k: &Kit,
+) -> El {
     let t = strings(lang);
     let c = &k.c;
     let surface = k.alpha(c.text_base, if k.dark { 0.045 } else { 0.025 });
@@ -3364,59 +3437,84 @@ fn render_toc_block(block_id: u64, headings: &[Heading], lang: Language, k: &Kit
         card = card.child(text(t.no_headings).font(k.ty.small).color(c.text_faint));
     } else {
         let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
-        for h in headings {
-            let indent = 6.0 + (h.level.saturating_sub(min_level) as f32) * 14.0;
-            let key_for_state = h.key.clone();
-            let key = h.key.clone();
-            let label = crate::i18n::jump_to_heading(lang, &h.text);
-            let is_top = h.level == min_level;
-            card = card.child(crate::ui::accessible_option_button(
-                row()
-                    .w_full()
-                    .min_h(row_height)
-                    .pl(indent)
-                    .pr(8.0)
-                    .py(3.0)
-                    .center_y()
-                    .radius(5.0)
-                    .hover(c.hover)
-                    .press(c.pressed)
-                    .child(
-                        text(h.text.clone())
-                            .font(if is_top {
-                                k.ty.ui_medium
-                            } else {
-                                k.ty.ui_compact
-                            })
-                            .color(if is_top { c.text_base } else { c.text_muted })
-                            .truncate()
-                            .a11y_hidden(),
-                    ),
-                label,
-                false,
-                true,
-                k,
-                move |s: &mut State, tx: &mut Tx| {
-                    if let Some(doc) = s.active_document_mut() {
-                        doc.active_heading = Some(key_for_state.clone());
-                        if doc.mode == DocumentMode::Split {
-                            let now = tx.clock();
-                            doc.lock_split_scroll(ScrollOrigin::Source, now);
-                            if let Some(offset) = doc
-                                .cached_headings
-                                .iter()
-                                .find(|h| h.key == key_for_state)
-                                .map(|h| h.offset)
-                            {
-                                doc.source_scroll_y = doc.source_scroll_y_for_offset(offset);
-                                doc.jump_to_source_offset(offset, tx);
-                            }
+        if headings.len() <= TOC_VIRTUALIZE_THRESHOLD {
+            for h in headings {
+                card = card.child(render_toc_heading_button(
+                    doc_tab_id, h, min_level, row_height, lang, k,
+                ));
+            }
+        } else {
+            let toc_kit = k.clone();
+            let preset = crate::settings::ThemePreset::from_kit(k);
+            let text_scale_bits = k.text_scale().to_bits();
+            let row_gap = 4.0;
+            let max_list_height = (row_height + row_gap) * (TOC_MAX_VISIBLE_ROWS as f32) - row_gap;
+            let list = col()
+                .key(format!("rich-toc-list-{doc_tab_id}-{block_id}"))
+                .w_full()
+                .gap(row_gap)
+                .growth(GrowthSpec::default())
+                .virtual_overscan(0.5, 0.5)
+                .virtual_rows_version((
+                    doc_tab_id,
+                    block_id,
+                    headings_rev,
+                    min_level,
+                    lang,
+                    preset,
+                    text_scale_bits,
+                ))
+                .virtual_rows(
+                    headings.len(),
+                    row_height,
+                    move |s: &State, i: usize| -> Cow<'_, str> {
+                        let Some(doc) = s.document_by_tab_id(doc_tab_id) else {
+                            return Cow::Borrowed("empty-toc-row");
+                        };
+                        if let Some(h) = doc.cached_headings.get(i) {
+                            Cow::Owned(format!("toc-row-{doc_tab_id}-{block_id}-{}", h.key))
+                        } else {
+                            Cow::Borrowed("empty-toc-row")
                         }
-                        doc.unfold_ancestors_of_heading_key(&key_for_state);
-                    }
-                    tx.scroll_key_to(key.clone(), 24.0);
-                },
-            ));
+                    },
+                    move |s: &State, idx: usize| -> El {
+                        let Some(doc) = s.document_by_tab_id(doc_tab_id) else {
+                            return el().key("empty-toc-row");
+                        };
+                        let Some(h) = doc.cached_headings.get(idx) else {
+                            return el().key("empty-toc-row");
+                        };
+                        let row_key = format!("toc-row-{doc_tab_id}-{block_id}-{}", h.key);
+                        memo(
+                            row_key,
+                            (
+                                doc_tab_id,
+                                block_id,
+                                doc.headings_rev,
+                                min_level,
+                                lang,
+                                preset,
+                                text_scale_bits,
+                            ),
+                            || {
+                                render_toc_heading_button(
+                                    doc_tab_id, h, min_level, row_height, lang, &toc_kit,
+                                )
+                            },
+                        )
+                    },
+                );
+            card = card.child(
+                col()
+                    .key(format!("rich-toc-scroll-{doc_tab_id}-{block_id}"))
+                    .w_full()
+                    .max_h(max_list_height)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .scroll_bar(k),
+            );
         }
     }
 
@@ -4790,7 +4888,7 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev: u64,
                             image_editing_here: bool,
                             footnote_rev: u64,
-                            toc_structure_rev: u64,
+                            toc_headings_rev: u64,
                             wikilink_active_option: Option<usize>,
                             slash_active_option: Option<&'static str>,
                             folded_count: usize,
@@ -4872,8 +4970,8 @@ pub(crate) fn markdown_document_with_options(
                             }
                             _ => 0,
                         };
-                        let toc_structure_rev = match block {
-                            EditorBlock::Toc { .. } => doc.structure_rev,
+                        let toc_headings_rev = match block {
+                            EditorBlock::Toc { .. } => doc.headings_rev,
                             _ => 0,
                         };
                         let version = RowVersion {
@@ -4898,7 +4996,7 @@ pub(crate) fn markdown_document_with_options(
                             mermaid_rev,
                             image_editing_here,
                             footnote_rev,
-                            toc_structure_rev,
+                            toc_headings_rev,
                             wikilink_active_option,
                             slash_active_option,
                             folded_count: folded_count_here,
@@ -5081,9 +5179,14 @@ pub(crate) fn markdown_document_with_options(
                                         }
                                     })
                                     .child(horizontal_rule(&row_kit)),
-                                EditorBlock::Toc { .. } => {
-                                    render_toc_block(block_id, &doc.cached_headings, lang, &row_kit)
-                                }
+                                EditorBlock::Toc { .. } => render_toc_block(
+                                    doc_tab_id,
+                                    block_id,
+                                    doc.headings_rev,
+                                    &doc.cached_headings,
+                                    lang,
+                                    &row_kit,
+                                ),
                                 EditorBlock::Html { raw, .. } => {
                                     let html_view = memo(
                                         format!("html-view-{doc_tab_id}-{block_id}"),

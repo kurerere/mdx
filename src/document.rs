@@ -523,6 +523,16 @@ pub(crate) struct Heading {
     pub(crate) block_index: usize,
 }
 
+fn headings_identity_equal(a: &[Heading], b: &[Heading]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            lhs.level == rhs.level
+                && lhs.text == rhs.text
+                && lhs.block_id == rhs.block_id
+                && lhs.key == rhs.key
+        })
+}
+
 pub(crate) struct ParsedHeading {
     pub(crate) level: usize,
     pub(crate) text: String,
@@ -1552,6 +1562,7 @@ pub(crate) struct OpenDocument {
     pub(crate) selection_drag: Option<selection::SelectionDrag>,
     pub(crate) block_menu: Option<usize>,
     pub(crate) structure_rev: u64,
+    pub(crate) headings_rev: u64,
     pub(crate) block_revs: HashMap<u64, u64>,
     pub(crate) mermaid_preview_debounce: HashMap<u64, MermaidPreviewDebounce>,
     pub(crate) math_preview_debounce: HashMap<u64, MathPreviewDebounce>,
@@ -1707,6 +1718,7 @@ impl OpenDocument {
             selection_drag: None,
             block_menu: None,
             structure_rev: 1,
+            headings_rev: 1,
             block_revs: HashMap::new(),
             mermaid_preview_debounce: HashMap::new(),
             math_preview_debounce: HashMap::new(),
@@ -1813,9 +1825,13 @@ impl OpenDocument {
         let parsed = headings(&self.edit.text);
         self.cached_source_headings_dirty = false;
         if self.cached_headings != parsed {
+            let headings_changed = !headings_identity_equal(&self.cached_headings, &parsed);
             self.cached_heading_keys = parsed.iter().map(|h| h.key.clone()).collect();
             self.cached_headings = parsed;
             self.structure_rev = self.structure_rev.wrapping_add(1);
+            if headings_changed {
+                self.headings_rev = self.headings_rev.wrapping_add(1);
+            }
         }
     }
 
@@ -2456,6 +2472,7 @@ impl OpenDocument {
                 }
                 let key = format!("h{level}-{new_digest:016x}-0");
                 let key_changed = self.cached_row_keys[idx] != key;
+                let heading_changed = key_changed || self.cached_headings[h_pos].text != new_text;
                 if key_changed {
                     self.cached_heading_keys
                         .remove(&self.cached_headings[h_pos].key);
@@ -2466,6 +2483,9 @@ impl OpenDocument {
                 self.cached_row_keys[idx] = key;
                 if key_changed {
                     self.structure_rev = self.structure_rev.wrapping_add(1);
+                }
+                if heading_changed {
+                    self.headings_rev = self.headings_rev.wrapping_add(1);
                 }
                 self.blocks.clear_matching_single_block_delta(idx);
             }
@@ -2559,6 +2579,7 @@ impl OpenDocument {
 
         // 1. Update cached_headings, cached_heading_keys, and cached_row_keys.
         let mut keys_changed = false;
+        let mut headings_changed = false;
         let touches_heading = indices.iter().any(|&idx| {
             self.blocks.heading_info_at(idx).is_some()
                 || self
@@ -2605,21 +2626,34 @@ impl OpenDocument {
                             .or_insert(0);
                         if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
                         {
+                            let same_identity = old_h.block_id == id
+                                && old_h.level == level
+                                && old_h.text == heading_text;
+                            if !same_identity {
+                                headings_changed = true;
+                            }
                             dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
                             updated_headings.push(Heading {
                                 level,
                                 text: heading_text.to_owned(),
                                 offset: 0,
-                                key: String::new(),
+                                key: if same_identity {
+                                    old_h.key
+                                } else {
+                                    String::new()
+                                },
                                 block_id: id,
                                 block_index: t_idx,
                             });
+                        } else {
+                            headings_changed = true;
                         }
                         i_pos += 1;
                     }
                     (_, Some(t_idx)) => {
                         if let Some((id, level, heading_text)) = self.blocks.heading_info_at(t_idx)
                         {
+                            headings_changed = true;
                             dirty_occ.entry((level, fnv1a(heading_text))).or_insert(0);
                             updated_headings.push(Heading {
                                 level,
@@ -2664,6 +2698,7 @@ impl OpenDocument {
                         self.cached_heading_keys.insert(key.clone());
                         if h.key != key {
                             h.key = key;
+                            headings_changed = true;
                         }
                         if self.cached_row_keys[h.block_index] != h.key {
                             self.cached_row_keys[h.block_index] = h.key.clone();
@@ -2826,9 +2861,12 @@ impl OpenDocument {
         self.cached_text_stats.set(total_stats);
         self.cached_source_stats_dirty.set(false);
 
-        // 5. Update structure_rev and prune only removed block IDs.
+        // 5. Update structure_rev, headings_rev, and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
         }
         for id in sparse.removed_ids {
             if !self.blocks.contains_id(id) {
@@ -2881,6 +2919,23 @@ impl OpenDocument {
                     block_id: id,
                     block_index: idx,
                 });
+            }
+        }
+
+        let mut headings_changed = (h_old_end - h_start) != new_headings.len();
+        if !headings_changed {
+            for (old_h, new_h) in self.cached_headings[h_start..h_old_end]
+                .iter()
+                .zip(new_headings.iter_mut())
+            {
+                if old_h.level == new_h.level
+                    && old_h.text == new_h.text
+                    && old_h.block_id == new_h.block_id
+                {
+                    new_h.key = old_h.key.clone();
+                } else {
+                    headings_changed = true;
+                }
             }
         }
 
@@ -2940,6 +2995,7 @@ impl OpenDocument {
                     self.cached_heading_keys.insert(key.clone());
                     if h.key != key {
                         h.key = key;
+                        headings_changed = true;
                     }
                     if self.cached_row_keys[h.block_index] != h.key {
                         self.cached_row_keys[h.block_index] = h.key.clone();
@@ -3123,9 +3179,12 @@ impl OpenDocument {
         self.cached_text_stats.set(total_stats);
         self.cached_source_stats_dirty.set(false);
 
-        // 5. Update structure_rev and prune only removed block IDs.
+        // 5. Update structure_rev, headings_rev, and prune only removed block IDs.
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
+        }
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
         }
         for id in splice.removed_ids {
             if !self.blocks.contains_id(id) {
@@ -3144,6 +3203,7 @@ impl OpenDocument {
     pub(crate) fn apply_block_metadata(&mut self, metadata: BlockMetadata) {
         self.blocks.clear_pending_metadata_delta();
         let keys_changed = self.cached_row_keys != metadata.row_keys;
+        let headings_changed = !headings_identity_equal(&self.cached_headings, &metadata.headings);
         self.cached_headings = metadata.headings;
         self.cached_heading_keys = metadata.heading_keys;
         self.cached_row_keys = metadata.row_keys;
@@ -3158,6 +3218,9 @@ impl OpenDocument {
         self.cached_source_stats_dirty.set(false);
         self.cached_source_headings_dirty = false;
         self.source_metadata_debounce_at = None;
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
+        }
         if keys_changed {
             self.structure_rev = self.structure_rev.wrapping_add(1);
             self.block_revs.retain(|id, _| self.blocks.contains_id(*id));
@@ -9824,6 +9887,7 @@ impl OpenDocument {
         self.cached_source_stats_dirty.set(false);
         self.cached_source_headings_dirty = false;
         self.cached_image_key_index = None;
+        let headings_changed = !headings_identity_equal(&self.cached_headings, &metadata.headings);
         let retired = RetiredReloadData {
             _blocks: old_blocks,
             _headings: std::mem::replace(&mut self.cached_headings, metadata.headings),
@@ -9849,6 +9913,9 @@ impl OpenDocument {
         }
         self.refresh_split_heading_offsets();
         self.structure_rev = self.structure_rev.wrapping_add(1);
+        if headings_changed {
+            self.headings_rev = self.headings_rev.wrapping_add(1);
+        }
         retired
     }
 
@@ -9895,6 +9962,7 @@ impl OpenDocument {
                     self.edit = *edit;
                     self.invalidate_source_line_starts();
                     self.set_cached_text_scale(target_scale);
+                    let had_headings = !self.cached_headings.is_empty();
                     let retired = RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
@@ -9907,6 +9975,9 @@ impl OpenDocument {
                         _row_offsets: std::mem::take(&mut self.cached_row_offsets),
                         _block_text_stats: std::mem::take(&mut self.cached_block_text_stats),
                     };
+                    if had_headings {
+                        self.headings_rev = self.headings_rev.wrapping_add(1);
+                    }
                     self.cached_image_key_index = None;
                     self.refresh_block_metadata();
                     self.refresh_split_heading_offsets();
@@ -9924,6 +9995,10 @@ impl OpenDocument {
                     let old_blocks = std::mem::replace(&mut self.blocks, BlockStore::empty());
                     self.set_cached_text_scale(target_scale);
                     self.cached_image_key_index = None;
+                    let had_headings = !self.cached_headings.is_empty();
+                    if had_headings {
+                        self.headings_rev = self.headings_rev.wrapping_add(1);
+                    }
                     Some(RetiredReloadData {
                         _blocks: old_blocks,
                         _headings: std::mem::take(&mut self.cached_headings),
