@@ -6,7 +6,9 @@ use crate::i18n::{
 use crate::shortcuts::ShortcutAction;
 use crate::templates::StarterTemplate;
 use crate::ui::*;
-use rune::{Color, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, Tx, col, el, icon, row, text,
+};
 use rune_kit::{Kit, Loader, ScrollBar, glyphs};
 
 pub(crate) struct EmptyPrimaryTokens {
@@ -110,7 +112,7 @@ struct EmptySectionClear {
     key: &'static str,
     text: &'static str,
     a11y_label: &'static str,
-    on_clear: fn(&mut State),
+    on_clear: fn(&mut State, &mut Tx),
 }
 
 fn empty_section_header(
@@ -168,8 +170,8 @@ struct EmptyRecentSectionSpec<'a> {
     label_fn: fn(crate::i18n::Language, &str, Option<&str>) -> String,
     remove_label_fn: fn(crate::i18n::Language, &str) -> String,
     on_open: fn(&mut State, &std::path::Path),
-    on_remove: fn(&mut State, &std::path::Path),
-    on_clear: fn(&mut State),
+    on_remove: fn(&mut State, &std::path::Path, &mut Tx),
+    on_clear: fn(&mut State, &mut Tx),
 }
 
 fn empty_recent_section(spec: EmptyRecentSectionSpec<'_>, k: &Kit) -> El {
@@ -248,10 +250,13 @@ fn empty_recent_section(spec: EmptyRecentSectionSpec<'_>, k: &Kit) -> El {
                 .help(remove_label.clone())
                 .child(icon(k.glyph.close, 12.0).color(c.icon_muted).a11y_hidden()),
         );
-        let remove_btn =
-            crate::ui::accessible_button(remove_el, remove_label, true, k, move |s: &mut State| {
-                on_remove(s, &remove_target)
-            });
+        let remove_btn = crate::ui::accessible_button(
+            remove_el,
+            remove_label,
+            true,
+            k,
+            move |s: &mut State, tx: &mut Tx| on_remove(s, &remove_target, tx),
+        );
 
         items = items.child(
             row()
@@ -428,8 +433,8 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
                 label_fn: recent_file_label,
                 remove_label_fn: remove_recent_file_label,
                 on_open: load_file,
-                on_remove: State::remove_recent_file,
-                on_clear: State::clear_recent_files,
+                on_remove: State::remove_recent_file_with_focus,
+                on_clear: State::clear_recent_files_with_focus,
             },
             k,
         ));
@@ -452,8 +457,8 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
                 on_open: |s, path| {
                     s.open_recent_folder(path);
                 },
-                on_remove: State::remove_recent_folder,
-                on_clear: State::clear_recent_folders,
+                on_remove: State::remove_recent_folder_with_focus,
+                on_clear: State::clear_recent_folders_with_focus,
             },
             k,
         ));
