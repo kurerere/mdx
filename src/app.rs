@@ -9300,6 +9300,7 @@ impl State {
                 .expanded_tags
                 .insert(normalized_tag.to_owned());
         }
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn toggle_tag_sort_order(&mut self) {
@@ -9307,6 +9308,7 @@ impl State {
             crate::wikilink::TagSortOrder::NameAsc => crate::wikilink::TagSortOrder::CountDesc,
             crate::wikilink::TagSortOrder::CountDesc => crate::wikilink::TagSortOrder::NameAsc,
         };
+        self.folder_tree.rebuild_flat_tag_rows();
     }
 
     pub(crate) fn search_by_tag(&mut self, display_tag: &str, tx: &mut Tx) {
@@ -9368,9 +9370,16 @@ impl State {
                 if s.folder_tree.link_index.loading {
                     s.enqueue_link_index_full_scan();
                 } else if s.folder_tree.link_index.loaded {
-                    s.folder_tree
+                    let pruned = s
+                        .folder_tree
                         .link_index
                         .prune_deleted_path(path, path_canonical);
+                    if pruned
+                        && s.folder_tree.link_index.tag_tree.is_empty()
+                        && !s.folder_tree.flat_tag_rows.is_empty()
+                    {
+                        s.folder_tree.rebuild_flat_tag_rows();
+                    }
                     if let Some(root) = s.folder_tree.link_index.root.clone() {
                         s.link_index_worker.prune_deleted_path(
                             &win_key,
@@ -9817,7 +9826,7 @@ impl State {
                         continue;
                     }
                     let (applied, retired) = self.with_window_slot(&window_key, |s| {
-                        s.folder_tree.link_index.apply_full_scan_retiring(
+                        let (applied, retired) = s.folder_tree.link_index.apply_full_scan_retiring(
                             root,
                             root_canonical,
                             index_gen,
@@ -9828,7 +9837,11 @@ impl State {
                             tag_tree,
                             total_unique_tags,
                             truncated,
-                        )
+                        );
+                        if applied {
+                            s.folder_tree.rebuild_flat_tag_rows();
+                        }
+                        (applied, retired)
                     });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -9855,17 +9868,22 @@ impl State {
                     }
                     let (applied, retired, needs_full_scan) =
                         self.with_window_slot(&window_key, |s| {
-                            s.folder_tree.link_index.apply_file_refresh_retiring(
-                                &root,
-                                index_gen,
-                                note,
-                                removed_path,
-                                removed_canonical,
-                                links,
-                                backlinks,
-                                tags,
-                                tag_tree,
-                            )
+                            let (applied, retired, needs_full_scan) =
+                                s.folder_tree.link_index.apply_file_refresh_retiring(
+                                    &root,
+                                    index_gen,
+                                    note,
+                                    removed_path,
+                                    removed_canonical,
+                                    links,
+                                    backlinks,
+                                    tags,
+                                    tag_tree,
+                                );
+                            if applied {
+                                s.folder_tree.rebuild_flat_tag_rows();
+                            }
+                            (applied, retired, needs_full_scan)
                         });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);
@@ -9892,9 +9910,14 @@ impl State {
                     }
                     let (applied, retired, needs_full_scan) =
                         self.with_window_slot(&window_key, |s| {
-                            s.folder_tree
+                            let (applied, retired, needs_full_scan) = s
+                                .folder_tree
                                 .link_index
-                                .apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree)
+                                .apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree);
+                            if applied {
+                                s.folder_tree.rebuild_flat_tag_rows();
+                            }
+                            (applied, retired, needs_full_scan)
                         });
                     if let Some(retired) = retired {
                         self.link_index_worker.retire_data(retired);

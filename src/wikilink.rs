@@ -706,6 +706,7 @@ impl WorkspaceLinkIndex {
         self.total_unique_tags = total_unique_tags;
     }
 
+    #[cfg(test)]
     pub(crate) fn sorted_tag_tree(&self, sort: TagSortOrder) -> Vec<TagTreeNode> {
         fn sort_nodes(nodes: &mut [TagTreeNode], sort: TagSortOrder) {
             for node in nodes.iter_mut() {
