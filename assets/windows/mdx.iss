@@ -1,8 +1,8 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "0.4.1"
+  #define AppVersion "0.5.0"
 #endif
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "0.4.1.0"
+  #define AppVersionNumeric "0.5.0.0"
 #endif
 #ifndef AppBinary
   #define AppBinary "..\..\target\release\mdx.exe"
