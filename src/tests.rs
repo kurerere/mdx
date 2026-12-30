@@ -40875,19 +40875,26 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // Advance less than 200ms: still pending.
         rt.frame(0.05);
         rt.update(|s, tx| {
-            let _ = s.poll_split_preview_debounces(tx.clock());
+            let _ = s.poll_split_preview_debounces(tx.clock(), tx);
         });
         assert!(rt.state.active_document().unwrap().split_preview_dirty);
+        assert!(!rt.state.split_preview_worker.has_worker());
 
-        // Advance past 200ms debounce: preview syncs cleanly.
+        // Advance past 200ms debounce: dispatches parse to background worker and applies on completion.
         rt.frame(0.25);
         rt.update(|s, tx| {
-            let _ = s.poll_split_preview_debounces(tx.clock());
+            let _ = s.poll_split_preview_debounces(tx.clock(), tx);
+        });
+        assert!(rt.state.split_preview_worker.has_worker());
+        rt.state.split_preview_worker.flush();
+        rt.update(|s, _| {
+            assert!(s.apply_completed_split_previews());
         });
         {
             let doc = rt.state.active_document().unwrap();
             assert!(!doc.split_preview_dirty);
             assert!(doc.split_preview_debounce_at.is_none());
+            assert!(doc.split_preview_in_flight.is_none());
             assert!(doc.blocks.to_markdown().contains("Debounced Heading"));
         }
     }
@@ -51275,6 +51282,11 @@ let badident = wrngfn();
 
         rt.drop_files(vec![img_path.clone()], Some((500.0, 360.0)));
         rt.frame(0.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
 
         let target_dir = dir.join("my note.assets");
         let copied_img = target_dir.join("diagram.png");
@@ -51294,6 +51306,11 @@ let badident = wrngfn();
 
         // Dropping an image already in target_dir must not create a duplicate file.
         rt.drop_files(vec![copied_img], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
         rt.frame(0.0);
         let count = std::fs::read_dir(&target_dir).expect("read dir").count();
         assert_eq!(count, 1, "must not duplicate image already in target dir");
@@ -51323,6 +51340,11 @@ let badident = wrngfn();
 
         rt.drop_files(vec![img_path], Some((500.0, 360.0)));
         rt.frame(0.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
 
         assert!(
             !open_document(&rt.state).staged_assets_dirs.is_empty(),
@@ -51347,6 +51369,258 @@ let badident = wrngfn();
             open_document(&rt.state).edit.text,
             expected_link,
             "in-memory source buffer must wrap migrated path containing spaces/parens in angle brackets"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_runs_on_background_worker_without_blocking_ui_and_handles_collisions() {
+        let dir = make_temp_test_dir("drop-copy-async-collision");
+        let doc_path = dir.join("note.md");
+        std::fs::write(&doc_path, "# Note\n").expect("write note");
+        let src_a = dir.join("src-a");
+        let src_b = dir.join("src-b");
+        std::fs::create_dir_all(&src_a).expect("create src-a");
+        std::fs::create_dir_all(&src_b).expect("create src-b");
+        let img_a = src_a.join("photo.png");
+        let img_b = src_b.join("photo.png");
+        std::fs::write(&img_a, b"first-photo").expect("write img_a");
+        std::fs::write(&img_b, b"second-photo").expect("write img_b");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::file("# Note\n".to_owned(), doc_path.clone());
+            doc.switch_to_source();
+            doc.edit.set_caret(doc.edit.text.len());
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        let start = std::time::Instant::now();
+        rt.drop_files(vec![img_a, img_b], Some((500.0, 360.0)));
+        rt.frame(0.0);
+        let drop_elapsed = start.elapsed();
+
+        assert!(
+            drop_elapsed < std::time::Duration::from_millis(50),
+            "UI drop handler blocked for {drop_elapsed:?} (expected return before 60ms worker delay)"
+        );
+        assert!(rt.state.image_save_worker.has_worker());
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Note\n",
+            "markdown links must not insert before background copy completes"
+        );
+        assert!(
+            !dir.join("assets").exists(),
+            "target assets directory should not exist before worker completes"
+        );
+
+        rt.state.image_save_worker.flush();
+        assert_eq!(rt.state.image_save_worker.jobs_completed(), 1);
+        assert_ne!(
+            rt.state.image_save_worker.last_worker_thread_id(),
+            Some(std::thread::current().id()),
+            "dropped image copy must run on the background worker thread"
+        );
+
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        let target_dir = dir.join("assets");
+        assert_eq!(
+            std::fs::read(target_dir.join("photo.png")).expect("read first"),
+            b"first-photo"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("photo-1.png")).expect("read second"),
+            b"second-photo"
+        );
+        assert_eq!(
+            open_document(&rt.state).edit.text,
+            "# Note\n![photo](assets/photo.png)\n![photo-1](assets/photo-1.png)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_closed_tab_cleans_up_new_copies_and_preserves_same_dir_source() {
+        let dir = make_temp_test_dir("drop-copy-closed-tab");
+        let doc_path = dir.join("note.md");
+        std::fs::write(&doc_path, "# Note\n").expect("write note");
+        let target_dir = dir.join("assets");
+        std::fs::create_dir_all(&target_dir).expect("create assets");
+        let existing_img = target_dir.join("existing.png");
+        std::fs::write(&existing_img, b"keep-me").expect("write existing");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let new_img = external_dir.join("new_pic.png");
+        std::fs::write(&new_img, b"orphan-copy").expect("write new_pic");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::file("# Note\n".to_owned(), doc_path.clone());
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![existing_img.clone(), new_img], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        // Close the target tab while copying is in flight.
+        rt.update(|s, _| {
+            s.tabs = vec![Tab::empty(2)];
+            s.active = 0;
+        });
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        assert!(
+            !target_dir.join("new_pic.png").exists(),
+            "newly copied file must be cleaned up when target tab is closed"
+        );
+        assert!(
+            existing_img.is_file(),
+            "pre-existing image already in target_dir must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read(&existing_img).expect("read existing"),
+            b"keep-me"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_routes_to_original_tab_after_tab_switch() {
+        let dir = make_temp_test_dir("drop-copy-tab-switch");
+        let doc1_path = dir.join("first.md");
+        let doc2_path = dir.join("second.md");
+        std::fs::write(&doc1_path, "First\n").expect("write first");
+        std::fs::write(&doc2_path, "Second\n").expect("write second");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let img_path = external_dir.join("chart.png");
+        std::fs::write(&img_path, b"chart-bytes").expect("write chart");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("assets");
+            s.set_copy_dropped_images(true);
+            let mut doc1 = OpenDocument::file("First\n".to_owned(), doc1_path.clone());
+            doc1.switch_to_source();
+            doc1.edit.set_caret(doc1.edit.text.len());
+            let mut doc2 = OpenDocument::file("Second\n".to_owned(), doc2_path.clone());
+            doc2.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc1), Tab::document(2, doc2)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        // Switch to tab 2 while copying runs.
+        rt.update(|s, _| {
+            s.active = 1;
+        });
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        let doc1_text = rt.state.tabs[0].as_document().unwrap().edit.text.clone();
+        let doc2_text = rt.state.tabs[1].as_document().unwrap().edit.text.clone();
+        assert_eq!(doc1_text, "First\n![chart](assets/chart.png)");
+        assert_eq!(doc2_text, "Second\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_image_copy_unsaved_doc_saved_in_flight_preserves_staged_dir_for_migration() {
+        let dir = make_temp_test_dir("drop-copy-saved-in-flight");
+        let external_dir = dir.join("external");
+        std::fs::create_dir_all(&external_dir).expect("create external");
+        let img_path = external_dir.join("shot.png");
+        std::fs::write(&img_path, b"in-flight-png").expect("write shot");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("${filename}.assets");
+            s.set_copy_dropped_images(true);
+            let mut doc = OpenDocument::blank();
+            doc.switch_to_source();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+            s.image_save_worker
+                .set_artificial_delay(Some(std::time::Duration::from_millis(60)));
+        });
+        rt.frame(0.0);
+
+        rt.drop_files(vec![img_path], Some((500.0, 360.0)));
+        rt.frame(0.0);
+
+        // Save the unsaved document while the staged drop copy is still in flight.
+        let save_path = dir.join("saved-early.md");
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(0.0);
+
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(0.0);
+
+        assert!(
+            !open_document(&rt.state).staged_assets_dirs.is_empty(),
+            "staged_dir must still be recorded even if the document was saved in flight"
+        );
+
+        // A subsequent save migrates the staged file to the document's attachment folder.
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(0.0);
+
+        let migrated_img = dir.join("saved-early.assets").join("shot.png");
+        assert!(
+            migrated_img.is_file(),
+            "staged image should migrate on subsequent save"
+        );
+        assert_eq!(
+            std::fs::read(&migrated_img).expect("read migrated"),
+            b"in-flight-png"
+        );
+        let expected_link = "![shot](saved-early.assets/shot.png)";
+        assert_eq!(
+            std::fs::read_to_string(&save_path).expect("read saved"),
+            expected_link
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -54184,7 +54458,7 @@ Keep `[[Note]]` and `[code](Note.md)` unchanged.
         assert!(toc_json.contains("Jump to Alpha"), "got {toc_json}");
         assert!(toc_json.contains("Jump to Beta"), "got {toc_json}");
 
-        // Update the first heading and confirm the live TOC rebuilds via toc_structure_rev.
+        // Update the first heading and confirm the live TOC rebuilds via toc_headings_rev.
         rt.update(|s, _| {
             let doc = s.active_document_mut().expect("active doc");
             if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
@@ -54232,6 +54506,464 @@ Keep `[[Note]]` and `[code](Note.md)` unchanged.
         assert!(
             empty_toc_node.to_string().contains("No headings"),
             "expected empty placeholder in TOC, got {empty_toc_node}"
+        );
+    }
+
+    fn count_toc_option_buttons(node: &serde_json::Value) -> usize {
+        let mut count = usize::from(
+            node["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Jump to ")),
+        );
+        if let Some(children) = node["children"].as_array() {
+            for child in children {
+                count += count_toc_option_buttons(child);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn preview_toc_skips_rebuilds_on_paragraph_splits_deletions_folds_and_layout_metrics() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Alpha\n\nFirst paragraph body.\n\n## Beta\n\nSecond paragraph body.\n"
+                    .into(),
+                PathBuf::from("toc-stability.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let (toc_id, h1_id, initial_headings_rev, initial_structure_rev) = {
+            let doc = open_document(&rt.state);
+            (
+                doc.blocks.id_at(0).expect("toc id"),
+                doc.blocks.id_at(1).expect("h1 id"),
+                doc.headings_rev,
+                doc.structure_rev,
+            )
+        };
+
+        // 1. Paragraph split (inserts a new paragraph block) bumps structure_rev, not headings_rev.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let new_para_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                3,
+                EditorBlock::Rich {
+                    id: new_para_id,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("Split tail paragraph."),
+                },
+            );
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, initial_structure_rev);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "paragraph split must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // 2. Paragraph deletion bumps structure_rev, not headings_rev.
+        let struct_before_delete = open_document(&rt.state).structure_rev;
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.blocks.remove_block(3);
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, struct_before_delete);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "paragraph deletion must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // 3. Section fold toggle bumps structure_rev, not headings_rev.
+        let struct_before_fold = open_document(&rt.state).structure_rev;
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.toggle_fold_block(h1_id));
+        });
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, struct_before_fold);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "fold toggle must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // Unfold back and verify TOC is still not rebuilt.
+        reset_preview_row_build_counter();
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.toggle_fold_block(h1_id));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).headings_rev, initial_headings_rev);
+        assert!(
+            !preview_built_block_ids().contains(&toc_id),
+            "unfold toggle must not rebuild TOC block {toc_id}, built={:?}",
+            preview_built_block_ids()
+        );
+
+        // 4. Layout metrics sync bumps structure_rev, not headings_rev.
+        let struct_before_layout = open_document(&rt.state).structure_rev;
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            assert!(doc.sync_layout_metrics(
+                1.25,
+                crate::settings::ProseWidth::Wide,
+                crate::settings::LINE_HEIGHT_DEFAULT,
+            ));
+        });
+        {
+            let doc = open_document(&rt.state);
+            assert_ne!(doc.structure_rev, struct_before_layout);
+            assert_eq!(doc.headings_rev, initial_headings_rev);
+        }
+    }
+
+    #[test]
+    fn preview_toc_rebuilds_on_heading_edits_levels_inserts_deletes_reorders_duplicates_and_reload()
+    {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Alpha\n\n## Dup\n\n## Dup\n".into(),
+                PathBuf::from("toc-mutations.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        let toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let mut prev_rev = open_document(&rt.state).headings_rev;
+
+        // 1. Heading text edit via single-block fast path.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(1) {
+                edit.text = "Alpha Renamed".to_owned();
+            }
+            let h1_id = doc.blocks.id_at(1).expect("h1 id");
+            doc.bump_block_rev(h1_id);
+            doc.refresh_single_block_metadata(h1_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(toc_json.contains("Jump to Alpha Renamed"));
+
+        // 2. Heading level change.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { kind, .. }) = doc.blocks.materialize_mut(1) {
+                *kind = RichBlockKind::Heading(2);
+            }
+            let h1_id = doc.blocks.id_at(1).expect("h1 id");
+            doc.bump_block_rev(h1_id);
+            doc.refresh_single_block_metadata(h1_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+
+        // 3. Duplicate heading text edit renumbers later duplicate's key suffix (-1 -> -0).
+        let second_dup_key_before = open_document(&rt.state).cached_headings[2].key.clone();
+        assert!(second_dup_key_before.ends_with("-1"));
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(2) {
+                edit.text = "Unique".to_owned();
+            }
+            let h2_id = doc.blocks.id_at(2).expect("h2 id");
+            doc.bump_block_rev(h2_id);
+            doc.refresh_single_block_metadata(h2_id);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        assert!(
+            open_document(&rt.state).cached_headings[2]
+                .key
+                .ends_with("-0")
+        );
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(toc_json.contains("Jump to Unique"));
+
+        // 4. Heading insertion.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let new_h_id = doc.alloc_block_id();
+            doc.blocks.insert_block(
+                4,
+                EditorBlock::Rich {
+                    id: new_h_id,
+                    kind: RichBlockKind::Heading(3),
+                    edit: rune::TextEdit::new("Inserted"),
+                },
+            );
+            doc.refresh_block_metadata();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(toc_json.contains("Jump to Inserted"));
+
+        // 5. Heading reorder (move "Inserted" before "Alpha Renamed").
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let moved = doc.blocks.materialize_mut(4).cloned().expect("heading 4");
+            doc.blocks.remove_block(4);
+            doc.blocks.insert_block(1, moved);
+            doc.refresh_block_metadata();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        assert_eq!(open_document(&rt.state).cached_headings[0].text, "Inserted");
+
+        // 6. Heading deletion.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            doc.blocks.remove_block(1);
+            doc.refresh_block_metadata();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        prev_rev = open_document(&rt.state).headings_rev;
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{toc_id}"))
+            .expect("toc node")
+            .to_string();
+        assert!(!toc_json.contains("Jump to Inserted"));
+
+        // 7. Reloading to a document without headings increments headings_rev and renders placeholder.
+        rt.update(|s, _| {
+            let doc = s.active_document_mut().expect("active doc");
+            let prepared = crate::document::PreparedReload::from_contents(
+                "[TOC]\n\nOnly plain text now.\n".to_owned(),
+                DocumentMode::Preview,
+                doc.next_block_id,
+                doc.cached_text_scale,
+            );
+            let _ = doc.apply_prepared_reload_for_scale(prepared, doc.cached_text_scale);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(open_document(&rt.state).headings_rev, prev_rev);
+        let reloaded_toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let tree = rt.accessibility_json();
+        let toc_json = find_a11y_node(&tree, &format!("rich-toc-{reloaded_toc_id}"))
+            .expect("reloaded toc node")
+            .to_string();
+        assert!(
+            toc_json.contains("No headings"),
+            "expected empty placeholder after reload, got {toc_json}"
+        );
+
+        // 8. Split-mode Source reload clearing non-empty headings to empty must increment headings_rev.
+        rt.update(|_, _| {
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# Before Reload\n".into(),
+                PathBuf::from("split-reload-toc.md"),
+            );
+            doc.switch_to_split();
+            let rev_before = doc.headings_rev;
+            let prepared = crate::document::PreparedReload::from_contents(
+                "[TOC]\n\nNo headings left.\n".to_owned(),
+                DocumentMode::Source,
+                doc.next_block_id,
+                doc.cached_text_scale,
+            );
+            let _ = doc.apply_prepared_reload_for_scale(prepared, doc.cached_text_scale);
+            assert_ne!(
+                doc.headings_rev, rev_before,
+                "split reload clearing cached_headings to empty must bump headings_rev"
+            );
+            assert!(doc.cached_headings.is_empty());
+        });
+    }
+
+    #[test]
+    fn preview_toc_virtualizes_large_heading_lists_and_keeps_small_lists_inline() {
+        // Small TOC stays inline without an inner scroll container.
+        let mut rt_small = runtime();
+        rt_small.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(
+                "[TOC]\n\n# One\n\n## Two\n\n### Three\n\n## Four\n".into(),
+                PathBuf::from("small-toc.md"),
+            );
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt_small.frame(1.0 / 60.0);
+        let small_toc_id = open_document(&rt_small.state)
+            .blocks
+            .id_at(0)
+            .expect("small toc id");
+        let small_tree = rt_small.accessibility_json();
+        let small_toc_node =
+            find_a11y_node(&small_tree, &format!("rich-toc-{small_toc_id}")).expect("small toc");
+        assert_eq!(count_toc_option_buttons(small_toc_node), 4);
+        assert!(
+            find_a11y_node(&small_tree, &format!("rich-toc-scroll-1-{small_toc_id}")).is_none(),
+            "small TOC should render inline without an inner scroll container"
+        );
+
+        // Large TOC (500 headings) virtualizes inside a bounded scroll container.
+        let mut large_md = String::from("[TOC]\n\n");
+        for i in 0..500 {
+            let hashes = if i % 5 == 0 { "##" } else { "###" };
+            large_md.push_str(&format!("{hashes} Heading {i}\n\nBody {i}.\n\n"));
+        }
+        let mut rt_large = runtime();
+        rt_large.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(large_md, PathBuf::from("large-toc.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt_large.frame(1.0 / 60.0);
+        let large_toc_id = open_document(&rt_large.state)
+            .blocks
+            .id_at(0)
+            .expect("large toc id");
+        let large_tree = rt_large.accessibility_json();
+        let large_toc_node =
+            find_a11y_node(&large_tree, &format!("rich-toc-{large_toc_id}")).expect("large toc");
+        let mounted_buttons = count_toc_option_buttons(large_toc_node);
+        assert!(
+            mounted_buttons > 0 && mounted_buttons < 80,
+            "500-heading TOC should virtualize mounted buttons, got {mounted_buttons}"
+        );
+        assert!(
+            large_toc_node.to_string().contains("Jump to Heading 0"),
+            "expected first heading visible in virtualized TOC"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_toc_500_headings_mount_and_paragraph_edits() {
+        use crate::ui::preview::{preview_built_block_ids, reset_preview_row_build_counter};
+
+        let mut md = String::from("[TOC]\n\n");
+        for i in 0..500 {
+            let hashes = if i % 4 == 0 { "##" } else { "###" };
+            md.push_str(&format!("{hashes} Section {i}\n\nParagraph {i} body.\n\n"));
+        }
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.appearance.language = Language::En;
+            let mut doc = OpenDocument::file(md, PathBuf::from("bench-toc-500.md"));
+            doc.switch_to_preview();
+            doc.clear_editor_focus();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+
+        let mount_start = std::time::Instant::now();
+        rt.frame(1.0 / 60.0);
+        let mount_elapsed = mount_start.elapsed();
+
+        let toc_id = open_document(&rt.state).blocks.id_at(0).expect("toc id");
+        let tree = rt.accessibility_json();
+        let toc_node = find_a11y_node(&tree, &format!("rich-toc-{toc_id}")).expect("toc node");
+        let mounted_buttons = count_toc_option_buttons(toc_node);
+
+        let edits = 20usize;
+        let mut toc_rebuilds = 0usize;
+        let edits_start = std::time::Instant::now();
+        for i in 0..edits {
+            reset_preview_row_build_counter();
+            rt.update(|s, _| {
+                let doc = s.active_document_mut().expect("active doc");
+                if i % 2 == 0 {
+                    let new_id = doc.alloc_block_id();
+                    doc.blocks.insert_block(
+                        2,
+                        EditorBlock::Rich {
+                            id: new_id,
+                            kind: RichBlockKind::Paragraph,
+                            edit: rune::TextEdit::new(format!("Inserted paragraph {i}")),
+                        },
+                    );
+                } else {
+                    doc.blocks.remove_block(2);
+                }
+                doc.refresh_block_metadata();
+                doc.mark_blocks_modified();
+            });
+            rt.frame(1.0 / 60.0);
+            if preview_built_block_ids().contains(&toc_id) {
+                toc_rebuilds += 1;
+            }
+        }
+        let edits_elapsed = edits_start.elapsed();
+
+        eprintln!(
+            "toc 500-heading bench: initial_mount={mount_elapsed:?}, mounted_buttons={mounted_buttons}/500, {edits}_para_edits={edits_elapsed:?} ({:.2} ms/edit), toc_rebuilds={toc_rebuilds}",
+            edits_elapsed.as_secs_f64() * 1000.0 / edits as f64
+        );
+        assert!(
+            mounted_buttons > 0 && mounted_buttons < 80,
+            "expected bounded mounted TOC buttons, got {mounted_buttons}"
+        );
+        assert_eq!(
+            toc_rebuilds, 0,
+            "paragraph splits/deletions must cause zero TOC rebuilds"
         );
     }
 
@@ -55871,5 +56603,770 @@ Second body.
         rt.pointer_up(12.0, 12.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.command_palette.is_none());
+    }
+
+    #[test]
+    fn split_preview_worker_parses_off_ui_thread_and_matches_sync_reconcile() {
+        let mut md =
+            String::from("# Root Heading\n\nIntro with [ref link][r1] and footnote[^fn1].\n\n");
+        for i in 0..160 {
+            md.push_str(&format!(
+                "Paragraph {i:03} padding text so the document exceeds eight kilobytes easily.\n\n"
+            ));
+        }
+        md.push_str("## Tail Heading\n\n[r1]: https://example.com/old\n\n[^fn1]: Old footnote.\n");
+        assert!(md.len() > crate::document::INLINE_FINGERPRINT_MAX_BYTES);
+
+        let mut async_doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        async_doc.switch_to_split();
+        let mut sync_doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        sync_doc.switch_to_split();
+
+        let prefix_id_before = async_doc.blocks.id_at(0).unwrap();
+        let ref_block_id_before = async_doc.blocks.id_at(1).unwrap();
+        let ref_block_rev_before = async_doc
+            .block_revs
+            .get(&ref_block_id_before)
+            .copied()
+            .unwrap_or(0);
+
+        // Apply an identical edit to both documents: update middle paragraph, add heading,
+        // update link ref target, and add a new footnote.
+        let edit_target = "Paragraph 080 padding text";
+        let edit_replacement = "Paragraph 080 EDITED text\n\n## Inserted Heading";
+        for doc in [&mut async_doc, &mut sync_doc] {
+            doc.edit.text = doc.edit.text.replace(edit_target, edit_replacement);
+            doc.edit.text = doc
+                .edit
+                .text
+                .replace("https://example.com/old", "https://example.com/new");
+            doc.edit
+                .text
+                .push_str("\nExtra ref[^fn2].\n\n[^fn2]: Second footnote.\n");
+            doc.mark_source_modified();
+        }
+        sync_doc.sync_split_preview_now();
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, async_doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        st.active_document_mut()
+            .unwrap()
+            .schedule_split_preview_sync(Some(&mut tx));
+
+        let ui_parses_before = crate::doc_store::block_store_parse_count_on_current_thread();
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        let _ = st.poll_split_preview_debounces(due_now, &mut tx);
+        assert!(st.split_preview_worker.has_worker());
+        assert!(
+            st.active_document()
+                .unwrap()
+                .split_preview_in_flight
+                .is_some()
+        );
+
+        st.split_preview_worker.flush();
+        assert!(st.apply_completed_split_previews());
+        let ui_parses_after = crate::doc_store::block_store_parse_count_on_current_thread();
+
+        assert_eq!(
+            ui_parses_after - ui_parses_before,
+            0,
+            "large split preview debounce must parse on background worker, not UI thread"
+        );
+        assert_ne!(
+            st.split_preview_worker.last_worker_thread_id(),
+            Some(std::thread::current().id()),
+            "parse job must execute on the mdx-split-preview worker thread"
+        );
+
+        let async_doc = st.active_document().unwrap();
+        assert!(!async_doc.split_preview_dirty);
+        assert!(async_doc.split_preview_in_flight.is_none());
+        assert_eq!(async_doc.blocks.id_at(0), Some(prefix_id_before));
+        assert!(
+            async_doc
+                .block_revs
+                .get(&ref_block_id_before)
+                .copied()
+                .unwrap_or(0)
+                > ref_block_rev_before,
+            "link ref target change must bump block_rev for referencing block"
+        );
+        assert_eq!(async_doc.blocks.all_ids(), sync_doc.blocks.all_ids());
+        assert_eq!(
+            async_doc.blocks.to_markdown(),
+            sync_doc.blocks.to_markdown()
+        );
+        assert_eq!(async_doc.cached_headings, sync_doc.cached_headings);
+        assert_eq!(
+            async_doc.blocks.footnote_index_rev(),
+            sync_doc.blocks.footnote_index_rev()
+        );
+        assert_eq!(
+            async_doc.blocks.find_footnote_def_id("fn2"),
+            sync_doc.blocks.find_footnote_def_id("fn2")
+        );
+        assert!(async_doc.blocks.footnote_index_matches_rebuild());
+    }
+
+    #[test]
+    fn split_preview_worker_discards_stale_closed_and_non_split_results() {
+        let mut md = String::from("# Base\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for stale split preview worker rejection test.\n\n");
+        }
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc.switch_to_split();
+        doc.block_rects.insert(999, [1.0, 2.0, 3.0, 4.0]);
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // 1. Stale edit_rev: edit happens after job is dispatched.
+        {
+            let doc = st.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## First Edit\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        let _ = st.poll_split_preview_debounces(due_now, &mut tx);
+        st.split_preview_worker.flush();
+
+        // Newer edit arrives before the worker result is applied.
+        {
+            let doc = st.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Second Edit\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        assert!(
+            !st.apply_completed_split_previews(),
+            "stale edit_rev completion must be discarded"
+        );
+        {
+            let doc = st.active_document().unwrap();
+            assert!(doc.block_rects.contains_key(&999));
+            assert!(!doc.blocks.to_markdown().contains("First Edit"));
+        }
+
+        // 2. Stale generation: manually enqueue a job with wrong generation.
+        let (cur_rev, cur_gen) = {
+            let doc = st.active_document_mut().unwrap();
+            let (rev, generation, _) = doc.prepare_async_split_preview();
+            (rev, generation)
+        };
+        st.split_preview_worker.enqueue(SplitPreviewJob {
+            tab_id: 1,
+            edit_rev: cur_rev,
+            generation: cur_gen.wrapping_add(1),
+            source: "# Wrong Gen\n".to_owned(),
+            wake_handle: None,
+        });
+        st.split_preview_worker.flush();
+        assert!(
+            !st.apply_completed_split_previews(),
+            "mismatched generation completion must be discarded"
+        );
+        assert!(st.active_document().unwrap().block_rects.contains_key(&999));
+
+        // 3. Non-split tab: mode switched away from Split before completion applies.
+        st.split_preview_worker.enqueue(SplitPreviewJob {
+            tab_id: 1,
+            edit_rev: cur_rev,
+            generation: cur_gen,
+            source: "# Switched Mode\n".to_owned(),
+            wake_handle: None,
+        });
+        st.split_preview_worker.flush();
+        st.active_document_mut().unwrap().switch_to_source();
+        assert!(
+            !st.apply_completed_split_previews(),
+            "completion for non-split tab must be discarded"
+        );
+
+        // 4. Closed tab: tab removed before completion applies.
+        st.split_preview_worker.enqueue(SplitPreviewJob {
+            tab_id: 42,
+            edit_rev: 1,
+            generation: 1,
+            source: "# Closed Tab\n".to_owned(),
+            wake_handle: None,
+        });
+        st.split_preview_worker.flush();
+        assert!(
+            !st.apply_completed_split_previews(),
+            "completion for closed tab must be discarded"
+        );
+    }
+
+    #[test]
+    fn split_preview_worker_coalesces_pending_jobs_per_tab() {
+        let mut md = String::from("# Coalesce\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for coalescing rapid split edits.\n\n");
+        }
+
+        let mut doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc.switch_to_split();
+        let mut st = State {
+            tabs: vec![Tab::document(7, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        st.split_preview_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(25)));
+
+        // Enqueue 5 rapid jobs for the same tab while the worker is busy on job 1.
+        let mut last_rev = 0;
+        let mut last_gen = 0;
+        for i in 1..=5 {
+            let (rev, generation, src) = {
+                let doc = st.active_document_mut().unwrap();
+                doc.edit.text.push_str(&format!("\n## Rapid Edit {i}\n"));
+                doc.mark_source_modified();
+                doc.prepare_async_split_preview()
+            };
+            last_rev = rev;
+            last_gen = generation;
+            st.split_preview_worker.enqueue(SplitPreviewJob {
+                tab_id: 7,
+                edit_rev: rev,
+                generation,
+                source: src,
+                wake_handle: None,
+            });
+        }
+
+        st.split_preview_worker.flush();
+        let completed = st.split_preview_worker.jobs_completed();
+        assert!(
+            completed < 5,
+            "pending jobs for the same tab_id should coalesce (completed={completed})"
+        );
+        assert!(st.apply_completed_split_previews());
+        let doc = st.active_document().unwrap();
+        assert_eq!(doc.edit_rev, last_rev);
+        assert_eq!(doc.split_preview_gen, last_gen);
+        assert!(!doc.split_preview_dirty);
+        assert!(doc.blocks.to_markdown().contains("## Rapid Edit 5"));
+    }
+
+    #[test]
+    fn split_preview_debounce_only_polls_active_visible_tabs() {
+        let mut md = String::from("# Multi Tab\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for multi-tab split preview polling test.\n\n");
+        }
+
+        let mut doc1 = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc1.switch_to_split();
+        let mut doc2 = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc2.switch_to_split();
+        let mut win2_active = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        win2_active.switch_to_split();
+        let mut win2_inactive = OpenDocument::new(md, DocumentOrigin::Untitled);
+        win2_inactive.switch_to_split();
+
+        let mut tx = Tx::default();
+        for (doc, label) in [
+            (&mut doc1, "Tab1"),
+            (&mut doc2, "Tab2"),
+            (&mut win2_active, "Win2Active"),
+            (&mut win2_inactive, "Win2Inactive"),
+        ] {
+            doc.edit.text.push_str(&format!("\n## {label}\n"));
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc1), Tab::document(2, doc2)],
+            active: 0,
+            ..Default::default()
+        };
+        st.other_windows.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowSlot::with_tabs(
+                vec![
+                    Tab::document(3, win2_active),
+                    Tab::document(4, win2_inactive),
+                ],
+                0,
+            ),
+        );
+        st.window_meta.insert(
+            "win-2".to_owned(),
+            crate::windows::WindowMeta {
+                open: true,
+                focus_seq: 1,
+                ..Default::default()
+            },
+        );
+
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        let _ = st.poll_split_preview_debounces(due_now, &mut tx);
+        st.split_preview_worker.flush();
+        assert!(st.apply_completed_split_previews());
+
+        // Active tabs in primary and open secondary window synced; inactive tabs stayed deferred.
+        assert!(!st.tabs[0].as_document().unwrap().split_preview_dirty);
+        assert!(st.tabs[1].as_document().unwrap().split_preview_dirty);
+        assert!(
+            !st.other_windows["win-2"].tabs[0]
+                .as_document()
+                .unwrap()
+                .split_preview_dirty
+        );
+        assert!(
+            st.other_windows["win-2"].tabs[1]
+                .as_document()
+                .unwrap()
+                .split_preview_dirty
+        );
+
+        // Activating the previously inactive primary tab triggers its deferred background parse.
+        st.active = 1;
+        let _ = st.poll_split_preview_debounces(due_now + 0.05, &mut tx);
+        st.split_preview_worker.flush();
+        assert!(st.apply_completed_split_previews());
+        let doc2 = st.tabs[1].as_document().unwrap();
+        assert!(!doc2.split_preview_dirty);
+        assert!(doc2.blocks.to_markdown().contains("## Tab2"));
+    }
+
+    #[test]
+    fn split_preview_worker_spawn_failure_fallback_and_sync_override() {
+        let mut md = String::from("# Fallback\n\n");
+        while md.len() <= crate::document::INLINE_FINGERPRINT_MAX_BYTES + 1024 {
+            md.push_str("Paragraph content for fallback and sync override test.\n\n");
+        }
+
+        // 1. Spawn failure fallback completes cleanly without crashing.
+        let mut doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        doc.switch_to_split();
+        let mut st = State {
+            tabs: vec![Tab::document(1, doc)],
+            active: 0,
+            ..Default::default()
+        };
+        st.split_preview_worker.set_force_spawn_failure(true);
+        let mut tx = Tx::default();
+        {
+            let doc = st.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Fallback Heading\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        let due_now = tx.clock() + crate::document::SPLIT_PREVIEW_DEBOUNCE_SECS + 0.05;
+        assert!(st.poll_split_preview_debounces(due_now, &mut tx));
+        assert!(!st.split_preview_worker.has_worker());
+        let doc = st.active_document().unwrap();
+        assert!(!doc.split_preview_dirty);
+        assert!(doc.blocks.to_markdown().contains("## Fallback Heading"));
+
+        // 2. Explicit synchronous outline/save sync while worker job is in flight supersedes it.
+        let mut doc2 = OpenDocument::new(md, DocumentOrigin::Untitled);
+        doc2.switch_to_split();
+        let mut st2 = State {
+            tabs: vec![Tab::document(2, doc2)],
+            active: 0,
+            ..Default::default()
+        };
+        st2.split_preview_worker
+            .set_artificial_delay(Some(std::time::Duration::from_millis(25)));
+        {
+            let doc = st2.active_document_mut().unwrap();
+            doc.edit.text.push_str("\n## Synced Early Heading\n");
+            doc.mark_source_modified();
+            doc.schedule_split_preview_sync(Some(&mut tx));
+        }
+        let _ = st2.poll_split_preview_debounces(due_now, &mut tx);
+        assert!(
+            st2.active_document()
+                .unwrap()
+                .split_preview_in_flight
+                .is_some()
+        );
+        assert!(st2.active_document().unwrap().split_preview_dirty);
+
+        // Outline refresh synchronizes immediately even while background job is in flight.
+        assert!(
+            st2.active_document_mut()
+                .unwrap()
+                .refresh_source_headings_if_dirty()
+        );
+        assert!(!st2.active_document().unwrap().split_preview_dirty);
+        assert!(
+            st2.active_document()
+                .unwrap()
+                .split_preview_in_flight
+                .is_none()
+        );
+        assert!(
+            st2.active_document()
+                .unwrap()
+                .cached_headings
+                .iter()
+                .any(|h| h.text == "Synced Early Heading")
+        );
+
+        // When the superseded background job finishes, it is safely ignored.
+        st2.split_preview_worker.flush();
+        assert!(!st2.apply_completed_split_previews());
+    }
+
+    #[test]
+    #[ignore = "repeatable 1 MiB split preview before-vs-after UI-thread benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_split_preview_1mib_ui_thread_offload() {
+        let mut md = String::with_capacity(1024 * 1024 + 4096);
+        md.push_str("# 1 MiB Benchmark Document\n\n");
+        let mut section = 0usize;
+        while md.len() < 1024 * 1024 {
+            md.push_str(&format!(
+                "## Section {section:04}\n\nThis is a benchmark paragraph with **bold**, *italic*, and `inline code` in section {section:04}.\n\n"
+            ));
+            section += 1;
+        }
+
+        // Before: synchronous full parse on the UI thread (sync_split_preview_now).
+        let mut sync_doc = OpenDocument::new(md.clone(), DocumentOrigin::Untitled);
+        sync_doc.switch_to_split();
+        let sync_iterations = 5usize;
+        let sync_start = std::time::Instant::now();
+        for i in 0..sync_iterations {
+            sync_doc.edit.text.push_str(&format!("\nEdit {i}\n"));
+            sync_doc.mark_source_modified();
+            sync_doc.sync_split_preview_now();
+        }
+        let sync_avg_ms = sync_start.elapsed().as_secs_f64() * 1000.0 / sync_iterations as f64;
+
+        // After: UI-thread cost of dispatching debounce + applying completed worker result.
+        let mut async_doc = OpenDocument::new(md, DocumentOrigin::Untitled);
+        async_doc.switch_to_split();
+        let mut st = State {
+            tabs: vec![Tab::document(1, async_doc)],
+            active: 0,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+        let mut ui_total = std::time::Duration::ZERO;
+        let mut now = 1.0f64;
+        for i in 0..sync_iterations {
+            {
+                let doc = st.active_document_mut().unwrap();
+                doc.edit.text.push_str(&format!("\nEdit {i}\n"));
+                doc.mark_source_modified();
+                doc.split_preview_debounce_at = Some(now);
+            }
+            let t0 = std::time::Instant::now();
+            let _ = st.poll_split_preview_debounces(now, &mut tx);
+            ui_total += t0.elapsed();
+
+            st.split_preview_worker.flush();
+
+            let t1 = std::time::Instant::now();
+            assert!(st.apply_completed_split_previews());
+            ui_total += t1.elapsed();
+            now += 1.0;
+        }
+        let async_ui_avg_ms = ui_total.as_secs_f64() * 1000.0 / sync_iterations as f64;
+        eprintln!(
+            "[bench_split_preview_1mib_ui_thread_offload] sync_avg={sync_avg_ms:.2}ms async_ui_avg={async_ui_avg_ms:.2}ms"
+        );
+        assert!(
+            async_ui_avg_ms < sync_avg_ms,
+            "offloaded UI-thread work ({async_ui_avg_ms:.2} ms) should be faster than synchronous parse ({sync_avg_ms:.2} ms)"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            async_ui_avg_ms < 16.0,
+            "UI-thread split preview work should stay under 16 ms in release mode (got {async_ui_avg_ms:.2} ms)"
+        );
+    }
+
+    #[test]
+    fn preview_single_block_edits_use_incremental_find_updates() {
+        let md = concat!(
+            "# Heading needle\n\n",
+            "- list item needle\n",
+            "- temp\n",
+            "- [ ] task item needle\n\n",
+            "alpha needle omega\n\n",
+            "extra paragraph 1 with needle\n\n",
+            "extra paragraph 2 with needle\n\n",
+            "extra paragraph 3 with needle\n",
+        );
+        let mut rt = runtime_with_markdown(md);
+        assert!(rt.state.auto_pair_enabled);
+
+        let (list_id, empty_list_id, task_id, para_id) = {
+            let doc = open_document(&rt.state);
+            assert!(doc.blocks.len() >= 8);
+            (
+                doc.blocks.id_at(1).expect("list item block"),
+                doc.blocks.id_at(2).expect("empty list item block"),
+                doc.blocks.id_at(3).expect("task item block"),
+                doc.blocks.id_at(4).expect("paragraph block"),
+            )
+        };
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.find_replace.open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.refresh_find_matches();
+        });
+        rt.frame(1.0 / 60.0);
+
+        let verify_incremental =
+            |rt: &mut Runtime<State>, label: &str, action: &mut dyn FnMut(&mut Runtime<State>)| {
+                rt.update(|s, _| {
+                    let doc = open_document_mut(s);
+                    doc.reset_find_scan_counts();
+                    doc.blocks.reset_searchable_block_visit_count();
+                });
+                action(rt);
+                let (full_scans, visited, incremental_matches) = {
+                    let doc = open_document(&rt.state);
+                    (
+                        doc.full_find_scan_count(),
+                        doc.blocks.searchable_block_visit_count(),
+                        doc.find_replace.matches.clone(),
+                    )
+                };
+                assert_eq!(
+                    full_scans, 0,
+                    "{label} must not trigger full-document refresh_find_matches"
+                );
+                assert_eq!(
+                    visited, 1,
+                    "{label} must visit only the single edited block for Find"
+                );
+                rt.update(|s, _| {
+                    open_document_mut(s).refresh_find_matches();
+                });
+                assert_eq!(
+                    incremental_matches,
+                    open_document(&rt.state).find_replace.matches,
+                    "{label} incremental Find matches must match full rescan"
+                );
+            };
+
+        // 1. List indentation (Tab / Shift+Tab).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(list_id, Some(0));
+            tx.focus(format!("rich-block-{list_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "list indent Tab", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(1),
+            Some(1),
+            "Tab should indent list item"
+        );
+
+        // 2. Container stripping (Backspace at block start: unindent then strip bullet to paragraph).
+        verify_incremental(&mut rt, "container strip Backspace (unindent)", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(1),
+            Some(0),
+            "Backspace at start of nested list item should outdent"
+        );
+        verify_incremental(
+            &mut rt,
+            "container strip Backspace (to paragraph)",
+            &mut |rt| {
+                rt.key(KeyEvent {
+                    key: Key::Backspace,
+                    mods: Mods::default(),
+                });
+                rt.frame(0.0);
+            },
+        );
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(1),
+            None,
+            "Backspace at start of level-0 list item should strip container"
+        );
+
+        // 3. Empty list Enter exit (converts empty list item to paragraph in place).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let idx = doc
+                .blocks
+                .position_by_id(empty_list_id)
+                .expect("empty list idx");
+            if let Some(EditorBlock::Rich { kind, edit, .. }) = doc.blocks.materialize_mut(idx) {
+                assert!(kind.is_list(), "block 2 should be a list item");
+                edit.text.clear();
+                edit.anchor = 0;
+                edit.focus = 0;
+            }
+            doc.focus_rich_block(empty_list_id, Some(0));
+            tx.focus(format!("rich-block-{empty_list_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "empty list Enter exit", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        assert_eq!(
+            open_document(&rt.state).blocks.list_level_at(2),
+            None,
+            "Enter on empty list item should convert it to a paragraph"
+        );
+
+        // 4. Task checkbox toggle.
+        verify_incremental(&mut rt, "task checkbox toggle", &mut |rt| {
+            click(rt, &format!("task-check-{task_id}"));
+        });
+        let task_checked = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(
+                task_id,
+                open_document(&rt.state).focused_block,
+                |b| match b {
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Task { checked, .. },
+                        ..
+                    } => Some(*checked),
+                    _ => None,
+                },
+            )
+            .flatten();
+        assert_eq!(task_checked, Some(true), "checkbox click should check task");
+
+        // 5. Auto-pair insert & 6. Auto-pair backspace (shift match range forward then back).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(para_id, Some(0));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "auto-pair insert", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Text("(".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let after_insert = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph text after auto-pair insert");
+        assert_eq!(after_insert, "()alpha needle omega");
+
+        verify_incremental(&mut rt, "auto-pair backspace", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let after_backspace = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph text after auto-pair backspace");
+        assert_eq!(after_backspace, "alpha needle omega");
+
+        // Auto-pair selection wrap (wraps "needle" -> "(needle)").
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let idx = doc.blocks.position_by_id(para_id).expect("para idx");
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx) {
+                edit.anchor = 6;
+                edit.focus = 12;
+                edit.focused = true;
+            }
+            doc.focused_block = Some(para_id);
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(0.0);
+        verify_incremental(&mut rt, "auto-pair selection wrap", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Text("(".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let after_wrap = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                b.rich_edit().map(|e| e.text.clone())
+            })
+            .flatten()
+            .expect("paragraph text after auto-pair wrap");
+        assert_eq!(after_wrap, "alpha (needle) omega");
+
+        // 7. Auto-pair closing delimiter skip with inline input rule (`needle`).
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(para_id, Some(usize::MAX));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(0.0);
+        for ch in [" ", "`", "n", "e", "e", "d", "l", "e"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        verify_incremental(&mut rt, "auto-pair closing delimiter skip", &mut |rt| {
+            rt.key(KeyEvent {
+                key: Key::Text("`".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        });
+        let (after_skip, has_code_mark) = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(para_id, open_document(&rt.state).focused_block, |b| {
+                let e = b.rich_edit()?;
+                let has_code = e
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == rune::Mark::Code && &e.text[m.range()] == "needle");
+                Some((e.text.clone(), has_code))
+            })
+            .flatten()
+            .expect("paragraph text after closing delimiter skip");
+        assert_eq!(after_skip, "alpha (needle) omega needle");
+        assert!(
+            has_code_mark,
+            "closing backtick skip-over should apply inline code mark"
+        );
     }
 }

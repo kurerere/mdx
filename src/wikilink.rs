@@ -23,6 +23,12 @@ const MAX_SNIPPET_CHARS: usize = 160;
 const MAX_WIKILINK_CANDIDATES: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedTagCandidate {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceNote {
     pub(crate) path: PathBuf,
     pub(crate) canonical_path: PathBuf,
@@ -237,6 +243,8 @@ impl WorkspaceLinkIndex {
         outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
         backlinks: HashMap<PathBuf, Vec<BacklinkEntry>>,
         file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
+        tag_tree: Vec<TagTreeNode>,
+        total_unique_tags: usize,
         truncated: bool,
     ) -> bool {
         self.apply_full_scan_retiring(
@@ -247,6 +255,8 @@ impl WorkspaceLinkIndex {
             outgoing,
             backlinks,
             file_tags,
+            tag_tree,
+            total_unique_tags,
             truncated,
         )
         .0
@@ -262,6 +272,8 @@ impl WorkspaceLinkIndex {
         outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
         backlinks: HashMap<PathBuf, Vec<BacklinkEntry>>,
         file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
+        tag_tree: Vec<TagTreeNode>,
+        total_unique_tags: usize,
         truncated: bool,
     ) -> (bool, Option<RetiredLinkIndexData>) {
         if self.root.as_deref() != Some(root.as_path()) || self.index_gen != index_gen {
@@ -273,6 +285,7 @@ impl WorkspaceLinkIndex {
                     backlinks,
                     path_to_canonical: HashMap::new(),
                     file_tags,
+                    tag_tree,
                 }),
             );
         }
@@ -284,6 +297,8 @@ impl WorkspaceLinkIndex {
         let old_outgoing = std::mem::replace(&mut self.outgoing, outgoing);
         let old_backlinks = std::mem::replace(&mut self.backlinks, backlinks);
         let old_file_tags = std::mem::replace(&mut self.file_tags, file_tags);
+        let old_tag_tree = std::mem::replace(&mut self.tag_tree, tag_tree);
+        self.total_unique_tags = total_unique_tags;
         let mut next_path_to_canonical = HashMap::with_capacity(self.notes.len());
         for note in &self.notes {
             next_path_to_canonical.insert(note.path.clone(), note.canonical_path.clone());
@@ -291,7 +306,6 @@ impl WorkspaceLinkIndex {
         let old_path_to_canonical =
             std::mem::replace(&mut self.path_to_canonical, next_path_to_canonical);
         self.rebuild_stem_counts();
-        self.rebuild_tags();
         self.rev = self.rev.wrapping_add(1);
         self.clear_candidate_cache();
         let retired = if old_notes.is_empty()
@@ -299,6 +313,7 @@ impl WorkspaceLinkIndex {
             && old_backlinks.is_empty()
             && old_path_to_canonical.is_empty()
             && old_file_tags.is_empty()
+            && old_tag_tree.is_empty()
         {
             None
         } else {
@@ -308,6 +323,7 @@ impl WorkspaceLinkIndex {
                 backlinks: old_backlinks,
                 path_to_canonical: old_path_to_canonical,
                 file_tags: old_file_tags,
+                tag_tree: old_tag_tree,
             })
         };
         (true, retired)
@@ -325,6 +341,7 @@ impl WorkspaceLinkIndex {
         links: Vec<OutgoingLink>,
         backlinks: Option<HashMap<PathBuf, Vec<BacklinkEntry>>>,
         tags: Vec<TagOccurrence>,
+        tag_tree: Option<(Vec<TagTreeNode>, usize)>,
     ) -> bool {
         self.apply_file_refresh_retiring(
             root,
@@ -335,6 +352,7 @@ impl WorkspaceLinkIndex {
             links,
             backlinks,
             tags,
+            tag_tree,
         )
         .0
     }
@@ -350,19 +368,21 @@ impl WorkspaceLinkIndex {
         links: Vec<OutgoingLink>,
         backlinks: Option<HashMap<PathBuf, Vec<BacklinkEntry>>>,
         tags: Vec<TagOccurrence>,
-    ) -> (bool, Option<RetiredLinkIndexData>) {
+        tag_tree: Option<(Vec<TagTreeNode>, usize)>,
+    ) -> (bool, Option<RetiredLinkIndexData>, bool) {
         if self.root.as_deref() != Some(root) || self.index_gen != index_gen {
-            let retired =
-                backlinks
-                    .filter(|m| !m.is_empty())
-                    .map(|backlinks| RetiredLinkIndexData {
-                        notes: Vec::new(),
-                        outgoing: HashMap::new(),
-                        backlinks,
-                        path_to_canonical: HashMap::new(),
-                        file_tags: HashMap::new(),
-                    });
-            return (false, retired);
+            let retired_backlinks = backlinks.unwrap_or_default();
+            let retired_tag_tree = tag_tree.map(|(tree, _)| tree).unwrap_or_default();
+            let retired = (!retired_backlinks.is_empty() || !retired_tag_tree.is_empty())
+                .then_some(RetiredLinkIndexData {
+                    notes: Vec::new(),
+                    outgoing: HashMap::new(),
+                    backlinks: retired_backlinks,
+                    path_to_canonical: HashMap::new(),
+                    file_tags: HashMap::new(),
+                    tag_tree: retired_tag_tree,
+                });
+            return (false, retired, false);
         }
         let mutated = note.is_some() || removed_path.is_some() || removed_canonical.is_some();
         if removed_path.is_some() || removed_canonical.is_some() {
@@ -434,30 +454,77 @@ impl WorkspaceLinkIndex {
                 self.file_tags.insert(canon, tags);
             }
         }
-        let next_backlinks = backlinks.or_else(|| {
-            mutated.then(|| {
-                compute_backlinks(
-                    root,
-                    self.root_canonical.as_deref(),
-                    &self.notes,
-                    &self.outgoing,
-                )
+        let needs_full_scan = mutated && (backlinks.is_none() || tag_tree.is_none());
+        let old_backlinks = backlinks
+            .map(|next| std::mem::replace(&mut self.backlinks, next))
+            .unwrap_or_default();
+        let old_tag_tree = tag_tree
+            .map(|(next_tree, next_total)| {
+                self.total_unique_tags = next_total;
+                std::mem::replace(&mut self.tag_tree, next_tree)
             })
-        });
-        let retired = next_backlinks.and_then(|next| {
-            let old = std::mem::replace(&mut self.backlinks, next);
-            (!old.is_empty()).then_some(RetiredLinkIndexData {
+            .unwrap_or_default();
+        let retired = (!old_backlinks.is_empty() || !old_tag_tree.is_empty()).then_some(
+            RetiredLinkIndexData {
                 notes: Vec::new(),
                 outgoing: HashMap::new(),
-                backlinks: old,
+                backlinks: old_backlinks,
                 path_to_canonical: HashMap::new(),
                 file_tags: HashMap::new(),
-            })
-        });
-        self.rebuild_tags();
+                tag_tree: old_tag_tree,
+            },
+        );
         self.rev = self.rev.wrapping_add(1);
         self.clear_candidate_cache();
-        (true, retired)
+        (true, retired, needs_full_scan)
+    }
+
+    pub(crate) fn apply_pruned_path_retiring(
+        &mut self,
+        root: &Path,
+        index_gen: u64,
+        backlinks: Option<HashMap<PathBuf, Vec<BacklinkEntry>>>,
+        tag_tree: Option<(Vec<TagTreeNode>, usize)>,
+    ) -> (bool, Option<RetiredLinkIndexData>, bool) {
+        if self.root.as_deref() != Some(root) || self.index_gen != index_gen {
+            let retired_backlinks = backlinks.unwrap_or_default();
+            let retired_tag_tree = tag_tree.map(|(tree, _)| tree).unwrap_or_default();
+            let retired = (!retired_backlinks.is_empty() || !retired_tag_tree.is_empty())
+                .then_some(RetiredLinkIndexData {
+                    notes: Vec::new(),
+                    outgoing: HashMap::new(),
+                    backlinks: retired_backlinks,
+                    path_to_canonical: HashMap::new(),
+                    file_tags: HashMap::new(),
+                    tag_tree: retired_tag_tree,
+                });
+            return (false, retired, false);
+        }
+        let needs_full_scan = backlinks.is_none() || tag_tree.is_none();
+        let old_backlinks = backlinks
+            .map(|next| std::mem::replace(&mut self.backlinks, next))
+            .unwrap_or_default();
+        let old_tag_tree = tag_tree
+            .map(|(next_tree, next_total)| {
+                self.total_unique_tags = next_total;
+                std::mem::replace(&mut self.tag_tree, next_tree)
+            })
+            .unwrap_or_default();
+        let retired = (!old_backlinks.is_empty() || !old_tag_tree.is_empty()).then_some(
+            RetiredLinkIndexData {
+                notes: Vec::new(),
+                outgoing: HashMap::new(),
+                backlinks: old_backlinks,
+                path_to_canonical: HashMap::new(),
+                file_tags: HashMap::new(),
+                tag_tree: old_tag_tree,
+            },
+        );
+        if !needs_full_scan {
+            self.rev = self.rev.wrapping_add(1);
+            self.clear_candidate_cache();
+        }
+        (!needs_full_scan, retired, needs_full_scan)
     }
 
     pub(crate) fn prune_deleted_path(
@@ -465,15 +532,22 @@ impl WorkspaceLinkIndex {
         deleted_path: &Path,
         deleted_canonical: Option<&Path>,
     ) -> bool {
+        let deleted_canonical = deleted_canonical.filter(|&dc| dc != deleted_path);
         let mut removed_canons = Vec::new();
         let before = self.notes.len();
         self.notes.retain(|n| {
+            let same_path = n.canonical_path == n.path;
             let matches_raw = crate::folder_tree::path_matches_or_descends(&n.path, deleted_path)
-                || crate::folder_tree::path_matches_or_descends(&n.canonical_path, deleted_path);
-            let matches_canon = deleted_canonical.is_some_and(|dc| {
-                crate::folder_tree::path_matches_or_descends(&n.canonical_path, dc)
-                    || crate::folder_tree::path_matches_or_descends(&n.path, dc)
-            });
+                || (!same_path
+                    && crate::folder_tree::path_matches_or_descends(
+                        &n.canonical_path,
+                        deleted_path,
+                    ));
+            let matches_canon = !matches_raw
+                && deleted_canonical.is_some_and(|dc| {
+                    crate::folder_tree::path_matches_or_descends(&n.canonical_path, dc)
+                        || (!same_path && crate::folder_tree::path_matches_or_descends(&n.path, dc))
+                });
             if matches_raw || matches_canon {
                 decrement_stem_count(&mut self.stem_counts, &n.stem_lower);
                 self.path_to_canonical.remove(&n.path);
@@ -485,39 +559,35 @@ impl WorkspaceLinkIndex {
         });
         let outgoing_before = self.outgoing.len();
         let tags_before = self.file_tags.len();
+        let mut surviving_canons: HashSet<&Path> = HashSet::with_capacity(self.notes.len());
+        surviving_canons.extend(self.notes.iter().map(|n| n.canonical_path.as_path()));
         for canon in removed_canons {
-            if !self.notes.iter().any(|n| n.canonical_path == canon) {
+            if !surviving_canons.contains(canon.as_path()) {
                 self.outgoing.remove(&canon);
                 self.file_tags.remove(&canon);
             }
         }
         self.outgoing.retain(|k, _| {
-            let matches_raw = crate::folder_tree::path_matches_or_descends(k, deleted_path);
-            let matches_canon = deleted_canonical
-                .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc));
-            !(matches_raw || matches_canon) || self.notes.iter().any(|n| &n.canonical_path == k)
+            !(crate::folder_tree::path_matches_or_descends(k, deleted_path)
+                || deleted_canonical
+                    .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc)))
+                || surviving_canons.contains(k.as_path())
         });
         self.file_tags.retain(|k, _| {
-            let matches_raw = crate::folder_tree::path_matches_or_descends(k, deleted_path);
-            let matches_canon = deleted_canonical
-                .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc));
-            !(matches_raw || matches_canon) || self.notes.iter().any(|n| &n.canonical_path == k)
+            !(crate::folder_tree::path_matches_or_descends(k, deleted_path)
+                || deleted_canonical
+                    .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc)))
+                || surviving_canons.contains(k.as_path())
         });
         if self.notes.len() != before
             || self.outgoing.len() != outgoing_before
             || self.file_tags.len() != tags_before
         {
-            if let Some(root) = self.root.as_deref() {
-                self.backlinks = compute_backlinks(
-                    root,
-                    self.root_canonical.as_deref(),
-                    &self.notes,
-                    &self.outgoing,
-                );
-            } else {
+            if self.notes.is_empty() {
                 self.backlinks.clear();
+                self.tag_tree.clear();
+                self.total_unique_tags = 0;
             }
-            self.rebuild_tags();
             self.rev = self.rev.wrapping_add(1);
             self.clear_candidate_cache();
             true
@@ -629,118 +699,11 @@ impl WorkspaceLinkIndex {
             .unwrap_or(&[])
     }
 
+    #[cfg(test)]
     pub(crate) fn rebuild_tags(&mut self) {
-        self.tag_tree.clear();
-        self.total_unique_tags = 0;
-
-        #[derive(Default)]
-        struct BuilderNode {
-            full_normalized: String,
-            segment: String,
-            full_display: String,
-            direct_notes: Vec<TagNoteEntry>,
-            unique_note_canons: HashSet<PathBuf>,
-            children: BTreeMap<String, BuilderNode>,
-        }
-
-        impl BuilderNode {
-            fn into_tree(self) -> TagTreeNode {
-                let mut direct_notes = self.direct_notes;
-                direct_notes.sort_by(|a, b| {
-                    a.note_relative
-                        .to_lowercase()
-                        .cmp(&b.note_relative.to_lowercase())
-                        .then_with(|| a.note_relative.cmp(&b.note_relative))
-                        .then_with(|| a.line_number.cmp(&b.line_number))
-                        .then_with(|| a.byte_offset.cmp(&b.byte_offset))
-                });
-                let children: Vec<TagTreeNode> = self
-                    .children
-                    .into_values()
-                    .map(BuilderNode::into_tree)
-                    .collect();
-                TagTreeNode {
-                    full_normalized: self.full_normalized,
-                    segment: self.segment,
-                    full_display: self.full_display,
-                    direct_notes,
-                    total_note_count: self.unique_note_canons.len(),
-                    children,
-                }
-            }
-        }
-
-        let note_by_canon: HashMap<&Path, &WorkspaceNote> = self
-            .notes
-            .iter()
-            .map(|n| (n.canonical_path.as_path(), n))
-            .collect();
-
-        let mut roots: BTreeMap<String, BuilderNode> = BTreeMap::new();
-        let mut distinct_tags: HashSet<String> = HashSet::new();
-
-        for note in &self.notes {
-            let Some(tags) = self.file_tags.get(&note.canonical_path) else {
-                continue;
-            };
-            let note_name = note
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| note.relative_path.clone());
-            // Track the first occurrence per exact normalized tag in this note so each note
-            // appears at most once in a tag's direct_notes list.
-            let mut seen_exact_in_note: HashSet<&str> = HashSet::new();
-            for occ in tags {
-                if !note_by_canon.contains_key(note.canonical_path.as_path()) {
-                    continue;
-                }
-                let is_first_for_exact = seen_exact_in_note.insert(occ.normalized.as_str());
-                distinct_tags.insert(occ.normalized.clone());
-
-                let norm_segs: Vec<&str> = occ.normalized.split('/').collect();
-                let disp_segs: Vec<&str> = occ.display.split('/').collect();
-                let mut current_map = &mut roots;
-                let mut acc_norm = String::new();
-                let mut acc_disp = String::new();
-
-                for (idx, &seg_norm) in norm_segs.iter().enumerate() {
-                    let seg_disp = disp_segs.get(idx).copied().unwrap_or(seg_norm);
-                    if !acc_norm.is_empty() {
-                        acc_norm.push('/');
-                        acc_disp.push('/');
-                    }
-                    acc_norm.push_str(seg_norm);
-                    acc_disp.push_str(seg_disp);
-
-                    let node =
-                        current_map
-                            .entry(seg_norm.to_owned())
-                            .or_insert_with(|| BuilderNode {
-                                full_normalized: acc_norm.clone(),
-                                segment: seg_disp.to_owned(),
-                                full_display: acc_disp.clone(),
-                                ..BuilderNode::default()
-                            });
-                    node.unique_note_canons.insert(note.canonical_path.clone());
-                    if idx + 1 == norm_segs.len() && is_first_for_exact {
-                        node.direct_notes.push(TagNoteEntry {
-                            note_path: note.path.clone(),
-                            note_canonical: note.canonical_path.clone(),
-                            note_name: note_name.clone(),
-                            note_relative: note.relative_path.clone(),
-                            line_number: occ.line_number,
-                            byte_offset: occ.byte_offset,
-                            snippet: occ.snippet.clone(),
-                        });
-                    }
-                    current_map = &mut node.children;
-                }
-            }
-        }
-
-        self.total_unique_tags = distinct_tags.len();
-        self.tag_tree = roots.into_values().map(BuilderNode::into_tree).collect();
+        let (tag_tree, total_unique_tags) = compute_tag_tree(&self.notes, &self.file_tags);
+        self.tag_tree = tag_tree;
+        self.total_unique_tags = total_unique_tags;
     }
 
     pub(crate) fn sorted_tag_tree(&self, sort: TagSortOrder) -> Vec<TagTreeNode> {
@@ -765,8 +728,11 @@ impl WorkspaceLinkIndex {
         tree
     }
 
-    pub(crate) fn notes_matching_tag_filters(&self, filters: &[String]) -> HashSet<PathBuf> {
-        let mut matched = HashSet::new();
+    pub(crate) fn notes_matching_tag_filters(
+        &self,
+        filters: &[String],
+    ) -> Vec<IndexedTagCandidate> {
+        let mut matched = Vec::new();
         if filters.is_empty() {
             return matched;
         }
@@ -778,8 +744,10 @@ impl WorkspaceLinkIndex {
                 tags.iter()
                     .any(|occ| tag_matches_filter(&occ.normalized, filter))
             }) {
-                matched.insert(note.canonical_path.clone());
-                matched.insert(note.path.clone());
+                matched.push(IndexedTagCandidate {
+                    path: note.path.clone(),
+                    canonical_path: note.canonical_path.clone(),
+                });
             }
         }
         matched
@@ -1755,6 +1723,115 @@ pub(crate) struct LinkIndexFileRefreshJob {
     pub(crate) wake_handle: Option<rune::AppHandle<State>>,
 }
 
+pub(crate) fn compute_tag_tree(
+    notes: &[WorkspaceNote],
+    file_tags: &HashMap<PathBuf, Vec<TagOccurrence>>,
+) -> (Vec<TagTreeNode>, usize) {
+    #[derive(Default)]
+    struct BuilderNode<'a> {
+        full_normalized: String,
+        segment: String,
+        full_display: String,
+        direct_notes: Vec<(&'a str, TagNoteEntry)>,
+        unique_note_canons: HashSet<&'a Path>,
+        children: BTreeMap<String, BuilderNode<'a>>,
+    }
+
+    impl BuilderNode<'_> {
+        fn into_tree(self) -> TagTreeNode {
+            let mut direct_notes = self.direct_notes;
+            direct_notes.sort_by(|(a_lower, a), (b_lower, b)| {
+                a_lower
+                    .cmp(b_lower)
+                    .then_with(|| a.note_relative.cmp(&b.note_relative))
+                    .then_with(|| a.line_number.cmp(&b.line_number))
+                    .then_with(|| a.byte_offset.cmp(&b.byte_offset))
+            });
+            let direct_notes = direct_notes.into_iter().map(|(_, entry)| entry).collect();
+            let children: Vec<TagTreeNode> = self
+                .children
+                .into_values()
+                .map(BuilderNode::into_tree)
+                .collect();
+            TagTreeNode {
+                full_normalized: self.full_normalized,
+                segment: self.segment,
+                full_display: self.full_display,
+                direct_notes,
+                total_note_count: self.unique_note_canons.len(),
+                children,
+            }
+        }
+    }
+
+    let mut roots: BTreeMap<String, BuilderNode<'_>> = BTreeMap::new();
+    let mut distinct_tags: HashSet<&str> = HashSet::new();
+
+    for note in notes {
+        let Some(tags) = file_tags.get(&note.canonical_path) else {
+            continue;
+        };
+        let note_name = note
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| note.relative_path.clone());
+        // Track the first occurrence per exact normalized tag in this note so each note
+        // appears at most once in a tag's direct_notes list.
+        let mut seen_exact_in_note: HashSet<&str> = HashSet::new();
+        for occ in tags {
+            let is_first_for_exact = seen_exact_in_note.insert(occ.normalized.as_str());
+            distinct_tags.insert(occ.normalized.as_str());
+
+            let norm_segs: Vec<&str> = occ.normalized.split('/').collect();
+            let disp_segs: Vec<&str> = occ.display.split('/').collect();
+            let mut current_map = &mut roots;
+            let mut acc_norm = String::new();
+            let mut acc_disp = String::new();
+
+            for (idx, &seg_norm) in norm_segs.iter().enumerate() {
+                let seg_disp = disp_segs.get(idx).copied().unwrap_or(seg_norm);
+                if !acc_norm.is_empty() {
+                    acc_norm.push('/');
+                    acc_disp.push('/');
+                }
+                acc_norm.push_str(seg_norm);
+                acc_disp.push_str(seg_disp);
+
+                let node = current_map
+                    .entry(seg_norm.to_owned())
+                    .or_insert_with(|| BuilderNode {
+                        full_normalized: acc_norm.clone(),
+                        segment: seg_disp.to_owned(),
+                        full_display: acc_disp.clone(),
+                        ..BuilderNode::default()
+                    });
+                node.unique_note_canons
+                    .insert(note.canonical_path.as_path());
+                if idx + 1 == norm_segs.len() && is_first_for_exact {
+                    node.direct_notes.push((
+                        note.relative_path_lower.as_str(),
+                        TagNoteEntry {
+                            note_path: note.path.clone(),
+                            note_canonical: note.canonical_path.clone(),
+                            note_name: note_name.clone(),
+                            note_relative: note.relative_path.clone(),
+                            line_number: occ.line_number,
+                            byte_offset: occ.byte_offset,
+                            snippet: occ.snippet.clone(),
+                        },
+                    ));
+                }
+                current_map = &mut node.children;
+            }
+        }
+    }
+
+    let total_unique_tags = distinct_tags.len();
+    let tag_tree = roots.into_values().map(BuilderNode::into_tree).collect();
+    (tag_tree, total_unique_tags)
+}
+
 pub(crate) enum LinkIndexResult {
     FullScan {
         window_key: String,
@@ -1765,6 +1842,8 @@ pub(crate) enum LinkIndexResult {
         outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
         backlinks: HashMap<PathBuf, Vec<BacklinkEntry>>,
         file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
+        tag_tree: Vec<TagTreeNode>,
+        total_unique_tags: usize,
         truncated: bool,
     },
     FileRefresh {
@@ -1777,6 +1856,14 @@ pub(crate) enum LinkIndexResult {
         links: Vec<OutgoingLink>,
         backlinks: Option<HashMap<PathBuf, Vec<BacklinkEntry>>>,
         tags: Vec<TagOccurrence>,
+        tag_tree: Option<(Vec<TagTreeNode>, usize)>,
+    },
+    PruneDeletedPath {
+        window_key: String,
+        root: PathBuf,
+        index_gen: u64,
+        backlinks: Option<HashMap<PathBuf, Vec<BacklinkEntry>>>,
+        tag_tree: Option<(Vec<TagTreeNode>, usize)>,
     },
 }
 
@@ -1791,6 +1878,8 @@ pub(crate) struct RetiredLinkIndexData {
     path_to_canonical: HashMap<PathBuf, PathBuf>,
     #[allow(dead_code)]
     file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
+    #[allow(dead_code)]
+    tag_tree: Vec<TagTreeNode>,
 }
 
 struct WorkerWorkspaceState {
@@ -1799,6 +1888,7 @@ struct WorkerWorkspaceState {
     index_gen: u64,
     notes: Vec<WorkspaceNote>,
     outgoing: HashMap<PathBuf, Vec<OutgoingLink>>,
+    file_tags: HashMap<PathBuf, Vec<TagOccurrence>>,
 }
 
 type WorkerStateCache = Arc<Mutex<HashMap<String, WorkerWorkspaceState>>>;
@@ -1814,8 +1904,11 @@ enum LinkWorkerJob {
     },
     PruneDeletedPath {
         window_key: String,
+        root: PathBuf,
+        index_gen: u64,
         deleted_path: PathBuf,
         deleted_canonical: Option<PathBuf>,
+        wake_handle: Option<rune::AppHandle<State>>,
         cache: WorkerStateCache,
     },
     ClearWindow {
@@ -1935,22 +2028,21 @@ impl LinkIndexWorker {
     pub(crate) fn prune_deleted_path(
         &mut self,
         window_key: &str,
+        root: PathBuf,
+        index_gen: u64,
         deleted_path: PathBuf,
         deleted_canonical: Option<PathBuf>,
+        wake_handle: Option<rune::AppHandle<State>>,
     ) {
-        if self.worker.has_pending_or_in_flight() {
-            self.worker.enqueue(LinkWorkerJob::PruneDeletedPath {
-                window_key: window_key.to_owned(),
-                deleted_path,
-                deleted_canonical,
-                cache: Arc::clone(&self.cache),
-            });
-        } else {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = cache.get_mut(window_key) {
-                prune_worker_workspace_state(state, &deleted_path, deleted_canonical.as_deref());
-            }
-        }
+        self.worker.enqueue(LinkWorkerJob::PruneDeletedPath {
+            window_key: window_key.to_owned(),
+            root,
+            index_gen,
+            deleted_path,
+            deleted_canonical,
+            wake_handle,
+            cache: Arc::clone(&self.cache),
+        });
     }
 
     pub(crate) fn clear_window(&mut self, window_key: &str) {
@@ -2006,15 +2098,20 @@ fn prune_worker_workspace_state(
     state: &mut WorkerWorkspaceState,
     deleted_path: &Path,
     deleted_canonical: Option<&Path>,
-) {
+) -> bool {
+    let deleted_canonical = deleted_canonical.filter(|&dc| dc != deleted_path);
     let mut removed_canons = Vec::new();
+    let before = state.notes.len();
     state.notes.retain(|n| {
+        let same_path = n.canonical_path == n.path;
         let matches_raw = crate::folder_tree::path_matches_or_descends(&n.path, deleted_path)
-            || crate::folder_tree::path_matches_or_descends(&n.canonical_path, deleted_path);
-        let matches_canon = deleted_canonical.is_some_and(|dc| {
-            crate::folder_tree::path_matches_or_descends(&n.canonical_path, dc)
-                || crate::folder_tree::path_matches_or_descends(&n.path, dc)
-        });
+            || (!same_path
+                && crate::folder_tree::path_matches_or_descends(&n.canonical_path, deleted_path));
+        let matches_canon = !matches_raw
+            && deleted_canonical.is_some_and(|dc| {
+                crate::folder_tree::path_matches_or_descends(&n.canonical_path, dc)
+                    || (!same_path && crate::folder_tree::path_matches_or_descends(&n.path, dc))
+            });
         if matches_raw || matches_canon {
             removed_canons.push(n.canonical_path.clone());
             false
@@ -2022,17 +2119,31 @@ fn prune_worker_workspace_state(
             true
         }
     });
+    let outgoing_before = state.outgoing.len();
+    let tags_before = state.file_tags.len();
+    let mut surviving_canons: HashSet<&Path> = HashSet::with_capacity(state.notes.len());
+    surviving_canons.extend(state.notes.iter().map(|n| n.canonical_path.as_path()));
     for canon in removed_canons {
-        if !state.notes.iter().any(|n| n.canonical_path == canon) {
+        if !surviving_canons.contains(canon.as_path()) {
             state.outgoing.remove(&canon);
+            state.file_tags.remove(&canon);
         }
     }
     state.outgoing.retain(|k, _| {
-        let matches_raw = crate::folder_tree::path_matches_or_descends(k, deleted_path);
-        let matches_canon =
-            deleted_canonical.is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc));
-        !(matches_raw || matches_canon) || state.notes.iter().any(|n| &n.canonical_path == k)
+        !(crate::folder_tree::path_matches_or_descends(k, deleted_path)
+            || deleted_canonical
+                .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc)))
+            || surviving_canons.contains(k.as_path())
     });
+    state.file_tags.retain(|k, _| {
+        !(crate::folder_tree::path_matches_or_descends(k, deleted_path)
+            || deleted_canonical
+                .is_some_and(|dc| crate::folder_tree::path_matches_or_descends(k, dc)))
+            || surviving_canons.contains(k.as_path())
+    });
+    state.notes.len() != before
+        || state.outgoing.len() != outgoing_before
+        || state.file_tags.len() != tags_before
 }
 
 fn execute_link_job(
@@ -2045,15 +2156,53 @@ fn execute_link_job(
         }
         LinkWorkerJob::PruneDeletedPath {
             window_key,
+            root,
+            index_gen,
             deleted_path,
             deleted_canonical,
+            wake_handle,
             cache,
         } => {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(&window_key) {
-                prune_worker_workspace_state(state, &deleted_path, deleted_canonical.as_deref());
-            }
-            None
+            let computed = {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(state) = guard.get_mut(&window_key)
+                    && state.root == root
+                    && state.index_gen == index_gen
+                {
+                    let pruned = prune_worker_workspace_state(
+                        state,
+                        &deleted_path,
+                        deleted_canonical.as_deref(),
+                    );
+                    if !pruned {
+                        return None;
+                    }
+                    let backlinks = compute_backlinks(
+                        &state.root,
+                        state.root_canonical.as_deref(),
+                        &state.notes,
+                        &state.outgoing,
+                    );
+                    let tag_tree = compute_tag_tree(&state.notes, &state.file_tags);
+                    Some((backlinks, tag_tree))
+                } else {
+                    None
+                }
+            };
+            let (backlinks, tag_tree) = match computed {
+                Some((backlinks, tag_tree)) => (Some(backlinks), Some(tag_tree)),
+                None => (None, None),
+            };
+            Some((
+                LinkIndexResult::PruneDeletedPath {
+                    window_key,
+                    root,
+                    index_gen,
+                    backlinks,
+                    tag_tree,
+                },
+                wake_handle,
+            ))
         }
         LinkWorkerJob::ClearWindow { window_key, cache } => {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2101,6 +2250,7 @@ fn execute_link_job(
 
             let backlinks =
                 compute_backlinks(&scan.root, root_canonical.as_deref(), &notes, &outgoing);
+            let (tag_tree, total_unique_tags) = compute_tag_tree(&notes, &file_tags);
 
             {
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2112,6 +2262,7 @@ fn execute_link_job(
                         index_gen: scan.index_gen,
                         notes: notes.clone(),
                         outgoing: outgoing.clone(),
+                        file_tags: file_tags.clone(),
                     },
                 );
             }
@@ -2126,6 +2277,8 @@ fn execute_link_job(
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 },
                 scan.wake_handle,
@@ -2137,7 +2290,7 @@ fn execute_link_job(
                 let removed_canonical = rf
                     .canonical_path
                     .or_else(|| canonicalize_or_parent_path(&rf.file_path));
-                let backlinks = {
+                let computed = {
                     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(state) = guard.get_mut(&rf.window_key)
                         && state.root == rf.root
@@ -2160,25 +2313,34 @@ fn execute_link_job(
                         for canon in removed_canons {
                             if !state.notes.iter().any(|n| n.canonical_path == canon) {
                                 state.outgoing.remove(&canon);
+                                state.file_tags.remove(&canon);
                             }
                         }
                         if let Some(rc) = removed_canonical.as_deref()
                             && !state.notes.iter().any(|n| n.canonical_path == rc)
                         {
                             state.outgoing.remove(rc);
+                            state.file_tags.remove(rc);
                         }
                         if !state.notes.iter().any(|n| n.canonical_path == rf.file_path) {
                             state.outgoing.remove(&rf.file_path);
+                            state.file_tags.remove(&rf.file_path);
                         }
-                        Some(compute_backlinks(
+                        let backlinks = compute_backlinks(
                             &state.root,
                             state.root_canonical.as_deref(),
                             &state.notes,
                             &state.outgoing,
-                        ))
+                        );
+                        let tag_tree = compute_tag_tree(&state.notes, &state.file_tags);
+                        Some((backlinks, tag_tree))
                     } else {
                         None
                     }
+                };
+                let (backlinks, tag_tree) = match computed {
+                    Some((backlinks, tag_tree)) => (Some(backlinks), Some(tag_tree)),
+                    None => (None, None),
                 };
                 return Some((
                     LinkIndexResult::FileRefresh {
@@ -2191,6 +2353,7 @@ fn execute_link_job(
                         links: Vec::new(),
                         backlinks,
                         tags: Vec::new(),
+                        tag_tree,
                     },
                     rf.wake_handle,
                 ));
@@ -2210,6 +2373,7 @@ fn execute_link_job(
                         links: Vec::new(),
                         backlinks: None,
                         tags: Vec::new(),
+                        tag_tree: None,
                     },
                     rf.wake_handle,
                 ));
@@ -2226,6 +2390,7 @@ fn execute_link_job(
                         links: Vec::new(),
                         backlinks: None,
                         tags: Vec::new(),
+                        tag_tree: None,
                     },
                     rf.wake_handle,
                 ));
@@ -2244,23 +2409,34 @@ fn execute_link_job(
                 rf.file_path
             };
             let note = build_workspace_note(&rf.root, note_path, canon.clone());
-            let backlinks = {
+            let computed = {
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(state) = guard.get_mut(&rf.window_key)
                     && state.root == rf.root
                     && state.index_gen == rf.index_gen
                 {
                     insert_or_update_workspace_note(&mut state.notes, note.clone());
-                    state.outgoing.insert(canon, links.clone());
-                    Some(compute_backlinks(
+                    state.outgoing.insert(canon.clone(), links.clone());
+                    if tags.is_empty() {
+                        state.file_tags.remove(&canon);
+                    } else {
+                        state.file_tags.insert(canon, tags.clone());
+                    }
+                    let backlinks = compute_backlinks(
                         &state.root,
                         state.root_canonical.as_deref(),
                         &state.notes,
                         &state.outgoing,
-                    ))
+                    );
+                    let tag_tree = compute_tag_tree(&state.notes, &state.file_tags);
+                    Some((backlinks, tag_tree))
                 } else {
                     None
                 }
+            };
+            let (backlinks, tag_tree) = match computed {
+                Some((backlinks, tag_tree)) => (Some(backlinks), Some(tag_tree)),
+                None => (None, None),
             };
             Some((
                 LinkIndexResult::FileRefresh {
@@ -2273,6 +2449,7 @@ fn execute_link_job(
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 },
                 rf.wake_handle,
             ))
@@ -3000,6 +3177,8 @@ mod tests {
                 outgoing,
                 backlinks,
                 file_tags,
+                tag_tree,
+                total_unique_tags,
                 truncated,
                 ..
             } => {
@@ -3011,6 +3190,8 @@ mod tests {
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 ));
             }
@@ -3055,10 +3236,12 @@ mod tests {
                 links,
                 backlinks,
                 tags,
+                tag_tree,
                 ..
             } = res
             {
                 assert!(backlinks.is_some());
+                assert!(tag_tree.is_some());
                 assert!(index.apply_file_refresh(
                     &r,
                     index_gen,
@@ -3068,6 +3251,7 @@ mod tests {
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 ));
             }
         }
@@ -3088,6 +3272,8 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
     }
@@ -3228,6 +3414,8 @@ let x = \"#fenced-code-tag\";
                 outgoing,
                 backlinks,
                 file_tags,
+                tag_tree,
+                total_unique_tags,
                 truncated,
                 ..
             } = res
@@ -3240,6 +3428,8 @@ let x = \"#fenced-code-tag\";
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 ));
             }
@@ -3271,9 +3461,21 @@ let x = \"#fenced-code-tag\";
         let a_canon = crate::windows::canonicalize_path(&a).unwrap();
         let b_canon = crate::windows::canonicalize_path(&b).unwrap();
         let c_canon = crate::windows::canonicalize_path(&c).unwrap();
-        assert!(inbox_candidates.contains(&a_canon));
-        assert!(inbox_candidates.contains(&b_canon));
-        assert!(!inbox_candidates.contains(&c_canon));
+        assert!(
+            inbox_candidates
+                .iter()
+                .any(|cand| cand.path == a && cand.canonical_path == a_canon)
+        );
+        assert!(
+            inbox_candidates
+                .iter()
+                .any(|cand| cand.path == b && cand.canonical_path == b_canon)
+        );
+        assert!(
+            !inbox_candidates
+                .iter()
+                .any(|cand| cand.canonical_path == c_canon)
+        );
 
         // Saving edits to c.md adding #review and removing #zebra updates tag_tree via apply_file_refresh.
         std::fs::write(&c, "---\ntags: [review]\n---\nUpdated note\n").unwrap();
@@ -3297,6 +3499,7 @@ let x = \"#fenced-code-tag\";
                 links,
                 backlinks,
                 tags,
+                tag_tree,
                 ..
             } = res
             {
@@ -3309,6 +3512,7 @@ let x = \"#fenced-code-tag\";
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 ));
             }
         }
@@ -3610,6 +3814,8 @@ let x = \"#fenced-code-tag\";
                 outgoing,
                 backlinks,
                 file_tags,
+                tag_tree,
+                total_unique_tags,
                 truncated,
                 ..
             } = res
@@ -3622,6 +3828,8 @@ let x = \"#fenced-code-tag\";
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 ));
             }
@@ -3664,9 +3872,11 @@ let x = \"#fenced-code-tag\";
                 links,
                 backlinks,
                 tags,
+                tag_tree,
                 ..
             } => {
                 assert!(backlinks.is_some());
+                assert!(tag_tree.is_some());
                 assert!(index.apply_file_refresh(
                     &r,
                     index_gen,
@@ -3676,6 +3886,7 @@ let x = \"#fenced-code-tag\";
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 ));
             }
             _ => panic!("expected FileRefresh result"),
@@ -3797,6 +4008,8 @@ let x = \"#fenced-code-tag\";
             res_outgoing,
             res_backlinks,
             res_file_tags,
+            res_tag_tree,
+            res_total_unique_tags,
             res_truncated,
         ) = match full_scan_res {
             LinkIndexResult::FullScan {
@@ -3807,6 +4020,8 @@ let x = \"#fenced-code-tag\";
                 outgoing,
                 backlinks,
                 file_tags,
+                tag_tree,
+                total_unique_tags,
                 truncated,
                 ..
             } => (
@@ -3817,6 +4032,8 @@ let x = \"#fenced-code-tag\";
                 outgoing,
                 backlinks,
                 file_tags,
+                tag_tree,
+                total_unique_tags,
                 truncated,
             ),
             _ => panic!("expected FullScan"),
@@ -3845,6 +4062,8 @@ let x = \"#fenced-code-tag\";
             res_outgoing,
             res_backlinks,
             res_file_tags,
+            res_tag_tree,
+            res_total_unique_tags,
             res_truncated,
         );
         assert!(applied);
@@ -3881,6 +4100,7 @@ let x = \"#fenced-code-tag\";
             rf_links,
             rf_backlinks,
             rf_tags,
+            rf_tag_tree,
         ) = match refresh_res {
             LinkIndexResult::FileRefresh {
                 root,
@@ -3891,6 +4111,7 @@ let x = \"#fenced-code-tag\";
                 links,
                 backlinks,
                 tags,
+                tag_tree,
                 ..
             } => (
                 root,
@@ -3901,13 +4122,14 @@ let x = \"#fenced-code-tag\";
                 links,
                 backlinks,
                 tags,
+                tag_tree,
             ),
             _ => panic!("expected FileRefresh"),
         };
 
         // Measure new UI-thread apply_file_refresh (after, matching State::apply_completed_link_index).
         let ui_refresh_start = Instant::now();
-        let (applied, retired) = index.apply_file_refresh_retiring(
+        let (applied, retired, needs_full_scan) = index.apply_file_refresh_retiring(
             &rf_root,
             rf_gen,
             rf_note,
@@ -3916,8 +4138,10 @@ let x = \"#fenced-code-tag\";
             rf_links,
             rf_backlinks,
             rf_tags,
+            rf_tag_tree,
         );
         assert!(applied);
+        assert!(!needs_full_scan);
         if let Some(retired) = retired {
             worker.retire_data(retired);
         }
@@ -4045,6 +4269,8 @@ let x = \"#fenced-code-tag\";
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
 
@@ -4087,6 +4313,8 @@ let x = \"#fenced-code-tag\";
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
         assert_eq!(index.candidate_cache_misses(), 0);
@@ -4125,6 +4353,7 @@ let x = \"#fenced-code-tag\";
             Vec::new(),
             None,
             Vec::new(),
+            None,
         ));
         let c5 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
         assert_eq!(index.candidate_cache_misses(), 4);
@@ -4142,6 +4371,7 @@ let x = \"#fenced-code-tag\";
             Vec::new(),
             None,
             Vec::new(),
+            None,
         ));
         let c6 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
         assert_eq!(index.candidate_cache_misses(), 5);
@@ -4164,6 +4394,8 @@ let x = \"#fenced-code-tag\";
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
         let c7 = index.filtered_candidates("bet", Some(&alpha.canonical_path));
@@ -4211,6 +4443,8 @@ let x = \"#fenced-code-tag\";
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
 
@@ -4250,6 +4484,8 @@ let x = \"#fenced-code-tag\";
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
         let active = Some(notes[100].canonical_path.as_path());
@@ -4327,6 +4563,8 @@ let x = \"#fenced-code-tag\";
                 outgoing,
                 backlinks,
                 file_tags,
+                tag_tree,
+                total_unique_tags,
                 truncated,
                 ..
             } = res
@@ -4339,6 +4577,8 @@ let x = \"#fenced-code-tag\";
                     outgoing,
                     backlinks,
                     file_tags,
+                    tag_tree,
+                    total_unique_tags,
                     truncated,
                 ));
             }
@@ -4378,6 +4618,7 @@ let x = \"#fenced-code-tag\";
                 links,
                 backlinks,
                 tags,
+                tag_tree,
                 ..
             } = res
             {
@@ -4390,6 +4631,7 @@ let x = \"#fenced-code-tag\";
                     links,
                     backlinks,
                     tags,
+                    tag_tree,
                 ));
             }
         }
@@ -4439,6 +4681,7 @@ let x = \"#fenced-code-tag\";
             build_workspace_note(&root, target_raw.clone(), target_canon.clone()),
         ];
         let backlinks = compute_backlinks(&root, Some(Path::new("/real/ws")), &notes, &outgoing);
+        let (tag_tree, total_unique_tags) = compute_tag_tree(&notes, &file_tags);
         assert!(index.apply_full_scan(
             root.clone(),
             Some(PathBuf::from("/real/ws")),
@@ -4447,6 +4690,8 @@ let x = \"#fenced-code-tag\";
             outgoing,
             backlinks,
             file_tags,
+            tag_tree,
+            total_unique_tags,
             false,
         ));
         assert_eq!(
@@ -4457,7 +4702,27 @@ let x = \"#fenced-code-tag\";
         );
         assert_eq!(index.total_unique_tags, 2);
 
-        // Remove by raw path alone (simulating a deleted parent where canonicalize failed).
+        // Remove by raw path alone (simulating a deleted parent where canonicalize failed),
+        // with precomputed off-thread backlinks and tag tree.
+        let remaining_notes = vec![build_workspace_note(
+            &root,
+            target_raw.clone(),
+            target_canon.clone(),
+        )];
+        let mut remaining_outgoing = HashMap::new();
+        remaining_outgoing.insert(target_canon.clone(), Vec::new());
+        let mut remaining_tags = HashMap::new();
+        remaining_tags.insert(
+            target_canon.clone(),
+            extract_tags_from_markdown("Target note #target-tag\n"),
+        );
+        let next_backlinks = compute_backlinks(
+            &root,
+            Some(Path::new("/real/ws")),
+            &remaining_notes,
+            &remaining_outgoing,
+        );
+        let next_tag_tree = compute_tag_tree(&remaining_notes, &remaining_tags);
         assert!(index.apply_file_refresh(
             &root,
             gen1,
@@ -4465,8 +4730,9 @@ let x = \"#fenced-code-tag\";
             Some(src_raw.clone()),
             None,
             Vec::new(),
-            None,
+            Some(next_backlinks),
             Vec::new(),
+            Some(next_tag_tree),
         ));
         assert_eq!(index.notes.len(), 1);
         assert!(!index.outgoing.contains_key(&src_canon));
@@ -4527,6 +4793,8 @@ let x = \"#fenced-code-tag\";
             outgoing,
             backlinks,
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
 
@@ -4592,6 +4860,8 @@ let x = \"#fenced-code-tag\";
             outgoing,
             backlinks,
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
 
@@ -4626,6 +4896,7 @@ let x = \"#fenced-code-tag\";
             Vec::new(),
             None,
             Vec::new(),
+            None,
         ));
         assert!(!index.path_to_canonical.contains_key(&alias_target));
         assert_eq!(
@@ -4645,6 +4916,7 @@ let x = \"#fenced-code-tag\";
             Vec::new(),
             None,
             Vec::new(),
+            None,
         ));
         assert!(!index.path_to_canonical.contains_key(&renamed_alias));
         assert!(index.backlinks_for(Some(&renamed_alias), None).is_empty());
@@ -4689,6 +4961,8 @@ let x = \"#fenced-code-tag\";
             outgoing,
             backlinks,
             HashMap::new(),
+            Vec::new(),
+            0,
             false,
         ));
 
@@ -4718,6 +4992,826 @@ let x = \"#fenced-code-tag\";
         std::fs::remove_file(&target).unwrap();
         assert!(std::fs::canonicalize(&target).is_err());
         assert_eq!(index.backlinks_for(Some(&target), None).len(), 1);
+    }
+
+    #[test]
+    fn compute_tag_tree_preserves_hierarchy_counts_and_case_insensitive_direct_note_order() {
+        let root = PathBuf::from("/vault");
+        let specs: &[(&str, &str)] = &[
+            ("B.md", "See #Inbox/To-Read and #inbox/to-read\n"),
+            ("a.md", "See #Inbox and #Project/Alpha\n"),
+            ("A.md", "See #inbox/To-Read\n"),
+            ("sub/Z.md", "See #project/beta\n"),
+            ("sub/a.md", "See #Inbox/To-Read\n"),
+        ];
+        let mut notes = Vec::new();
+        let mut file_tags = HashMap::new();
+        for (rel, content) in specs {
+            let path = root.join(rel);
+            let note = build_workspace_note(&root, path.clone(), path.clone());
+            let tags = extract_tags_from_markdown(content);
+            file_tags.insert(path, tags);
+            notes.push(note);
+        }
+        sort_workspace_notes(&mut notes);
+
+        let (tag_tree, total_unique_tags) = compute_tag_tree(&notes, &file_tags);
+        assert_eq!(total_unique_tags, 4);
+
+        let mut index = WorkspaceLinkIndex {
+            notes,
+            file_tags,
+            ..WorkspaceLinkIndex::default()
+        };
+        index.rebuild_tags();
+        assert_eq!(tag_tree, index.tag_tree);
+        assert_eq!(total_unique_tags, index.total_unique_tags);
+
+        let by_name = index.sorted_tag_tree(TagSortOrder::NameAsc);
+        assert_eq!(by_name[0].full_normalized, "inbox");
+        assert_eq!(by_name[0].total_note_count, 4);
+        assert_eq!(by_name[0].children[0].full_normalized, "inbox/to-read");
+        let direct_rels: Vec<&str> = by_name[0].children[0]
+            .direct_notes
+            .iter()
+            .map(|n| n.note_relative.as_str())
+            .collect();
+        assert_eq!(direct_rels, vec!["A.md", "B.md", "sub/a.md"]);
+
+        let by_count = index.sorted_tag_tree(TagSortOrder::CountDesc);
+        assert_eq!(by_count[0].full_normalized, "inbox");
+        assert_eq!(by_count[1].full_normalized, "project");
+    }
+
+    #[test]
+    fn prune_deleted_path_offloads_to_worker_even_when_idle_and_guards_index_gen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let target = root.join("Target.md");
+        let source = root.join("sub/Source.md");
+        let survivor = root.join("Survivor.md");
+        std::fs::write(&target, "# Target\n\nBody #shared\n").unwrap();
+        std::fs::write(&source, "See [[Target]] #sub-only #shared\n").unwrap();
+        std::fs::write(&survivor, "See [[Target]] #keep\n").unwrap();
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        let mut worker = LinkIndexWorker::new();
+        worker.enqueue_full_scan(LinkIndexFullScanJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            index_gen: gen1,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        match worker.drain_completed().into_iter().next().unwrap() {
+            LinkIndexResult::FullScan {
+                root,
+                root_canonical,
+                index_gen,
+                notes,
+                outgoing,
+                backlinks,
+                file_tags,
+                tag_tree,
+                total_unique_tags,
+                truncated,
+                ..
+            } => {
+                assert!(index.apply_full_scan(
+                    root,
+                    root_canonical,
+                    index_gen,
+                    notes,
+                    outgoing,
+                    backlinks,
+                    file_tags,
+                    tag_tree,
+                    total_unique_tags,
+                    truncated,
+                ));
+            }
+            _ => panic!("expected FullScan"),
+        }
+
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let sub_dir = root.join("sub");
+        let sub_canon = crate::windows::canonicalize_path(&sub_dir);
+        assert_eq!(
+            index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            2
+        );
+        assert_eq!(index.total_unique_tags, 3);
+        assert!(
+            !worker.has_pending_or_in_flight(),
+            "worker must be idle before prune_deleted_path"
+        );
+
+        // UI-thread prune drops notes/outgoing/file_tags in O(N) without rebuilding backlinks/tags.
+        assert!(index.prune_deleted_path(&sub_dir, sub_canon.as_deref()));
+        assert_eq!(index.notes.len(), 2);
+
+        // Worker prune always enqueues onto the background thread even when idle.
+        worker.prune_deleted_path(
+            "primary",
+            root.to_path_buf(),
+            gen1,
+            sub_dir,
+            sub_canon,
+            None,
+        );
+        worker.flush();
+        assert_ne!(
+            worker.last_worker_thread_id(),
+            Some(std::thread::current().id()),
+            "prune_deleted_path must execute on the background worker thread"
+        );
+
+        let prune_res = worker.drain_completed().into_iter().next().unwrap();
+        let (pr_root, pr_gen, pr_backlinks, pr_tag_tree) = match prune_res {
+            LinkIndexResult::PruneDeletedPath {
+                root,
+                index_gen,
+                backlinks,
+                tag_tree,
+                ..
+            } => (root, index_gen, backlinks, tag_tree),
+            _ => panic!("expected PruneDeletedPath"),
+        };
+        assert!(pr_backlinks.is_some());
+        assert!(pr_tag_tree.is_some());
+
+        // Stale index_gen must be rejected and retire its payload.
+        let (stale_applied, stale_retired, stale_needs_scan) = index.apply_pruned_path_retiring(
+            &pr_root,
+            pr_gen + 99,
+            pr_backlinks.clone(),
+            pr_tag_tree.clone(),
+        );
+        assert!(!stale_applied);
+        assert!(stale_retired.is_some());
+        assert!(!stale_needs_scan);
+
+        // Current index_gen swaps in updated backlinks and tag tree and retires old data.
+        let (applied, retired, needs_full_scan) =
+            index.apply_pruned_path_retiring(&pr_root, pr_gen, pr_backlinks, pr_tag_tree);
+        assert!(applied);
+        assert!(retired.is_some());
+        assert!(!needs_full_scan);
+        assert_eq!(
+            index
+                .backlinks_for(Some(&target), Some(&target_canon))
+                .len(),
+            1
+        );
+        assert_eq!(index.total_unique_tags, 2);
+        let root_tags: Vec<String> = index
+            .sorted_tag_tree(TagSortOrder::NameAsc)
+            .into_iter()
+            .map(|n| n.full_normalized)
+            .collect();
+        assert_eq!(root_tags, vec!["keep".to_owned(), "shared".to_owned()]);
+    }
+
+    #[test]
+    fn rename_fifo_order_prunes_old_path_before_refreshing_new_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("Target.md");
+        let old_path = root.join("Old.md");
+        let new_path = root.join("New.md");
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&old_path, "See [[Target]] #old-tag\n").unwrap();
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.to_path_buf());
+        let mut worker = LinkIndexWorker::new();
+        worker.enqueue_full_scan(LinkIndexFullScanJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            index_gen: gen1,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        for res in worker.drain_completed() {
+            if let LinkIndexResult::FullScan {
+                root,
+                root_canonical,
+                index_gen,
+                notes,
+                outgoing,
+                backlinks,
+                file_tags,
+                tag_tree,
+                total_unique_tags,
+                truncated,
+                ..
+            } = res
+            {
+                assert!(index.apply_full_scan(
+                    root,
+                    root_canonical,
+                    index_gen,
+                    notes,
+                    outgoing,
+                    backlinks,
+                    file_tags,
+                    tag_tree,
+                    total_unique_tags,
+                    truncated,
+                ));
+            }
+        }
+
+        let old_canon = crate::windows::canonicalize_path(&old_path);
+        std::fs::rename(&old_path, &new_path).unwrap();
+        std::fs::write(&new_path, "See [[Target]] #new-tag\n").unwrap();
+        let new_canon = crate::windows::canonicalize_path(&new_path);
+
+        assert!(index.prune_deleted_path(&old_path, old_canon.as_deref()));
+        worker.prune_deleted_path(
+            "primary",
+            root.to_path_buf(),
+            gen1,
+            old_path,
+            old_canon,
+            None,
+        );
+        worker.enqueue_file_refresh(LinkIndexFileRefreshJob {
+            window_key: "primary".to_owned(),
+            root: root.to_path_buf(),
+            file_path: new_path.clone(),
+            canonical_path: new_canon,
+            index_gen: gen1,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+
+        let results = worker.drain_completed();
+        assert_eq!(results.len(), 2);
+        assert!(matches!(
+            results[0],
+            LinkIndexResult::PruneDeletedPath { .. }
+        ));
+        assert!(matches!(results[1], LinkIndexResult::FileRefresh { .. }));
+
+        for res in results {
+            match res {
+                LinkIndexResult::PruneDeletedPath {
+                    root,
+                    index_gen,
+                    backlinks,
+                    tag_tree,
+                    ..
+                } => {
+                    let (applied, _, needs_scan) =
+                        index.apply_pruned_path_retiring(&root, index_gen, backlinks, tag_tree);
+                    assert!(applied);
+                    assert!(!needs_scan);
+                }
+                LinkIndexResult::FileRefresh {
+                    root,
+                    index_gen,
+                    note,
+                    removed_path,
+                    removed_canonical,
+                    links,
+                    backlinks,
+                    tags,
+                    tag_tree,
+                    ..
+                } => {
+                    let (applied, _, needs_scan) = index.apply_file_refresh_retiring(
+                        &root,
+                        index_gen,
+                        note,
+                        removed_path,
+                        removed_canonical,
+                        links,
+                        backlinks,
+                        tags,
+                        tag_tree,
+                    );
+                    assert!(applied);
+                    assert!(!needs_scan);
+                }
+                _ => panic!("unexpected result"),
+            }
+        }
+
+        let target_canon = crate::windows::canonicalize_path(&target).unwrap();
+        let backlinks = index.backlinks_for(Some(&target), Some(&target_canon));
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].source_name, "New.md");
+        assert_eq!(index.total_unique_tags, 1);
+        assert_eq!(index.tag_tree[0].full_normalized, "new-tag");
+    }
+
+    #[test]
+    fn apply_file_refresh_and_prune_cache_miss_signal_full_scan_without_sync_rebuild() {
+        let root = PathBuf::from("/vault");
+        let a_path = root.join("A.md");
+        let b_path = root.join("B.md");
+        let a_note = build_workspace_note(&root, a_path.clone(), a_path.clone());
+        let b_note = build_workspace_note(&root, b_path.clone(), b_path.clone());
+        let notes = vec![a_note.clone(), b_note.clone()];
+        let mut outgoing = HashMap::new();
+        outgoing.insert(
+            a_path.clone(),
+            extract_links_and_tags_from_markdown("See [[B]] #alpha\n").0,
+        );
+        let mut file_tags = HashMap::new();
+        file_tags.insert(a_path.clone(), extract_tags_from_markdown("#alpha\n"));
+        let backlinks = compute_backlinks(&root, Some(root.as_path()), &notes, &outgoing);
+        let (tag_tree, total_unique_tags) = compute_tag_tree(&notes, &file_tags);
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.clone());
+        assert!(index.apply_full_scan(
+            root.clone(),
+            Some(root.clone()),
+            gen1,
+            notes,
+            outgoing,
+            backlinks.clone(),
+            file_tags,
+            tag_tree.clone(),
+            total_unique_tags,
+            false,
+        ));
+
+        // Cache miss on mutated FileRefresh signals needs_full_scan without synchronous rebuild.
+        let (applied, retired, needs_full_scan) = index.apply_file_refresh_retiring(
+            &root,
+            gen1,
+            Some(a_note),
+            None,
+            None,
+            Vec::new(),
+            None,
+            extract_tags_from_markdown("#beta\n"),
+            None,
+        );
+        assert!(applied);
+        assert!(retired.is_none());
+        assert!(needs_full_scan);
+        // Existing backlinks/tag_tree remain untouched until background full scan arrives.
+        assert_eq!(index.backlinks, backlinks);
+        assert_eq!(index.tag_tree, tag_tree);
+
+        // Non-mutated no-op FileRefresh with None payloads does not request a full scan.
+        let (applied, _, needs_full_scan) = index.apply_file_refresh_retiring(
+            &root,
+            gen1,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(applied);
+        assert!(!needs_full_scan);
+
+        // Cache miss on PruneDeletedPath signals needs_full_scan for current gen, not stale gen.
+        let (applied, _, needs_full_scan) =
+            index.apply_pruned_path_retiring(&root, gen1, None, None);
+        assert!(!applied);
+        assert!(needs_full_scan);
+
+        let (stale_applied, _, stale_needs_scan) =
+            index.apply_pruned_path_retiring(&root, gen1 + 1, None, None);
+        assert!(!stale_applied);
+        assert!(!stale_needs_scan);
+    }
+
+    #[test]
+    fn tagged_5000_notes_ui_apply_and_500_note_delete_prune_regression() {
+        use std::time::Instant;
+
+        const NOTE_COUNT: usize = MAX_LINK_INDEX_FILES;
+        const FOLDERS: usize = 10;
+        const PER_FOLDER: usize = NOTE_COUNT / FOLDERS;
+
+        let root = PathBuf::from("/vault");
+        let mut notes = Vec::with_capacity(NOTE_COUNT);
+        let mut outgoing = HashMap::with_capacity(NOTE_COUNT);
+        let mut file_tags = HashMap::with_capacity(NOTE_COUNT);
+
+        for i in 0..NOTE_COUNT {
+            let folder = i / PER_FOLDER;
+            let rel = format!("dir_{folder:02}/Note_{i:04}.md");
+            let path = root.join(&rel);
+            let note = build_workspace_note(&root, path.clone(), path.clone());
+            let target_idx = (i + 1) % NOTE_COUNT;
+            let links = vec![OutgoingLink {
+                raw_target: format!("Note_{target_idx:04}"),
+                is_wikilink: true,
+                line_number: 1,
+                byte_offset: 0,
+                snippet: String::new(),
+            }];
+            let tags = vec![
+                TagOccurrence {
+                    normalized: format!("area/folder_{folder:02}/topic_{:02}", i % 20),
+                    display: format!("Area/Folder_{folder:02}/Topic_{:02}", i % 20),
+                    line_number: 1,
+                    byte_offset: 0,
+                    byte_end: 10,
+                    snippet: String::new(),
+                },
+                TagOccurrence {
+                    normalized: format!("status/bucket_{:02}", i % 10),
+                    display: format!("Status/Bucket_{:02}", i % 10),
+                    line_number: 2,
+                    byte_offset: 12,
+                    byte_end: 24,
+                    snippet: String::new(),
+                },
+            ];
+            notes.push(note);
+            outgoing.insert(path.clone(), links);
+            file_tags.insert(path, tags);
+        }
+        sort_workspace_notes(&mut notes);
+
+        let sync_full_start = Instant::now();
+        let full_backlinks = compute_backlinks(&root, Some(root.as_path()), &notes, &outgoing);
+        let (full_tag_tree, full_unique_tags) = compute_tag_tree(&notes, &file_tags);
+        let sync_full_elapsed = sync_full_start.elapsed();
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.clone());
+
+        let ui_full_start = Instant::now();
+        let (applied, _retired_full) = index.apply_full_scan_retiring(
+            root.clone(),
+            Some(root.clone()),
+            gen1,
+            notes.clone(),
+            outgoing.clone(),
+            full_backlinks,
+            file_tags.clone(),
+            full_tag_tree,
+            full_unique_tags,
+            false,
+        );
+        let ui_full_elapsed = ui_full_start.elapsed();
+        assert!(applied);
+        assert_eq!(index.notes.len(), NOTE_COUNT);
+
+        // Single-file refresh with precomputed off-thread backlinks and tag tree.
+        let edited_note = notes[0].clone();
+        let edited_links = vec![OutgoingLink {
+            raw_target: "Note_0042".to_owned(),
+            is_wikilink: true,
+            line_number: 1,
+            byte_offset: 0,
+            snippet: String::new(),
+        }];
+        let edited_tags = vec![TagOccurrence {
+            normalized: "review/updated".to_owned(),
+            display: "Review/Updated".to_owned(),
+            line_number: 1,
+            byte_offset: 0,
+            byte_end: 14,
+            snippet: String::new(),
+        }];
+        outgoing.insert(edited_note.canonical_path.clone(), edited_links.clone());
+        file_tags.insert(edited_note.canonical_path.clone(), edited_tags.clone());
+
+        let sync_refresh_start = Instant::now();
+        let refreshed_backlinks = compute_backlinks(&root, Some(root.as_path()), &notes, &outgoing);
+        let refreshed_tag_tree = compute_tag_tree(&notes, &file_tags);
+        let sync_refresh_elapsed = sync_refresh_start.elapsed();
+
+        let ui_refresh_start = Instant::now();
+        let (applied, retired_refresh, needs_full_scan) = index.apply_file_refresh_retiring(
+            &root,
+            gen1,
+            Some(edited_note),
+            None,
+            None,
+            edited_links,
+            Some(refreshed_backlinks),
+            edited_tags,
+            Some(refreshed_tag_tree),
+        );
+        let ui_refresh_elapsed = ui_refresh_start.elapsed();
+        assert!(applied);
+        assert!(!needs_full_scan);
+        assert!(retired_refresh.is_some());
+        drop(retired_refresh);
+
+        // 500-note folder delete (dir_00).
+        let deleted_dir = root.join("dir_00");
+        let ui_prune_start = Instant::now();
+        let pruned = index.prune_deleted_path(&deleted_dir, Some(deleted_dir.as_path()));
+        let ui_prune_elapsed = ui_prune_start.elapsed();
+        assert!(pruned);
+        assert_eq!(index.notes.len(), NOTE_COUNT - PER_FOLDER);
+
+        let sync_prune_start = Instant::now();
+        let pruned_backlinks =
+            compute_backlinks(&root, Some(root.as_path()), &index.notes, &index.outgoing);
+        let pruned_tag_tree = compute_tag_tree(&index.notes, &index.file_tags);
+        let sync_prune_elapsed = sync_prune_start.elapsed();
+
+        let ui_prune_apply_start = Instant::now();
+        let (applied, retired_prune, needs_full_scan) = index.apply_pruned_path_retiring(
+            &root,
+            gen1,
+            Some(pruned_backlinks.clone()),
+            Some(pruned_tag_tree.clone()),
+        );
+        let ui_prune_apply_elapsed = ui_prune_apply_start.elapsed();
+        assert!(applied);
+        assert!(!needs_full_scan);
+        assert!(retired_prune.is_some());
+        assert_eq!(index.backlinks, pruned_backlinks);
+        assert_eq!(index.tag_tree, pruned_tag_tree.0);
+        assert_eq!(index.total_unique_tags, pruned_tag_tree.1);
+        drop(retired_prune);
+
+        assert!(
+            ui_full_elapsed < sync_full_elapsed,
+            "UI apply_full_scan_retiring ({ui_full_elapsed:?}) must be faster than sync rebuild ({sync_full_elapsed:?})"
+        );
+        assert!(
+            ui_refresh_elapsed < sync_refresh_elapsed,
+            "UI apply_file_refresh_retiring ({ui_refresh_elapsed:?}) must be faster than sync rebuild ({sync_refresh_elapsed:?})"
+        );
+        assert!(
+            ui_prune_elapsed + ui_prune_apply_elapsed < sync_prune_elapsed,
+            "UI prune + apply ({:?}) must be faster than sync rebuild ({sync_prune_elapsed:?})",
+            ui_prune_elapsed + ui_prune_apply_elapsed
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn benchmark_5000_tagged_notes_refresh_and_500_note_folder_delete() {
+        use std::time::Instant;
+
+        const NOTE_COUNT: usize = MAX_LINK_INDEX_FILES;
+        const FOLDERS: usize = 10;
+        const PER_FOLDER: usize = NOTE_COUNT / FOLDERS;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("vault");
+        for f in 0..FOLDERS {
+            std::fs::create_dir_all(root.join(format!("dir_{f:02}"))).unwrap();
+        }
+        for i in 0..NOTE_COUNT {
+            let f = i / PER_FOLDER;
+            let next = (i + 1) % NOTE_COUNT;
+            let path = root.join(format!("dir_{f:02}/note_{i:04}.md"));
+            let body = format!(
+                "# Note {i}\n\nLinks to [[note_{next:04}]]. #Area/Folder_{f:02}/Topic_{:02} #Status/Bucket_{:02}\n",
+                i % 20,
+                i % 10
+            );
+            std::fs::write(&path, body).unwrap();
+        }
+
+        let mut index = WorkspaceLinkIndex::default();
+        let gen1 = index.mark_loading(root.clone());
+        let mut worker = LinkIndexWorker::new();
+        worker.enqueue_full_scan(LinkIndexFullScanJob {
+            window_key: "primary".to_owned(),
+            root: root.clone(),
+            index_gen: gen1,
+            max_files: MAX_LINK_INDEX_FILES,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+
+        let (
+            res_root,
+            res_root_canon,
+            res_gen,
+            res_notes,
+            res_outgoing,
+            res_backlinks,
+            res_file_tags,
+            res_tag_tree,
+            res_total_unique_tags,
+            res_truncated,
+        ) = match worker.drain_completed().into_iter().next().unwrap() {
+            LinkIndexResult::FullScan {
+                root,
+                root_canonical,
+                index_gen,
+                notes,
+                outgoing,
+                backlinks,
+                file_tags,
+                tag_tree,
+                total_unique_tags,
+                truncated,
+                ..
+            } => (
+                root,
+                root_canonical,
+                index_gen,
+                notes,
+                outgoing,
+                backlinks,
+                file_tags,
+                tag_tree,
+                total_unique_tags,
+                truncated,
+            ),
+            _ => panic!("expected FullScan"),
+        };
+
+        let ui_full_start = Instant::now();
+        let (applied, retired) = index.apply_full_scan_retiring(
+            res_root,
+            res_root_canon,
+            res_gen,
+            res_notes,
+            res_outgoing,
+            res_backlinks,
+            res_file_tags,
+            res_tag_tree,
+            res_total_unique_tags,
+            res_truncated,
+        );
+        assert!(applied);
+        if let Some(retired) = retired {
+            worker.retire_data(retired);
+        }
+        let ui_full_elapsed = ui_full_start.elapsed();
+        worker.flush();
+
+        // Single-file refresh.
+        let edited = root.join("dir_01/note_0500.md");
+        std::fs::write(
+            &edited,
+            "# Note 500\n\nUpdated [[note_0042]] #Review/Updated.\n",
+        )
+        .unwrap();
+        worker.enqueue_file_refresh(LinkIndexFileRefreshJob {
+            window_key: "primary".to_owned(),
+            root: root.clone(),
+            file_path: edited,
+            canonical_path: None,
+            index_gen: gen1,
+            max_file_bytes: MAX_LINK_INDEX_FILE_BYTES,
+            wake_handle: None,
+        });
+        worker.flush();
+        let (
+            rf_root,
+            rf_gen,
+            rf_note,
+            rf_removed_path,
+            rf_removed_canon,
+            rf_links,
+            rf_backlinks,
+            rf_tags,
+            rf_tag_tree,
+        ) = match worker.drain_completed().into_iter().next().unwrap() {
+            LinkIndexResult::FileRefresh {
+                root,
+                index_gen,
+                note,
+                removed_path,
+                removed_canonical,
+                links,
+                backlinks,
+                tags,
+                tag_tree,
+                ..
+            } => (
+                root,
+                index_gen,
+                note,
+                removed_path,
+                removed_canonical,
+                links,
+                backlinks,
+                tags,
+                tag_tree,
+            ),
+            _ => panic!("expected FileRefresh"),
+        };
+
+        let ui_refresh_start = Instant::now();
+        let (applied, retired, needs_full_scan) = index.apply_file_refresh_retiring(
+            &rf_root,
+            rf_gen,
+            rf_note,
+            rf_removed_path,
+            rf_removed_canon,
+            rf_links,
+            rf_backlinks,
+            rf_tags,
+            rf_tag_tree,
+        );
+        assert!(applied);
+        assert!(!needs_full_scan);
+        if let Some(retired) = retired {
+            worker.retire_data(retired);
+        }
+        let ui_refresh_elapsed = ui_refresh_start.elapsed();
+        worker.flush();
+
+        let sync_refresh_start = Instant::now();
+        let _ = compute_backlinks(
+            &root,
+            index.root_canonical.as_deref(),
+            &index.notes,
+            &index.outgoing,
+        );
+        let _ = compute_tag_tree(&index.notes, &index.file_tags);
+        let sync_refresh_elapsed = sync_refresh_start.elapsed();
+
+        // 500-note folder delete (dir_00).
+        let deleted_dir = root.join("dir_00");
+        let deleted_canon = crate::windows::canonicalize_path(&deleted_dir);
+        let ui_prune_start = Instant::now();
+        assert!(index.prune_deleted_path(&deleted_dir, deleted_canon.as_deref()));
+        worker.prune_deleted_path(
+            "primary",
+            root.clone(),
+            gen1,
+            deleted_dir,
+            deleted_canon,
+            None,
+        );
+        let ui_prune_elapsed = ui_prune_start.elapsed();
+        worker.flush();
+
+        let (pr_root, pr_gen, pr_backlinks, pr_tag_tree) =
+            match worker.drain_completed().into_iter().next().unwrap() {
+                LinkIndexResult::PruneDeletedPath {
+                    root,
+                    index_gen,
+                    backlinks,
+                    tag_tree,
+                    ..
+                } => (root, index_gen, backlinks, tag_tree),
+                _ => panic!("expected PruneDeletedPath"),
+            };
+        let ui_prune_apply_start = Instant::now();
+        let (applied, retired, needs_full_scan) =
+            index.apply_pruned_path_retiring(&pr_root, pr_gen, pr_backlinks, pr_tag_tree);
+        assert!(applied);
+        assert!(!needs_full_scan);
+        if let Some(retired) = retired {
+            worker.retire_data(retired);
+        }
+        let ui_prune_apply_elapsed = ui_prune_apply_start.elapsed();
+        worker.flush();
+
+        let sync_prune_start = Instant::now();
+        let _ = compute_backlinks(
+            &root,
+            index.root_canonical.as_deref(),
+            &index.notes,
+            &index.outgoing,
+        );
+        let _ = compute_tag_tree(&index.notes, &index.file_tags);
+        let sync_prune_elapsed = sync_prune_start.elapsed();
+
+        let refresh_speedup =
+            sync_refresh_elapsed.as_secs_f64() / ui_refresh_elapsed.as_secs_f64().max(1e-9);
+        let prune_speedup = sync_prune_elapsed.as_secs_f64()
+            / (ui_prune_elapsed + ui_prune_apply_elapsed)
+                .as_secs_f64()
+                .max(1e-9);
+        println!(
+            "5,000-tagged-note benchmark:\n  UI apply full scan:  {ui_full_elapsed:?}\n  UI apply refresh:    {ui_refresh_elapsed:?} vs sync {sync_refresh_elapsed:?} ({refresh_speedup:.1}x speedup)\n  UI 500-note prune:   {ui_prune_elapsed:?} + apply {ui_prune_apply_elapsed:?} vs sync {sync_prune_elapsed:?} ({prune_speedup:.1}x speedup)"
+        );
+
+        assert!(
+            ui_refresh_elapsed.as_secs_f64() * 1000.0 < 2.0,
+            "UI apply_file_refresh exceeded 2 ms: {ui_refresh_elapsed:?}"
+        );
+        assert!(
+            ui_prune_apply_elapsed.as_secs_f64() * 1000.0 < 2.0,
+            "UI apply_pruned_path exceeded 2 ms: {ui_prune_apply_elapsed:?}"
+        );
+        assert!(
+            refresh_speedup >= 10.0,
+            "expected >= 10x refresh UI speedup, got {refresh_speedup:.1}x"
+        );
+        assert!(
+            prune_speedup >= 5.0,
+            "expected >= 5x 500-note prune UI speedup, got {prune_speedup:.1}x"
+        );
     }
 
     fn reference_line_and_snippet_at(source: &str, byte_offset: usize) -> (usize, String) {
