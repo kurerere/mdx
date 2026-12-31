@@ -27,13 +27,11 @@ pub enum ShortcutAction {
     QuickSwitcher,
     CommandPalette,
     Find,
-    FindInFolder,
     Replace,
     Reload,
     FindNext,
     FindPrev,
     OpenFile,
-    OpenFolder,
     NewDocument,
     NewTab,
     CloseTab,
@@ -45,11 +43,6 @@ pub enum ShortcutAction {
     CopyAsHtml,
     CopyAsMarkdown,
     ToggleMode,
-    ToggleSplit,
-    OpenToSide,
-    SwapSplitPanes,
-    FocusOtherPane,
-    CloseSecondaryPane,
     ToggleOutline,
     ToggleSidebar,
     ToggleFocusMode,
@@ -68,13 +61,11 @@ impl ShortcutAction {
         Self::QuickSwitcher,
         Self::CommandPalette,
         Self::Find,
-        Self::FindInFolder,
         Self::Replace,
         Self::Reload,
         Self::FindNext,
         Self::FindPrev,
         Self::OpenFile,
-        Self::OpenFolder,
         Self::NewDocument,
         Self::NewTab,
         Self::CloseTab,
@@ -86,11 +77,6 @@ impl ShortcutAction {
         Self::CopyAsHtml,
         Self::CopyAsMarkdown,
         Self::ToggleMode,
-        Self::ToggleSplit,
-        Self::OpenToSide,
-        Self::SwapSplitPanes,
-        Self::FocusOtherPane,
-        Self::CloseSecondaryPane,
         Self::ToggleOutline,
         Self::ToggleSidebar,
         Self::ToggleFocusMode,
@@ -111,7 +97,6 @@ impl ShortcutAction {
                 Self::QuickSwitcher,
                 Self::CommandPalette,
                 Self::Find,
-                Self::FindInFolder,
                 Self::Replace,
                 Self::Reload,
                 Self::FindNext,
@@ -122,7 +107,6 @@ impl ShortcutAction {
             ShortcutGroup::File,
             &[
                 Self::OpenFile,
-                Self::OpenFolder,
                 Self::NewDocument,
                 Self::NewTab,
                 Self::CloseTab,
@@ -139,11 +123,6 @@ impl ShortcutAction {
             ShortcutGroup::View,
             &[
                 Self::ToggleMode,
-                Self::ToggleSplit,
-                Self::OpenToSide,
-                Self::SwapSplitPanes,
-                Self::FocusOtherPane,
-                Self::CloseSecondaryPane,
                 Self::ToggleOutline,
                 Self::ToggleSidebar,
                 Self::ToggleFocusMode,
@@ -164,13 +143,11 @@ impl ShortcutAction {
             Self::QuickSwitcher
             | Self::CommandPalette
             | Self::Find
-            | Self::FindInFolder
             | Self::Replace
             | Self::Reload
             | Self::FindNext
             | Self::FindPrev => ShortcutGroup::Search,
             Self::OpenFile
-            | Self::OpenFolder
             | Self::NewDocument
             | Self::NewTab
             | Self::CloseTab
@@ -182,11 +159,6 @@ impl ShortcutAction {
             | Self::CopyAsHtml
             | Self::CopyAsMarkdown => ShortcutGroup::File,
             Self::ToggleMode
-            | Self::ToggleSplit
-            | Self::OpenToSide
-            | Self::SwapSplitPanes
-            | Self::FocusOtherPane
-            | Self::CloseSecondaryPane
             | Self::ToggleOutline
             | Self::ToggleSidebar
             | Self::ToggleFocusMode
@@ -206,13 +178,11 @@ impl ShortcutAction {
             Self::QuickSwitcher => "quick-switcher",
             Self::CommandPalette => "command-palette",
             Self::Find => "find",
-            Self::FindInFolder => "find-in-folder",
             Self::Replace => "replace",
             Self::Reload => "reload",
             Self::FindNext => "find-next",
             Self::FindPrev => "find-prev",
             Self::OpenFile => "open-file",
-            Self::OpenFolder => "open-folder",
             Self::NewDocument => "new-document",
             Self::NewTab => "new-tab",
             Self::CloseTab => "close-tab",
@@ -224,11 +194,6 @@ impl ShortcutAction {
             Self::CopyAsHtml => "copy-as-html",
             Self::CopyAsMarkdown => "copy-as-markdown",
             Self::ToggleMode => "toggle-mode",
-            Self::ToggleSplit => "toggle-split",
-            Self::OpenToSide => "open-to-side",
-            Self::SwapSplitPanes => "swap-split-panes",
-            Self::FocusOtherPane => "focus-other-pane",
-            Self::CloseSecondaryPane => "close-secondary-pane",
             Self::ToggleOutline => "toggle-outline",
             Self::ToggleSidebar => "toggle-sidebar",
             Self::ToggleFocusMode => "toggle-focus-mode",
@@ -248,13 +213,11 @@ impl ShortcutAction {
             Self::QuickSwitcher => "mod+p",
             Self::CommandPalette => "mod+shift+p",
             Self::Find => "mod+f",
-            Self::FindInFolder => "mod+shift+f",
             Self::Replace => "mod+h",
             Self::Reload => "mod+r",
             Self::FindNext => "mod+g",
             Self::FindPrev => "mod+shift+g",
             Self::OpenFile => "mod+o",
-            Self::OpenFolder => "mod+alt+o",
             Self::NewDocument => "mod+n",
             Self::NewTab => "mod+t",
             Self::CloseTab => "mod+w",
@@ -266,11 +229,6 @@ impl ShortcutAction {
             Self::CopyAsHtml => "mod+shift+c",
             Self::CopyAsMarkdown => "mod+alt+c",
             Self::ToggleMode => "mod+/",
-            Self::ToggleSplit => "mod+\\",
-            Self::OpenToSide => "mod+alt+\\",
-            Self::SwapSplitPanes => "mod+shift+alt+\\",
-            Self::FocusOtherPane => "mod+alt+]",
-            Self::CloseSecondaryPane => "mod+alt+w",
             Self::ToggleOutline => "mod+shift+o",
             Self::ToggleSidebar => "mod+shift+b",
             Self::ToggleFocusMode => "f8",
@@ -295,13 +253,11 @@ impl ShortcutAction {
             Self::QuickSwitcher => t.shortcut_quick_switcher,
             Self::CommandPalette => t.shortcut_command_palette,
             Self::Find => t.shortcut_find,
-            Self::FindInFolder => t.shortcut_find_in_folder,
             Self::Replace => t.shortcut_replace,
             Self::Reload => t.shortcut_reload,
             Self::FindNext => t.shortcut_find_next,
             Self::FindPrev => t.shortcut_find_prev,
             Self::OpenFile => t.open_file,
-            Self::OpenFolder => t.open_folder,
             Self::NewDocument => t.new_document,
             Self::NewTab => t.new_tab_action,
             Self::CloseTab => t.close_tab,
@@ -313,11 +269,6 @@ impl ShortcutAction {
             Self::CopyAsHtml => t.copy_as_html,
             Self::CopyAsMarkdown => t.copy_as_markdown,
             Self::ToggleMode => t.shortcut_toggle_mode,
-            Self::ToggleSplit => t.shortcut_toggle_split,
-            Self::OpenToSide => t.open_to_side,
-            Self::SwapSplitPanes => t.swap_split_panes,
-            Self::FocusOtherPane => t.focus_other_pane,
-            Self::CloseSecondaryPane => t.close_secondary_pane,
             Self::ToggleOutline => t.shortcut_toggle_outline,
             Self::ToggleSidebar => t.shortcut_toggle_sidebar,
             Self::ToggleFocusMode => t.shortcut_toggle_focus_mode,
@@ -339,13 +290,11 @@ pub struct ShortcutConfig {
     pub quick_switcher: String,
     pub command_palette: String,
     pub find: String,
-    pub find_in_folder: String,
     pub replace: String,
     pub reload: String,
     pub find_next: String,
     pub find_prev: String,
     pub open_file: String,
-    pub open_folder: String,
     pub new_document: String,
     pub new_tab: String,
     pub close_tab: String,
@@ -357,11 +306,6 @@ pub struct ShortcutConfig {
     pub copy_as_html: String,
     pub copy_as_markdown: String,
     pub toggle_mode: String,
-    pub toggle_split: String,
-    pub open_to_side: String,
-    pub swap_split_panes: String,
-    pub focus_other_pane: String,
-    pub close_secondary_pane: String,
     pub toggle_outline: String,
     pub toggle_sidebar: String,
     pub toggle_focus_mode: String,
@@ -381,13 +325,11 @@ impl Default for ShortcutConfig {
             quick_switcher: ShortcutAction::QuickSwitcher.default_spec().to_owned(),
             command_palette: ShortcutAction::CommandPalette.default_spec().to_owned(),
             find: ShortcutAction::Find.default_spec().to_owned(),
-            find_in_folder: ShortcutAction::FindInFolder.default_spec().to_owned(),
             replace: ShortcutAction::Replace.default_spec().to_owned(),
             reload: ShortcutAction::Reload.default_spec().to_owned(),
             find_next: ShortcutAction::FindNext.default_spec().to_owned(),
             find_prev: ShortcutAction::FindPrev.default_spec().to_owned(),
             open_file: ShortcutAction::OpenFile.default_spec().to_owned(),
-            open_folder: ShortcutAction::OpenFolder.default_spec().to_owned(),
             new_document: ShortcutAction::NewDocument.default_spec().to_owned(),
             new_tab: ShortcutAction::NewTab.default_spec().to_owned(),
             close_tab: ShortcutAction::CloseTab.default_spec().to_owned(),
@@ -399,11 +341,6 @@ impl Default for ShortcutConfig {
             copy_as_html: ShortcutAction::CopyAsHtml.default_spec().to_owned(),
             copy_as_markdown: ShortcutAction::CopyAsMarkdown.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
-            toggle_split: ShortcutAction::ToggleSplit.default_spec().to_owned(),
-            open_to_side: ShortcutAction::OpenToSide.default_spec().to_owned(),
-            swap_split_panes: ShortcutAction::SwapSplitPanes.default_spec().to_owned(),
-            focus_other_pane: ShortcutAction::FocusOtherPane.default_spec().to_owned(),
-            close_secondary_pane: ShortcutAction::CloseSecondaryPane.default_spec().to_owned(),
             toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
             toggle_sidebar: ShortcutAction::ToggleSidebar.default_spec().to_owned(),
             toggle_focus_mode: ShortcutAction::ToggleFocusMode.default_spec().to_owned(),
@@ -427,13 +364,11 @@ impl ShortcutConfig {
             ShortcutAction::QuickSwitcher => &self.quick_switcher,
             ShortcutAction::CommandPalette => &self.command_palette,
             ShortcutAction::Find => &self.find,
-            ShortcutAction::FindInFolder => &self.find_in_folder,
             ShortcutAction::Replace => &self.replace,
             ShortcutAction::Reload => &self.reload,
             ShortcutAction::FindNext => &self.find_next,
             ShortcutAction::FindPrev => &self.find_prev,
             ShortcutAction::OpenFile => &self.open_file,
-            ShortcutAction::OpenFolder => &self.open_folder,
             ShortcutAction::NewDocument => &self.new_document,
             ShortcutAction::NewTab => &self.new_tab,
             ShortcutAction::CloseTab => &self.close_tab,
@@ -445,11 +380,6 @@ impl ShortcutConfig {
             ShortcutAction::CopyAsHtml => &self.copy_as_html,
             ShortcutAction::CopyAsMarkdown => &self.copy_as_markdown,
             ShortcutAction::ToggleMode => &self.toggle_mode,
-            ShortcutAction::ToggleSplit => &self.toggle_split,
-            ShortcutAction::OpenToSide => &self.open_to_side,
-            ShortcutAction::SwapSplitPanes => &self.swap_split_panes,
-            ShortcutAction::FocusOtherPane => &self.focus_other_pane,
-            ShortcutAction::CloseSecondaryPane => &self.close_secondary_pane,
             ShortcutAction::ToggleOutline => &self.toggle_outline,
             ShortcutAction::ToggleSidebar => &self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &self.toggle_focus_mode,
@@ -469,13 +399,11 @@ impl ShortcutConfig {
             ShortcutAction::QuickSwitcher => &mut self.quick_switcher,
             ShortcutAction::CommandPalette => &mut self.command_palette,
             ShortcutAction::Find => &mut self.find,
-            ShortcutAction::FindInFolder => &mut self.find_in_folder,
             ShortcutAction::Replace => &mut self.replace,
             ShortcutAction::Reload => &mut self.reload,
             ShortcutAction::FindNext => &mut self.find_next,
             ShortcutAction::FindPrev => &mut self.find_prev,
             ShortcutAction::OpenFile => &mut self.open_file,
-            ShortcutAction::OpenFolder => &mut self.open_folder,
             ShortcutAction::NewDocument => &mut self.new_document,
             ShortcutAction::NewTab => &mut self.new_tab,
             ShortcutAction::CloseTab => &mut self.close_tab,
@@ -487,11 +415,6 @@ impl ShortcutConfig {
             ShortcutAction::CopyAsHtml => &mut self.copy_as_html,
             ShortcutAction::CopyAsMarkdown => &mut self.copy_as_markdown,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
-            ShortcutAction::ToggleSplit => &mut self.toggle_split,
-            ShortcutAction::OpenToSide => &mut self.open_to_side,
-            ShortcutAction::SwapSplitPanes => &mut self.swap_split_panes,
-            ShortcutAction::FocusOtherPane => &mut self.focus_other_pane,
-            ShortcutAction::CloseSecondaryPane => &mut self.close_secondary_pane,
             ShortcutAction::ToggleOutline => &mut self.toggle_outline,
             ShortcutAction::ToggleSidebar => &mut self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &mut self.toggle_focus_mode,
@@ -787,14 +710,11 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_config_deserializes_without_find_in_folder_using_default() {
-        let legacy_json = r#"{"find":"mod+f","replace":"mod+h"}"#;
+    fn shortcut_config_ignores_removed_legacy_fields() {
+        let legacy_json = r#"{"find":"mod+f","replace":"mod+h","find_in_folder":"mod+shift+f","open_folder":"mod+alt+o","toggle_split":"mod+\\","open_to_side":"mod+alt+\\","swap_split_panes":"mod+shift+alt+\\","focus_other_pane":"mod+alt+]","close_secondary_pane":"mod+alt+w"}"#;
         let cfg: ShortcutConfig = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(cfg.find_in_folder, "mod+shift+f");
-        assert_eq!(
-            cfg.chord(ShortcutAction::FindInFolder),
-            Some(ShortcutAction::FindInFolder.default_chord())
-        );
+        assert_eq!(cfg.find, "mod+f");
+        assert_eq!(cfg.replace, "mod+h");
     }
 
     #[test]

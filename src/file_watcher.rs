@@ -243,23 +243,6 @@ impl FileWatcher {
     }
 
     #[cfg(test)]
-    pub(crate) fn wait_for_events(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let (lock, cvar) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.completed.is_empty() && !inner.worker_exited {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (guard, _) = cvar
-                .wait_timeout(inner, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            inner = guard;
-        }
-        !inner.completed.is_empty()
-    }
-    #[cfg(test)]
     pub(crate) fn wait_for_event_where(
         &self,
         timeout: Duration,

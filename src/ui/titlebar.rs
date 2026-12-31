@@ -6,13 +6,13 @@ use crate::app::*;
 use crate::document::*;
 use crate::i18n;
 use crate::i18n::{Language, strings, tab_words};
-use crate::input::{toggle_document_mode, toggle_split_mode};
+use crate::input::toggle_document_mode;
 use crate::settings::SETTINGS_ICON;
 use crate::shortcuts::ShortcutAction;
 use crate::ui::*;
 use crate::updater;
 use crate::windows::{detach_tab_to_new_window, handle_tab_tear_move, handle_tab_tear_out};
-use rune::{Align, ChromeInsets, Cx, El, Key, Side, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Align, ChromeInsets, Cx, El, Key, Side, Tx, col, el, icon, row, text};
 use rune_kit::shell::{
     TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip, TearOutSpec,
     WindowTitlebar,
@@ -1106,32 +1106,6 @@ pub(crate) fn tab_bar(
         .build(k)
         .key("new-tab-button")
         .no_window_drag();
-    let tab_actions_help = format!("{} (Shift+F10)", t.tab_context_menu);
-    let tab_actions = IconButton::new(&MORE_HORIZONTAL_ICON)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
-        .label(t.tab_context_menu)
-        .help(tab_actions_help)
-        .expanded(s.tab_context_menu.is_some())
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            if s.tab_context_menu.is_some() {
-                s.dismiss_tab_context_menu(tx);
-            } else {
-                let tab_id = s.active_tab().id;
-                s.open_tab_context_menu_for_anchor(
-                    tab_id,
-                    "tab-actions-button".to_owned(),
-                    "tab-actions-button".to_owned(),
-                    true,
-                    tx,
-                );
-            }
-        })
-        .build(k)
-        .key("tab-actions-button")
-        .no_window_drag();
-    let trailing_actions = row().gap(4.0).center_y().child(new_tab).child(tab_actions);
-    let trailing_width = crate::ui::scaled_width(k, 26.0) * 2.0 + 4.0;
     let can_tear_out = s.tabs.len() > 1 || s.has_other_open_window();
     let tear_spec = can_tear_out.then(|| TearOutSpec {
         lone: s.has_other_open_window(),
@@ -1148,8 +1122,7 @@ pub(crate) fn tab_bar(
         .close_tab_stop(true)
         .hover_none(true)
         .tabs(items)
-        .trailing_action(trailing_actions)
-        .trailing_width(trailing_width)
+        .trailing_action(new_tab)
         .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
         .on_close(|s: &mut State, id, tx| {
             if s.request_close_tab_by_id(id) {
@@ -1188,42 +1161,12 @@ pub(crate) fn tab_bar(
             )
     });
     let update_indicator = updater::update_indicator(s, k, cx.is_reduced_motion());
-    let cmd_palette_sc = s.shortcuts.label(ShortcutAction::CommandPalette);
-    let cmd_palette_help = if cmd_palette_sc.is_empty() {
-        t.shortcut_command_palette.to_owned()
-    } else {
-        format!("{} ({cmd_palette_sc})", t.shortcut_command_palette)
-    };
-    let command_palette_button = IconButton::new(&COMMAND_PALETTE_ICON)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
-        .label(t.shortcut_command_palette)
-        .help(cmd_palette_help)
-        .expanded(s.command_palette.is_some())
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            if s.command_palette.is_some() {
-                s.dismiss_command_palette(tx);
-            } else {
-                s.open_command_palette(crate::palette::CommandPaletteMode::Commands, tx);
-                if s.command_palette.is_some() {
-                    s.push_overlay_focus(
-                        OverlayKind::CommandPalette,
-                        "command-palette-button",
-                        true,
-                    );
-                }
-            }
-        })
-        .build(k)
-        .key("command-palette-button")
-        .no_window_drag();
     if let Some(open_el) = opening_indicator {
         titlebar = titlebar.trailing(open_el);
     }
     if let Some(upd_el) = update_indicator {
         titlebar = titlebar.trailing(upd_el);
     }
-    titlebar = titlebar.trailing(command_palette_button);
     titlebar.build(k).on_layout_tx(|s: &mut State, rect, tx| {
         s.record_tab_bar_rect(rect);
         tx.live_only();
@@ -1243,8 +1186,6 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let can_move_left = s.tabs.len() > 1 && idx > 0;
     let can_move_right = s.tabs.len() > 1 && idx + 1 < s.tabs.len();
     let can_move_new_window = s.tabs.len() > 1;
-    let has_secondary_pane = s.has_secondary_pane();
-    let can_open_to_side = s.tabs.len() > 1 && s.secondary_tab_id != Some(s.tabs[idx].id);
     let can_close = !(only_empty && s.tabs[idx].is_empty());
     let can_close_others = s.tabs.len() > 1;
     let can_close_left = idx > 0;
@@ -1309,36 +1250,6 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                     if let Some(cur) = s.tabs.iter().position(|tab| tab.id == tab_id) {
                         let _ = detach_tab_to_new_window(s, cur, None, None, tx);
                     }
-                }),
-        )
-        .item(
-            MenuItem::new(t.open_to_side)
-                .key("tab-ctx-open-to-side")
-                .disabled(!can_open_to_side)
-                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    s.open_tab_to_side(tab_id);
-                    let fallback = format!("t-{tab_id}");
-                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
-                }),
-        )
-        .item(
-            MenuItem::new(t.swap_split_panes)
-                .key("tab-ctx-swap-split-panes")
-                .disabled(!has_secondary_pane)
-                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    s.swap_split_panes();
-                    let fallback = format!("t-{tab_id}");
-                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
-                }),
-        )
-        .item(
-            MenuItem::new(t.close_secondary_pane)
-                .key("tab-ctx-close-secondary-pane")
-                .disabled(!has_secondary_pane)
-                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    s.close_secondary_pane();
-                    let fallback = format!("t-{tab_id}");
-                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
                 }),
         )
         .separator()
@@ -1434,34 +1345,145 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         .build(k, overlays);
 }
 
+pub(crate) fn document_actions_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(menu) = s.document_actions_menu else {
+        return;
+    };
+    if s.active_document().is_none() || s.active_tab().id != menu.tab_id {
+        return;
+    }
+    let lang = s.appearance.language;
+    let t = strings(lang);
+    let tab_id = menu.tab_id;
+    let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
+    let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
+    let printing = s.is_tab_printing(tab_id);
+
+    let export_html_sc = s.shortcuts.label(ShortcutAction::ExportHtml);
+    let export_pdf_sc = s.shortcuts.label(ShortcutAction::ExportPdf);
+    let print_sc = s.shortcuts.label(ShortcutAction::Print);
+    let copy_html_sc = s.shortcuts.label(ShortcutAction::CopyAsHtml);
+    let copy_md_sc = s.shortcuts.label(ShortcutAction::CopyAsMarkdown);
+
+    let mut html_item = MenuItem::new(if exporting_html {
+        t.exporting_html
+    } else {
+        t.export_html
+    })
+    .key("doc-action-export-html")
+    .disabled(exporting_html)
+    .on_select_tx(|s: &mut State, tx: &mut Tx| {
+        s.document_actions_menu = None;
+        s.restore_overlay_focus(OverlayKind::DocumentActionsMenu, Some("action-more"), tx);
+        request_export_active_document(s, crate::export::ExportFormat::Html, tx);
+    });
+    if !export_html_sc.is_empty() {
+        html_item = html_item.shortcut(export_html_sc);
+    }
+
+    let mut pdf_item = MenuItem::new(if exporting_pdf {
+        t.exporting_pdf
+    } else {
+        t.export_pdf
+    })
+    .key("doc-action-export-pdf")
+    .disabled(exporting_pdf)
+    .on_select_tx(|s: &mut State, tx: &mut Tx| {
+        s.document_actions_menu = None;
+        s.restore_overlay_focus(OverlayKind::DocumentActionsMenu, Some("action-more"), tx);
+        request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+    });
+    if !export_pdf_sc.is_empty() {
+        pdf_item = pdf_item.shortcut(export_pdf_sc);
+    }
+
+    let mut print_item = MenuItem::new(if printing {
+        t.printing_document
+    } else {
+        t.print_document
+    })
+    .key("doc-action-print")
+    .disabled(printing)
+    .on_select_tx(|s: &mut State, tx: &mut Tx| {
+        s.document_actions_menu = None;
+        s.restore_overlay_focus(OverlayKind::DocumentActionsMenu, Some("action-more"), tx);
+        let _ = request_print_active_document(s);
+    });
+    if !print_sc.is_empty() {
+        print_item = print_item.shortcut(print_sc);
+    }
+
+    let mut copy_html_item = MenuItem::new(t.copy_as_html)
+        .key("doc-action-copy-html")
+        .on_select_tx(|s: &mut State, tx: &mut Tx| {
+            s.document_actions_menu = None;
+            s.restore_overlay_focus(OverlayKind::DocumentActionsMenu, Some("action-more"), tx);
+            let _ = copy_active_as_html(s, tx);
+        });
+    if !copy_html_sc.is_empty() {
+        copy_html_item = copy_html_item.shortcut(copy_html_sc);
+    }
+
+    let mut copy_md_item = MenuItem::new(t.copy_as_markdown)
+        .key("doc-action-copy-markdown")
+        .on_select_tx(|s: &mut State, tx: &mut Tx| {
+            s.document_actions_menu = None;
+            s.restore_overlay_focus(OverlayKind::DocumentActionsMenu, Some("action-more"), tx);
+            let _ = copy_active_as_markdown(s, tx);
+        });
+    if !copy_md_sc.is_empty() {
+        copy_md_item = copy_md_item.shortcut(copy_md_sc);
+    }
+
+    let _ = Menu::new("document-actions-menu")
+        .label(t.document_more_actions)
+        .at(menu.x, menu.y)
+        .min_width(210.0)
+        .open(true)
+        .focus_return("action-more")
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            s.dismiss_document_actions_menu(tx);
+        })
+        .item(html_item)
+        .item(pdf_item)
+        .item(print_item)
+        .separator()
+        .item(copy_html_item)
+        .item(copy_md_item)
+        .build(k, overlays);
+}
+
 pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
+    let surface = surface::surface_tokens(k);
     let open = s.settings.is_some();
     let fill = if open {
-        c.layer_02
+        surface.chrome_active_fill
     } else {
-        k.alpha(c.bg_base, 0.92)
+        surface.chrome_fill
     };
-    let border = control_border(k);
-    let mut button = row()
-        .key("settings-button")
-        .help(t.settings)
-        .help_side(Side::Right)
-        .pin(Some(10.0), None, None, Some(10.0))
-        .w(32.0)
-        .h(32.0)
-        .center()
-        .radius(8.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover(c.hover)
-        .press(c.pressed)
-        .child(
-            icon(&SETTINGS_ICON, 16.0)
-                .color(if open { c.text_base } else { c.icon_muted })
-                .a11y_hidden(),
-        );
+    let mut button = surface::apply_chrome_shadow(
+        row()
+            .key("settings-button")
+            .help(t.settings)
+            .help_side(Side::Right)
+            .pin(Some(10.0), None, None, Some(10.0))
+            .w(32.0)
+            .h(32.0)
+            .center()
+            .radius(8.0)
+            .fill(fill)
+            .border(1.0, surface.chrome_border)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                icon(&SETTINGS_ICON, 16.0)
+                    .color(if open { c.text_base } else { c.icon_muted })
+                    .a11y_hidden(),
+            ),
+        surface,
+    );
     let help_keys = s.shortcuts.help_keys(ShortcutAction::OpenSettings);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
@@ -1483,176 +1505,51 @@ pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
     )
 }
 
-pub(crate) fn mode_toggle(
-    s: &State,
-    view_state: EffectiveViewState,
-    lang: Language,
-    k: &Kit,
-) -> El {
+pub(crate) fn mode_toggle(s: &State, mode: DocumentMode, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
-    let uses_source = view_state.uses_source_buffer();
+    let surface = surface::surface_tokens(k);
+    let uses_source = mode.uses_source_buffer();
     let (help_label, glyph) = if uses_source {
         (t.preview, &PREVIEW_EYE_ICON)
     } else {
         (t.source, &SOURCE_CODE_ICON)
     };
     let fill = if uses_source {
-        c.layer_02
+        surface.chrome_active_fill
     } else {
-        k.alpha(c.bg_base, 0.92)
+        surface.chrome_fill
     };
-    let border = control_border(k);
-    let mut button = row()
-        .key("mode-toggle")
-        .help(help_label)
-        .help_side(Side::Left)
-        .pin(None, Some(10.0), Some(14.0), None)
-        .w(32.0)
-        .h(32.0)
-        .center()
-        .radius(8.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover(c.hover)
-        .press(c.pressed)
-        .child(
-            icon(glyph, 16.0)
-                .color(if uses_source {
-                    c.text_base
-                } else {
-                    c.icon_muted
-                })
-                .a11y_hidden(),
-        );
+    let mut button = surface::apply_chrome_shadow(
+        row()
+            .key("mode-toggle")
+            .help(help_label)
+            .help_side(Side::Left)
+            .pin(None, Some(10.0), Some(14.0), None)
+            .w(32.0)
+            .h(32.0)
+            .center()
+            .radius(8.0)
+            .fill(fill)
+            .border(1.0, surface.chrome_border)
+            .hover(c.hover)
+            .press(c.pressed)
+            .child(
+                icon(glyph, 16.0)
+                    .color(if uses_source {
+                        c.text_base
+                    } else {
+                        c.icon_muted
+                    })
+                    .a11y_hidden(),
+            ),
+        surface,
+    );
     let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleMode);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
     accessible_toggle_button(button, t.source, uses_source, true, k, toggle_document_mode)
-}
-
-pub(crate) fn split_toggle(
-    s: &State,
-    view_state: EffectiveViewState,
-    lang: Language,
-    k: &Kit,
-) -> El {
-    let t = strings(lang);
-    let c = &k.c;
-    let split_active = view_state.is_split_active();
-    let split_paused = view_state.is_split_paused();
-    let label = t.split;
-    let help_label = if split_paused {
-        t.split_paused_tooltip
-    } else {
-        label
-    };
-    let fill = if split_active {
-        c.layer_02
-    } else {
-        k.alpha(c.bg_base, 0.92)
-    };
-    let border = control_border(k);
-    let mut button = row()
-        .key("split-toggle")
-        .help(help_label)
-        .help_side(Side::Left)
-        .w(32.0)
-        .h(32.0)
-        .center()
-        .radius(8.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover(c.hover)
-        .press(c.pressed)
-        .child(
-            icon(&SPLIT_VIEW_ICON, 16.0)
-                .color(if split_active {
-                    c.text_base
-                } else {
-                    c.icon_muted
-                })
-                .a11y_hidden(),
-        );
-    if split_paused {
-        button = button.description_static(t.split_paused_tooltip).child(
-            el().key("split-toggle-paused-dot")
-                .pin(None, Some(5.0), Some(5.0), None)
-                .size(5.0, 5.0)
-                .radius(2.5)
-                .fill(c.warning.fg)
-                .a11y_hidden(),
-        );
-    }
-    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSplit);
-    if !help_keys.is_empty() {
-        button = button.help_keys(help_keys);
-    }
-    accessible_toggle_button(button, label, split_active, true, k, toggle_split_mode)
-}
-
-pub(crate) const SPLIT_RATIO_PRESETS: [(f32, &str, u32); 3] = [
-    (0.30, "split-ratio-30", 30),
-    (0.50, "split-ratio-50", 50),
-    (0.70, "split-ratio-70", 70),
-];
-
-pub(crate) fn split_ratio_presets(s: &State, lang: Language, k: &Kit) -> El {
-    let t = strings(lang);
-    let c = &k.c;
-    let border = control_border(k);
-    let current_ratio = crate::settings::sanitize_split_ratio(s.split_ratio);
-    let text_style = TextStyle::new(k.text_size(10.5), 600.0);
-    let mut group = col()
-        .key("split-ratio-presets")
-        .role("group")
-        .label(t.split_ratio_presets)
-        .align(Align::End)
-        .gap(4.0);
-    for (ratio, key, pct) in SPLIT_RATIO_PRESETS {
-        let active = (current_ratio - ratio).abs() < 0.015;
-        let label = i18n::split_ratio_preset_label(lang, pct);
-        let fill = if active {
-            c.layer_02
-        } else {
-            k.alpha(c.bg_base, 0.92)
-        };
-        let button = row()
-            .key(key)
-            .help(label.clone())
-            .help_side(Side::Left)
-            .min_w(32.0)
-            .min_h(26.0)
-            .px(4.0)
-            .center()
-            .radius(8.0)
-            .fill(fill)
-            .border(1.0, border)
-            .hover(c.hover)
-            .press(c.pressed)
-            .child(
-                text(format!("{pct}%"))
-                    .font(text_style)
-                    .nowrap()
-                    .color(if active { c.text_base } else { c.icon_muted })
-                    .a11y_hidden(),
-            );
-        group = group.child(accessible_toggle_button(
-            button,
-            label,
-            active,
-            true,
-            k,
-            move |s: &mut State, tx: &mut Tx| {
-                s.split_drag = None;
-                s.split_ratio = crate::settings::sanitize_split_ratio(ratio);
-                s.persist_config();
-                tx.instant();
-            },
-        ));
-    }
-    group
 }
 
 struct ModeChipSpec {
@@ -1670,27 +1567,26 @@ fn active_mode_chip(
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let c = &k.c;
+    let surface = surface::surface_tokens(k);
     let badge = accent_badge_palette(k);
-    let border = control_border(k);
     let mut chip = row()
         .key(spec.key)
         .help(spec.tooltip)
         .help_side(Side::Top)
-        .min_h(k.text_size(26.0).round().max(26.0))
-        .px(10.0)
-        .py(4.0)
+        .min_h(k.text_size(24.0).round().max(24.0))
+        .px(8.0)
+        .py(3.0)
         .gap(5.0)
         .center()
-        .radius(8.0)
-        .fill(c.layer_02)
-        .border(1.0, border)
+        .radius(6.0)
+        .fill(surface.status_chip_fill)
         .hover(c.hover)
         .press(c.pressed)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(badge.fg).a11y_hidden())
+        .child(el().size(5.0, 5.0).radius(2.5).fill(badge.fg).a11y_hidden())
         .child(
             text(spec.chip_label)
                 .font(k.ty.small)
-                .color(c.text_base)
+                .color(c.text_muted)
                 .a11y_hidden(),
         );
     let help_keys = s.shortcuts.help_keys(spec.action);
@@ -1752,31 +1648,29 @@ pub(crate) fn document_status_cluster(
 
 pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) -> El {
     let c = &k.c;
+    let surface = surface::surface_tokens(k);
     let stats = document.text_stats();
     let minutes = stats.estimated_reading_minutes();
     let compact = i18n::word_count_pill_label(lang, stats.words);
     let details = i18n::word_count_details(lang, stats.words, stats.chars, minutes);
-    let fill = k.alpha(c.bg_base, 0.92);
-    let border = control_border(k);
     let pill = row()
         .key("word-count-pill")
         .label(details.clone())
         .help(details)
         .help_side(Side::Left)
-        .min_h(k.text_size(26.0).round().max(26.0))
-        .px(10.0)
-        .py(4.0)
+        .min_h(k.text_size(24.0).round().max(24.0))
+        .px(8.0)
+        .py(3.0)
         .center()
-        .radius(8.0)
-        .fill(fill)
-        .border(1.0, border)
+        .radius(6.0)
+        .fill(surface.status_pill_fill)
         .hover(c.hover)
         .focusable(true)
         .hit()
         .child(
             text(compact)
                 .font(k.ty.small)
-                .color(c.text_muted)
+                .color(c.text_faint)
                 .a11y_hidden(),
         );
     status_region(k.focus_ring(pill, 2.0, 2.0))
@@ -1785,7 +1679,7 @@ pub(crate) fn word_count_pill(document: &OpenDocument, lang: Language, k: &Kit) 
 struct RailButtonSpec {
     key: &'static str,
     label: Cow<'static, str>,
-    action: ShortcutAction,
+    action: Option<ShortcutAction>,
     glyph: &'static rune::Icon,
     glyph_size: f32,
     active: bool,
@@ -1803,12 +1697,12 @@ fn rail_icon_button(
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     let c = &k.c;
+    let surface = surface::surface_tokens(k);
     let fill = if spec.active {
-        c.layer_02
+        surface.chrome_active_fill
     } else {
-        k.alpha(c.bg_base, 0.92)
+        surface.chrome_fill
     };
-    let border = control_border(k);
     let icon_color = if !spec.enabled {
         c.text_faint
     } else if spec.active {
@@ -1828,17 +1722,20 @@ fn rail_icon_button(
             .color(icon_color)
             .a11y_hidden()
     };
-    let mut button = row()
-        .key(spec.key)
-        .help(spec.label.clone())
-        .help_side(Side::Left)
-        .w(32.0)
-        .h(32.0)
-        .center()
-        .radius(8.0)
-        .fill(fill)
-        .border(1.0, border)
-        .child(visual);
+    let mut button = surface::apply_chrome_shadow(
+        row()
+            .key(spec.key)
+            .help(spec.label.clone())
+            .help_side(Side::Left)
+            .w(32.0)
+            .h(32.0)
+            .center()
+            .radius(8.0)
+            .fill(fill)
+            .border(1.0, surface.chrome_border)
+            .child(visual),
+        surface,
+    );
     if spec.attention_dot && !spec.busy {
         button = button.child(
             el().key(format!("{}-dirty-dot", spec.key))
@@ -1849,9 +1746,11 @@ fn rail_icon_button(
                 .a11y_hidden(),
         );
     }
-    let help_keys = s.shortcuts.help_keys(spec.action);
-    if !help_keys.is_empty() {
-        button = button.help_keys(help_keys);
+    if let Some(action) = spec.action {
+        let help_keys = s.shortcuts.help_keys(action);
+        if !help_keys.is_empty() {
+            button = button.help_keys(help_keys);
+        }
     }
     if spec.enabled {
         button = button.hover(c.hover).press(c.pressed);
@@ -1866,7 +1765,6 @@ fn rail_icon_button(
 pub(crate) fn document_action_rail(
     s: &State,
     document: &OpenDocument,
-    view_state: EffectiveViewState,
     lang: Language,
     k: &Kit,
     reduced_motion: bool,
@@ -1880,6 +1778,8 @@ pub(crate) fn document_action_rail(
     let exporting_html = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html);
     let exporting_pdf = s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf);
     let printing = s.is_tab_printing(tab_id);
+    let more_busy = exporting_html || exporting_pdf || printing;
+    let more_open = s.document_actions_menu.is_some_and(|m| m.tab_id == tab_id);
     let can_reload = document.path().is_some() && !reloading;
 
     let find_btn = rail_icon_button(
@@ -1887,7 +1787,7 @@ pub(crate) fn document_action_rail(
         RailButtonSpec {
             key: "action-find",
             label: Cow::Borrowed(t.shortcut_find),
-            action: ShortcutAction::Find,
+            action: Some(ShortcutAction::Find),
             glyph: &glyphs::SEARCH,
             glyph_size: 15.0,
             active: find_active,
@@ -1923,7 +1823,7 @@ pub(crate) fn document_action_rail(
             } else {
                 Cow::Borrowed(t.shortcut_save)
             },
-            action: ShortcutAction::Save,
+            action: Some(ShortcutAction::Save),
             glyph: &SAVE_ICON,
             glyph_size: 16.0,
             active: dirty && !saving,
@@ -1948,7 +1848,7 @@ pub(crate) fn document_action_rail(
             } else {
                 t.shortcut_reload
             }),
-            action: ShortcutAction::Reload,
+            action: Some(ShortcutAction::Reload),
             glyph: &REFRESH_ICON,
             glyph_size: 16.0,
             active: false,
@@ -1964,110 +1864,56 @@ pub(crate) fn document_action_rail(
         },
     );
 
-    let export_html_btn = rail_icon_button(
+    let more_label = if exporting_html {
+        t.exporting_html
+    } else if exporting_pdf {
+        t.exporting_pdf
+    } else if printing {
+        t.printing_document
+    } else {
+        t.document_more_actions
+    };
+    let more_btn = rail_icon_button(
         s,
         RailButtonSpec {
-            key: "action-export-html",
-            label: Cow::Borrowed(if exporting_html {
-                t.exporting_html
-            } else {
-                t.export_html
-            }),
-            action: ShortcutAction::ExportHtml,
-            glyph: &EXPORT_HTML_ICON,
+            key: "action-more",
+            label: Cow::Borrowed(more_label),
+            action: None,
+            glyph: &MORE_HORIZONTAL_ICON,
             glyph_size: 16.0,
-            active: false,
-            expandable: false,
-            enabled: !exporting_html,
-            busy: exporting_html,
+            active: more_open,
+            expandable: true,
+            enabled: true,
+            busy: more_busy,
             attention_dot: false,
             reduced_motion,
         },
         k,
-        |s: &mut State, tx| {
-            request_export_active_document(s, crate::export::ExportFormat::Html, tx);
-        },
-    );
-
-    let export_pdf_btn = rail_icon_button(
-        s,
-        RailButtonSpec {
-            key: "action-export-pdf",
-            label: Cow::Borrowed(if exporting_pdf {
-                t.exporting_pdf
+        move |s: &mut State, tx| {
+            if s.document_actions_menu.is_some() {
+                s.dismiss_document_actions_menu(tx);
             } else {
-                t.export_pdf
-            }),
-            action: ShortcutAction::ExportPdf,
-            glyph: &EXPORT_PDF_ICON,
-            glyph_size: 16.0,
-            active: false,
-            expandable: false,
-            enabled: !exporting_pdf,
-            busy: exporting_pdf,
-            attention_dot: false,
-            reduced_motion,
-        },
-        k,
-        |s: &mut State, tx| {
-            request_export_active_document(s, crate::export::ExportFormat::Pdf, tx);
+                s.open_document_actions_menu(tab_id, true, tx);
+            }
         },
     );
 
-    let print_btn = rail_icon_button(
-        s,
-        RailButtonSpec {
-            key: "action-print",
-            label: Cow::Borrowed(if printing {
-                t.printing_document
-            } else {
-                t.print_document
-            }),
-            action: ShortcutAction::Print,
-            glyph: &PRINT_ICON,
-            glyph_size: 16.0,
-            active: false,
-            expandable: false,
-            enabled: !printing,
-            busy: printing,
-            attention_dot: false,
-            reduced_motion,
-        },
-        k,
-        |s: &mut State, _| {
-            let _ = request_print_active_document(s);
-        },
-    );
-
-    let mut rail = col()
+    col()
         .key("document-action-rail")
         .pin(None, Some(48.0), Some(14.0), None)
         .align(Align::End)
-        .gap(6.0);
-    if !s.has_secondary_pane() {
-        rail = rail.child(split_toggle(s, view_state, lang, k));
-        if view_state.is_split_active() {
-            rail = rail.child(split_ratio_presets(s, lang, k));
-        }
-    }
-    rail.child(find_btn)
+        .gap(6.0)
+        .child(find_btn)
         .child(save_btn)
         .child(reload_btn)
-        .child(export_html_btn)
-        .child(export_pdf_btn)
-        .child(print_btn)
+        .child(more_btn)
 }
 
 pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     let t = strings(lang);
     let c = &k.c;
+    let surface = surface::surface_tokens(k);
     let open = s.sidebar_open;
-    let fill = if open {
-        c.layer_02
-    } else {
-        k.alpha(c.bg_base, 0.92)
-    };
-    let border = control_border(k);
     let mut button = row()
         .key("outline-toggle")
         .help(t.shortcut_toggle_sidebar)
@@ -2077,8 +1923,11 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
         .h(32.0)
         .center()
         .radius(8.0)
-        .fill(fill)
-        .border(1.0, border)
+        .fill(if open {
+            Color::TRANSPARENT
+        } else {
+            surface.chrome_fill
+        })
         .hover(c.hover)
         .press(c.pressed)
         .child(
@@ -2086,6 +1935,9 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
                 .color(if open { c.text_base } else { c.icon_muted })
                 .a11y_hidden(),
         );
+    if !open {
+        button = surface::apply_chrome_shadow(button.border(1.0, surface.chrome_border), surface);
+    }
     let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSidebar);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use pulldown_cmark::{
-    BlockQuoteKind, BrokenLink, CodeBlockKind, CowStr, Event, LinkType, MetadataBlockKind, Options,
-    Parser, Tag, TagEnd,
+    BlockQuoteKind, BrokenLink, CodeBlockKind, CowStr, Event, MetadataBlockKind, Options, Parser,
+    Tag, TagEnd,
 };
 use rune::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
@@ -873,22 +873,6 @@ enum InlineOpen {
     Image(usize, String),
 }
 
-pub(crate) const WIKILINK_URL_PREFIX: &str = "mdx-wikilink:";
-
-pub(crate) fn encode_wikilink_url(target: &str) -> String {
-    let mut out = String::with_capacity(WIKILINK_URL_PREFIX.len() + target.len());
-    out.push_str(WIKILINK_URL_PREFIX);
-    out.push_str(target);
-    out
-}
-
-pub(crate) fn decode_wikilink_url(url: &str) -> Option<&str> {
-    url.strip_prefix(WIKILINK_URL_PREFIX)
-}
-
-// Note: `is_plain_inline_text` relies on `ENABLE_SMART_PUNCTUATION` and bare-URL
-// autolinks remaining disabled here. Update `is_plain_inline_text` if future
-// changes enable smart punctuation, GFM autolinks, or other inline extensions.
 pub(crate) fn markdown_options() -> Options {
     Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
@@ -897,7 +881,6 @@ pub(crate) fn markdown_options() -> Options {
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM
-        | Options::ENABLE_WIKILINKS
 }
 
 pub(crate) fn extract_frontmatter_body(raw: &str) -> String {
@@ -1172,16 +1155,8 @@ fn parse_inline_markdown_with_refs_slow<'a>(raw: &'a str, ref_map: &'a LinkRefMa
                     marks.push(MarkRange::new(start..text.len(), Mark::Strike));
                 }
             }
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            }) => {
-                let url = match link_type {
-                    LinkType::WikiLink { .. } => encode_wikilink_url(dest_url.as_ref()),
-                    _ => dest_url.into_string(),
-                };
-                stack.push(InlineOpen::Link(text.len(), url));
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                stack.push(InlineOpen::Link(text.len(), dest_url.into_string()));
             }
             Event::End(TagEnd::Link) => {
                 if let Some(InlineOpen::Link(start, url)) = stack.pop()
@@ -1292,11 +1267,6 @@ pub(crate) struct ActiveSpanFlags<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenInlineTag<'a> {
     Link(&'a str),
-    WikiLink {
-        url: &'a str,
-        target: &'a str,
-        content_start: usize,
-    },
     Bold,
     Italic,
     Strike,
@@ -1305,7 +1275,7 @@ enum OpenInlineTag<'a> {
 impl<'a> OpenInlineTag<'a> {
     fn is_active_in(self, flags: &ActiveSpanFlags<'a>) -> bool {
         match self {
-            Self::Link(url) | Self::WikiLink { url, .. } => flags.link == Some(url),
+            Self::Link(url) => flags.link == Some(url),
             Self::Bold => flags.bold,
             Self::Italic => flags.italic,
             Self::Strike => flags.strike,
@@ -1314,7 +1284,7 @@ impl<'a> OpenInlineTag<'a> {
 
     fn is_same_link(self, url: &str) -> bool {
         match self {
-            Self::Link(u) | Self::WikiLink { url: u, .. } => u == url,
+            Self::Link(u) => u == url,
             _ => false,
         }
     }
@@ -1322,7 +1292,6 @@ impl<'a> OpenInlineTag<'a> {
     fn write_open(self, out: &mut String) {
         match self {
             Self::Link(_) => out.push('['),
-            Self::WikiLink { .. } => out.push_str("[["),
             Self::Bold => out.push_str("**"),
             Self::Italic => out.push('*'),
             Self::Strike => out.push_str("~~"),
@@ -1335,23 +1304,6 @@ impl<'a> OpenInlineTag<'a> {
                 out.push_str("](");
                 out.push_str(url);
                 out.push(')');
-            }
-            Self::WikiLink {
-                target,
-                content_start,
-                ..
-            } => {
-                let inner = &out[content_start..];
-                if inner == target {
-                    out.push_str("]]");
-                } else {
-                    let alias = inner.to_owned();
-                    out.truncate(content_start);
-                    out.push_str(target);
-                    out.push('|');
-                    out.push_str(&alias);
-                    out.push_str("]]");
-                }
             }
             Self::Bold => out.push_str("**"),
             Self::Italic => out.push('*'),
@@ -1537,18 +1489,8 @@ pub(crate) fn serialize_inline_markdown(edit: &TextEdit) -> String {
             if let Some(url) = next.link
                 && !open_stack.iter().any(|tag| tag.is_same_link(url))
             {
-                let tag = if let Some(target) = decode_wikilink_url(url) {
-                    out.push_str("[[");
-                    OpenInlineTag::WikiLink {
-                        url,
-                        target,
-                        content_start: out.len(),
-                    }
-                } else {
-                    let t = OpenInlineTag::Link(url);
-                    t.write_open(&mut out);
-                    t
-                };
+                let tag = OpenInlineTag::Link(url);
+                tag.write_open(&mut out);
                 open_stack.push(tag);
             }
             for (is_active, tag) in [
@@ -2360,17 +2302,11 @@ impl MarkdownBlockSink for EagerBlockSink<'_> {
             Tag::Strikethrough => self
                 .inline_stack
                 .push(InlineOpen::Strike(self.cur_text.len())),
-            Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            } => {
-                let url = match link_type {
-                    LinkType::WikiLink { .. } => encode_wikilink_url(dest_url.as_ref()),
-                    _ => dest_url.into_string(),
-                };
-                self.inline_stack
-                    .push(InlineOpen::Link(self.cur_text.len(), url));
+            Tag::Link { dest_url, .. } => {
+                self.inline_stack.push(InlineOpen::Link(
+                    self.cur_text.len(),
+                    dest_url.into_string(),
+                ));
             }
             _ => {}
         }

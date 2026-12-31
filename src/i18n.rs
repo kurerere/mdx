@@ -199,75 +199,16 @@ pub struct Strings {
     pub close_settings: &'static str,
     pub preview: &'static str,
     pub source: &'static str,
-    pub split: &'static str,
     pub outline: &'static str,
-    pub files: &'static str,
-    pub search: &'static str,
-    pub search_in_folder_placeholder: &'static str,
-    pub search_prompt: &'static str,
-    pub search_scanning: &'static str,
-    pub search_no_results: &'static str,
-    pub search_clear: &'static str,
-    pub backlinks: &'static str,
-    pub no_backlinks: &'static str,
-    pub backlinks_loading: &'static str,
-    pub backlinks_open_folder_hint: &'static str,
-    pub tags: &'static str,
-    pub no_tags: &'static str,
-    pub tags_loading: &'static str,
-    pub tags_open_folder_hint: &'static str,
-    pub refresh_tags: &'static str,
-    pub tags_sort_by_name: &'static str,
-    pub tags_sort_by_count: &'static str,
-    pub filter_tag_in_search: &'static str,
-    pub no_matching_notes: &'static str,
-    pub wikilink_autocomplete_label: &'static str,
     pub slash_menu_label: &'static str,
     pub code_lang_list_label: &'static str,
     pub format_toolbar_label: &'static str,
     pub block_menu_label: &'static str,
-    pub search_results_label: &'static str,
     pub release_notes_label: &'static str,
-    pub open_folder: &'static str,
-    pub open_folder_title: &'static str,
-    pub new_file_in_folder: &'static str,
-    pub new_subfolder_in_folder: &'static str,
-    pub file_tree_context_menu: &'static str,
-    pub ctx_new_file: &'static str,
-    pub ctx_new_subfolder: &'static str,
-    pub ctx_rename: &'static str,
-    pub ctx_duplicate: &'static str,
-    pub ctx_copy_path: &'static str,
-    pub ctx_reveal_in_file_manager: &'static str,
-    pub ctx_move_to_trash: &'static str,
-    pub file_delete_confirm_title: &'static str,
-    pub file_delete_permanent_title: &'static str,
-    pub file_delete_move_to_trash: &'static str,
-    pub file_delete_permanently: &'static str,
-    pub inline_new_file_label: &'static str,
-    pub inline_new_folder_label: &'static str,
-    pub inline_rename_label: &'static str,
-    pub refresh_folder: &'static str,
-    pub refresh_backlinks: &'static str,
-    pub show_all_files: &'static str,
-    pub no_folder_open: &'static str,
-    pub empty_folder: &'static str,
-    pub filtered_empty_folder: &'static str,
-    pub retry_folder: &'static str,
-    pub loading_folder: &'static str,
-    pub symlink_loop_skipped: &'static str,
     pub outline_minimap: &'static str,
     pub no_headings: &'static str,
     pub outline_no_document: &'static str,
     pub resize_outline: &'static str,
-    pub resize_split: &'static str,
-    pub split_ratio_presets: &'static str,
-    pub split_paused_tooltip: &'static str,
-    pub split_paused_notice: &'static str,
-    pub dual_pane_paused_notice: &'static str,
-    pub split_paused_close_sidebar: &'static str,
-    pub narrow_sidebar: &'static str,
-    pub widen_sidebar: &'static str,
     pub copy: &'static str,
     pub copied: &'static str,
     pub collapse: &'static str,
@@ -294,19 +235,14 @@ pub struct Strings {
     pub saving_file: &'static str,
     pub reloading_file: &'static str,
     pub new_document: &'static str,
-    pub starter_templates: &'static str,
-    pub new_from_template: &'static str,
     pub recent_files: &'static str,
-    pub recent_folders: &'static str,
     pub clear_recent: &'static str,
     pub clear_recent_files: &'static str,
-    pub clear_recent_folders: &'static str,
-    pub switch_folder: &'static str,
-    pub open_another_folder: &'static str,
     pub open_markdown_title: &'static str,
     pub save_markdown_title: &'static str,
     pub export_html_title: &'static str,
     pub export_pdf_title: &'static str,
+    pub document_more_actions: &'static str,
     pub export_html: &'static str,
     pub export_pdf: &'static str,
     pub print_document: &'static str,
@@ -334,42 +270,19 @@ pub struct Strings {
     pub default_md_editor_unsupported: &'static str,
     pub default_md_editor_opened_settings: &'static str,
     pub auto_save: &'static str,
-    pub auto_save_description: &'static str,
     pub auto_save_interval: &'static str,
     pub restore_session: &'static str,
-    pub restore_session_description: &'static str,
     pub auto_pair: &'static str,
-    pub spellcheck: &'static str,
-    pub spellcheck_description: &'static str,
-    pub spellcheck_language: &'static str,
-    pub spellcheck_custom_dictionary: &'static str,
-    pub spellcheck_custom_word_placeholder: &'static str,
-    pub spellcheck_add_word: &'static str,
-    pub spellcheck_remove_word: &'static str,
-    pub spellcheck_custom_empty: &'static str,
-    pub spellcheck_context_menu: &'static str,
-    pub spellcheck_loading_suggestions: &'static str,
-    pub spellcheck_no_suggestions: &'static str,
-    pub spellcheck_add_to_dictionary: &'static str,
-    pub spellcheck_ignore_in_document: &'static str,
-    pub auto_update_links: &'static str,
-    pub auto_update_links_description: &'static str,
-    pub link_rewrite_in_progress: &'static str,
-    pub link_rewrite_undo: &'static str,
-    pub link_rewrite_undoing: &'static str,
     pub attachment_folder: &'static str,
-    pub attachment_folder_description: &'static str,
     pub attachment_mode_same_folder: &'static str,
     pub attachment_mode_subfolder: &'static str,
     pub attachment_mode_custom_folder: &'static str,
     pub attachment_subfolder: &'static str,
-    pub attachment_subfolder_hint: &'static str,
     pub attachment_custom_folder: &'static str,
     pub attachment_custom_folder_choose: &'static str,
     pub attachment_custom_folder_none: &'static str,
     pub attachment_custom_folder_dialog_title: &'static str,
     pub copy_dropped_images: &'static str,
-    pub copy_dropped_images_description: &'static str,
     pub toggle_on: &'static str,
     pub toggle_off: &'static str,
     pub language: &'static str,
@@ -388,7 +301,6 @@ pub struct Strings {
     pub export_css: &'static str,
     pub export_css_choose: &'static str,
     pub export_css_clear: &'static str,
-    pub export_css_none: &'static str,
     pub export_css_dialog_title: &'static str,
     pub text_size: &'static str,
     pub prose_width: &'static str,
@@ -619,7 +531,6 @@ pub struct Strings {
     pub shortcut_quick_switcher: &'static str,
     pub shortcut_command_palette: &'static str,
     pub shortcut_find: &'static str,
-    pub shortcut_find_in_folder: &'static str,
     pub shortcut_replace: &'static str,
     pub shortcut_reload: &'static str,
     pub shortcut_find_next: &'static str,
@@ -627,16 +538,6 @@ pub struct Strings {
     pub shortcut_save: &'static str,
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
-    pub shortcut_toggle_split: &'static str,
-    pub open_to_side: &'static str,
-    pub swap_split_panes: &'static str,
-    pub focus_other_pane: &'static str,
-    pub close_secondary_pane: &'static str,
-    pub close_pane: &'static str,
-    pub primary_pane: &'static str,
-    pub secondary_pane: &'static str,
-    pub focus_empty_pane: &'static str,
-    pub focused_pane_badge: &'static str,
     pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
@@ -663,7 +564,6 @@ pub struct Strings {
     pub palette_commands_placeholder: &'static str,
     pub palette_open_badge: &'static str,
     pub palette_recent_badge: &'static str,
-    pub palette_folder_badge: &'static str,
     pub palette_active_badge: &'static str,
     pub palette_group_appearance: &'static str,
     pub palette_cmd_follow_system_theme: &'static str,
@@ -671,7 +571,6 @@ pub struct Strings {
     pub palette_cmd_language_zh: &'static str,
     pub palette_no_files: &'static str,
     pub palette_no_commands: &'static str,
-    pub palette_indexing: &'static str,
     pub palette_hint_tab: &'static str,
     pub palette_hint_nav: &'static str,
 }
@@ -698,93 +597,16 @@ pub static ZH: Strings = Strings {
     close_settings: "关闭设置",
     preview: "预览",
     source: "源码",
-    split: "分屏",
     outline: "大纲",
-    files: "文件",
-    search: "搜索",
-    search_in_folder_placeholder: "在文件夹中搜索…",
-    search_prompt: "输入关键词以搜索文件夹中的 Markdown 文件",
-    search_scanning: "正在搜索…",
-    search_no_results: "未找到匹配结果",
-    search_clear: "清除搜索",
-    backlinks: "反向链接",
-    no_backlinks: "暂无反向链接",
-    backlinks_loading: "正在索引链接…",
-    backlinks_open_folder_hint: "打开文件夹中的文档以查看反向链接",
-    tags: "标签",
-    no_tags: "暂无标签",
-    tags_loading: "正在索引标签…",
-    tags_open_folder_hint: "打开文件夹以浏览标签",
-    refresh_tags: "刷新标签",
-    tags_sort_by_name: "按名称排序 (A–Z)",
-    tags_sort_by_count: "按数量排序 (高–低)",
-    filter_tag_in_search: "在搜索中筛选此标签",
-    no_matching_notes: "无匹配笔记",
-    wikilink_autocomplete_label: "笔记链接补全",
     slash_menu_label: "斜杠命令",
     code_lang_list_label: "代码语言",
     format_toolbar_label: "文本格式",
     block_menu_label: "块操作",
-    search_results_label: "搜索结果",
     release_notes_label: "更新日志",
-    open_folder: "打开文件夹",
-    open_folder_title: "打开文件夹",
-    new_file_in_folder: "新建 Markdown 文件",
-    new_subfolder_in_folder: "新建子文件夹",
-    file_tree_context_menu: "文件操作菜单",
-    ctx_new_file: "新建文件",
-    ctx_new_subfolder: "新建子文件夹",
-    ctx_rename: "重命名",
-    ctx_duplicate: "创建副本",
-    ctx_copy_path: "复制路径",
-    ctx_reveal_in_file_manager: if cfg!(target_os = "macos") {
-        "在访达中显示"
-    } else if cfg!(target_os = "windows") {
-        "在文件资源管理器中显示"
-    } else {
-        "在文件管理器中显示"
-    },
-    ctx_move_to_trash: if cfg!(target_os = "macos") {
-        "移到废纸篓"
-    } else {
-        "移至回收站"
-    },
-    file_delete_confirm_title: if cfg!(target_os = "macos") {
-        "移到废纸篓？"
-    } else {
-        "移至回收站？"
-    },
-    file_delete_permanent_title: "永久删除？",
-    file_delete_move_to_trash: if cfg!(target_os = "macos") {
-        "移到废纸篓"
-    } else {
-        "移至回收站"
-    },
-    file_delete_permanently: "永久删除",
-    inline_new_file_label: "新文件名",
-    inline_new_folder_label: "新文件夹名",
-    inline_rename_label: "重命名项目",
-    refresh_folder: "刷新文件夹",
-    refresh_backlinks: "刷新反向链接",
-    show_all_files: "显示全部与隐藏文件",
-    no_folder_open: "未打开文件夹",
-    empty_folder: "文件夹为空",
-    filtered_empty_folder: "当前文件夹中没有 Markdown 文件",
-    retry_folder: "重试",
-    loading_folder: "正在读取…",
-    symlink_loop_skipped: "已跳过循环符号链接",
     outline_minimap: "文档大纲",
     no_headings: "暂无标题",
     outline_no_document: "未打开文档",
     resize_outline: "调整大纲宽度",
-    resize_split: "调整分屏比例",
-    split_ratio_presets: "分屏比例预设",
-    split_paused_tooltip: "宽度低于 560 px 时暂停分屏，加宽后自动恢复",
-    split_paused_notice: "内容区宽度低于 560 px，分屏已暂停，当前显示源码；空间足够时将自动恢复。",
-    dual_pane_paused_notice: "内容区宽度低于 560 px，双窗格分屏已折叠，当前仅显示焦点窗格；空间足够时将自动恢复。",
-    split_paused_close_sidebar: "关闭侧边栏",
-    narrow_sidebar: "缩小侧边栏",
-    widen_sidebar: "加宽侧边栏",
     copy: "复制",
     copied: "已复制",
     collapse: "收起",
@@ -811,19 +633,14 @@ pub static ZH: Strings = Strings {
     saving_file: "正在保存…",
     reloading_file: "正在刷新…",
     new_document: "新建文档",
-    starter_templates: "快捷模板",
-    new_from_template: "从模板新建",
     recent_files: "最近打开",
-    recent_folders: "最近文件夹",
     clear_recent: "清空",
     clear_recent_files: "清空最近打开",
-    clear_recent_folders: "清空最近文件夹",
-    switch_folder: "切换文件夹",
-    open_another_folder: "打开文件夹…",
     open_markdown_title: "打开 Markdown",
     save_markdown_title: "保存 Markdown",
     export_html_title: "导出 HTML",
     export_pdf_title: "导出 PDF",
+    document_more_actions: "更多操作",
     export_html: "导出 HTML",
     export_pdf: "导出 PDF",
     print_document: "打印",
@@ -851,42 +668,19 @@ pub static ZH: Strings = Strings {
     default_md_editor_unsupported: "当前系统不支持",
     default_md_editor_opened_settings: "已打开系统默认应用设置，请选择 mdx。",
     auto_save: "定时自动保存",
-    auto_save_description: "按所选间隔自动保存已修改的本地文件，未命名草稿不会自动保存。",
     auto_save_interval: "自动保存间隔",
     restore_session: "启动时恢复上次标签页",
-    restore_session_description: "正常启动时重新打开上次的标签页；关闭后，异常退出时的崩溃恢复仍会生效。",
     auto_pair: "自动配对括号与符号",
-    spellcheck: "拼写检查",
-    spellcheck_description: "在预览与源码模式下高亮拼写错误，自动跳过代码块、公式与链接。",
-    spellcheck_language: "词典语言",
-    spellcheck_custom_dictionary: "自定义词典",
-    spellcheck_custom_word_placeholder: "输入要添加的单词…",
-    spellcheck_add_word: "添加",
-    spellcheck_remove_word: "移除单词",
-    spellcheck_custom_empty: "尚未添加自定义词条。",
-    spellcheck_context_menu: "拼写建议",
-    spellcheck_loading_suggestions: "正在查找建议…",
-    spellcheck_no_suggestions: "暂无拼写建议",
-    spellcheck_add_to_dictionary: "添加到词典",
-    spellcheck_ignore_in_document: "在本文档中忽略",
-    auto_update_links: "重命名时自动更新内部链接",
-    auto_update_links_description: "重命名笔记或文件夹时，自动更新工作区中的双链和相对 Markdown 链接。",
-    link_rewrite_in_progress: "正在更新链接…",
-    link_rewrite_undo: "撤销",
-    link_rewrite_undoing: "正在撤销链接更新…",
     attachment_folder: "附件存放位置",
-    attachment_folder_description: "设置粘贴图片和复制拖入图片时的默认保存位置。",
     attachment_mode_same_folder: "当前目录",
     attachment_mode_subfolder: "子文件夹",
     attachment_mode_custom_folder: "指定文件夹",
     attachment_subfolder: "子文件夹路径",
-    attachment_subfolder_hint: "支持 ${filename} 变量（例如 assets 或 ${filename}.assets）。",
     attachment_custom_folder: "自定义文件夹",
     attachment_custom_folder_choose: "选择文件夹…",
     attachment_custom_folder_none: "未设置（回退到文档所在目录）",
     attachment_custom_folder_dialog_title: "选择附件保存文件夹",
     copy_dropped_images: "拖入图片时复制到附件目录",
-    copy_dropped_images_description: "将拖入编辑器的本地图片复制到附件目录，而非直接链接原路径。",
     toggle_on: "已开启",
     toggle_off: "已关闭",
     language: "语言",
@@ -905,7 +699,6 @@ pub static ZH: Strings = Strings {
     export_css: "导出自定义 CSS",
     export_css_choose: "选择文件…",
     export_css_clear: "清除",
-    export_css_none: "未设置（使用内置主题样式）",
     export_css_dialog_title: "选择导出自定义 CSS 文件",
     text_size: "字体大小",
     prose_width: "正文宽度",
@@ -1136,7 +929,6 @@ pub static ZH: Strings = Strings {
     shortcut_quick_switcher: "快速切换文件",
     shortcut_command_palette: "命令面板",
     shortcut_find: "查找",
-    shortcut_find_in_folder: "在文件夹中查找",
     shortcut_replace: "替换",
     shortcut_reload: "刷新文档",
     shortcut_find_next: "下一个匹配",
@@ -1144,16 +936,6 @@ pub static ZH: Strings = Strings {
     shortcut_save: "保存",
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
-    shortcut_toggle_split: "切换分屏视图",
-    open_to_side: "在侧边分屏打开",
-    swap_split_panes: "交换分屏窗格",
-    focus_other_pane: "切换焦点窗格",
-    close_secondary_pane: "关闭侧边窗格",
-    close_pane: "关闭窗格",
-    primary_pane: "主窗格",
-    secondary_pane: "侧边窗格",
-    focus_empty_pane: "聚焦此空窗格",
-    focused_pane_badge: "当前焦点",
     shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
@@ -1180,7 +962,6 @@ pub static ZH: Strings = Strings {
     palette_commands_placeholder: "输入命令名称…",
     palette_open_badge: "已打开",
     palette_recent_badge: "最近",
-    palette_folder_badge: "文件夹",
     palette_active_badge: "当前",
     palette_group_appearance: "外观",
     palette_cmd_follow_system_theme: "主题：跟随系统",
@@ -1188,7 +969,6 @@ pub static ZH: Strings = Strings {
     palette_cmd_language_zh: "语言：简体中文",
     palette_no_files: "没有匹配的文件",
     palette_no_commands: "没有匹配的命令",
-    palette_indexing: "正在索引文件夹…",
     palette_hint_tab: "Tab 切换焦点 · > 命令",
     palette_hint_nav: "↑↓ 选择 · Enter 打开 · Esc 关闭",
 };
@@ -1215,95 +995,16 @@ pub static EN: Strings = Strings {
     close_settings: "Close Settings",
     preview: "Preview",
     source: "Source",
-    split: "Split",
     outline: "Outline",
-    files: "Files",
-    search: "Search",
-    search_in_folder_placeholder: "Search in folder…",
-    search_prompt: "Type to search Markdown files in this folder",
-    search_scanning: "Searching…",
-    search_no_results: "No results found",
-    search_clear: "Clear search",
-    backlinks: "Backlinks",
-    no_backlinks: "No backlinks",
-    backlinks_loading: "Indexing links…",
-    backlinks_open_folder_hint: "Open a note in a folder to see backlinks",
-    tags: "Tags",
-    no_tags: "No tags",
-    tags_loading: "Indexing tags…",
-    tags_open_folder_hint: "Open a folder to browse tags",
-    refresh_tags: "Refresh Tags",
-    tags_sort_by_name: "Sort by name (A–Z)",
-    tags_sort_by_count: "Sort by count (high–low)",
-    filter_tag_in_search: "Filter tag in search",
-    no_matching_notes: "No matching notes",
-    wikilink_autocomplete_label: "Wiki-link note suggestions",
     slash_menu_label: "Slash commands",
     code_lang_list_label: "Code languages",
     format_toolbar_label: "Text formatting",
     block_menu_label: "Block actions",
-    search_results_label: "Search results",
     release_notes_label: "Release notes",
-    open_folder: "Open Folder",
-    open_folder_title: "Open Folder",
-    new_file_in_folder: "New Markdown File",
-    new_subfolder_in_folder: "New Subfolder",
-    file_tree_context_menu: "File actions menu",
-    ctx_new_file: "New File",
-    ctx_new_subfolder: "New Subfolder",
-    ctx_rename: "Rename",
-    ctx_duplicate: "Duplicate",
-    ctx_copy_path: "Copy Path",
-    ctx_reveal_in_file_manager: if cfg!(target_os = "macos") {
-        "Reveal in Finder"
-    } else if cfg!(target_os = "windows") {
-        "Reveal in File Explorer"
-    } else {
-        "Reveal in File Manager"
-    },
-    ctx_move_to_trash: if cfg!(target_os = "macos") {
-        "Move to Trash"
-    } else if cfg!(target_os = "windows") {
-        "Move to Recycle Bin"
-    } else {
-        "Move to Trash"
-    },
-    file_delete_confirm_title: if cfg!(target_os = "windows") {
-        "Move to Recycle Bin?"
-    } else {
-        "Move to Trash?"
-    },
-    file_delete_permanent_title: "Delete permanently?",
-    file_delete_move_to_trash: if cfg!(target_os = "windows") {
-        "Move to Recycle Bin"
-    } else {
-        "Move to Trash"
-    },
-    file_delete_permanently: "Delete Permanently",
-    inline_new_file_label: "New file name",
-    inline_new_folder_label: "New folder name",
-    inline_rename_label: "Rename item",
-    refresh_folder: "Refresh Folder",
-    refresh_backlinks: "Refresh Backlinks",
-    show_all_files: "Show All & Hidden Files",
-    no_folder_open: "No folder open",
-    empty_folder: "Folder is empty",
-    filtered_empty_folder: "No Markdown files in this folder",
-    retry_folder: "Retry",
-    loading_folder: "Loading…",
-    symlink_loop_skipped: "Symlink loop skipped",
     outline_minimap: "Document outline",
     no_headings: "No headings",
     outline_no_document: "No document open",
     resize_outline: "Resize outline",
-    resize_split: "Resize split panes",
-    split_ratio_presets: "Split ratio presets",
-    split_paused_tooltip: "Split View paused below 560 px — resumes automatically when wider",
-    split_paused_notice: "Split View paused below 560 px. Showing Source until there is more room.",
-    dual_pane_paused_notice: "Dual-pane split paused below 560 px. Showing focused pane until there is more room.",
-    split_paused_close_sidebar: "Close sidebar",
-    narrow_sidebar: "Narrow sidebar",
-    widen_sidebar: "Widen sidebar",
     copy: "Copy",
     copied: "Copied",
     collapse: "Collapse",
@@ -1330,19 +1031,14 @@ pub static EN: Strings = Strings {
     saving_file: "Saving…",
     reloading_file: "Reloading…",
     new_document: "New Document",
-    starter_templates: "Starter Templates",
-    new_from_template: "New from Template",
     recent_files: "Recent Files",
-    recent_folders: "Recent Folders",
     clear_recent: "Clear",
     clear_recent_files: "Clear Recent Files",
-    clear_recent_folders: "Clear Recent Folders",
-    switch_folder: "Switch Folder",
-    open_another_folder: "Open Folder…",
     open_markdown_title: "Open Markdown",
     save_markdown_title: "Save Markdown",
     export_html_title: "Export HTML",
     export_pdf_title: "Export PDF",
+    document_more_actions: "More Actions",
     export_html: "Export HTML",
     export_pdf: "Export PDF",
     print_document: "Print",
@@ -1370,42 +1066,19 @@ pub static EN: Strings = Strings {
     default_md_editor_unsupported: "Unavailable",
     default_md_editor_opened_settings: "Opened system Default Apps settings. Select mdx there.",
     auto_save: "Auto Save",
-    auto_save_description: "Automatically saves modified files at the chosen interval. Untitled drafts are skipped.",
     auto_save_interval: "Auto Save Interval",
     restore_session: "Restore Session on Startup",
-    restore_session_description: "Reopens your previous tabs on normal startup. Crash recovery stays active even when turned off.",
     auto_pair: "Auto-Pair Brackets & Symbols",
-    spellcheck: "Spellcheck",
-    spellcheck_description: "Highlight misspelled prose in Preview and Source modes while skipping code, math, and URLs.",
-    spellcheck_language: "Dictionary Language",
-    spellcheck_custom_dictionary: "Custom Dictionary",
-    spellcheck_custom_word_placeholder: "Add custom word…",
-    spellcheck_add_word: "Add",
-    spellcheck_remove_word: "Remove word",
-    spellcheck_custom_empty: "No custom words added yet.",
-    spellcheck_context_menu: "Spelling Suggestions",
-    spellcheck_loading_suggestions: "Checking suggestions…",
-    spellcheck_no_suggestions: "No suggestions",
-    spellcheck_add_to_dictionary: "Add to dictionary",
-    spellcheck_ignore_in_document: "Ignore in document",
-    auto_update_links: "Auto-Update Internal Links on Rename",
-    auto_update_links_description: "Automatically update incoming wikilinks and relative Markdown links when renaming notes or folders.",
-    link_rewrite_in_progress: "Updating links…",
-    link_rewrite_undo: "Undo",
-    link_rewrite_undoing: "Undoing link updates…",
     attachment_folder: "Attachment Folder",
-    attachment_folder_description: "Choose where pasted and copied images are saved.",
     attachment_mode_same_folder: "Same Folder",
     attachment_mode_subfolder: "Subfolder",
     attachment_mode_custom_folder: "Custom Folder",
     attachment_subfolder: "Subfolder Path",
-    attachment_subfolder_hint: "Supports ${filename} (for example, assets or ${filename}.assets).",
     attachment_custom_folder: "Custom Folder",
     attachment_custom_folder_choose: "Choose Folder…",
     attachment_custom_folder_none: "Not set (falls back to note folder)",
     attachment_custom_folder_dialog_title: "Choose Attachment Folder",
     copy_dropped_images: "Copy Dropped Images",
-    copy_dropped_images_description: "Copy dragged-and-dropped local images into the attachment folder instead of linking in place.",
     toggle_on: "On",
     toggle_off: "Off",
     language: "Language",
@@ -1424,7 +1097,6 @@ pub static EN: Strings = Strings {
     export_css: "Export Custom CSS",
     export_css_choose: "Choose…",
     export_css_clear: "Clear",
-    export_css_none: "None (using built-in theme)",
     export_css_dialog_title: "Choose Custom Export CSS",
     text_size: "Text Size",
     prose_width: "Prose Width",
@@ -1655,7 +1327,6 @@ pub static EN: Strings = Strings {
     shortcut_quick_switcher: "Quick Switcher",
     shortcut_command_palette: "Command Palette",
     shortcut_find: "Find",
-    shortcut_find_in_folder: "Find in Folder",
     shortcut_replace: "Replace",
     shortcut_reload: "Reload from Disk",
     shortcut_find_next: "Find Next",
@@ -1663,16 +1334,6 @@ pub static EN: Strings = Strings {
     shortcut_save: "Save",
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
-    shortcut_toggle_split: "Toggle Split View",
-    open_to_side: "Open to the Side",
-    swap_split_panes: "Swap Split Panes",
-    focus_other_pane: "Focus Other Pane",
-    close_secondary_pane: "Close Side Pane",
-    close_pane: "Close Pane",
-    primary_pane: "Primary pane",
-    secondary_pane: "Secondary pane",
-    focus_empty_pane: "Focus empty pane",
-    focused_pane_badge: "Focused",
     shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
@@ -1699,7 +1360,6 @@ pub static EN: Strings = Strings {
     palette_commands_placeholder: "Type a command…",
     palette_open_badge: "Open",
     palette_recent_badge: "Recent",
-    palette_folder_badge: "Folder",
     palette_active_badge: "Active",
     palette_group_appearance: "Appearance",
     palette_cmd_follow_system_theme: "Theme: Follow System",
@@ -1707,17 +1367,9 @@ pub static EN: Strings = Strings {
     palette_cmd_language_zh: "Language: Chinese (简体中文)",
     palette_no_files: "No matching files",
     palette_no_commands: "No matching commands",
-    palette_indexing: "Indexing folder…",
     palette_hint_tab: "Tab focus · > commands",
     palette_hint_nav: "↑↓ select · Enter open · Esc close",
 };
-
-pub fn palette_truncated_notice(lang: Language, max_files: usize) -> String {
-    match lang {
-        Language::Zh => format!("文件夹文件过多，仅索引前 {max_files} 个文件"),
-        Language::En => format!("Folder index capped at {max_files} files"),
-    }
-}
 
 pub fn folded_blocks_label(lang: Language, count: usize) -> String {
     match lang {
@@ -1768,19 +1420,6 @@ pub fn palette_result_count(
                 "1 command".to_owned()
             } else {
                 format!("{count} commands")
-            }
-        }
-    }
-}
-
-pub fn wikilink_result_count(lang: Language, count: usize) -> String {
-    match lang {
-        Language::Zh => format!("{count} 篇匹配笔记"),
-        Language::En => {
-            if count == 1 {
-                "1 matching note".to_owned()
-            } else {
-                format!("{count} matching notes")
             }
         }
     }
@@ -1871,39 +1510,6 @@ pub const fn strings(lang: Language) -> &'static Strings {
     }
 }
 
-pub fn workspace_search_summary(
-    lang: Language,
-    matches: usize,
-    files: usize,
-    scanning: bool,
-) -> String {
-    match lang {
-        Language::Zh => {
-            if scanning {
-                format!("{matches} 个结果，{files} 个文件（搜索中…）")
-            } else {
-                format!("{matches} 个结果，{files} 个文件")
-            }
-        }
-        Language::En => {
-            let match_word = if matches == 1 { "result" } else { "results" };
-            let file_word = if files == 1 { "file" } else { "files" };
-            if scanning {
-                format!("{matches} {match_word} in {files} {file_word} (searching…)")
-            } else {
-                format!("{matches} {match_word} in {files} {file_word}")
-            }
-        }
-    }
-}
-
-pub fn workspace_search_truncated_notice(lang: Language, limit: usize) -> String {
-    match lang {
-        Language::Zh => format!("结果已达上限，仅显示前 {limit} 条匹配"),
-        Language::En => format!("Showing first {limit} matches (limit reached)"),
-    }
-}
-
 pub fn expand_lines(lang: Language, lines: usize) -> String {
     match lang {
         Language::Zh => format!("展开 {lines} 行"),
@@ -1918,28 +1524,10 @@ pub fn jump_to_heading(lang: Language, heading: &str) -> String {
     }
 }
 
-pub fn split_ratio_value_text(lang: Language, source_pct: u32) -> String {
-    let source = source_pct.min(100);
-    let preview = 100 - source;
-    match lang {
-        Language::Zh => format!("源码 {source}%，预览 {preview}%"),
-        Language::En => format!("{source}% source, {preview}% preview"),
-    }
-}
-
 pub fn outline_width_value_text(lang: Language, px: u32) -> String {
     match lang {
         Language::Zh => format!("{px} 像素"),
         Language::En => format!("{px} px"),
-    }
-}
-
-pub fn split_ratio_preset_label(lang: Language, source_pct: u32) -> String {
-    let source = source_pct.min(100);
-    let preview = 100 - source;
-    match lang {
-        Language::Zh => format!("分屏 {source}% / {preview}%"),
-        Language::En => format!("Split {source}% / {preview}%"),
     }
 }
 
@@ -1980,23 +1568,6 @@ pub fn attachment_subfolder_sanitized(lang: Language, sanitized: &str) -> String
     match lang {
         Language::Zh => format!("子文件夹路径无效，已重置为「{sanitized}」。"),
         Language::En => format!("Invalid subfolder path; reset to \"{sanitized}\"."),
-    }
-}
-
-pub fn tags_scan_complete(lang: Language, unique_tags: usize) -> String {
-    match lang {
-        Language::Zh => {
-            if unique_tags == 0 {
-                "标签已更新，未找到标签".to_owned()
-            } else {
-                format!("标签已更新，共 {unique_tags} 个标签")
-            }
-        }
-        Language::En => match unique_tags {
-            0 => "Tags updated: no tags found".to_owned(),
-            1 => "Tags updated: 1 tag".to_owned(),
-            n => format!("Tags updated: {n} tags"),
-        },
     }
 }
 
@@ -2171,56 +1742,6 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
                     .to_owned()
             }
         },
-        AppError::CreateFile { kind, .. } => match (lang, kind) {
-            (Language::Zh, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
-                "无法新建文件，当前文件夹为只读或没有写入权限。".to_owned()
-            }
-            (Language::En, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
-                "Could not create a new file. The folder is read-only or permission was denied."
-                    .to_owned()
-            }
-            (Language::Zh, ErrorKind::NotFound) => "无法新建文件，目标文件夹不存在。".to_owned(),
-            (Language::En, ErrorKind::NotFound) => {
-                "Could not create a new file. The target folder no longer exists.".to_owned()
-            }
-            (Language::Zh, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
-                "无法新建文件，磁盘空间不足。".to_owned()
-            }
-            (Language::En, ErrorKind::StorageFull | ErrorKind::WriteZero) => {
-                "Could not create a new file. Not enough disk space.".to_owned()
-            }
-            (Language::Zh, _) => "无法在当前文件夹新建文件，请重试。".to_owned(),
-            (Language::En, _) => {
-                "Could not create a new file in this folder. Please try again.".to_owned()
-            }
-        },
-        AppError::OpenFolder { path, kind, .. } => {
-            let name = display_file_name(path);
-            match (lang, kind) {
-                (Language::Zh, ErrorKind::NotFound) => {
-                    format!("找不到文件夹“{name}”，它可能已被移动或删除，已从最近列表中移除。")
-                }
-                (Language::En, ErrorKind::NotFound) => {
-                    format!(
-                        "Could not find folder \"{name}\". It may have been moved or deleted, and was removed from recent folders."
-                    )
-                }
-                (Language::Zh, ErrorKind::PermissionDenied) => {
-                    format!("没有权限读取文件夹“{name}”，已从最近列表中移除。")
-                }
-                (Language::En, ErrorKind::PermissionDenied) => {
-                    format!(
-                        "Permission denied while opening folder \"{name}\". It was removed from recent folders."
-                    )
-                }
-                (Language::Zh, _) => {
-                    format!("无法打开文件夹“{name}”，已从最近列表中移除。")
-                }
-                (Language::En, _) => {
-                    format!("Could not open folder \"{name}\". It was removed from recent folders.")
-                }
-            }
-        }
         AppError::DropImageRequiresOpenDoc => strings(lang).drop_image_open_doc_first.to_owned(),
         AppError::DropMixedImagesSkipped => strings(lang).drop_mixed_images_skipped.to_owned(),
         AppError::PasteImageTargetGone { .. } => strings(lang).paste_image_target_gone.to_owned(),
@@ -2253,198 +1774,6 @@ pub fn app_error_message(lang: Language, error: &AppError) -> String {
         AppError::AutoSaveConflict { path, .. } => {
             error_auto_save_conflict(lang, &display_file_name(path))
         }
-        AppError::FileTreeOp { op, path, kind, .. } => {
-            let name = display_file_name(path);
-            use crate::folder_tree::FileTreeOpKind;
-            match (lang, op, kind) {
-                (Language::Zh, FileTreeOpKind::CreateFile, ErrorKind::AlreadyExists) => {
-                    format!("无法创建「{name}」，同名文件或文件夹已存在。")
-                }
-                (Language::En, FileTreeOpKind::CreateFile, ErrorKind::AlreadyExists) => {
-                    format!("Could not create \"{name}\": an item with that name already exists.")
-                }
-                (Language::Zh, FileTreeOpKind::CreateFile, _) => {
-                    format!("无法创建文件「{name}」。")
-                }
-                (Language::En, FileTreeOpKind::CreateFile, _) => {
-                    format!("Could not create file \"{name}\".")
-                }
-                (Language::Zh, FileTreeOpKind::CreateFolder, ErrorKind::AlreadyExists) => {
-                    format!("无法创建文件夹「{name}」，同名项目已存在。")
-                }
-                (Language::En, FileTreeOpKind::CreateFolder, ErrorKind::AlreadyExists) => {
-                    format!(
-                        "Could not create folder \"{name}\": an item with that name already exists."
-                    )
-                }
-                (Language::Zh, FileTreeOpKind::CreateFolder, _) => {
-                    format!("无法创建文件夹「{name}」。")
-                }
-                (Language::En, FileTreeOpKind::CreateFolder, _) => {
-                    format!("Could not create folder \"{name}\".")
-                }
-                (Language::Zh, FileTreeOpKind::Rename, ErrorKind::AlreadyExists) => {
-                    format!("无法重命名「{name}」，目标名称已存在。")
-                }
-                (Language::En, FileTreeOpKind::Rename, ErrorKind::AlreadyExists) => {
-                    format!("Could not rename \"{name}\": target name already exists.")
-                }
-                (Language::Zh, FileTreeOpKind::Rename, _) => {
-                    format!("无法重命名「{name}」。")
-                }
-                (Language::En, FileTreeOpKind::Rename, _) => {
-                    format!("Could not rename \"{name}\".")
-                }
-                (Language::Zh, FileTreeOpKind::Duplicate, _) => {
-                    format!("无法创建「{name}」的副本。")
-                }
-                (Language::En, FileTreeOpKind::Duplicate, _) => {
-                    format!("Could not duplicate \"{name}\".")
-                }
-                (Language::Zh, FileTreeOpKind::Trash, _) => {
-                    format!("无法将「{name}」移至回收站。")
-                }
-                (Language::En, FileTreeOpKind::Trash, _) => {
-                    format!("Could not move \"{name}\" to Trash.")
-                }
-                (Language::Zh, FileTreeOpKind::PermanentDelete, _) => {
-                    format!("无法永久删除「{name}」。")
-                }
-                (Language::En, FileTreeOpKind::PermanentDelete, _) => {
-                    format!("Could not permanently delete \"{name}\".")
-                }
-                (Language::Zh, FileTreeOpKind::Reveal, _) => {
-                    format!("无法在系统文件管理器中显示「{name}」。")
-                }
-                (Language::En, FileTreeOpKind::Reveal, _) => {
-                    format!("Could not reveal \"{name}\" in the file manager.")
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn file_name_validation_message(
-    lang: Language,
-    err: crate::folder_tree::FileNameValidationError,
-) -> &'static str {
-    use crate::folder_tree::FileNameValidationError;
-    match (lang, err) {
-        (Language::Zh, FileNameValidationError::Empty) => "名称不能为空。",
-        (Language::En, FileNameValidationError::Empty) => "Name cannot be empty.",
-        (Language::Zh, FileNameValidationError::PathSeparator) => {
-            "名称不能包含路径分隔符（/ 或 \\）。"
-        }
-        (Language::En, FileNameValidationError::PathSeparator) => {
-            "Name cannot contain path separators (/ or \\)."
-        }
-        (Language::Zh, FileNameValidationError::DotSegment) => "名称不能为 . 或 ..。",
-        (Language::En, FileNameValidationError::DotSegment) => "Name cannot be . or ..",
-        (Language::Zh, FileNameValidationError::IllegalChar) => {
-            "名称包含不受支持的字符（< > : \" | ? * 或控制字符）。"
-        }
-        (Language::En, FileNameValidationError::IllegalChar) => {
-            "Name contains unsupported characters (< > : \" | ? * or control characters)."
-        }
-        (Language::Zh, FileNameValidationError::ReservedName) => "该名称为系统保留名称。",
-        (Language::En, FileNameValidationError::ReservedName) => {
-            "This name is reserved by the operating system."
-        }
-        (Language::Zh, FileNameValidationError::TrailingDotOrSpace) => "名称不能以句点或空格结尾。",
-        (Language::En, FileNameValidationError::TrailingDotOrSpace) => {
-            "Name cannot end with a dot or space."
-        }
-        (Language::Zh, FileNameValidationError::AlreadyExists) => "当前目录已存在同名项目。",
-        (Language::En, FileNameValidationError::AlreadyExists) => {
-            "An item with that name already exists in this folder."
-        }
-        (Language::Zh, FileNameValidationError::OutsideRoot) => "操作超出当前打开的文件夹范围。",
-        (Language::En, FileNameValidationError::OutsideRoot) => {
-            "Operation cannot escape the opened folder root."
-        }
-    }
-}
-
-pub(crate) fn file_delete_confirm_description(
-    lang: Language,
-    name: &str,
-    is_dir: bool,
-    permanent_fallback: bool,
-    dirty_tab_names: &[String],
-    fallback_reason: Option<&str>,
-) -> String {
-    let mut base = match (lang, is_dir, permanent_fallback) {
-        (Language::Zh, true, false) => {
-            format!("确定要将文件夹「{name}」及其所有内容移至回收站吗？")
-        }
-        (Language::En, true, false) => {
-            format!("Move folder \"{name}\" and all of its contents to Trash?")
-        }
-        (Language::Zh, false, false) => format!("确定要将文件「{name}」移至回收站吗？"),
-        (Language::En, false, false) => format!("Move file \"{name}\" to Trash?"),
-        (Language::Zh, true, true) => {
-            format!(
-                "系统回收站不可用。确定要永久删除文件夹「{name}」及其所有内容吗？此操作无法撤销。"
-            )
-        }
-        (Language::En, true, true) => {
-            format!(
-                "System Trash is unavailable. Permanently delete folder \"{name}\" and all of its contents? This cannot be undone."
-            )
-        }
-        (Language::Zh, false, true) => {
-            format!("系统回收站不可用。确定要永久删除文件「{name}」吗？此操作无法撤销。")
-        }
-        (Language::En, false, true) => {
-            format!(
-                "System Trash is unavailable. Permanently delete file \"{name}\"? This cannot be undone."
-            )
-        }
-    };
-    if let Some(reason) = fallback_reason.filter(|r| !r.trim().is_empty()) {
-        match lang {
-            Language::Zh => base.push_str(&format!("\n原因：{reason}")),
-            Language::En => base.push_str(&format!("\nReason: {reason}")),
-        }
-    }
-    if !dirty_tab_names.is_empty() {
-        let joined = dirty_tab_names.join(", ");
-        match lang {
-            Language::Zh => base.push_str(&format!(
-                "\n注意：以下已打开标签页包含未保存更改，删除后将保留为未命名副本：{joined}"
-            )),
-            Language::En => base.push_str(&format!(
-                "\nWarning: Unsaved open tabs will be kept as untitled copies after deletion: {joined}"
-            )),
-        }
-    }
-    base
-}
-
-pub fn error_read_folder(lang: Language, err: &str) -> String {
-    match lang {
-        Language::Zh => format!("无法读取文件夹：{err}"),
-        Language::En => format!("Unable to read folder: {err}"),
-    }
-}
-
-pub fn folder_row_label(lang: Language, name: &str, expanded: bool) -> String {
-    let t = strings(lang);
-    let state = if expanded {
-        t.state_expanded
-    } else {
-        t.state_collapsed
-    };
-    match lang {
-        Language::Zh => format!("文件夹 {name}（{state}）"),
-        Language::En => format!("Folder {name} ({state})"),
-    }
-}
-
-pub fn file_row_label(lang: Language, name: &str) -> String {
-    match lang {
-        Language::Zh => format!("打开文件 {name}"),
-        Language::En => format!("Open file {name}"),
     }
 }
 
@@ -2867,27 +2196,6 @@ pub fn detached_duplicate_notice(lang: Language, name: &str) -> String {
     }
 }
 
-pub fn shortcut_instructions(lang: Language) -> &'static str {
-    shortcut_instructions_on(lang, KeyPlatform::current())
-}
-
-pub fn shortcut_instructions_on(lang: Language, platform: KeyPlatform) -> &'static str {
-    match (lang, platform == KeyPlatform::Mac) {
-        (Language::Zh, true) => {
-            "快捷键需包含 Cmd、Ctrl 或 Option 修饰键，或使用 F1–F24；录制时按 Backspace / Delete 清除，按 Esc 或 Tab 取消。"
-        }
-        (Language::Zh, false) => {
-            "快捷键需包含 Ctrl 或 Alt 修饰键，或使用 F1–F24；录制时按 Backspace / Delete 清除，按 Esc 或 Tab 取消。"
-        }
-        (Language::En, true) => {
-            "Shortcuts require Cmd, Ctrl, or Option with a key, or F1–F24. Press Backspace or Delete to clear, or Escape or Tab to cancel."
-        }
-        (Language::En, false) => {
-            "Shortcuts require Ctrl or Alt with a key, or F1–F24. Press Backspace or Delete to clear, or Escape or Tab to cancel."
-        }
-    }
-}
-
 pub fn shortcut_conflict_message(lang: Language, other_label: &str) -> String {
     match lang {
         Language::Zh => format!("该快捷键已被「{other_label}」占用"),
@@ -3247,34 +2555,10 @@ pub fn recent_file_label(lang: Language, name: &str, parent: Option<&str>) -> St
     }
 }
 
-pub fn recent_folder_label(lang: Language, name: &str, parent: Option<&str>) -> String {
-    match parent.filter(|dir| !dir.is_empty()) {
-        Some(dir) => match lang {
-            Language::Zh => format!("{name}（{dir}）"),
-            Language::En => format!("{name} ({dir})"),
-        },
-        None => name.to_owned(),
-    }
-}
-
 pub fn remove_recent_file_label(lang: Language, name: &str) -> String {
     match lang {
         Language::Zh => format!("从最近打开中移除 {name}"),
         Language::En => format!("Remove {name} from Recent Files"),
-    }
-}
-
-pub fn remove_recent_folder_label(lang: Language, name: &str) -> String {
-    match lang {
-        Language::Zh => format!("从最近文件夹中移除 {name}"),
-        Language::En => format!("Remove {name} from Recent Folders"),
-    }
-}
-
-pub fn starter_template_label(lang: Language, title: &str, description: &str) -> String {
-    match lang {
-        Language::Zh => format!("{title}：{description}"),
-        Language::En => format!("{title}: {description}"),
     }
 }
 
@@ -3455,200 +2739,12 @@ pub fn word_count_details(
     }
 }
 
-pub fn link_rewrite_completed_message(
-    lang: Language,
-    links_updated: usize,
-    files_updated: usize,
-    files_skipped: usize,
-) -> String {
-    match lang {
-        Language::Zh => {
-            if files_skipped > 0 {
-                format!(
-                    "已更新 {files_updated} 个文件中的 {links_updated} 处链接（跳过 {files_skipped} 个文件）"
-                )
-            } else {
-                format!("已更新 {files_updated} 个文件中的 {links_updated} 处链接")
-            }
-        }
-        Language::En => {
-            let link_unit = if links_updated == 1 { "link" } else { "links" };
-            let file_unit = if files_updated == 1 { "file" } else { "files" };
-            if files_skipped > 0 {
-                format!(
-                    "Updated {links_updated} {link_unit} in {files_updated} {file_unit} ({files_skipped} skipped)"
-                )
-            } else {
-                format!("Updated {links_updated} {link_unit} in {files_updated} {file_unit}")
-            }
-        }
-    }
-}
-
-pub fn link_rewrite_undone_message(
-    lang: Language,
-    restored_files: usize,
-    skipped_files: usize,
-) -> String {
-    match lang {
-        Language::Zh => {
-            if skipped_files > 0 {
-                format!(
-                    "已撤销 {restored_files} 个文件的链接更新（跳过 {skipped_files} 个已修改文件）"
-                )
-            } else {
-                format!("已撤销 {restored_files} 个文件的链接更新")
-            }
-        }
-        Language::En => {
-            let file_unit = if restored_files == 1 { "file" } else { "files" };
-            if skipped_files > 0 {
-                format!(
-                    "Restored links in {restored_files} {file_unit} ({skipped_files} modified skipped)"
-                )
-            } else {
-                format!("Restored links in {restored_files} {file_unit}")
-            }
-        }
-    }
-}
-
-pub fn join_a11y_description(lang: Language, base: &str, extra: &str) -> String {
-    let base = base.trim();
-    let extra = extra.trim();
-    if base.is_empty() {
-        return extra.to_owned();
-    }
-    if extra.is_empty() {
-        return base.to_owned();
-    }
-    match lang {
-        Language::Zh => {
-            if base.ends_with('。') || base.ends_with('；') {
-                format!("{base}{extra}")
-            } else {
-                format!("{base}。{extra}")
-            }
-        }
-        Language::En => {
-            if base.ends_with('.') || base.ends_with(';') {
-                format!("{base} {extra}")
-            } else {
-                format!("{base}. {extra}")
-            }
-        }
-    }
-}
-
-pub fn spellcheck_misspelling_summary(
-    lang: Language,
-    total: usize,
-    preview_words: &[&str],
-    remainder: usize,
-) -> String {
-    match lang {
-        Language::Zh => {
-            let joined = preview_words.join("、");
-            if remainder > 0 {
-                format!("{total} 处疑似拼写错误：{joined}，另有 {remainder} 处")
-            } else {
-                format!("{total} 处疑似拼写错误：{joined}")
-            }
-        }
-        Language::En => {
-            let joined = preview_words.join(", ");
-            let unit = if total == 1 {
-                "possible misspelling"
-            } else {
-                "possible misspellings"
-            };
-            if remainder > 0 {
-                format!("{total} {unit}: {joined}, and {remainder} more")
-            } else {
-                format!("{total} {unit}: {joined}")
-            }
-        }
-    }
-}
-
-pub fn spellcheck_suggestions_ready_status(lang: Language, word: &str, count: usize) -> String {
-    match lang {
-        Language::Zh => format!("已为“{word}”找到 {count} 个拼写建议"),
-        Language::En => {
-            let unit = if count == 1 {
-                "suggestion"
-            } else {
-                "suggestions"
-            };
-            format!("{count} spelling {unit} for \"{word}\"")
-        }
-    }
-}
-
-pub fn spellcheck_no_suggestions_status(lang: Language, word: &str) -> String {
-    match lang {
-        Language::Zh => format!("未找到“{word}”的拼写建议"),
-        Language::En => format!("No spelling suggestions for \"{word}\""),
-    }
-}
-
-pub fn spellcheck_replaced_status(lang: Language, original: &str, replacement: &str) -> String {
-    match lang {
-        Language::Zh => format!("已将“{original}”替换为“{replacement}”"),
-        Language::En => format!("Replaced \"{original}\" with \"{replacement}\""),
-    }
-}
-
-pub fn spellcheck_added_to_dictionary_status(lang: Language, word: &str) -> String {
-    match lang {
-        Language::Zh => format!("已将“{word}”添加到自定义词典"),
-        Language::En => format!("Added \"{word}\" to custom dictionary"),
-    }
-}
-
-pub fn spellcheck_removed_from_dictionary_status(lang: Language, word: &str) -> String {
-    match lang {
-        Language::Zh => format!("已从自定义词典移除“{word}”"),
-        Language::En => format!("Removed \"{word}\" from custom dictionary"),
-    }
-}
-
-pub fn spellcheck_ignored_in_document_status(lang: Language, word: &str) -> String {
-    match lang {
-        Language::Zh => format!("已在本文档中忽略“{word}”"),
-        Language::En => format!("Ignored \"{word}\" in this document"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_instructions_and_invalid_messages_are_tailored_to_platform() {
-        let mac_en = shortcut_instructions_on(Language::En, KeyPlatform::Mac);
-        assert!(mac_en.contains("Cmd"));
-        assert!(mac_en.contains("Option"));
-        assert!(mac_en.contains("Backspace"));
-
-        let win_en = shortcut_instructions_on(Language::En, KeyPlatform::Windows);
-        assert!(win_en.contains("Ctrl or Alt"));
-        assert!(!win_en.contains("Cmd"));
-        assert!(!win_en.contains("Option"));
-
-        let linux_en = shortcut_instructions_on(Language::En, KeyPlatform::Linux);
-        assert_eq!(linux_en, win_en);
-
-        let mac_zh = shortcut_instructions_on(Language::Zh, KeyPlatform::Mac);
-        assert!(mac_zh.contains("Cmd"));
-        assert!(mac_zh.contains("Option"));
-        assert!(mac_zh.contains("Backspace"));
-
-        let win_zh = shortcut_instructions_on(Language::Zh, KeyPlatform::Windows);
-        assert!(win_zh.contains("Ctrl 或 Alt"));
-        assert!(!win_zh.contains("Cmd"));
-        assert!(!win_zh.contains("Option"));
-
+    fn shortcut_invalid_messages_are_tailored_to_platform() {
         let inv_mac_en = shortcut_invalid_key_message_on(Language::En, "Find", KeyPlatform::Mac);
         assert!(inv_mac_en.contains("Cmd, Ctrl, or Option"));
 

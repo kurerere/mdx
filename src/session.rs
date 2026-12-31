@@ -57,9 +57,9 @@ fn config_dir_for(config_path: &Path) -> PathBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum PersistedDocumentMode {
-    Preview,
     Source,
-    Split,
+    #[serde(other)]
+    Preview,
 }
 
 impl From<DocumentMode> for PersistedDocumentMode {
@@ -67,7 +67,6 @@ impl From<DocumentMode> for PersistedDocumentMode {
         match mode {
             DocumentMode::Preview => Self::Preview,
             DocumentMode::Source => Self::Source,
-            DocumentMode::Split => Self::Split,
         }
     }
 }
@@ -77,7 +76,6 @@ impl From<PersistedDocumentMode> for DocumentMode {
         match mode {
             PersistedDocumentMode::Preview => Self::Preview,
             PersistedDocumentMode::Source => Self::Source,
-            PersistedDocumentMode::Split => Self::Split,
         }
     }
 }
@@ -133,12 +131,6 @@ pub(crate) struct PersistedWindow {
     pub(crate) tabs: Vec<PersistedTab>,
     #[serde(default)]
     pub(crate) sidebar_open: bool,
-    #[serde(default)]
-    pub(crate) pinned_folder_root: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) secondary_tab_index: Option<usize>,
-    #[serde(default)]
-    pub(crate) doc_split_ratio: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

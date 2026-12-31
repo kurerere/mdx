@@ -8,7 +8,6 @@ use rune::{El, Key, Orientation, ScrollSpec, TextEdit, Tx, col, icon, row, text,
 use rune_kit::{Keybind, KeybindVariant, Kit, ScrollBar, glyphs};
 
 use crate::app::{OverlayKind, State, file_name, load_file};
-use crate::folder_tree::MAX_INDEXED_FILES;
 use crate::i18n::{self, Language, strings};
 use crate::settings::{ProseWidth, Theme, ThemePreset};
 use crate::shortcuts::ShortcutAction;
@@ -57,40 +56,13 @@ struct PaletteStateFingerprint {
     dark_preset: ThemePreset,
     prose_width: ProseWidth,
     line_height_bits: u32,
-    folder_scan_gen: u64,
-    folder_index_rev: u64,
-    folder_index_loading: bool,
-    folder_index_len: usize,
-    folder_show_all: bool,
-    folder_root_hash: u64,
-    folder_bounds_hash: u64,
     tabs_and_recent_hash: u64,
 }
 
 impl PaletteStateFingerprint {
     fn from_state(s: &State) -> Self {
-        let mut root_hasher = FnvHasher::new();
-        if let Some(root) = &s.folder_tree.root {
-            1u8.hash(&mut root_hasher);
-            root.hash(&mut root_hasher);
-        } else {
-            0u8.hash(&mut root_hasher);
-        }
-
-        let indexed = s.folder_tree.indexed_files();
-        let mut bounds_hasher = FnvHasher::new();
-        indexed.len().hash(&mut bounds_hasher);
-        if let Some(first) = indexed.first() {
-            first.path.hash(&mut bounds_hasher);
-        }
-        if let Some(last) = indexed.last() {
-            last.path.hash(&mut bounds_hasher);
-        }
-
         let mut tabs_hasher = FnvHasher::new();
         s.active.hash(&mut tabs_hasher);
-        s.secondary_tab_id.hash(&mut tabs_hasher);
-        s.focused_pane.hash(&mut tabs_hasher);
         s.tabs.len().hash(&mut tabs_hasher);
         for tab in &s.tabs {
             tab.id.hash(&mut tabs_hasher);
@@ -126,13 +98,6 @@ impl PaletteStateFingerprint {
             dark_preset: s.appearance.dark_preset,
             prose_width: s.appearance.prose_width,
             line_height_bits: s.appearance.line_height.to_bits(),
-            folder_scan_gen: s.folder_tree.scan_gen,
-            folder_index_rev: s.folder_tree.file_index_rev,
-            folder_index_loading: s.folder_tree.is_file_index_loading(),
-            folder_index_len: indexed.len(),
-            folder_show_all: s.folder_tree.show_all_files,
-            folder_root_hash: root_hasher.finish(),
-            folder_bounds_hash: bounds_hasher.finish(),
             tabs_and_recent_hash: tabs_hasher.finish(),
         }
     }
@@ -292,7 +257,6 @@ pub(crate) fn refresh_palette_cache(s: &mut State) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileItemSource {
     Recent,
-    Folder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,7 +618,6 @@ fn fuzzy_score_unicode_with_scratch(
 enum FileCandidateRef {
     OpenTab(usize),
     Recent(usize),
-    Folder(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,32 +667,10 @@ fn push_top_k(heap: &mut BinaryHeap<ScoredFileCandidate>, item: ScoredFileCandid
     }
 }
 
-fn display_dir_for_path(path: &Path, root: Option<&Path>) -> String {
-    if let Some(root) = root
-        && let Ok(rel) = path.strip_prefix(root)
-    {
-        if let Some(parent) = rel.parent() {
-            let mut parts = Vec::new();
-            for comp in parent.components() {
-                let s = comp.as_os_str().to_string_lossy();
-                if !s.is_empty() && s != "." {
-                    parts.push(s.into_owned());
-                }
-            }
-            return parts.join("/");
-        }
-        return String::new();
-    }
+fn display_dir_for_path(path: &Path) -> String {
     path.parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-fn relative_dir_from_rel_path(rel_path: &str) -> &str {
-    match rel_path.rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => "",
-    }
 }
 
 pub(crate) fn palette_items(
@@ -808,24 +749,17 @@ pub(crate) fn palette_items(
                 .collect()
         }
         CommandPaletteMode::Files => {
-            let root = s.folder_tree.root.as_deref();
             let mut seen_paths: HashSet<PathBuf> = HashSet::new();
             let mut top_k: BinaryHeap<ScoredFileCandidate> =
                 BinaryHeap::with_capacity(MAX_VISIBLE_RESULTS);
             let mut order = 0usize;
 
-            // 1. Open document tabs (always deduplicated first so open tabs activate in-place).
             for (tab_idx, tab) in s.tabs.iter().enumerate() {
                 let Some(doc) = tab.as_document() else {
                     continue;
                 };
                 if let Some(p) = doc.path() {
                     seen_paths.insert(p.to_path_buf());
-                    if p.is_relative()
-                        && let Some(r) = root
-                    {
-                        seen_paths.insert(r.join(p));
-                    }
                 }
                 if let Some(cp) = doc.canonical_path() {
                     seen_paths.insert(cp.to_path_buf());
@@ -834,10 +768,7 @@ pub(crate) fn palette_items(
                     0
                 } else {
                     let title = tab.title(lang);
-                    let subtitle = doc
-                        .path()
-                        .map(|p| display_dir_for_path(p, root))
-                        .unwrap_or_default();
+                    let subtitle = doc.path().map(display_dir_for_path).unwrap_or_default();
                     let full_rel = if subtitle.is_empty() {
                         Cow::Borrowed(title.as_str())
                     } else {
@@ -860,7 +791,6 @@ pub(crate) fn palette_items(
                 order += 1;
             }
 
-            // 2. Recent files (deduplicated against open tabs).
             for (recent_idx, path) in s.recent.iter().enumerate() {
                 if seen_paths.contains(path) {
                     continue;
@@ -870,7 +800,7 @@ pub(crate) fn palette_items(
                     0
                 } else {
                     let title = file_name(path);
-                    let subtitle = display_dir_for_path(path, root);
+                    let subtitle = display_dir_for_path(path);
                     let full_rel = if subtitle.is_empty() {
                         Cow::Borrowed(title.as_str())
                     } else {
@@ -893,51 +823,6 @@ pub(crate) fn palette_items(
                 order += 1;
             }
 
-            // 3. Recursively indexed folder files (deduplicated against open tabs & recent).
-            // Folder entries are already unique from scan_recursive_files, so avoid inserting
-            // every entry into `seen_paths` on the hot filtering path.
-            let indexed_files = s.folder_tree.indexed_files();
-            for (folder_idx, entry) in indexed_files.iter().enumerate() {
-                if !seen_paths.is_empty()
-                    && (seen_paths.contains(&entry.path)
-                        || entry
-                            .canonical_path
-                            .as_ref()
-                            .is_some_and(|cp| seen_paths.contains(cp)))
-                {
-                    continue;
-                }
-                if query.is_empty() {
-                    if top_k.len() >= MAX_VISIBLE_RESULTS {
-                        break;
-                    }
-                    push_top_k(
-                        &mut top_k,
-                        ScoredFileCandidate {
-                            score: 0,
-                            tier: 2,
-                            order,
-                            candidate: FileCandidateRef::Folder(folder_idx),
-                        },
-                    );
-                    order += 1;
-                } else if let Some(sc) =
-                    matcher.score_file_candidate(&entry.file_name, &entry.relative_path)
-                {
-                    push_top_k(
-                        &mut top_k,
-                        ScoredFileCandidate {
-                            score: sc,
-                            tier: 2,
-                            order,
-                            candidate: FileCandidateRef::Folder(folder_idx),
-                        },
-                    );
-                    order += 1;
-                }
-            }
-
-            // Materialize strings and paths only for the top-K winners.
             top_k
                 .into_sorted_vec()
                 .into_iter()
@@ -946,38 +831,25 @@ pub(crate) fn palette_items(
                         let tab = s.tabs.get(tab_idx)?;
                         let doc = tab.as_document()?;
                         let title = tab.title(lang);
-                        let subtitle = doc
-                            .path()
-                            .map(|p| display_dir_for_path(p, root))
-                            .unwrap_or_default();
+                        let subtitle = doc.path().map(display_dir_for_path).unwrap_or_default();
                         Some(PaletteItem::OpenTab {
                             tab_idx,
                             tab_id: tab.id,
                             title,
                             subtitle,
                             is_dirty: doc.is_dirty(),
-                            is_active: tab_idx == s.focused_tab_index(),
+                            is_active: tab_idx == s.active,
                         })
                     }
                     FileCandidateRef::Recent(recent_idx) => {
                         let path = s.recent.get(recent_idx)?;
                         let title = file_name(path);
-                        let subtitle = display_dir_for_path(path, root);
+                        let subtitle = display_dir_for_path(path);
                         Some(PaletteItem::File {
                             path: path.clone(),
                             title,
                             subtitle,
                             source: FileItemSource::Recent,
-                        })
-                    }
-                    FileCandidateRef::Folder(folder_idx) => {
-                        let entry = indexed_files.get(folder_idx)?;
-                        let subtitle = relative_dir_from_rel_path(&entry.relative_path);
-                        Some(PaletteItem::File {
-                            path: entry.path.clone(),
-                            title: entry.file_name.clone(),
-                            subtitle: subtitle.to_owned(),
-                            source: FileItemSource::Folder,
                         })
                     }
                 })
@@ -1012,7 +884,6 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 if let Some(palette) = &mut s.command_palette {
                     palette.set_mode(CommandPaletteMode::Files);
                     palette.query.focused = true;
-                    s.ensure_recursive_file_index();
                     s.refresh_command_palette_cache();
                 } else {
                     s.open_command_palette(CommandPaletteMode::Files, tx);
@@ -1184,14 +1055,8 @@ pub(crate) fn command_palette_overlay(
         }
     })
     .on_input_change(|s: &mut State, _| {
-        let is_files_mode = if let Some(palette) = &mut s.command_palette {
+        if let Some(palette) = &mut s.command_palette {
             palette.selected = 0;
-            palette.mode() == CommandPaletteMode::Files
-        } else {
-            false
-        };
-        if is_files_mode {
-            s.ensure_recursive_file_index();
         }
         s.refresh_command_palette_cache();
     })
@@ -1287,9 +1152,6 @@ pub(crate) fn command_palette_overlay(
                     palette.set_mode(target_mode);
                     palette.query.focused = true;
                 }
-                if target_mode == CommandPaletteMode::Files {
-                    s.ensure_recursive_file_index();
-                }
                 s.refresh_command_palette_cache();
                 tx.focus("command-palette-input", false);
             },
@@ -1301,14 +1163,8 @@ pub(crate) fn command_palette_overlay(
                 && !ev.mods.alt
                 && !ev.mods.shift
             {
-                let is_files_mode = if let Some(palette) = &mut s.command_palette {
+                if let Some(palette) = &mut s.command_palette {
                     palette.toggle_mode();
-                    palette.mode() == CommandPaletteMode::Files
-                } else {
-                    false
-                };
-                if is_files_mode {
-                    s.ensure_recursive_file_index();
                 }
                 s.refresh_command_palette_cache();
                 tx.focus(other_key, true);
@@ -1469,7 +1325,6 @@ pub(crate) fn command_palette_overlay(
 
                     let badge_text = match source {
                         FileItemSource::Recent => t.palette_recent_badge,
-                        FileItemSource::Folder => t.palette_folder_badge,
                     };
                     let badge = row().px(6.0).py(2.0).radius(4.0).fill(badge_bg).child(
                         text(badge_text)
@@ -1587,7 +1442,7 @@ pub(crate) fn command_palette_overlay(
     )
     .scroll_bar(k);
 
-    let mut panel = col()
+    let panel = col()
         .key("command-palette-panel")
         .w_full()
         .fill(surface.card)
@@ -1595,39 +1450,6 @@ pub(crate) fn command_palette_overlay(
         .clip_rounded(surface::CONFIRM_DIALOG_RADIUS)
         .child(header)
         .child(subtle_horizontal_rule(k));
-
-    if mode == CommandPaletteMode::Files && s.folder_tree.is_file_index_loading() {
-        panel = panel
-            .child(crate::ui::status_region(
-                row()
-                    .key("command-palette-indexing")
-                    .label(t.palette_indexing)
-                    .w_full()
-                    .px(12.0)
-                    .py(5.0)
-                    .fill(surface.recessed)
-                    .child(
-                        text(t.palette_indexing)
-                            .font(k.ty.small)
-                            .color(c.text_muted),
-                    ),
-            ))
-            .child(subtle_horizontal_rule(k));
-    } else if mode == CommandPaletteMode::Files && s.folder_tree.is_file_index_truncated() {
-        let truncated_msg = i18n::palette_truncated_notice(lang, MAX_INDEXED_FILES);
-        panel = panel
-            .child(crate::ui::status_region(
-                row()
-                    .key("command-palette-truncated")
-                    .label(truncated_msg.clone())
-                    .w_full()
-                    .px(12.0)
-                    .py(5.0)
-                    .fill(surface.recessed)
-                    .child(text(truncated_msg).font(k.ty.small).color(c.text_muted)),
-            ))
-            .child(subtle_horizontal_rule(k));
-    }
 
     let result_count = i18n::palette_result_count(lang, mode, items.len());
     let footer = row()
@@ -1666,7 +1488,7 @@ pub(crate) fn command_palette_overlay(
                 .color(c.text_faint),
         );
 
-    panel = panel
+    let panel = panel
         .child(scroll_list)
         .child(subtle_horizontal_rule(k))
         .child(footer);
@@ -1691,7 +1513,6 @@ mod tests {
     use super::*;
     use crate::app::{DEFAULT_WINDOW_SIZE, State, Tab};
     use crate::document::{DocumentMode, DocumentOrigin, OpenDocument};
-    use crate::folder_tree::{IndexedFile, RecursiveFileIndex};
     use crate::i18n::Language;
     use crate::settings::SettingsDialogState;
     use rune::{App, AppSpec, Env, Key, KeyEvent, Mods};
@@ -1760,51 +1581,6 @@ mod tests {
     }
 
     #[test]
-    fn palette_filtering_5000_files_completes_under_16ms() {
-        let mut s = State::default();
-        let root = PathBuf::from("/workspace");
-        let files: Vec<IndexedFile> = (0..5_000)
-            .map(|i| {
-                let rel = format!(
-                    "dir_{:02}/sub_{:02}/note_{:04}.md",
-                    i / 200,
-                    (i / 20) % 10,
-                    i
-                );
-                let name = format!("note_{:04}.md", i);
-                IndexedFile {
-                    path: root.join(&rel),
-                    canonical_path: None,
-                    relative_path: rel,
-                    file_name: name,
-                    is_markdown: true,
-                }
-            })
-            .collect();
-        s.folder_tree.root = Some(root.clone());
-        s.folder_tree.file_index = Some(RecursiveFileIndex {
-            root,
-            show_all_files: false,
-            scan_gen: s.folder_tree.scan_gen,
-            loading: false,
-            files,
-            truncated: false,
-        });
-
-        let start = std::time::Instant::now();
-        let results = palette_items(&s, CommandPaletteMode::Files, "sub_03/note_4");
-        let elapsed = start.elapsed();
-
-        assert!(!results.is_empty());
-        assert!(results.len() <= MAX_VISIBLE_RESULTS);
-        assert!(
-            elapsed.as_millis() < 16,
-            "expected <16ms for 5,000 files, took {:?}",
-            elapsed
-        );
-    }
-
-    #[test]
     fn palette_deduplicates_open_tabs_and_preserves_dirty_edits_on_switch() {
         let tmp = tempfile::tempdir().unwrap();
         let file_a = tmp.path().join("alpha.md");
@@ -1825,30 +1601,6 @@ mod tests {
         s.active = 1;
         s.next_tab_id = 3;
         s.recent.push(file_a.clone());
-        s.folder_tree.root = Some(tmp.path().to_path_buf());
-        s.folder_tree.file_index = Some(RecursiveFileIndex {
-            root: tmp.path().to_path_buf(),
-            show_all_files: false,
-            scan_gen: s.folder_tree.scan_gen,
-            loading: false,
-            files: vec![
-                IndexedFile {
-                    path: file_a.clone(),
-                    canonical_path: std::fs::canonicalize(&file_a).ok(),
-                    relative_path: "alpha.md".to_owned(),
-                    file_name: "alpha.md".to_owned(),
-                    is_markdown: true,
-                },
-                IndexedFile {
-                    path: file_b.clone(),
-                    canonical_path: std::fs::canonicalize(&file_b).ok(),
-                    relative_path: "beta.md".to_owned(),
-                    file_name: "beta.md".to_owned(),
-                    is_markdown: true,
-                },
-            ],
-            truncated: false,
-        });
 
         let items = palette_items(&s, CommandPaletteMode::Files, "alpha");
         assert_eq!(items.len(), 1, "open tab should be deduplicated once");
@@ -1917,7 +1669,7 @@ mod tests {
         execute_palette_item(&mut s, toggle, &mut tx);
         let expected_mode = match initial_mode {
             DocumentMode::Preview => DocumentMode::Source,
-            DocumentMode::Source | DocumentMode::Split => DocumentMode::Preview,
+            DocumentMode::Source => DocumentMode::Preview,
         };
         assert_eq!(s.active_document().unwrap().mode, expected_mode);
         assert!(s.command_palette.is_none());
@@ -2066,34 +1818,10 @@ mod tests {
                 OpenDocument::file("# Alpha\n".to_owned(), file_a.clone()),
             )];
             s.active = 0;
-            s.folder_tree.root = Some(root.clone());
-            s.folder_tree.file_index = Some(RecursiveFileIndex {
-                root: root.clone(),
-                show_all_files: false,
-                scan_gen: s.folder_tree.scan_gen,
-                loading: false,
-                files: vec![
-                    IndexedFile {
-                        path: file_a.clone(),
-                        canonical_path: None,
-                        relative_path: "alpha.md".to_owned(),
-                        file_name: "alpha.md".to_owned(),
-                        is_markdown: true,
-                    },
-                    IndexedFile {
-                        path: file_b.clone(),
-                        canonical_path: None,
-                        relative_path: "beta.md".to_owned(),
-                        file_name: "beta.md".to_owned(),
-                        is_markdown: true,
-                    },
-                ],
-                truncated: true,
-            });
+            s.recent = vec![file_b.clone()];
         });
         rt.frame(1.0 / 60.0);
 
-        // Open Quick Switcher (Files mode)
         rt.key(cmd_chord_event('p', false));
         rt.frame(1.0 / 60.0);
 
@@ -2131,7 +1859,6 @@ mod tests {
         assert_eq!(cmds_tab["role"], "tab");
         assert!(a11y_states(cmds_tab).contains(&"unselected"));
 
-        // Mode pills meet WCAG 2.2 SC 2.5.8 minimum 24x24px target size
         for key in ["palette-mode-files", "palette-mode-commands"] {
             let rect = rt
                 .elements()
@@ -2146,31 +1873,11 @@ mod tests {
             );
         }
 
-        // Truncated notice and result count expose role("status")
-        let truncated =
-            find_a11y_node(&files_tree, "command-palette-truncated").expect("truncated notice");
-        assert_eq!(truncated["role"], "status");
         let status = find_a11y_node(&files_tree, "command-palette-status").expect("result status");
         assert_eq!(status["role"], "status");
         assert_eq!(status["name"], "2 files");
 
-        // Indexing state exposes role("status")
         rt.update(|s, _| {
-            if let Some(idx) = &mut s.folder_tree.file_index {
-                idx.loading = true;
-            }
-        });
-        rt.frame(1.0 / 60.0);
-        let indexing_tree = rt.accessibility_json();
-        let indexing =
-            find_a11y_node(&indexing_tree, "command-palette-indexing").expect("indexing notice");
-        assert_eq!(indexing["role"], "status");
-
-        // Empty state exposes role("status")
-        rt.update(|s, _| {
-            if let Some(idx) = &mut s.folder_tree.file_index {
-                idx.loading = false;
-            }
             if let Some(p) = &mut s.command_palette {
                 p.query.text = "zzz_no_such_file".to_owned();
                 let len = p.query.text.len();
@@ -2185,7 +1892,6 @@ mod tests {
         assert_eq!(empty_status["role"], "status");
         assert_eq!(empty_status["name"], "No matching files");
 
-        // Switch to Commands mode -> dialog title updates dynamically
         rt.key(cmd_chord_event('p', true));
         rt.frame(1.0 / 60.0);
         let cmd_tree = rt.accessibility_json();
@@ -2213,34 +1919,9 @@ mod tests {
             s.tabs = vec![Tab::document(1, doc_a), Tab::document(2, doc_b)];
             s.active = 0;
             s.next_tab_id = 3;
-            s.folder_tree.root = Some(tmp.path().to_path_buf());
-            s.folder_tree.file_index = Some(RecursiveFileIndex {
-                root: tmp.path().to_path_buf(),
-                show_all_files: false,
-                scan_gen: s.folder_tree.scan_gen,
-                loading: false,
-                files: vec![
-                    IndexedFile {
-                        path: file_a.clone(),
-                        canonical_path: std::fs::canonicalize(&file_a).ok(),
-                        relative_path: "alpha.md".to_owned(),
-                        file_name: "alpha.md".to_owned(),
-                        is_markdown: true,
-                    },
-                    IndexedFile {
-                        path: file_b.clone(),
-                        canonical_path: std::fs::canonicalize(&file_b).ok(),
-                        relative_path: "beta.md".to_owned(),
-                        file_name: "beta.md".to_owned(),
-                        is_markdown: true,
-                    },
-                ],
-                truncated: false,
-            });
         });
         rt.frame(1.0 / 60.0);
 
-        // Open Quick Switcher
         rt.key(cmd_chord_event('p', false));
         rt.frame(1.0 / 60.0);
         let focused_key = |rt: &rune::Runtime<State>| {
@@ -2251,7 +1932,6 @@ mod tests {
         };
         assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-input"));
 
-        // Pressing Tab reaches palette-mode-files, then palette-mode-commands
         rt.key(KeyEvent {
             key: Key::Tab,
             mods: Mods::default(),
@@ -2274,7 +1954,6 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(focused_key(&rt).as_deref(), Some("palette-mode-commands"));
 
-        // Left arrow on tablist switches mode and moves focus to the other tab
         rt.key(KeyEvent {
             key: Key::Left,
             mods: Mods::default(),
@@ -2289,7 +1968,6 @@ mod tests {
             Some(CommandPaletteMode::Commands)
         );
 
-        // Shift+Tab returns focus to command-palette-input
         rt.key(KeyEvent {
             key: Key::Tab,
             mods: Mods {
@@ -2300,7 +1978,6 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(focused_key(&rt).as_deref(), Some("command-palette-input"));
 
-        // Switch back to Files mode and activate OpenTab (beta.md) -> focuses source editor
         rt.key(cmd_chord_event('p', false));
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent {
@@ -2323,7 +2000,6 @@ mod tests {
             "activating OpenTab in source mode should focus source-editor"
         );
 
-        // Activate File from disk (new file gamma.md) -> focuses active document fallback (tab or editor)
         let file_c = tmp.path().join("gamma.md");
         std::fs::write(&file_c, "# Gamma\n").unwrap();
         rt.update(|s, tx| {
@@ -2333,7 +2009,7 @@ mod tests {
                     path: file_c.clone(),
                     title: "gamma.md".to_owned(),
                     subtitle: String::new(),
-                    source: FileItemSource::Folder,
+                    source: FileItemSource::Recent,
                 },
                 tx,
             );
@@ -2358,11 +2034,9 @@ mod tests {
         PALETTE_ITEMS_CALLS.with(std::cell::Cell::get)
     }
 
-    /// Reference implementation matching the pre-optimization full-clone + full-sort path.
     fn palette_items_baseline_full_sort(s: &State, filter_query: &str) -> Vec<PaletteItem> {
         let lang = s.appearance.language;
         let query = filter_query.trim();
-        let root = s.folder_tree.root.as_deref();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         let mut scored: Vec<(i32, u8, usize, PaletteItem)> = Vec::new();
         let mut order = 0usize;
@@ -2383,17 +2057,9 @@ mod tests {
                 continue;
             };
             let title = tab.title(lang);
-            let subtitle = doc
-                .path()
-                .map(|p| display_dir_for_path(p, root))
-                .unwrap_or_default();
+            let subtitle = doc.path().map(display_dir_for_path).unwrap_or_default();
             if let Some(p) = doc.path() {
                 seen_paths.insert(p.to_path_buf());
-                if p.is_relative()
-                    && let Some(r) = root
-                {
-                    seen_paths.insert(r.join(p));
-                }
             }
             if let Some(cp) = doc.canonical_path() {
                 seen_paths.insert(cp.to_path_buf());
@@ -2433,7 +2099,7 @@ mod tests {
             }
             seen_paths.insert(path.clone());
             let title = file_name(path);
-            let subtitle = display_dir_for_path(path, root);
+            let subtitle = display_dir_for_path(path);
             let score = if query.is_empty() {
                 0
             } else {
@@ -2461,50 +2127,6 @@ mod tests {
             order += 1;
         }
 
-        for entry in s.folder_tree.indexed_files() {
-            if !seen_paths.is_empty()
-                && (seen_paths.contains(&entry.path)
-                    || entry
-                        .canonical_path
-                        .as_ref()
-                        .is_some_and(|cp| seen_paths.contains(cp)))
-            {
-                continue;
-            }
-            if query.is_empty() {
-                if scored.len() >= MAX_VISIBLE_RESULTS {
-                    break;
-                }
-                let subtitle = relative_dir_from_rel_path(&entry.relative_path);
-                scored.push((
-                    0,
-                    2,
-                    order,
-                    PaletteItem::File {
-                        path: entry.path.clone(),
-                        title: entry.file_name.clone(),
-                        subtitle: subtitle.to_owned(),
-                        source: FileItemSource::Folder,
-                    },
-                ));
-                order += 1;
-            } else if let Some(sc) = score_file(&entry.file_name, &entry.relative_path) {
-                let subtitle = relative_dir_from_rel_path(&entry.relative_path);
-                scored.push((
-                    sc,
-                    2,
-                    order,
-                    PaletteItem::File {
-                        path: entry.path.clone(),
-                        title: entry.file_name.clone(),
-                        subtitle: subtitle.to_owned(),
-                        source: FileItemSource::Folder,
-                    },
-                ));
-                order += 1;
-            }
-        }
-
         if !query.is_empty() {
             scored.sort_by(|a, b| {
                 b.0.cmp(&a.0)
@@ -2519,85 +2141,36 @@ mod tests {
             .collect()
     }
 
-    fn make_indexed_workspace_state(count: usize, unicode: bool) -> State {
+    #[test]
+    fn palette_bounded_top_k_matches_full_sort_across_ascii_unicode_duplicates_and_ties() {
         let mut s = State::default();
         s.appearance.language = Language::En;
         let root = PathBuf::from("/workspace");
-        let files: Vec<IndexedFile> = (0..count)
-            .map(|i| {
-                let (rel, name) = if unicode {
-                    let name = format!("笔记_{:04}_Übung.md", i);
-                    let rel = format!("目录_{:02}/子_{:02}/{name}", i / 200, (i / 20) % 10);
-                    (rel, name)
-                } else {
-                    let name = format!("note_{:04}.md", i);
-                    let rel = format!("dir_{:02}/sub_{:02}/{name}", i / 200, (i / 20) % 10);
-                    (rel, name)
-                };
-                IndexedFile {
-                    path: root.join(&rel),
-                    canonical_path: None,
-                    relative_path: rel,
-                    file_name: name,
-                    is_markdown: true,
-                }
-            })
-            .collect();
-        s.folder_tree.root = Some(root.clone());
-        s.folder_tree.file_index = Some(RecursiveFileIndex {
-            root,
-            show_all_files: false,
-            scan_gen: s.folder_tree.scan_gen,
-            loading: false,
-            files,
-            truncated: false,
-        });
-        s
-    }
-
-    #[test]
-    fn palette_bounded_top_k_matches_full_sort_across_ascii_unicode_duplicates_and_ties() {
-        let mut s = make_indexed_workspace_state(300, false);
-        let root = s.folder_tree.root.clone().unwrap();
-
-        // Add Unicode entries and intentionally tied filenames across directories.
-        let extra = s.folder_tree.file_index.as_mut().unwrap();
-        for i in 0..80 {
-            let name = format!("笔记_same_{:02}.md", i % 5);
-            let rel = format!("文档_{:02}/{name}", i);
-            extra.files.push(IndexedFile {
-                path: root.join(&rel),
-                canonical_path: None,
-                relative_path: rel,
-                file_name: name,
-                is_markdown: true,
-            });
-        }
-        for i in 0..80 {
-            let name = "shared_tie.md".to_owned();
-            let rel = format!("tie_{:02}/{name}", i);
-            extra.files.push(IndexedFile {
-                path: root.join(&rel),
-                canonical_path: None,
-                relative_path: rel,
-                file_name: name,
-                is_markdown: true,
-            });
-        }
-
-        // Duplicate paths across open tabs, recent files, and folder index.
         let open_path = root.join("dir_00/sub_00/note_0005.md");
-        let recent_path = root.join("dir_00/sub_01/note_0025.md");
-        let dup_recent_path = open_path.clone();
         s.tabs = vec![
-            Tab::document(1, OpenDocument::file("# Open\n".to_owned(), open_path)),
+            Tab::document(
+                1,
+                OpenDocument::file("# Open\n".to_owned(), open_path.clone()),
+            ),
             Tab::document(
                 2,
                 OpenDocument::new("# Untitled\n".to_owned(), DocumentOrigin::Untitled),
             ),
         ];
         s.active = 0;
-        s.recent = vec![dup_recent_path, recent_path];
+        s.recent.push(open_path);
+        for i in 0..80 {
+            s.recent.push(root.join(format!(
+                "dir_{:02}/sub_{:02}/note_{:04}.md",
+                i / 20,
+                i % 5,
+                i
+            )));
+            s.recent
+                .push(root.join(format!("文档_{:02}/笔记_same_{:02}.md", i, i % 5)));
+            s.recent
+                .push(root.join(format!("tie_{:02}/shared_tie.md", i)));
+        }
 
         for query in [
             "",
@@ -2625,8 +2198,8 @@ mod tests {
         let second_open_path = root.join("dir_00/sub_00/note_0001.md");
 
         rt.update(|s, _| {
-            let mut ws = make_indexed_workspace_state(200, false);
-            ws.tabs = vec![
+            s.appearance.language = Language::En;
+            s.tabs = vec![
                 Tab::document(
                     1,
                     OpenDocument::file("# First\n".to_owned(), open_path.clone()),
@@ -2636,17 +2209,14 @@ mod tests {
                     OpenDocument::file("# Second\n".to_owned(), second_open_path.clone()),
                 ),
             ];
-            ws.active = 0;
-            ws.next_tab_id = 3;
-            s.appearance.language = Language::En;
-            s.tabs = ws.tabs;
-            s.active = ws.active;
-            s.next_tab_id = ws.next_tab_id;
-            s.folder_tree = ws.folder_tree;
+            s.active = 0;
+            s.next_tab_id = 3;
+            s.recent = (2..60)
+                .map(|i| root.join(format!("dir_00/sub_00/note_{:04}.md", i)))
+                .collect();
         });
         rt.frame(1.0 / 60.0);
 
-        // Open Quick Switcher via mod+p (populates cache once).
         reset_palette_items_call_count();
         rt.key(cmd_chord_event('p', false));
         rt.frame(1.0 / 60.0);
@@ -2656,7 +2226,6 @@ mod tests {
             "opening palette should compute results once and reuse cache during frame render"
         );
 
-        // Idle frames (caret blink), pointer hover, and arrow navigation must do 0 scans.
         reset_palette_items_call_count();
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
@@ -2681,7 +2250,6 @@ mod tests {
             "idle redraws, hover, and arrow navigation must not invoke palette_items"
         );
 
-        // Typing a character triggers filtering at most once (0 times in on_input_key).
         reset_palette_items_call_count();
         rt.key(KeyEvent {
             key: Key::Text("n".into()),
@@ -2695,7 +2263,6 @@ mod tests {
             "typing a character should filter at most once and reuse cache on subsequent frames"
         );
 
-        // Arrow down to select the second open tab and press Enter without rescanning.
         reset_palette_items_call_count();
         rt.key(KeyEvent {
             key: Key::Down,
@@ -2717,124 +2284,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_cache_refreshes_when_background_recursive_index_completes() {
-        let mut s = State::default();
-        s.appearance.language = Language::En;
-        let root = PathBuf::from("/workspace");
-        s.folder_tree.root = Some(root.clone());
-        s.folder_tree.mark_recursive_index_loading();
-
-        let mut tx = Tx::default();
-        s.open_command_palette(CommandPaletteMode::Files, &mut tx);
-        assert!(s.command_palette.as_ref().unwrap().cached_items.is_empty());
-
-        let new_file = IndexedFile {
-            path: root.join("fresh.md"),
-            canonical_path: None,
-            relative_path: "fresh.md".to_owned(),
-            file_name: "fresh.md".to_owned(),
-            is_markdown: true,
-        };
-        let applied = s.folder_tree.apply_recursive_index_result(
-            root,
-            s.folder_tree.show_all_files,
-            s.folder_tree.scan_gen,
-            Ok(crate::folder_tree::RecursiveIndexOutcome {
-                files: vec![new_file],
-                truncated: false,
-            }),
-        );
-        assert!(applied);
-        // Even before explicit refresh, cache key must mismatch so overlay cannot serve stale data.
-        assert!(!s.command_palette.as_ref().unwrap().cache_matches(
-            &s,
-            CommandPaletteMode::Files,
-            ""
-        ));
-
-        s.refresh_command_palette_cache();
-        let cached = &s.command_palette.as_ref().unwrap().cached_items;
-        assert_eq!(cached.len(), 1);
-        assert!(matches!(
-            &cached[0],
-            PaletteItem::File { title, .. } if title == "fresh.md"
-        ));
-    }
-
-    #[test]
-    fn palette_10000_files_bounded_top_k_outperforms_full_clone_and_sort() {
-        let s = make_indexed_workspace_state(MAX_INDEXED_FILES, false);
-        let query = "note";
-
-        // Warm up and verify exact equivalence first.
-        let expected = palette_items_baseline_full_sort(&s, query);
-        let actual = palette_items(&s, CommandPaletteMode::Files, query);
-        assert_eq!(actual.len(), MAX_VISIBLE_RESULTS);
-        assert_eq!(actual, expected);
-
-        let mut best_baseline = std::time::Duration::MAX;
-        let mut best_optimized = std::time::Duration::MAX;
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            let b = palette_items_baseline_full_sort(&s, query);
-            best_baseline = best_baseline.min(t0.elapsed());
-            std::hint::black_box(b);
-
-            let t1 = std::time::Instant::now();
-            let o = palette_items(&s, CommandPaletteMode::Files, query);
-            best_optimized = best_optimized.min(t1.elapsed());
-            std::hint::black_box(o);
-        }
-
-        assert!(
-            best_optimized < best_baseline,
-            "expected bounded top-K ({best_optimized:?}) to outperform full clone+sort ({best_baseline:?}) on {MAX_INDEXED_FILES} files"
-        );
-    }
-
-    #[test]
-    #[ignore = "release performance benchmark (run with cargo test --release -- --ignored --nocapture)"]
-    fn palette_10000_files_release_benchmark_under_16ms() {
-        let ascii_state = make_indexed_workspace_state(MAX_INDEXED_FILES, false);
-        let unicode_state = make_indexed_workspace_state(MAX_INDEXED_FILES, true);
-
-        let t0 = std::time::Instant::now();
-        let baseline_ascii = palette_items_baseline_full_sort(&ascii_state, "note");
-        let baseline_ascii_ms = t0.elapsed();
-
-        let t1 = std::time::Instant::now();
-        let opt_ascii = palette_items(&ascii_state, CommandPaletteMode::Files, "note");
-        let opt_ascii_ms = t1.elapsed();
-        assert_eq!(opt_ascii, baseline_ascii);
-
-        let t2 = std::time::Instant::now();
-        let baseline_uni = palette_items_baseline_full_sort(&unicode_state, "笔记_4");
-        let baseline_uni_ms = t2.elapsed();
-
-        let t3 = std::time::Instant::now();
-        let opt_uni = palette_items(&unicode_state, CommandPaletteMode::Files, "笔记_4");
-        let opt_uni_ms = t3.elapsed();
-        assert_eq!(opt_uni, baseline_uni);
-
-        println!(
-            "10k ASCII: baseline={baseline_ascii_ms:?}, optimized={opt_ascii_ms:?}; 10k Unicode: baseline={baseline_uni_ms:?}, optimized={opt_uni_ms:?}"
-        );
-        assert!(
-            opt_ascii_ms.as_millis() < 16,
-            "10k ASCII query exceeded 16ms frame budget: {opt_ascii_ms:?}"
-        );
-        assert!(
-            opt_uni_ms.as_millis() < 16,
-            "10k Unicode query exceeded 16ms frame budget: {opt_uni_ms:?}"
-        );
-        assert!(opt_ascii_ms < baseline_ascii_ms);
-        assert!(opt_uni_ms < baseline_uni_ms);
-    }
-
-    #[test]
     fn palette_appearance_commands_filter_all_variants_and_track_active_badges() {
-        // Guardrail: ShortcutAction::ALL stays at 37 entries without appearance commands.
-        assert_eq!(ShortcutAction::ALL.len(), 37);
+        assert_eq!(ShortcutAction::ALL.len(), 30);
 
         let mut s = State::default();
         s.appearance.language = Language::En;

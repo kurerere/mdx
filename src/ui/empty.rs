@@ -1,10 +1,6 @@
 use crate::app::*;
-use crate::i18n::{
-    recent_file_label, recent_folder_label, remove_recent_file_label, remove_recent_folder_label,
-    starter_template_label, strings,
-};
+use crate::i18n::{recent_file_label, remove_recent_file_label, strings};
 use crate::shortcuts::ShortcutAction;
-use crate::templates::StarterTemplate;
 use crate::ui::*;
 use rune::{
     Color, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, Tx, col, el, icon, row, text,
@@ -248,7 +244,7 @@ fn empty_recent_section(spec: EmptyRecentSectionSpec<'_>, k: &Kit) -> El {
                 .hover(c.hover)
                 .press(c.pressed)
                 .help(remove_label.clone())
-                .child(icon(k.glyph.close, 12.0).color(c.icon_muted).a11y_hidden()),
+                .child(icon(k.glyph.close, 12.0).color(c.text_faint).a11y_hidden()),
         );
         let remove_btn = crate::ui::accessible_button(
             remove_el,
@@ -284,7 +280,7 @@ fn empty_recent_section(spec: EmptyRecentSectionSpec<'_>, k: &Kit) -> El {
         .child(items)
 }
 
-pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
+pub(crate) fn empty_state(s: &State, k: &Kit, body_h: f32, reduced_motion: bool) -> El {
     let t = strings(s.appearance.language);
     let c = &k.c;
 
@@ -330,16 +326,6 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
     }
     let open_btn = crate::ui::accessible_button(open_btn, t.open_file, true, k, request_open_file);
 
-    let open_folder_shortcut = s.shortcuts.label(ShortcutAction::OpenFolder);
-    let open_folder_btn = empty_secondary_button(
-        k,
-        "open-folder-button",
-        &glyphs::FOLDER,
-        t.open_folder,
-        (!open_folder_shortcut.is_empty()).then_some(open_folder_shortcut),
-        request_open_folder,
-    );
-
     let new_shortcut = s.shortcuts.label(ShortcutAction::NewDocument);
     let new_btn = empty_secondary_button(
         k,
@@ -356,7 +342,6 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         .max_w(scaled_width(k, 260.0))
         .gap(8.0)
         .child(open_btn)
-        .child(open_folder_btn)
         .child(new_btn);
 
     let hero_logo = row()
@@ -372,7 +357,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         .w_full()
         .px(24.0)
         .items_center()
-        .gap(24.0)
+        .gap(28.0)
         .child(hero_logo)
         .child(action_group);
     if s.is_current_window_opening() {
@@ -404,131 +389,51 @@ pub(crate) fn empty_state(s: &State, k: &Kit, reduced_motion: bool) -> El {
         );
     }
 
-    let top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0).max_h(112.0);
-    let mut secondary_sections = col()
-        .key(format!(
-            "empty-secondary-{}-{}",
-            s.recent.len(),
-            s.recent_folders.len()
-        ))
-        .w_full()
-        .max_w(scaled_width(k, 320.0))
-        .pt(24.0)
-        .pb(28.0)
-        .gap(16.0)
-        .child(subtle_horizontal_rule(k));
-
+    let mut top_spacer = el().w_full().h(0.0).grow(1.0).min_h(24.0);
     if !s.recent.is_empty() {
-        secondary_sections = secondary_sections.child(empty_recent_section(
-            EmptyRecentSectionSpec {
-                section_key: "recent-files",
-                row_key_prefix: "recent",
-                title: t.recent_files,
-                clear_key: "recent-files-clear",
-                clear_text: t.clear_recent,
-                clear_a11y_label: t.clear_recent_files,
-                glyph: &glyphs::FILE_TEXT,
-                paths: &s.recent,
-                lang: s.appearance.language,
-                label_fn: recent_file_label,
-                remove_label_fn: remove_recent_file_label,
-                on_open: load_file,
-                on_remove: State::remove_recent_file_with_focus,
-                on_clear: State::clear_recent_files_with_focus,
-            },
-            k,
-        ));
+        top_spacer = top_spacer.max_h(112.0);
     }
-
-    if !s.recent_folders.is_empty() {
-        secondary_sections = secondary_sections.child(empty_recent_section(
-            EmptyRecentSectionSpec {
-                section_key: "recent-folders",
-                row_key_prefix: "recent-folder",
-                title: t.recent_folders,
-                clear_key: "recent-folders-clear",
-                clear_text: t.clear_recent,
-                clear_a11y_label: t.clear_recent_folders,
-                glyph: &glyphs::FOLDER,
-                paths: &s.recent_folders,
-                lang: s.appearance.language,
-                label_fn: recent_folder_label,
-                remove_label_fn: remove_recent_folder_label,
-                on_open: |s, path| {
-                    s.open_recent_folder(path);
-                },
-                on_remove: State::remove_recent_folder_with_focus,
-                on_clear: State::clear_recent_folders_with_focus,
-            },
-            k,
-        ));
-    }
-
-    let chip_fill = surface::empty_secondary_fill(k);
-    let mut template_grid = col().w_full().gap(6.0);
-    for pair in StarterTemplate::ALL.chunks(2) {
-        let mut grid_row = row().w_full().gap(6.0);
-        for &tmpl in pair {
-            let title = tmpl.title(s.appearance.language);
-            let desc = tmpl.description(s.appearance.language);
-            let accessible_label = starter_template_label(s.appearance.language, title, desc);
-            let chip = scaled_row_height(
-                row()
-                    .key(format!("starter-template-{}", tmpl.id()))
-                    .grow(1.0)
-                    .min_w(0.0),
-                k,
-                32.0,
-                4.0,
-            )
-            .px(10.0)
-            .center_y()
-            .gap(7.0)
-            .radius(8.0)
-            .fill(chip_fill)
-            .hover(c.hover)
-            .press(c.pressed)
-            .help(desc)
-            .child(
-                icon(&glyphs::FILE_TEXT, 13.0)
-                    .color(c.icon_muted)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(title)
-                    .font(k.ty.ui_compact)
-                    .color(c.text_base)
-                    .truncate()
-                    .a11y_hidden(),
-            );
-            grid_row = grid_row.child(crate::ui::accessible_button(
-                chip,
-                accessible_label,
-                true,
-                k,
-                move |s: &mut State| open_template_document(s, tmpl),
-            ));
-        }
-        template_grid = template_grid.child(grid_row);
-    }
-    let templates_section = col()
-        .key("starter-templates")
-        .w_full()
-        .gap(6.0)
-        .child(empty_section_header(t.starter_templates, None, k))
-        .child(template_grid);
-    secondary_sections = secondary_sections.child(templates_section);
-
-    let bottom_slot = col()
+    let mut bottom_slot = col()
         .w_full()
         .grow(1.18)
         .min_h(24.0)
         .items_center()
-        .px(24.0)
-        .child(secondary_sections);
+        .px(24.0);
+
+    if !s.recent.is_empty() {
+        let secondary_sections = col()
+            .key(format!("empty-secondary-{}", s.recent.len()))
+            .w_full()
+            .max_w(scaled_width(k, 320.0))
+            .pt(24.0)
+            .pb(28.0)
+            .gap(16.0)
+            .child(subtle_horizontal_rule(k))
+            .child(empty_recent_section(
+                EmptyRecentSectionSpec {
+                    section_key: "recent-files",
+                    row_key_prefix: "recent",
+                    title: t.recent_files,
+                    clear_key: "recent-files-clear",
+                    clear_text: t.clear_recent,
+                    clear_a11y_label: t.clear_recent_files,
+                    glyph: &glyphs::FILE_TEXT,
+                    paths: &s.recent,
+                    lang: s.appearance.language,
+                    label_fn: recent_file_label,
+                    remove_label_fn: remove_recent_file_label,
+                    on_open: load_file,
+                    on_remove: State::remove_recent_file_with_focus,
+                    on_clear: State::clear_recent_files_with_focus,
+                },
+                k,
+            ));
+        bottom_slot = bottom_slot.child(secondary_sections);
+    }
 
     let foreground = col()
         .w_full()
+        .min_h(body_h)
         .items_center()
         .child(top_spacer)
         .child(hero_group)

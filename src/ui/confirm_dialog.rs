@@ -26,6 +26,12 @@ pub(crate) struct SurfaceTokens {
     pub(crate) primary_fg: Color,
     pub(crate) recessed: Color,
     pub(crate) subtle_divider: Color,
+    pub(crate) chrome_fill: Color,
+    pub(crate) chrome_active_fill: Color,
+    pub(crate) chrome_border: Color,
+    pub(crate) chrome_shadow: Shadow,
+    pub(crate) status_pill_fill: Color,
+    pub(crate) status_chip_fill: Color,
     pub(crate) shadows: [Shadow; 3],
     pub(crate) floating_shadows: [Shadow; 2],
 }
@@ -49,6 +55,33 @@ pub(crate) fn surface_tokens(k: &Kit) -> SurfaceTokens {
         rune_kit::over(k.alpha(k.c.text_base, 0.035), card)
     };
     let subtle_divider = k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.08 });
+    let chrome_border_alpha = match preset {
+        ThemePreset::Light => 0.08,
+        ThemePreset::Dark => 0.11,
+        ThemePreset::Sepia => 0.10,
+        ThemePreset::Nord => 0.12,
+        ThemePreset::SolarizedLight => 0.10,
+        ThemePreset::SolarizedDark => 0.12,
+    };
+    let chrome_fill = card.alpha(0.94);
+    let chrome_active_fill = secondary_fill(k, card);
+    let chrome_border = k.alpha(k.c.text_base, chrome_border_alpha);
+    let chrome_shadow = Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 3.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(if k.dark { 0.32 } else { 0.06 }),
+        inset: false,
+    };
+    let status_pill_fill = rune_kit::over(
+        k.alpha(k.c.text_base, if k.dark { 0.055 } else { 0.035 }),
+        k.c.page,
+    );
+    let status_chip_fill = rune_kit::over(
+        k.alpha(k.c.text_base, if k.dark { 0.085 } else { 0.055 }),
+        k.c.page,
+    );
     let shadows = if k.dark {
         [
             Shadow {
@@ -150,6 +183,12 @@ pub(crate) fn surface_tokens(k: &Kit) -> SurfaceTokens {
         primary_fg,
         recessed,
         subtle_divider,
+        chrome_fill,
+        chrome_active_fill,
+        chrome_border,
+        chrome_shadow,
+        status_pill_fill,
+        status_chip_fill,
         shadows,
         floating_shadows,
     }
@@ -171,6 +210,10 @@ pub(crate) fn apply_floating_shadows(mut el: El, surface: SurfaceTokens) -> El {
         el = el.box_shadow(sh);
     }
     el
+}
+
+pub(crate) fn apply_chrome_shadow(el: El, surface: SurfaceTokens) -> El {
+    el.box_shadow(surface.chrome_shadow)
 }
 
 pub(crate) fn dialog_button_kit(k: &Kit, pad_x: f32) -> Kit {

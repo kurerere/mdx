@@ -144,29 +144,6 @@ fn load_scene_doc(s: &mut State) {
     s.next_tab_id = 2;
 }
 
-fn load_dual_pane_docs(s: &mut State) {
-    load_scene_doc(s);
-    let notes_md = concat!(
-        "# Architecture Notes\n\n",
-        "Side-by-side editing lets you compare two documents without leaving the window.\n\n",
-        "## Highlights\n\n",
-        "- Independent Preview and Source modes per pane\n",
-        "- Draggable split divider with minimum pane width clamping\n",
-        "- Flat tab strip with single-window session persistence\n\n",
-        "```rust\n",
-        "state.open_tab_to_side(tab_id);\n",
-        "state.swap_split_panes();\n",
-        "```\n",
-    )
-    .to_owned();
-    let mut secondary_doc = OpenDocument::file(notes_md, PathBuf::from("NOTES.md"));
-    secondary_doc.switch_to_source();
-    let secondary_id = s.next_tab_id;
-    s.next_tab_id += 1;
-    s.tabs.push(Tab::document(secondary_id, secondary_doc));
-    s.open_tab_to_side(secondary_id);
-}
-
 fn load_inline_scene_doc(s: &mut State, filename: &str, markdown: String) {
     s.tabs = vec![Tab::document(
         1,
@@ -176,26 +153,10 @@ fn load_inline_scene_doc(s: &mut State, filename: &str, markdown: String) {
     s.next_tab_id = 2;
 }
 
-fn open_scanned_current_dir(s: &mut State) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    s.open_folder(&cwd);
-    let _ = s.folder_tree.apply_scan_result(
-        cwd.clone(),
-        std::fs::canonicalize(&cwd).ok(),
-        s.folder_tree.scan_gen,
-        crate::folder_tree::scan_directory(&cwd, &[]).map_err(|e| e.to_string()),
-    );
-    Some(cwd)
-}
-
 fn setup_empty_recents_scene(s: &mut State, theme: Theme) {
     s.reset_to_empty();
     s.appearance.language = Language::En;
     s.appearance.theme = theme;
-    s.recent_folders = vec![
-        PathBuf::from("/workspace/mdx-docs"),
-        PathBuf::from("/workspace/engineering-specs"),
-    ];
     s.recent = vec![
         PathBuf::from("/workspace/mdx-docs/README.md"),
         PathBuf::from("/workspace/engineering-specs/architecture.md"),
@@ -350,30 +311,6 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
             load_scene_doc(s);
             s.appearance.theme = Theme::Dark;
         }),
-        ("split", |s| {
-            load_scene_doc(s);
-            s.appearance.theme = Theme::Light;
-            if let Some(doc) = s.active_document_mut() {
-                doc.switch_to_split();
-            }
-        }),
-        ("split-dark", |s| {
-            load_scene_doc(s);
-            s.appearance.theme = Theme::Dark;
-            if let Some(doc) = s.active_document_mut() {
-                doc.switch_to_split();
-            }
-        }),
-        ("dual-pane", |s| {
-            load_dual_pane_docs(s);
-            s.appearance.language = Language::En;
-            s.appearance.theme = Theme::Light;
-        }),
-        ("dual-pane-dark", |s| {
-            load_dual_pane_docs(s);
-            s.appearance.language = Language::En;
-            s.appearance.theme = Theme::Dark;
-        }),
         ("en", |s| {
             load_scene_doc(s);
             s.appearance.language = Language::En;
@@ -397,27 +334,13 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
         }),
         ("outline", |s| {
             load_scene_doc(s);
-            s.sidebar_mode = crate::folder_tree::SidebarMode::Outline;
             s.sidebar_open = true;
         }),
         ("command-palette-files", |s| {
             load_scene_doc(s);
             s.appearance.language = Language::En;
             s.appearance.theme = Theme::Light;
-            if let Ok(cwd) = std::env::current_dir() {
-                s.folder_tree.set_root(cwd.clone(), true);
-                let _ = s.folder_tree.apply_recursive_index_result(
-                    cwd.clone(),
-                    s.folder_tree.show_all_files,
-                    s.folder_tree.scan_gen,
-                    crate::folder_tree::scan_recursive_files(
-                        &cwd,
-                        s.folder_tree.show_all_files,
-                        crate::folder_tree::MAX_INDEXED_FILES,
-                    )
-                    .map_err(|e| e.to_string()),
-                );
-            }
+            s.recent = vec![PathBuf::from("README.md"), PathBuf::from("AGENTS.md")];
             s.command_palette = Some(crate::palette::CommandPaletteState::new(
                 crate::palette::CommandPaletteMode::Files,
             ));
@@ -431,78 +354,6 @@ pub(crate) fn app_scenes() -> &'static [SceneEntry] {
                 crate::palette::CommandPaletteMode::Commands,
             ));
             s.refresh_command_palette_cache();
-        }),
-        ("files-sidebar", |s| {
-            load_scene_doc(s);
-            let _ = open_scanned_current_dir(s);
-        }),
-        ("files-sidebar-context-menu", |s| {
-            load_scene_doc(s);
-            if open_scanned_current_dir(s).is_some()
-                && let Some(first_dir) = s
-                    .folder_tree
-                    .flat_rows
-                    .iter()
-                    .find(|r| matches!(r.kind, crate::folder_tree::FlatRowKind::Dir { .. }))
-            {
-                s.file_tree_context_menu = Some(crate::folder_tree::FileTreeContextMenuState {
-                    path: first_dir.path.clone(),
-                    is_dir: true,
-                    symlink_cycle: false,
-                    row_key: first_dir.key.clone(),
-                    x: 112.0,
-                    y: 126.0,
-                });
-            }
-        }),
-        ("files-sidebar-delete-confirm", |s| {
-            load_scene_doc(s);
-            if let Some(cwd) = open_scanned_current_dir(s) {
-                let target = cwd.join("README.md");
-                s.file_delete_confirm = Some(crate::folder_tree::FileDeleteConfirmState {
-                    path: target.clone(),
-                    is_dir: false,
-                    trigger_key: format!("tree-file-{}", target.display()),
-                    dirty_tab_names: vec!["README.md".to_owned()],
-                    permanent_fallback: false,
-                    fallback_reason: None,
-                });
-            }
-        }),
-        ("search-sidebar", |s| {
-            load_scene_doc(s);
-            s.appearance.language = Language::En;
-            if let Ok(cwd) = std::env::current_dir() {
-                s.open_folder(&cwd);
-                s.sidebar_mode = crate::folder_tree::SidebarMode::Search;
-                s.sidebar_open = true;
-                s.workspace_search.query = rune::TextEdit::new("Markdown");
-                s.dispatch_workspace_search_now();
-                // Wait briefly for the local repo scan to finish in the scene.
-                for _ in 0..200 {
-                    s.apply_completed_workspace_search();
-                    if !s.workspace_search.scanning {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        }),
-        ("files-recent-menu", |s| {
-            load_scene_doc(s);
-            s.appearance.language = Language::En;
-            s.appearance.theme = Theme::Light;
-            let _ = open_scanned_current_dir(s);
-            s.recent_folders = vec![
-                PathBuf::from("/workspace/mdx-docs"),
-                PathBuf::from("/workspace/design-system"),
-                PathBuf::from("/workspace/notes"),
-            ];
-            s.files_menu = Some(FilesMenuState {
-                kind: FilesMenuKind::RecentFolders,
-                x: 8.0,
-                y: 112.0,
-            });
         }),
         ("empty-recents", |s| {
             setup_empty_recents_scene(s, Theme::Light);
@@ -766,10 +617,6 @@ mod tests {
             vec![
                 "light",
                 "dark",
-                "split",
-                "split-dark",
-                "dual-pane",
-                "dual-pane-dark",
                 "en",
                 "settings",
                 "settings-en",
@@ -778,11 +625,6 @@ mod tests {
                 "outline",
                 "command-palette-files",
                 "command-palette-commands",
-                "files-sidebar",
-                "files-sidebar-context-menu",
-                "files-sidebar-delete-confirm",
-                "search-sidebar",
-                "files-recent-menu",
                 "empty-recents",
                 "empty-recents-dark",
                 "source",
@@ -825,7 +667,7 @@ mod tests {
                 "unsaved-confirm-sepia",
             ]
         );
-        assert_eq!(names.len(), 59);
+        assert_eq!(names.len(), 50);
     }
 
     #[test]
@@ -927,79 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_scan_scenes_match_expected_state() {
-        let cwd = std::env::current_dir().expect("cwd");
-
-        let sidebar = run_scene("files-sidebar");
-        assert_eq!(sidebar.folder_tree.root.as_deref(), Some(cwd.as_path()));
-        assert!(!sidebar.folder_tree.flat_rows.is_empty());
-        assert!(sidebar.sidebar_open);
-        assert!(sidebar.file_tree_context_menu.is_none());
-        assert!(sidebar.file_delete_confirm.is_none());
-        assert!(sidebar.files_menu.is_none());
-
-        let context = run_scene("files-sidebar-context-menu");
-        assert_eq!(context.folder_tree.root.as_deref(), Some(cwd.as_path()));
-        let first_dir = context
-            .folder_tree
-            .flat_rows
-            .iter()
-            .find(|r| matches!(r.kind, crate::folder_tree::FlatRowKind::Dir { .. }))
-            .expect("repo should contain at least one directory");
-        let menu = context
-            .file_tree_context_menu
-            .as_ref()
-            .expect("context menu should be populated");
-        assert_eq!(menu.path, first_dir.path);
-        assert!(menu.is_dir);
-        assert!(!menu.symlink_cycle);
-        assert_eq!(menu.row_key, first_dir.key);
-        assert_eq!(menu.x, 112.0);
-        assert_eq!(menu.y, 126.0);
-
-        let delete = run_scene("files-sidebar-delete-confirm");
-        assert_eq!(delete.folder_tree.root.as_deref(), Some(cwd.as_path()));
-        let expected_target = cwd.join("README.md");
-        let confirm = delete
-            .file_delete_confirm
-            .as_ref()
-            .expect("delete confirm should be populated");
-        assert_eq!(confirm.path, expected_target);
-        assert!(!confirm.is_dir);
-        assert_eq!(
-            confirm.trigger_key,
-            format!("tree-file-{}", expected_target.display())
-        );
-        assert_eq!(confirm.dirty_tab_names, vec!["README.md".to_owned()]);
-        assert!(!confirm.permanent_fallback);
-        assert_eq!(confirm.fallback_reason, None);
-
-        let recent_menu = run_scene("files-recent-menu");
-        assert_eq!(recent_menu.appearance.language, Language::En);
-        assert_eq!(recent_menu.appearance.theme, Theme::Light);
-        assert_eq!(recent_menu.folder_tree.root.as_deref(), Some(cwd.as_path()));
-        assert_eq!(
-            recent_menu.recent_folders,
-            vec![
-                PathBuf::from("/workspace/mdx-docs"),
-                PathBuf::from("/workspace/design-system"),
-                PathBuf::from("/workspace/notes"),
-            ]
-        );
-        let files_menu = recent_menu
-            .files_menu
-            .expect("files_menu should be populated");
-        assert_eq!(files_menu.kind, FilesMenuKind::RecentFolders);
-        assert_eq!(files_menu.x, 8.0);
-        assert_eq!(files_menu.y, 112.0);
-    }
-
-    #[test]
     fn empty_recents_scenes_match_expected_state() {
-        let expected_folders = vec![
-            PathBuf::from("/workspace/mdx-docs"),
-            PathBuf::from("/workspace/engineering-specs"),
-        ];
         let expected_recent = vec![
             PathBuf::from("/workspace/mdx-docs/README.md"),
             PathBuf::from("/workspace/engineering-specs/architecture.md"),
@@ -1013,7 +783,6 @@ mod tests {
             assert!(state.active_document().is_none());
             assert_eq!(state.appearance.language, Language::En);
             assert_eq!(state.appearance.theme, expected_theme);
-            assert_eq!(state.recent_folders, expected_folders);
             assert_eq!(state.recent, expected_recent);
         }
     }

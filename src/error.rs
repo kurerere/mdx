@@ -3,7 +3,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::export::{ExportError, ExportFormat};
-use crate::folder_tree::FileTreeOpKind;
 
 pub(crate) const MAX_ERROR_QUEUE: usize = 3;
 
@@ -35,16 +34,6 @@ pub enum AppError {
         detail: String,
         tab_id: u64,
     },
-    CreateFile {
-        dir: PathBuf,
-        kind: ErrorKind,
-        detail: String,
-    },
-    OpenFolder {
-        path: PathBuf,
-        kind: ErrorKind,
-        detail: String,
-    },
     DropImageRequiresOpenDoc,
     DropMixedImagesSkipped,
     PasteImageTargetGone {
@@ -60,12 +49,6 @@ pub enum AppError {
     AutoSaveConflict {
         path: PathBuf,
         tab_id: u64,
-    },
-    FileTreeOp {
-        op: FileTreeOpKind,
-        path: PathBuf,
-        kind: ErrorKind,
-        detail: String,
     },
 }
 
@@ -90,14 +73,6 @@ enum ErrorDedupKey {
         kind: ErrorKind,
         tab_id: u64,
     },
-    CreateFile {
-        dir: PathBuf,
-        kind: ErrorKind,
-    },
-    OpenFolder {
-        path: PathBuf,
-        kind: ErrorKind,
-    },
     DropImageRequiresOpenDoc,
     DropMixedImagesSkipped,
     PasteImageTargetGone {
@@ -111,11 +86,6 @@ enum ErrorDedupKey {
     AutoSaveConflict {
         path: PathBuf,
         tab_id: u64,
-    },
-    FileTreeOp {
-        op: FileTreeOpKind,
-        path: PathBuf,
-        kind: ErrorKind,
     },
 }
 
@@ -166,22 +136,6 @@ impl AppError {
         }
     }
 
-    pub fn create_file(dir: PathBuf, err: &std::io::Error) -> Self {
-        Self::CreateFile {
-            dir,
-            kind: err.kind(),
-            detail: err.to_string(),
-        }
-    }
-
-    pub fn open_folder(path: PathBuf, err: &std::io::Error) -> Self {
-        Self::OpenFolder {
-            path,
-            kind: err.kind(),
-            detail: err.to_string(),
-        }
-    }
-
     pub(crate) fn export_document(
         path: PathBuf,
         format: ExportFormat,
@@ -202,30 +156,13 @@ impl AppError {
         Self::AutoSaveConflict { path, tab_id }
     }
 
-    pub fn file_tree_op(
-        op: FileTreeOpKind,
-        path: PathBuf,
-        kind: ErrorKind,
-        detail: impl Into<String>,
-    ) -> Self {
-        Self::FileTreeOp {
-            op,
-            path,
-            kind,
-            detail: detail.into(),
-        }
-    }
-
     pub fn detail(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::ReadFile { detail, .. }
             | Self::SaveFile { detail, .. }
             | Self::OpenDialog { detail }
             | Self::SaveDialog { detail, .. }
-            | Self::SaveClipboardImage { detail, .. }
-            | Self::CreateFile { detail, .. }
-            | Self::FileTreeOp { detail, .. }
-            | Self::OpenFolder { detail, .. } => {
+            | Self::SaveClipboardImage { detail, .. } => {
                 let trimmed = detail.trim();
                 (!trimmed.is_empty()).then_some(Cow::Borrowed(trimmed))
             }
@@ -258,7 +195,6 @@ impl AppError {
                 | Self::SaveFile { .. }
                 | Self::OpenDialog { .. }
                 | Self::SaveDialog { .. }
-                | Self::CreateFile { .. }
                 | Self::ExportDocument { .. }
         )
     }
@@ -280,13 +216,10 @@ impl AppError {
             Self::ReadFile { .. }
             | Self::OpenDialog { .. }
             | Self::SaveDialog { .. }
-            | Self::CreateFile { .. }
-            | Self::OpenFolder { .. }
             | Self::DropImageRequiresOpenDoc
             | Self::DropMixedImagesSkipped
             | Self::PasteImageTargetGone { .. }
-            | Self::ExportDocument { .. }
-            | Self::FileTreeOp { .. } => None,
+            | Self::ExportDocument { .. } => None,
         }
     }
 
@@ -325,14 +258,6 @@ impl AppError {
                 kind: *kind,
                 tab_id: *tab_id,
             },
-            Self::CreateFile { dir, kind, .. } => ErrorDedupKey::CreateFile {
-                dir: dir.clone(),
-                kind: *kind,
-            },
-            Self::OpenFolder { path, kind, .. } => ErrorDedupKey::OpenFolder {
-                path: path.clone(),
-                kind: *kind,
-            },
             Self::DropImageRequiresOpenDoc => ErrorDedupKey::DropImageRequiresOpenDoc,
             Self::DropMixedImagesSkipped => ErrorDedupKey::DropMixedImagesSkipped,
             Self::PasteImageTargetGone { tab_id } => {
@@ -351,11 +276,6 @@ impl AppError {
             Self::AutoSaveConflict { path, tab_id } => ErrorDedupKey::AutoSaveConflict {
                 path: path.clone(),
                 tab_id: *tab_id,
-            },
-            Self::FileTreeOp { op, path, kind, .. } => ErrorDedupKey::FileTreeOp {
-                op: *op,
-                path: path.clone(),
-                kind: *kind,
             },
         }
     }
@@ -468,20 +388,6 @@ impl ErrorQueue {
     pub fn clear_open_dialog(&mut self) {
         self.items
             .retain(|item| !matches!(item.error, AppError::OpenDialog { .. }));
-    }
-
-    pub fn clear_create_file(&mut self, dir: &Path) {
-        self.items.retain(|item| match &item.error {
-            AppError::CreateFile { dir: err_dir, .. } => err_dir != dir,
-            _ => true,
-        });
-    }
-
-    pub fn clear_open_folder(&mut self, path: &Path) {
-        self.items.retain(|item| match &item.error {
-            AppError::OpenFolder { path: err_path, .. } => err_path != path,
-            _ => true,
-        });
     }
 
     pub fn is_empty(&self) -> bool {

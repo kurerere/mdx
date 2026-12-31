@@ -3454,7 +3454,7 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
 
     let t = strings(lang);
     let c = &k.c;
-    let hairline = crate::ui::control_border(k);
+    let surface = crate::ui::surface::surface_tokens(k);
 
     let mut enabled_keys: Vec<&'static str> = Vec::with_capacity(6);
     enabled_keys.push("table-add-row");
@@ -3619,7 +3619,12 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
             copied,
             t.copied,
         ))
-        .child(el().w(1.0).h(14.0).fill(hairline).a11y_hidden())
+        .child(
+            el().w(1.0)
+                .h(14.0)
+                .fill(surface.subtle_divider)
+                .a11y_hidden(),
+        )
         .child(
             text(t.table_exit_hint)
                 .key("table-exit-hint")
@@ -3628,12 +3633,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                 .px(4.0),
         );
 
-    let card = row()
-        .radius(8.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
-        .child(bar);
-    let anchored = k.elevate(card, &k.elevation.overlay).anchored_fit(
+    let card = row().radius(8.0).fill(surface.card).child(bar);
+    let anchored = crate::ui::surface::apply_floating_shadows(card, surface).anchored_fit(
         format!("rich-table-{block_id}"),
         Side::Top,
         Align::End,

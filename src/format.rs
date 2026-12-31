@@ -33,8 +33,6 @@ pub(crate) enum InlineFormat {
 struct CachedLinkOpen {
     raw_url: String,
     active_doc_path: Option<PathBuf>,
-    workspace_root: Option<PathBuf>,
-    link_index_rev: u64,
     error: Option<crate::document::LinkTargetError>,
 }
 
@@ -45,18 +43,16 @@ pub(crate) struct LinkPopoverState {
     pub(crate) range: Range<usize>,
     pub(crate) url_edit: TextEdit,
     pub(crate) has_existing_link: bool,
-    pub(crate) is_wikilink: bool,
     cached_can_open: RefCell<Option<CachedLinkOpen>>,
 }
 
 impl LinkPopoverState {
-    pub(crate) fn new_with_wikilink(
+    pub(crate) fn new(
         block_id: u64,
         table_cell: Option<(usize, usize)>,
         range: Range<usize>,
         url_edit: TextEdit,
         has_existing_link: bool,
-        is_wikilink: bool,
     ) -> Self {
         Self {
             block_id,
@@ -64,58 +60,29 @@ impl LinkPopoverState {
             range,
             url_edit,
             has_existing_link,
-            is_wikilink,
             cached_can_open: RefCell::new(None),
         }
     }
 
     pub(crate) fn effective_url(&self) -> String {
-        let trimmed = self.url_edit.text.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        if let Some(inner) = trimmed
-            .strip_prefix("[[")
-            .and_then(|s| s.strip_suffix("]]"))
-        {
-            return crate::rich_md::encode_wikilink_url(inner.trim());
-        }
-        if self.is_wikilink && !crate::wikilink::has_uri_scheme(trimmed) {
-            return crate::rich_md::encode_wikilink_url(trimmed);
-        }
-        trimmed.to_owned()
+        self.url_edit.text.trim().to_owned()
     }
 
-    pub(crate) fn link_error_in_workspace(
+    pub(crate) fn link_error(
         &self,
         active_doc_path: Option<&Path>,
-        workspace_root: Option<&Path>,
-        workspace_root_canonical: Option<&Path>,
-        workspace_notes: &[crate::wikilink::WorkspaceNote],
-        link_index_rev: u64,
     ) -> Option<crate::document::LinkTargetError> {
         let effective = self.effective_url();
         if let Some(cached) = self.cached_can_open.borrow().as_ref()
             && cached.raw_url == effective
             && cached.active_doc_path.as_deref() == active_doc_path
-            && cached.workspace_root.as_deref() == workspace_root
-            && cached.link_index_rev == link_index_rev
         {
             return cached.error.clone();
         }
-        let error = crate::document::resolve_link_target_in_workspace_result(
-            &effective,
-            active_doc_path,
-            workspace_root,
-            workspace_root_canonical,
-            workspace_notes,
-        )
-        .err();
+        let error = crate::document::resolve_link_target_result(&effective, active_doc_path).err();
         *self.cached_can_open.borrow_mut() = Some(CachedLinkOpen {
             raw_url: effective,
             active_doc_path: active_doc_path.map(Path::to_path_buf),
-            workspace_root: workspace_root.map(Path::to_path_buf),
-            link_index_rev,
             error: error.clone(),
         });
         error
@@ -1856,7 +1823,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
     let mut link_hint_visible = false;
 
     if let Some(lp) = &doc.link_popover {
-        let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
+        let input_bg = surface.recessed;
         let url_field = crate::ui::scaled_row_height(
             text_input(&lp.url_edit, k.ty.ui_compact)
                 .single_line()
@@ -1930,13 +1897,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             },
         );
 
-        let link_error = lp.link_error_in_workspace(
-            doc.path(),
-            s.folder_tree.root.as_deref(),
-            s.folder_tree.root_canonical.as_deref(),
-            &s.folder_tree.link_index.notes,
-            s.folder_tree.link_index.rev,
-        );
+        let link_error = lp.link_error(doc.path());
         let can_open = link_error.is_none();
         let mut open_row = crate::ui::scaled_row_height(row().key("link-open"), k, 26.0, 3.0)
             .px(8.0)

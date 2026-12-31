@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pulldown_cmark::{
-    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd, html,
-};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Parser, Tag, TagEnd, html};
 
 use crate::app::{State, file_name};
 use crate::doc_store::FingerprintSnapshot;
@@ -941,7 +939,6 @@ fn sanitize_image_dest_url(raw_url: &str, policy: ImageUrlPolicy<'_>) -> Option<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkEndAction {
     CloseLink,
-    CloseWikiSpan,
     Drop,
 }
 
@@ -957,32 +954,6 @@ fn sanitize_export_events<'a>(
         match event {
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 out.push(Event::Text(raw));
-            }
-            Event::Start(Tag::Link {
-                link_type: LinkType::WikiLink { .. },
-                dest_url,
-                title,
-                id,
-            }) => {
-                let (target, heading) = crate::wikilink::split_target_and_heading(&dest_url);
-                if target.is_empty()
-                    && let Some(heading) = heading
-                {
-                    let href = format!("#{}", slugify_heading(heading));
-                    link_stack.push(LinkEndAction::CloseLink);
-                    out.push(Event::Start(Tag::Link {
-                        link_type: LinkType::Inline,
-                        dest_url: CowStr::from(href),
-                        title,
-                        id,
-                    }));
-                } else {
-                    let target_attr = escape_html(dest_url.trim());
-                    link_stack.push(LinkEndAction::CloseWikiSpan);
-                    out.push(Event::InlineHtml(CowStr::from(format!(
-                        "<span class=\"mdx-wikilink\" data-wikilink-target=\"{target_attr}\">"
-                    ))));
-                }
             }
             Event::Start(Tag::Link {
                 link_type,
@@ -1004,9 +975,6 @@ fn sanitize_export_events<'a>(
             }
             Event::End(TagEnd::Link) => match link_stack.pop().unwrap_or(LinkEndAction::Drop) {
                 LinkEndAction::CloseLink => out.push(Event::End(TagEnd::Link)),
-                LinkEndAction::CloseWikiSpan => {
-                    out.push(Event::InlineHtml(CowStr::from("</span>")));
-                }
                 LinkEndAction::Drop => {}
             },
             Event::Start(Tag::Image {
@@ -2187,15 +2155,6 @@ fn build_export_css(options: &HtmlExportOptions) -> String {
     }}
     .mdx-prose del {{
       color: var(--mdx-fg-muted);
-    }}
-    .mdx-prose .mdx-wikilink {{
-      display: inline;
-      padding: 1px 6px;
-      border-radius: 5px;
-      background: var(--mdx-soft-fill);
-      border: 1px solid var(--mdx-border);
-      color: var(--mdx-fg);
-      font-size: 0.94em;
     }}
     .mdx-prose .mdx-mermaid {{
       margin: 16px 0 22px;
@@ -4309,11 +4268,10 @@ mod tests {
     }
 
     #[test]
-    fn render_markdown_to_html_document_renders_mathml_mermaid_svg_and_wikilinks() {
+    fn render_markdown_to_html_document_renders_mathml_and_mermaid_svg() {
         let md = concat!(
             "# Architecture Overview\n\n",
-            "Inline energy $E = mc^2$ and jump to [[#Architecture Overview]] or [[#Architecture Overview|Overview]].\n\n",
-            "See also [[Design Notes]] and [[Design Notes|the design doc]].\n\n",
+            "Inline energy $E = mc^2$ and jump to [Overview](#architecture-overview).\n\n",
             "$$\\frac{a + b}{c} = \\sqrt{x_1^2 + y_1^2}$$\n\n",
             "```mermaid\n",
             "flowchart LR\n",
@@ -4325,12 +4283,10 @@ mod tests {
         let rendered = render_markdown_to_html_document(md, &opts);
         let html = &rendered.html;
 
-        // Strict offline CSP preserved.
         assert!(html.contains(EXPORT_HTML_CSP));
         assert!(!html.contains("<script>alert('xss')</script>"));
         assert!(html.contains("&lt;script&gt;alert('xss')&lt;/script&gt;"));
 
-        // Inline and display math serialized as MathML.
         assert!(html.contains("<span class=\"mdx-math-inline\"><math>"));
         assert!(html.contains(
             "<div class=\"mdx-math-block\" tabindex=\"0\" role=\"region\" aria-label=\"Math equation\"><math display=\"block\">"
@@ -4339,7 +4295,6 @@ mod tests {
         assert!(html.contains("<msqrt>"));
         assert!(html.contains("<msubsup>"));
 
-        // Mermaid flowchart rendered as inline SVG inside an accessible figure.
         assert!(html.contains(
             "<figure class=\"mdx-mermaid\" tabindex=\"0\" role=\"region\" aria-label=\""
         ));
@@ -4347,16 +4302,7 @@ mod tests {
         assert!(html.contains("role=\"img\"><title>Mermaid flowchart</title>"));
         assert!(html.contains("</svg>"));
 
-        // Same-document wikilinks resolve to heading anchors; cross-note wikilinks render as spans.
-        assert!(html.contains("<a href=\"#architecture-overview\">#Architecture Overview</a>"));
         assert!(html.contains("<a href=\"#architecture-overview\">Overview</a>"));
-        assert!(html.contains(
-            "<span class=\"mdx-wikilink\" data-wikilink-target=\"Design Notes\">Design Notes</span>"
-        ));
-        assert!(
-            html.contains("<span class=\"mdx-wikilink\" data-wikilink-target=\"Design Notes\">the design doc</span>")
-        );
-        assert!(!html.contains("href=\"Design Notes\""));
     }
 
     #[test]
@@ -4389,17 +4335,12 @@ mod tests {
     }
 
     #[test]
-    fn render_markdown_to_html_fragment_renders_mathml_and_wikilinks() {
-        let frag = render_markdown_to_html_fragment(
-            "Area $A = \\pi r^2$, see [[#Summary|Summary]] and [[Other Note]].",
-        );
+    fn render_markdown_to_html_fragment_renders_mathml() {
+        let frag =
+            render_markdown_to_html_fragment("Area $A = \\pi r^2$, see [Summary](#summary).");
         assert!(frag.contains("<span class=\"mdx-math-inline\"><math>"));
         assert!(frag.contains("<msup>"));
         assert!(frag.contains("<a href=\"#summary\">Summary</a>"));
-        assert!(frag.contains(
-            "<span class=\"mdx-wikilink\" data-wikilink-target=\"Other Note\">Other Note</span>"
-        ));
-        assert!(!frag.contains("href=\"Other Note\""));
     }
 
     #[test]

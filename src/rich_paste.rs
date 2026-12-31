@@ -1537,7 +1537,6 @@ mod tests {
             "hello [link](https://example.com) world",
             "autolink <https://example.com> here",
             "email <user@example.com> here",
-            "wikilink [[Target Page]] here",
             "bare url https://example.com/path?a=1&b=2",
             "bare email user@example.com",
             "image ![alt](https://example.com/a.png) only",
@@ -1568,7 +1567,6 @@ mod tests {
         assert!(looks_like_markdown("# Heading"));
         assert!(looks_like_markdown("a\r\n---\r\nb"));
         assert!(looks_like_markdown("![alt](img.png)"));
-        assert!(looks_like_markdown("see [[WikiPage]]"));
         assert!(looks_like_markdown("visit <https://example.com>"));
         assert!(!looks_like_markdown("Just plain text\r\nwith two lines."));
         assert!(!looks_like_markdown(

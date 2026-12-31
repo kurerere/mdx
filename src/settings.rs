@@ -21,12 +21,10 @@ use rune_kit::{
 
 use crate::State;
 use crate::default_editor::{DefaultEditorError, DefaultEditorStatus};
-use crate::folder_tree::SidebarMode;
 use crate::i18n::{
     Language, default_editor_error_message, shortcut_clear_label, shortcut_conflict_message,
-    shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_instructions,
-    shortcut_invalid_key_message, shortcut_recording_label, shortcut_reset_label, strings,
-    theme_preset_name,
+    shortcut_conflict_replace_label, shortcut_conflict_swap_label, shortcut_invalid_key_message,
+    shortcut_recording_label, shortcut_reset_label, strings, theme_preset_name,
 };
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::ui::{subtle_horizontal_rule, subtle_vertical_rule, surface};
@@ -243,8 +241,8 @@ impl ThemePreset {
                     text_muted: hex_color("#52565e"),
                     text_faint: hex_color("#5f646d"),
                     text_accent: hex_color("#175cc0"),
-                    border_base: hex_color("#757a82"),
-                    border_muted: text_base.alpha(0.56),
+                    border_base: text_base.alpha(0.12),
+                    border_muted: text_base.alpha(0.09),
                     border_focus: hex_color("#175cc0"),
                     icon_faint: hex_color("#696e77"),
                     danger_fg: hex_color("#b42318"),
@@ -264,8 +262,8 @@ impl ThemePreset {
                     text_muted: hex_color("#b2b6bd"),
                     text_faint: hex_color("#9ca1aa"),
                     text_accent: hex_color("#6cb0ff"),
-                    border_base: hex_color("#7d818a"),
-                    border_muted: text_base.alpha(0.52),
+                    border_base: text_base.alpha(0.15),
+                    border_muted: text_base.alpha(0.11),
                     border_focus: hex_color("#6cb0ff"),
                     icon_faint: hex_color("#8c919a"),
                     danger_fg: hex_color("#ff8b85"),
@@ -285,8 +283,8 @@ impl ThemePreset {
                     text_muted: hex_color("#544230"),
                     text_faint: hex_color("#63503d"),
                     text_accent: hex_color("#8e4312"),
-                    border_base: hex_color("#7a6854"),
-                    border_muted: text_base.alpha(0.60),
+                    border_base: text_base.alpha(0.14),
+                    border_muted: text_base.alpha(0.11),
                     border_focus: hex_color("#8e4312"),
                     icon_faint: hex_color("#73614d"),
                     danger_fg: hex_color("#9e221b"),
@@ -306,8 +304,8 @@ impl ThemePreset {
                     text_muted: hex_color("#cfd7e3"),
                     text_faint: hex_color("#b8c2d2"),
                     text_accent: hex_color("#98cedc"),
-                    border_base: hex_color("#9aa5b8"),
-                    border_muted: text_base.alpha(0.60),
+                    border_base: text_base.alpha(0.16),
+                    border_muted: text_base.alpha(0.12),
                     border_focus: hex_color("#98cedc"),
                     icon_faint: hex_color("#a4afc2"),
                     danger_fg: hex_color("#ffa6a8"),
@@ -327,8 +325,8 @@ impl ThemePreset {
                     text_muted: hex_color("#43565d"),
                     text_faint: hex_color("#4f6269"),
                     text_accent: hex_color("#146296"),
-                    border_base: hex_color("#6d7b7f"),
-                    border_muted: text_base.alpha(0.64),
+                    border_base: text_base.alpha(0.14),
+                    border_muted: text_base.alpha(0.11),
                     border_focus: hex_color("#146296"),
                     icon_faint: hex_color("#65757a"),
                     danger_fg: hex_color("#a31f24"),
@@ -348,8 +346,8 @@ impl ThemePreset {
                     text_muted: hex_color("#b2c5c8"),
                     text_faint: hex_color("#9db3b7"),
                     text_accent: hex_color("#67b8f0"),
-                    border_base: hex_color("#7f979c"),
-                    border_muted: text_base.alpha(0.58),
+                    border_base: text_base.alpha(0.16),
+                    border_muted: text_base.alpha(0.13),
                     border_focus: hex_color("#67b8f0"),
                     icon_faint: hex_color("#8aa1a6"),
                     danger_fg: hex_color("#ff958e"),
@@ -848,10 +846,6 @@ pub fn sanitize_auto_save_interval_secs(secs: u64) -> u64 {
     }
 }
 
-pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
-pub const SPLIT_RATIO_MIN: f32 = 0.15;
-pub const SPLIT_RATIO_MAX: f32 = 0.85;
-
 pub const DEFAULT_ATTACHMENT_SUBFOLDER: &str = "assets";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,14 +917,6 @@ pub fn sanitize_attachment_subfolder(raw: &str) -> String {
     }
 }
 
-pub fn sanitize_split_ratio(ratio: f32) -> f32 {
-    if !ratio.is_finite() {
-        SPLIT_RATIO_DEFAULT
-    } else {
-        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedConfig {
@@ -948,23 +934,16 @@ pub struct PersistedConfig {
     pub typewriter_mode: bool,
     pub shortcuts: ShortcutConfig,
     pub outline_width: f32,
-    pub split_ratio: f32,
-    pub sidebar_mode: SidebarMode,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
     pub last_seen_version: Option<String>,
     pub pending_changelog: Option<crate::updater::PendingChangelog>,
     pub recent: Vec<PathBuf>,
-    pub recent_folders: Vec<PathBuf>,
     pub auto_save_enabled: bool,
     pub auto_save_interval_secs: u64,
     pub restore_session_on_startup: bool,
     pub auto_pair_enabled: bool,
-    pub spellcheck_enabled: bool,
-    pub spellcheck_language: String,
-    pub custom_dictionary_words: Vec<String>,
-    pub auto_update_links_on_rename: bool,
     pub attachment_folder_mode: AttachmentFolderMode,
     pub attachment_subfolder: String,
     pub attachment_custom_folder: Option<PathBuf>,
@@ -988,23 +967,16 @@ impl Default for PersistedConfig {
             typewriter_mode: false,
             shortcuts: ShortcutConfig::default(),
             outline_width: 236.0,
-            split_ratio: SPLIT_RATIO_DEFAULT,
-            sidebar_mode: SidebarMode::default(),
             window_width: None,
             window_height: None,
             window_maximized: false,
             last_seen_version: None,
             pending_changelog: None,
             recent: Vec::new(),
-            recent_folders: Vec::new(),
             auto_save_enabled: false,
             auto_save_interval_secs: AUTO_SAVE_INTERVAL_DEFAULT_SECS,
             restore_session_on_startup: true,
             auto_pair_enabled: true,
-            spellcheck_enabled: true,
-            spellcheck_language: crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE.to_owned(),
-            custom_dictionary_words: Vec::new(),
-            auto_update_links_on_rename: true,
             attachment_folder_mode: AttachmentFolderMode::default(),
             attachment_subfolder: DEFAULT_ATTACHMENT_SUBFOLDER.to_owned(),
             attachment_custom_folder: None,
@@ -1338,7 +1310,6 @@ pub struct SettingsDialogState {
     pub default_editor: DefaultEditorUiState,
     pub recording_shortcut: Option<ShortcutAction>,
     pub shortcut_error: Option<ShortcutRecordingError>,
-    pub custom_dict_input: TextEdit,
     pub attachment_subfolder_edit: TextEdit,
     pub attachment_subfolder_notice: Option<String>,
 }
@@ -1352,7 +1323,6 @@ impl Default for SettingsDialogState {
             default_editor: DefaultEditorUiState::default(),
             recording_shortcut: None,
             shortcut_error: None,
-            custom_dict_input: TextEdit::default(),
             attachment_subfolder_edit: TextEdit::new(DEFAULT_ATTACHMENT_SUBFOLDER),
             attachment_subfolder_notice: None,
         }
@@ -2354,24 +2324,14 @@ pub fn settings_dialog(
                 })
                 .build(&btn_kit)
                 .key("export-css-clear");
-            let export_css_path_display = s
-                .appearance
-                .export_css_path
-                .as_ref()
-                .map(|p| p.display().to_string());
-            let export_css_readout = match export_css_path_display {
-                Some(path_text) => text(path_text)
+            let export_css_readout = s.appearance.export_css_path.as_ref().map(|p| {
+                text(p.display().to_string())
                     .key("export-css-path")
                     .font(k.ty.ui_compact)
                     .color(k.c.text_muted)
-                    .wrap()
-                    .w_full(),
-                None => text(t.export_css_none)
-                    .key("export-css-path")
-                    .font(k.ty.ui_compact)
-                    .color(k.c.text_faint)
-                    .w_full(),
-            };
+                    .truncate()
+                    .w_full()
+            });
 
             let mut font_section = col().w_full().gap(12.0);
             if !system_fonts_loaded() {
@@ -2513,11 +2473,30 @@ pub fn settings_dialog(
                 typewriter_mode_enabled,
             );
 
+            let mut export_css_col = col().key("setting-export-css").w_full().gap(6.0).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(16.0)
+                    .child(text(t.export_css).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(8.0)
+                            .child(export_css_choose_btn)
+                            .child(export_css_clear_btn),
+                    ),
+            );
+            if let Some(readout) = export_css_readout {
+                export_css_col = export_css_col.child(readout);
+            }
+
             col()
                 .w_full()
                 .px(content_px)
                 .py(18.0)
-                .gap(14.0)
+                .gap(16.0)
                 .child(text(t.appearance).font(heading_style).color(k.c.text_base))
                 .child(
                     col()
@@ -2536,94 +2515,79 @@ pub fn settings_dialog(
                         .child(theme_cards),
                 )
                 .child(subtle_horizontal_rule(k))
-                .child(settings_row(
-                    "setting-text-scale",
-                    is_narrow,
-                    text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base),
-                    row()
-                        .flex_wrap()
-                        .center_y()
-                        .gap(6.0)
-                        .child(zoom_out_btn)
-                        .child(scale_readout)
-                        .child(zoom_in_btn)
-                        .child(zoom_reset_btn),
-                ))
-                .child(subtle_horizontal_rule(k))
-                .child(settings_row(
-                    "setting-language",
-                    is_narrow,
-                    text(t.language).font(k.ty.ui_medium).color(k.c.text_base),
-                    row()
-                        .flex_wrap()
-                        .center_y()
-                        .gap(8.0)
-                        .child(lang_zh)
-                        .child(lang_en),
-                ))
-                .child(subtle_horizontal_rule(k))
-                .child(font_section)
-                .child(subtle_horizontal_rule(k))
-                .child(settings_row(
-                    "setting-prose-width",
-                    is_narrow,
-                    text(t.prose_width)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                    prose_width_buttons,
-                ))
-                .child(settings_row(
-                    "setting-line-height",
-                    is_narrow,
-                    text(t.line_height)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                    row()
-                        .flex_wrap()
-                        .center_y()
-                        .gap(6.0)
-                        .child(lh_down_btn)
-                        .child(lh_readout)
-                        .child(lh_up_btn)
-                        .child(lh_reset_btn),
-                ))
-                .child(subtle_horizontal_rule(k))
-                .child(settings_row(
-                    "setting-focus-mode",
-                    is_narrow,
-                    text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base),
-                    focus_mode_toggle,
-                ))
-                .child(settings_row(
-                    "setting-typewriter-mode",
-                    is_narrow,
-                    text(t.typewriter_mode)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                    typewriter_mode_toggle,
-                ))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(settings_row(
+                            "setting-language",
+                            is_narrow,
+                            text(t.language).font(k.ty.ui_medium).color(k.c.text_base),
+                            row()
+                                .flex_wrap()
+                                .center_y()
+                                .gap(8.0)
+                                .child(lang_zh)
+                                .child(lang_en),
+                        ))
+                        .child(settings_row(
+                            "setting-text-scale",
+                            is_narrow,
+                            text(t.text_size).font(k.ty.ui_medium).color(k.c.text_base),
+                            row()
+                                .flex_wrap()
+                                .center_y()
+                                .gap(6.0)
+                                .child(zoom_out_btn)
+                                .child(scale_readout)
+                                .child(zoom_in_btn)
+                                .child(zoom_reset_btn),
+                        ))
+                        .child(font_section)
+                        .child(settings_row(
+                            "setting-prose-width",
+                            is_narrow,
+                            text(t.prose_width)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            prose_width_buttons,
+                        ))
+                        .child(settings_row(
+                            "setting-line-height",
+                            is_narrow,
+                            text(t.line_height)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            row()
+                                .flex_wrap()
+                                .center_y()
+                                .gap(6.0)
+                                .child(lh_down_btn)
+                                .child(lh_readout)
+                                .child(lh_up_btn)
+                                .child(lh_reset_btn),
+                        )),
+                )
                 .child(subtle_horizontal_rule(k))
                 .child(
                     col()
-                        .key("setting-export-css")
                         .w_full()
-                        .gap(6.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(16.0)
-                                .child(text(t.export_css).font(k.ty.ui_medium).color(k.c.text_base))
-                                .child(
-                                    row()
-                                        .center_y()
-                                        .gap(8.0)
-                                        .child(export_css_choose_btn)
-                                        .child(export_css_clear_btn),
-                                ),
-                        )
-                        .child(export_css_readout),
+                        .gap(12.0)
+                        .child(settings_row(
+                            "setting-focus-mode",
+                            is_narrow,
+                            text(t.focus_mode).font(k.ty.ui_medium).color(k.c.text_base),
+                            focus_mode_toggle,
+                        ))
+                        .child(settings_row(
+                            "setting-typewriter-mode",
+                            is_narrow,
+                            text(t.typewriter_mode)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            typewriter_mode_toggle,
+                        ))
+                        .child(export_css_col),
                 )
         }
         SettingsSection::General => {
@@ -2820,214 +2784,6 @@ pub fn settings_dialog(
                 auto_pair,
             );
 
-            let spellcheck_enabled = s.spellcheck_enabled;
-            let spellcheck_toggle = crate::ui::with_pressed_state(
-                if spellcheck_enabled {
-                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
-                } else {
-                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
-                }
-                .on_press(|s: &mut State| {
-                    s.set_spellcheck_enabled(!s.spellcheck_enabled);
-                })
-                .build(&btn_kit)
-                .key("spellcheck-toggle")
-                .label(t.spellcheck),
-                spellcheck_enabled,
-            );
-
-            let available_langs =
-                crate::spellcheck::discover_available_languages(s.config_path.as_deref());
-            let mut lang_buttons = row().w_full().flex_wrap().gap(6.0);
-            for dict_lang in available_langs {
-                let selected = s.spellcheck_language == dict_lang;
-                let lang_for_press = dict_lang.clone();
-                let btn_key = format!("spellcheck-lang-{dict_lang}");
-                let btn = crate::ui::with_pressed_state(
-                    compact_choice_button(dict_lang, selected, &btn_kit, surface)
-                        .disabled(!spellcheck_enabled)
-                        .on_press(move |s: &mut State| {
-                            s.set_spellcheck_language(&lang_for_press);
-                        })
-                        .build(&btn_kit)
-                        .key(btn_key),
-                    selected,
-                );
-                lang_buttons = lang_buttons.child(btn);
-            }
-
-            let custom_input_field = text_input(&dialog.custom_dict_input, k.ty.ui)
-                .key("custom-dict-input")
-                .label(t.spellcheck_custom_dictionary)
-                .placeholder(t.spellcheck_custom_word_placeholder, k.c.text_faint)
-                .color(k.c.text_base)
-                .caret(k.c.text_base, k.selection())
-                .w_full()
-                .on_edit(|s: &mut State| {
-                    &mut s
-                        .settings
-                        .as_mut()
-                        .expect("settings dialog open")
-                        .custom_dict_input
-                })
-                .on_focus_change(|s: &mut State, focused, _| {
-                    if let Some(d) = &mut s.settings {
-                        d.custom_dict_input.focused = focused;
-                    }
-                })
-                .on_input_key(|s: &mut State, ev, _| {
-                    if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
-                        s.submit_settings_custom_dictionary_word();
-                        return true;
-                    }
-                    false
-                });
-            let mut custom_input_box = el()
-                .grow(1.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(surface.recessed)
-                .child(custom_input_field);
-            if dialog.custom_dict_input.focused {
-                custom_input_box = custom_input_box.border(1.5, k.c.border_focus);
-            }
-            let can_add_custom =
-                crate::spellcheck::normalize_custom_word(&dialog.custom_dict_input.text).is_some();
-            let add_custom_btn =
-                surface::compact_primary_button(t.spellcheck_add_word, &btn_kit, surface)
-                    .disabled(!can_add_custom)
-                    .on_press(|s: &mut State| {
-                        s.submit_settings_custom_dictionary_word();
-                    })
-                    .build(&btn_kit)
-                    .key("custom-dict-add");
-
-            let custom_words_view = if s.custom_dictionary_words.is_empty() {
-                text(t.spellcheck_custom_empty)
-                    .key("custom-dict-empty")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-            } else {
-                let mut chips = row().key("custom-dict-list").w_full().flex_wrap().gap(6.0);
-                for (idx, word) in s.custom_dictionary_words.iter().enumerate() {
-                    let word_for_remove = word.clone();
-                    let remove_btn = IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .label(format!("{}: {word}", t.spellcheck_remove_word))
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            if s.remove_custom_dictionary_word(&word_for_remove) {
-                                let remaining = s.custom_dictionary_words.len();
-                                let target_key = if remaining == 0 {
-                                    "custom-dict-input".to_owned()
-                                } else {
-                                    let next_idx = idx.min(remaining - 1);
-                                    format!("custom-dict-remove-{next_idx}")
-                                };
-                                crate::ui::focus_after_action(tx, target_key);
-                            }
-                        })
-                        .build(k)
-                        .press_on_return()
-                        .key(format!("custom-dict-remove-{idx}"));
-                    chips = chips.child(
-                        row()
-                            .key(format!("custom-dict-word-{idx}"))
-                            .center_y()
-                            .gap(4.0)
-                            .pl(8.0)
-                            .pr(2.0)
-                            .py(2.0)
-                            .radius(6.0)
-                            .fill(surface::secondary_fill(k, surface.card))
-                            .child(text(word.clone()).font(k.ty.small).color(k.c.text_base))
-                            .child(remove_btn),
-                    );
-                }
-                chips
-            };
-
-            let spellcheck_group = col()
-                .w_full()
-                .gap(12.0)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.0)
-                        .child(settings_row(
-                            "setting-spellcheck",
-                            is_narrow,
-                            text(t.spellcheck).font(k.ty.ui_medium).color(k.c.text_base),
-                            spellcheck_toggle,
-                        ))
-                        .child(
-                            text(t.spellcheck_description)
-                                .key("spellcheck-description")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .wrap()
-                                .w_full(),
-                        ),
-                )
-                .child(
-                    col()
-                        .key("setting-spellcheck-language")
-                        .w_full()
-                        .gap(6.0)
-                        .child(text(t.spellcheck_language).font(k.ty.ui_medium).color(
-                            if spellcheck_enabled {
-                                k.c.text_base
-                            } else {
-                                k.c.text_faint
-                            },
-                        ))
-                        .child(lang_buttons),
-                )
-                .child(
-                    col()
-                        .key("setting-custom-dictionary")
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            text(t.spellcheck_custom_dictionary)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .gap(8.0)
-                                .child(custom_input_box)
-                                .child(add_custom_btn),
-                        )
-                        .child(custom_words_view)
-                        .child(crate::ui::live_status_region(
-                            "custom-dict-status",
-                            s.spellcheck_status
-                                .as_ref()
-                                .filter(|ev| ev.is_dictionary_event())
-                                .map(|ev| ev.format(lang))
-                                .as_deref(),
-                        )),
-                );
-
-            let auto_update_links = s.auto_update_links_on_rename;
-            let auto_update_links_toggle = crate::ui::with_pressed_state(
-                if auto_update_links {
-                    surface::compact_primary_button(t.toggle_on, &btn_kit, surface)
-                } else {
-                    surface::compact_secondary_button(t.toggle_off, &btn_kit, surface.card)
-                }
-                .on_press(|s: &mut State| {
-                    s.set_auto_update_links_on_rename(!s.auto_update_links_on_rename);
-                })
-                .build(&btn_kit)
-                .key("auto-update-links-toggle")
-                .label(t.auto_update_links),
-                auto_update_links,
-            );
             let attachment_mode = s.attachments.folder_mode;
             let mut attachment_mode_buttons = crate::ui::accessible_radio_group(
                 row()
@@ -3078,22 +2834,9 @@ pub fn settings_dialog(
                     .w_full()
                     .gap(8.0)
                     .child(
-                        col()
-                            .w_full()
-                            .gap(4.0)
-                            .child(
-                                text(t.attachment_folder)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(
-                                text(t.attachment_folder_description)
-                                    .key("attachment-folder-description")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .wrap()
-                                    .w_full(),
-                            ),
+                        text(t.attachment_folder)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
                     )
                     .child(attachment_mode_buttons),
             );
@@ -3115,7 +2858,7 @@ pub fn settings_dialog(
                     .fill(surface.recessed)
                     .color(k.c.text_base)
                     .caret(k.c.text_base, k.selection())
-                    .placeholder(DEFAULT_ATTACHMENT_SUBFOLDER, k.c.text_faint)
+                    .placeholder("assets / ${filename}.assets", k.c.text_faint)
                     .on_edit(|s: &mut State| {
                         &mut s
                             .settings
@@ -3191,14 +2934,6 @@ pub fn settings_dialog(
                                 ),
                         ));
                     }
-                    subfolder_col = subfolder_col.child(
-                        text(t.attachment_subfolder_hint)
-                            .key("attachment-subfolder-hint")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .wrap()
-                            .w_full(),
-                    );
 
                     attachments_group = attachments_group.child(subfolder_col);
                 }
@@ -3287,75 +3022,43 @@ pub fn settings_dialog(
                 .label(t.copy_dropped_images),
                 copy_dropped,
             );
-            attachments_group = attachments_group.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(
-                        row()
-                            .key("setting-copy-dropped-images")
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .gap(16.0)
-                            .child(
-                                text(t.copy_dropped_images)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(copy_dropped_toggle),
-                    )
-                    .child(
-                        text(t.copy_dropped_images_description)
-                            .key("copy-dropped-images-description")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .wrap()
-                            .w_full(),
-                    ),
-            );
+            attachments_group = attachments_group.child(settings_row(
+                "setting-copy-dropped-images",
+                is_narrow,
+                text(t.copy_dropped_images)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+                copy_dropped_toggle,
+            ));
 
             col()
                 .w_full()
                 .px(content_px)
-                .py(22.0)
-                .gap(20.0)
+                .py(18.0)
+                .gap(16.0)
                 .child(text(t.general).font(heading_style).color(k.c.text_base))
                 .child(default_group)
                 .child(subtle_horizontal_rule(k))
                 .child(
                     col()
                         .w_full()
-                        .gap(12.0)
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(4.0)
-                                .child(settings_row(
-                                    "setting-auto-save",
-                                    is_narrow,
-                                    text(t.auto_save).font(k.ty.ui_medium).color(k.c.text_base),
-                                    auto_save_toggle,
-                                ))
-                                .child(
-                                    text(t.auto_save_description)
-                                        .key("auto-save-description")
-                                        .font(k.ty.small)
-                                        .color(k.c.text_muted)
-                                        .wrap()
-                                        .w_full(),
-                                ),
-                        )
+                        .gap(10.0)
+                        .child(settings_row(
+                            "setting-auto-save",
+                            is_narrow,
+                            text(t.auto_save).font(k.ty.ui_medium).color(k.c.text_base),
+                            auto_save_toggle,
+                        ))
                         .child(
                             col()
                                 .key("setting-auto-save-interval")
                                 .w_full()
-                                .gap(8.0)
+                                .gap(6.0)
                                 .child(
                                     text(t.auto_save_interval)
-                                        .font(k.ty.ui_medium)
+                                        .font(k.ty.small_medium)
                                         .color(if auto_save_enabled {
-                                            k.c.text_base
+                                            k.c.text_muted
                                         } else {
                                             k.c.text_faint
                                         })
@@ -3369,7 +3072,7 @@ pub fn settings_dialog(
                 .child(
                     col()
                         .w_full()
-                        .gap(4.0)
+                        .gap(12.0)
                         .child(settings_row(
                             "setting-restore-session",
                             is_narrow,
@@ -3378,48 +3081,15 @@ pub fn settings_dialog(
                                 .color(k.c.text_base),
                             restore_session_toggle,
                         ))
-                        .child(
-                            text(t.restore_session_description)
-                                .key("restore-session-description")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .wrap()
-                                .w_full(),
-                        ),
-                )
-                .child(subtle_horizontal_rule(k))
-                .child(settings_row(
-                    "setting-auto-pair",
-                    is_narrow,
-                    text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
-                    auto_pair_toggle,
-                ))
-                .child(subtle_horizontal_rule(k))
-                .child(
-                    col()
-                        .w_full()
-                        .gap(4.0)
                         .child(settings_row(
-                            "setting-auto-update-links",
+                            "setting-auto-pair",
                             is_narrow,
-                            text(t.auto_update_links)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                            auto_update_links_toggle,
-                        ))
-                        .child(
-                            text(t.auto_update_links_description)
-                                .key("auto-update-links-description")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .wrap()
-                                .w_full(),
-                        ),
+                            text(t.auto_pair).font(k.ty.ui_medium).color(k.c.text_base),
+                            auto_pair_toggle,
+                        )),
                 )
                 .child(subtle_horizontal_rule(k))
                 .child(attachments_group)
-                .child(subtle_horizontal_rule(k))
-                .child(spellcheck_group)
         }
         SettingsSection::Shortcuts => {
             let is_all_default = s.shortcuts.is_all_default();
@@ -3437,24 +3107,13 @@ pub fn settings_dialog(
                     .build(&btn_kit)
                     .key("shortcuts-reset-all");
 
-            let mut page = col().w_full().px(content_px).py(22.0).gap(16.0).child(
-                col()
+            let mut page = col().w_full().px(content_px).py(18.0).gap(14.0).child(
+                row()
                     .w_full()
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .child(text(t.shortcuts).font(heading_style).color(k.c.text_base))
-                            .child(reset_all_btn),
-                    )
-                    .child(
-                        text(shortcut_instructions(lang))
-                            .key("shortcuts-instructions")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
+                    .center_y()
+                    .justify_between()
+                    .child(text(t.shortcuts).font(heading_style).color(k.c.text_base))
+                    .child(reset_all_btn),
             );
 
             let recording_bg = k.alpha(k.c.border_focus, if k.dark { 0.14 } else { 0.08 });
@@ -4060,8 +3719,6 @@ mod tests {
                 ..ShortcutConfig::default()
             },
             outline_width: 312.0,
-            split_ratio: 0.42,
-            sidebar_mode: SidebarMode::Files,
             window_width: Some(1440.0),
             window_height: Some(900.0),
             window_maximized: true,
@@ -4074,15 +3731,10 @@ mod tests {
                 html_url: "https://github.com/kurerere/mdx/releases/tag/v0.1.2".to_owned(),
             }),
             recent: vec![PathBuf::from("README.md")],
-            recent_folders: vec![PathBuf::from("docs")],
             auto_save_enabled: true,
             auto_save_interval_secs: 120,
             restore_session_on_startup: false,
             auto_pair_enabled: false,
-            spellcheck_enabled: false,
-            spellcheck_language: "en_GB".to_owned(),
-            custom_dictionary_words: vec!["MdxWord".to_owned()],
-            auto_update_links_on_rename: false,
             attachment_folder_mode: AttachmentFolderMode::CustomFolder,
             attachment_subfolder: "${filename}.assets".to_owned(),
             attachment_custom_folder: Some(PathBuf::from("media/uploads")),
@@ -4122,13 +3774,6 @@ mod tests {
         );
         assert!(parsed.restore_session_on_startup);
         assert!(parsed.auto_pair_enabled);
-        assert!(parsed.spellcheck_enabled);
-        assert_eq!(
-            parsed.spellcheck_language,
-            crate::spellcheck::DEFAULT_SPELLCHECK_LANGUAGE
-        );
-        assert!(parsed.custom_dictionary_words.is_empty());
-        assert!(parsed.auto_update_links_on_rename);
         assert_eq!(
             parsed.attachment_folder_mode,
             AttachmentFolderMode::Subfolder
@@ -4599,5 +4244,44 @@ mod tests {
             blur_status["name"],
             crate::i18n::attachment_subfolder_sanitized(Language::En, DEFAULT_ATTACHMENT_SUBFOLDER)
         );
+    }
+
+    #[test]
+    fn legacy_config_with_removed_feature_fields_loads_cleanly_without_corrupt_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let legacy_json = r#"{
+            "theme": "dark",
+            "language": "en",
+            "outline_width": 260.0,
+            "split_ratio": 0.4,
+            "sidebar_mode": "files",
+            "recent": ["README.md"],
+            "recent_folders": ["/workspace/notes"],
+            "spellcheck_enabled": false,
+            "spellcheck_language": "en_GB",
+            "custom_dictionary_words": ["mdx", "sylixos"],
+            "auto_update_links_on_rename": false,
+            "shortcuts": {
+                "find": "mod+f",
+                "find_in_folder": "mod+shift+f",
+                "open_folder": "mod+alt+o",
+                "toggle_split": "mod+\\",
+                "open_to_side": "mod+alt+\\",
+                "swap_split_panes": "mod+shift+alt+\\",
+                "focus_other_pane": "mod+alt+]",
+                "close_secondary_pane": "mod+alt+w"
+            }
+        }"#;
+        std::fs::write(&path, legacy_json).expect("write legacy config");
+        let outcome = load_config_from(&path);
+        let cfg = outcome
+            .into_loaded()
+            .expect("legacy config must load cleanly");
+        assert_eq!(cfg.theme, Theme::Dark);
+        assert_eq!(cfg.language, Language::En);
+        assert_eq!(cfg.outline_width, 260.0);
+        assert_eq!(cfg.recent, vec![PathBuf::from("README.md")]);
+        assert_eq!(cfg.shortcuts.spec(ShortcutAction::Find), "mod+f");
     }
 }

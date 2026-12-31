@@ -2447,8 +2447,9 @@ pub(crate) fn find_replace_bar(
     let fr = &document.find_replace;
     let t = strings(lang);
     let c = &k.c;
+    let surface = crate::ui::surface::surface_tokens(k);
     let hairline = crate::ui::control_border(k);
-    let input_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
+    let input_bg = surface.recessed;
     let find_border = if fr.regex_error.is_some() {
         c.danger.fg
     } else if fr.query.focused {
@@ -2939,7 +2940,6 @@ pub(crate) fn find_replace_bar(
 
     if let Some(err) = fr.regex_error.as_ref() {
         let err_msg = crate::i18n::find_regex_error(lang, err);
-        let err_border = c.danger.border;
         let error_row = crate::ui::alert_banner(
             row()
                 .key("find-regex-error")
@@ -2950,8 +2950,7 @@ pub(crate) fn find_replace_bar(
                 .px(8.0)
                 .py(5.0)
                 .radius(6.0)
-                .fill(c.danger.bg)
-                .border(1.0, err_border)
+                .fill(crate::ui::surface::danger_soft_fill(k, surface.card))
                 .child(
                     text(err_msg)
                         .grow(1.0)
@@ -2971,11 +2970,10 @@ pub(crate) fn find_replace_bar(
         .px(8.0)
         .py(7.0)
         .radius(10.0)
-        .fill(c.bg_base)
-        .border(1.0, hairline)
+        .fill(surface.card)
         .child(card_col);
 
-    k.elevate(card, &k.elevation.floating)
+    crate::ui::surface::apply_floating_shadows(card, surface)
 }
 
 #[cfg(test)]

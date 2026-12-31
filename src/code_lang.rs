@@ -751,7 +751,7 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
     let surface = crate::ui::surface::surface_tokens(k);
     let hairline = crate::ui::control_border(k);
     let active_bg = k.alpha(c.text_base, if k.dark { 0.11 } else { 0.06 });
-    let search_bg = k.alpha(c.text_base, if k.dark { 0.08 } else { 0.04 });
+    let search_bg = surface.recessed;
 
     let active_option_key = choices.get(selected).map(option_key);
     let search = crate::ui::scaled_row_height(

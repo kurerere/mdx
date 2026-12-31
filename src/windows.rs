@@ -7,22 +7,18 @@ use rune::{
 use rune_kit::shell::{TabDragState, TabTearMove, TabTearOut};
 
 use crate::app::{
-    ActivePane, DEFAULT_WINDOW_SIZE, FilesMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
-    OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, PendingDocumentNavigation,
-    SaveConflictDialogState, SplitDragState, State, TITLEBAR_HEIGHT, Tab, TabContextMenuState,
-    UnsavedConfirmAction, handle_close_request, handle_window_placement,
-    load_file_with_persist_policy_and_scope, logical_window_size, poll_app,
+    DEFAULT_WINDOW_SIZE, DocumentActionsMenuState, MIN_WINDOW_SIZE, OpenPersistPolicy, OpenScope,
+    OutlineDragState, OverlayFocusEntry, OverlayKind, PendingAfterSave, SaveConflictDialogState,
+    State, TITLEBAR_HEIGHT, Tab, TabContextMenuState, UnsavedConfirmAction, handle_close_request,
+    handle_window_placement, load_file_with_persist_policy_and_scope, logical_window_size,
+    poll_app,
 };
 use crate::document::OpenDocument;
 use crate::error::ErrorQueue;
 use crate::export::ExportNotice;
-use crate::folder_tree::{
-    FileDeleteConfirmState, FileTreeContextMenuState, FileTreeInlineEditState, FolderTreeState,
-};
 use crate::i18n::Language;
 use crate::palette::CommandPaletteState;
 use crate::settings::SettingsDialogState;
-use crate::workspace_search::WorkspaceSearchState;
 
 pub(crate) const PRIMARY_WINDOW_KEY: &str = "main";
 pub(crate) const SINGLE_INSTANCE_ID: &str = "io.github.kurerere.mdx";
@@ -30,21 +26,11 @@ pub(crate) const SINGLE_INSTANCE_ID: &str = "io.github.kurerere.mdx";
 pub(crate) struct WindowSlot {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
-    pub(crate) secondary_tab_id: Option<u64>,
-    pub(crate) focused_pane: ActivePane,
-    pub(crate) doc_split_ratio: f32,
     pub(crate) tab_drag: TabDragState,
     pub(crate) tab_context_menu: Option<TabContextMenuState>,
-    pub(crate) files_menu: Option<FilesMenuState>,
+    pub(crate) document_actions_menu: Option<DocumentActionsMenuState>,
     pub(crate) sidebar_open: bool,
-    pub(crate) folder_tree: FolderTreeState,
-    pub(crate) file_tree_context_menu: Option<FileTreeContextMenuState>,
-    pub(crate) file_tree_inline_edit: Option<FileTreeInlineEditState>,
-    pub(crate) file_delete_confirm: Option<FileDeleteConfirmState>,
-    pub(crate) workspace_search: WorkspaceSearchState,
-    pub(crate) pending_navigation: Option<PendingDocumentNavigation>,
     pub(crate) outline_drag: Option<OutlineDragState>,
-    pub(crate) split_drag: Option<SplitDragState>,
     pub(crate) outline_minimap_open: bool,
     pub(crate) outline_minimap_hovered: bool,
     pub(crate) outline_minimap_dismissed_while_hovered: bool,
@@ -57,7 +43,6 @@ pub(crate) struct WindowSlot {
     pub(crate) drag_over: bool,
     pub(crate) errors: ErrorQueue,
     pub(crate) export_notice: Option<ExportNotice>,
-    pub(crate) link_rewrite_notice: Option<crate::link_rewrite::LinkRewriteNotice>,
 }
 
 impl WindowSlot {
@@ -66,42 +51,23 @@ impl WindowSlot {
     }
 
     pub(crate) fn with_tabs(tabs: Vec<Tab>, active: usize) -> Self {
-        Self::with_tabs_and_sidebar(tabs, active, false, None)
+        Self::with_tabs_and_sidebar(tabs, active, false)
     }
 
-    pub(crate) fn with_tabs_and_sidebar(
-        tabs: Vec<Tab>,
-        active: usize,
-        sidebar_open: bool,
-        pinned_folder_root: Option<PathBuf>,
-    ) -> Self {
+    pub(crate) fn with_tabs_and_sidebar(tabs: Vec<Tab>, active: usize, sidebar_open: bool) -> Self {
         let active = if tabs.is_empty() {
             0
         } else {
             active.min(tabs.len() - 1)
         };
-        let mut folder_tree = FolderTreeState::default();
-        if let Some(root) = pinned_folder_root {
-            folder_tree.set_root(root, true);
-        }
         Self {
             tabs,
             active,
-            secondary_tab_id: None,
-            focused_pane: ActivePane::Primary,
-            doc_split_ratio: crate::settings::SPLIT_RATIO_DEFAULT,
             tab_drag: TabDragState::default(),
             tab_context_menu: None,
-            files_menu: None,
+            document_actions_menu: None,
             sidebar_open,
-            folder_tree,
-            file_tree_context_menu: None,
-            file_tree_inline_edit: None,
-            file_delete_confirm: None,
-            workspace_search: WorkspaceSearchState::default(),
-            pending_navigation: None,
             outline_drag: None,
-            split_drag: None,
             outline_minimap_open: false,
             outline_minimap_hovered: false,
             outline_minimap_dismissed_while_hovered: false,
@@ -114,7 +80,6 @@ impl WindowSlot {
             drag_over: false,
             errors: ErrorQueue::default(),
             export_notice: None,
-            link_rewrite_notice: None,
         }
     }
 }
@@ -161,7 +126,6 @@ pub(crate) fn leave_window_turn(s: &mut State, _key: Option<&str>) {
     for removed in removed_windows {
         if removed != PRIMARY_WINDOW_KEY {
             s.clear_window_open_activity(&removed);
-            s.link_index_worker.clear_window(&removed);
             if let Some(slot) = s.other_windows.remove(&removed) {
                 for tab in slot.tabs {
                     s.clear_tab_io_activity(tab.id);
@@ -180,7 +144,6 @@ impl State {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
-        self.sanitize_dual_pane_state();
     }
 
     pub(crate) fn swap_loaded_window(&mut self, target_key: &str) {
@@ -192,21 +155,11 @@ impl State {
         let outgoing = WindowSlot {
             tabs: std::mem::take(&mut self.tabs),
             active: self.active,
-            secondary_tab_id: self.secondary_tab_id.take(),
-            focused_pane: std::mem::replace(&mut self.focused_pane, ActivePane::Primary),
-            doc_split_ratio: self.doc_split_ratio,
             tab_drag: std::mem::take(&mut self.tab_drag),
             tab_context_menu: self.tab_context_menu.take(),
-            files_menu: self.files_menu.take(),
+            document_actions_menu: self.document_actions_menu.take(),
             sidebar_open: self.sidebar_open,
-            folder_tree: std::mem::take(&mut self.folder_tree),
-            file_tree_context_menu: self.file_tree_context_menu.take(),
-            file_tree_inline_edit: self.file_tree_inline_edit.take(),
-            file_delete_confirm: self.file_delete_confirm.take(),
-            workspace_search: std::mem::take(&mut self.workspace_search),
-            pending_navigation: self.pending_navigation.take(),
             outline_drag: self.outline_drag.take(),
-            split_drag: self.split_drag.take(),
             outline_minimap_open: self.outline_minimap_open,
             outline_minimap_hovered: self.outline_minimap_hovered,
             outline_minimap_dismissed_while_hovered: self.outline_minimap_dismissed_while_hovered,
@@ -219,7 +172,6 @@ impl State {
             drag_over: self.drag_over,
             errors: std::mem::take(&mut self.errors),
             export_notice: self.export_notice.take(),
-            link_rewrite_notice: self.link_rewrite_notice.take(),
         };
         self.other_windows.insert(outgoing_key, outgoing);
 
@@ -229,21 +181,11 @@ impl State {
         });
         self.tabs = incoming.tabs;
         self.active = incoming.active;
-        self.secondary_tab_id = incoming.secondary_tab_id;
-        self.focused_pane = incoming.focused_pane;
-        self.doc_split_ratio = crate::settings::sanitize_split_ratio(incoming.doc_split_ratio);
         self.tab_drag = incoming.tab_drag;
         self.tab_context_menu = incoming.tab_context_menu;
-        self.files_menu = incoming.files_menu;
+        self.document_actions_menu = incoming.document_actions_menu;
         self.sidebar_open = incoming.sidebar_open;
-        self.folder_tree = incoming.folder_tree;
-        self.file_tree_context_menu = incoming.file_tree_context_menu;
-        self.file_tree_inline_edit = incoming.file_tree_inline_edit;
-        self.file_delete_confirm = incoming.file_delete_confirm;
-        self.workspace_search = incoming.workspace_search;
-        self.pending_navigation = incoming.pending_navigation;
         self.outline_drag = incoming.outline_drag;
-        self.split_drag = incoming.split_drag;
         self.outline_minimap_open = incoming.outline_minimap_open;
         self.outline_minimap_hovered = incoming.outline_minimap_hovered;
         self.outline_minimap_dismissed_while_hovered =
@@ -257,7 +199,6 @@ impl State {
         self.drag_over = incoming.drag_over;
         self.errors = incoming.errors;
         self.export_notice = incoming.export_notice;
-        self.link_rewrite_notice = incoming.link_rewrite_notice;
         self.ensure_loaded_tabs_non_empty();
         self.sync_active_document_text_scale();
     }
@@ -632,11 +573,6 @@ pub(crate) fn move_tab_to_window(
 
     s.commit_active_document_block();
     let tab = s.tabs.remove(tab_idx);
-    let moved_tab_id = tab.id;
-    if s.secondary_tab_id == Some(moved_tab_id) {
-        s.secondary_tab_id = None;
-        s.focused_pane = ActivePane::Primary;
-    }
     let target_slot = s
         .other_windows
         .get_mut(&target_key)
@@ -655,12 +591,8 @@ pub(crate) fn move_tab_to_window(
         let empty_id = s.alloc_tab_id();
         s.tabs.push(Tab::empty(empty_id));
         s.active = 0;
-        s.secondary_tab_id = None;
-        s.focused_pane = ActivePane::Primary;
         s.tab_drag = TabDragState::default();
         s.sidebar_open = false;
-        s.folder_tree.clear();
-        s.link_index_worker.clear_window(&source_key);
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
@@ -673,14 +605,11 @@ pub(crate) fn move_tab_to_window(
         tx.close_window();
     } else if tab_idx < s.active {
         s.active -= 1;
-        s.sanitize_dual_pane_state();
         s.sync_active_document_text_scale();
     } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
-        s.sanitize_dual_pane_state();
         s.sync_active_document_text_scale();
     } else {
-        s.sanitize_dual_pane_state();
         s.sync_active_document_text_scale();
     }
     true
@@ -703,17 +632,11 @@ pub(crate) fn detach_tab_to_new_window(
     let source_key = s.loaded_window.clone();
     s.commit_active_document_block();
     let tab = s.tabs.remove(tab_idx);
-    let detached_tab_id = tab.id;
-    if s.secondary_tab_id == Some(detached_tab_id) {
-        s.secondary_tab_id = None;
-        s.focused_pane = ActivePane::Primary;
-    }
     if tab_idx < s.active {
         s.active -= 1;
     } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
     }
-    s.sanitize_dual_pane_state();
     s.sync_active_document_text_scale();
 
     let new_key = format!("win-{}", s.next_window_id);
@@ -833,7 +756,6 @@ pub(crate) fn build_secondary_window_spec(
 pub(crate) fn handle_window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     if focused {
         s.refresh_default_editor_status();
-        s.refresh_folder_tree();
         let key = tx.window_key().unwrap_or(PRIMARY_WINDOW_KEY).to_owned();
         s.note_window_focus(&key);
         s.check_focused_window_freshness(&key, tx);
@@ -865,8 +787,6 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         s.tab_drag = TabDragState::default();
         s.tab_context_menu = None;
         s.sidebar_open = false;
-        s.folder_tree.clear();
-        s.link_index_worker.clear_window(&key);
         s.outline_drag = None;
         s.outline_minimap_open = false;
         s.unsaved_confirm = None;
@@ -942,13 +862,6 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
     let batch_id = s.begin_open_batch();
     for path in paths {
         if path.is_dir() {
-            if default_target == PRIMARY_WINDOW_KEY && !s.is_window_open(PRIMARY_WINDOW_KEY) {
-                s.reopen_primary_window(tx);
-            }
-            s.with_window_slot(&default_target, |s| {
-                s.open_folder(path);
-            });
-            focus_target = default_target.clone();
             continue;
         }
         let existing_match = s.find_open_file_raw_across_windows(path).or_else(|| {

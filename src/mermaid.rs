@@ -129,18 +129,27 @@ pub(crate) fn mermaid_diagram_alt(lang: Language, body: &str) -> String {
 }
 
 pub(crate) fn mermaid_node_border(k: &Kit) -> rune::Color {
-    crate::ui::control_border(k)
+    use crate::settings::ThemePreset;
+    let alpha = match ThemePreset::from_kit(k) {
+        ThemePreset::Light => 0.20,
+        ThemePreset::Dark => 0.24,
+        ThemePreset::Sepia => 0.22,
+        ThemePreset::Nord => 0.26,
+        ThemePreset::SolarizedLight => 0.22,
+        ThemePreset::SolarizedDark => 0.26,
+    };
+    k.alpha(k.c.text_base, alpha)
 }
 
 pub(crate) fn mermaid_line_color(k: &Kit) -> rune::Color {
     use crate::settings::ThemePreset;
     let alpha = match ThemePreset::from_kit(k) {
-        ThemePreset::Light => 0.58,
-        ThemePreset::Dark => 0.56,
-        ThemePreset::Sepia => 0.62,
-        ThemePreset::Nord => 0.62,
-        ThemePreset::SolarizedLight => 0.66,
-        ThemePreset::SolarizedDark => 0.60,
+        ThemePreset::Light => 0.34,
+        ThemePreset::Dark => 0.38,
+        ThemePreset::Sepia => 0.36,
+        ThemePreset::Nord => 0.40,
+        ThemePreset::SolarizedLight => 0.38,
+        ThemePreset::SolarizedDark => 0.42,
     };
     k.alpha(k.c.text_base, alpha)
 }
