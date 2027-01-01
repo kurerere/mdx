@@ -309,6 +309,7 @@ mod suite {
         let mut rt = runtime();
         click(&mut rt, "mode-toggle");
         assert!(rt.find("source-editor").is_some());
+        assert_eq!(open_document(&rt.state).edit.focus, 0);
 
         rt.update(|s, _| open_document_mut(s).edit.focused = true);
         rt.frame(0.0);
@@ -323,7 +324,7 @@ mod suite {
         assert!(
             open_document(&rt.state)
                 .markdown_text()
-                .ends_with("## Added live")
+                .starts_with("## Added live")
         );
         assert!(
             rt.elements()
@@ -29912,6 +29913,356 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             .flatten()
             .unwrap();
         assert_eq!(caret_in_code, "let ".len());
+    }
+
+    #[test]
+    fn preview_top_unfocused_switch_to_source_places_caret_at_top_across_doc_states() {
+        let md = "# First Heading\n\nSecond paragraph.\n\nThird paragraph.\n";
+        let mut clean = OpenDocument::file(md.to_owned(), PathBuf::from("clean.md"));
+        let mut tx = rune::Tx::default();
+        assert!(clean.focused_block.is_none());
+        assert!(!clean.blocks.is_touched());
+        clean.switch_to_source_with_tx(&mut tx);
+        assert_eq!(clean.mode, DocumentMode::Source);
+        assert_eq!(clean.edit.anchor, 0);
+        assert_eq!(clean.edit.focus, 0);
+
+        let mut dirty = OpenDocument::file(md.to_owned(), PathBuf::from("dirty.md"));
+        let second_id = dirty.blocks.id_at(1).expect("second block");
+        if let Some(EditorBlock::Rich { edit, .. }) = dirty.blocks.materialize_by_id_mut(second_id)
+        {
+            edit.text.push_str(" edited");
+        }
+        dirty.mark_block_modified(second_id);
+        dirty.clear_editor_focus();
+        assert!(dirty.blocks.is_touched());
+        assert!(dirty.focused_block.is_none());
+        dirty.switch_to_source_with_tx(&mut tx);
+        assert_eq!(dirty.mode, DocumentMode::Source);
+        assert_eq!(dirty.edit.anchor, 0);
+        assert_eq!(dirty.edit.focus, 0);
+
+        let leading_blank_md = "\n\n# Leading Blank Heading\n\nBody text.\n";
+        let mut rt = runtime_with_markdown(leading_blank_md);
+        rt.update(|s, tx| {
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert_eq!(doc.edit.focus, 2);
+            assert_eq!(doc.edit.anchor, 2);
+        }
+        rt.update(|s, tx| {
+            open_document_mut(s).switch_to_preview_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.focused_block.is_none());
+            let scroll_y = rt
+                .scroll_offset_f64("document-scroll")
+                .map(|(_, y)| y)
+                .unwrap_or(0.0);
+            assert!(scroll_y <= 1.0, "expected top scroll, got {scroll_y}");
+        }
+
+        let mut blank = OpenDocument::blank();
+        blank.clear_editor_focus();
+        blank.switch_to_source_with_tx(&mut tx);
+        assert_eq!(blank.edit.focus, 0);
+        blank.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(blank.blocks.len(), 1);
+        assert!(blank.focused_block.is_none());
+
+        let mut empty_file = OpenDocument::file(String::new(), PathBuf::from("zero.md"));
+        empty_file.switch_to_source_with_tx(&mut tx);
+        assert_eq!(empty_file.edit.focus, 0);
+        empty_file.switch_to_preview_with_tx(&mut tx);
+        assert_eq!(empty_file.blocks.len(), 1);
+        assert!(empty_file.focused_block.is_some());
+    }
+
+    #[test]
+    fn preview_scrolled_inside_first_block_and_non_text_blocks_avoid_eof_caret() {
+        let long_first = format!(
+            "{} end of first.\n\nSecond paragraph.\n\nThird paragraph.\n",
+            "Long first block sentence. ".repeat(40)
+        );
+        let mut doc = OpenDocument::file(long_first, PathBuf::from("tall_first.md"));
+        let mut tx = rune::Tx::default();
+        assert!(doc.cached_row_heights[0] > 80.0);
+        doc.canvas_y = TITLEBAR_HEIGHT - 70.0;
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.edit.focus, 0);
+
+        let non_text_md = "---\n\n<div>raw html</div>\n\n[TOC]\n\n# Heading\n\nTail paragraph.\n";
+        let mut rt = runtime_with_markdown(non_text_md);
+        for (slot_idx, prefix) in [(0usize, "rich-rule"), (1usize, "rich-html")] {
+            let block_id = open_document(&rt.state)
+                .blocks
+                .id_at(slot_idx)
+                .expect("atomic block");
+            click(&mut rt, &format!("{prefix}-{block_id}"));
+            assert!(open_document(&rt.state).focused_block.is_none());
+            click(&mut rt, "mode-toggle");
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+            assert_eq!(open_document(&rt.state).edit.focus, 0);
+            click(&mut rt, "mode-toggle");
+            assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        }
+        let heading_id = open_document(&rt.state).blocks.id_at(3).expect("heading");
+        let toc_id = open_document(&rt.state).blocks.id_at(2).expect("toc");
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(heading_id, Some(2));
+            tx.focus(format!("rich-block-{heading_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, &format!("rich-toc-{toc_id}-item-0"));
+        assert!(open_document(&rt.state).focused_block.is_none());
+        click(&mut rt, "mode-toggle");
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(open_document(&rt.state).edit.focus, 0);
+    }
+
+    #[test]
+    fn preview_mid_unfocused_roundtrip_preserves_scroll_without_spurious_focus() {
+        let mut md = String::from("# Top\n\n");
+        for i in 0..60 {
+            md.push_str(&format!(
+                "Paragraph number {i} with steady scrolling content.\n\n"
+            ));
+        }
+        let mut rt = runtime_with_markdown(&md);
+        let mid_idx = 30usize;
+        let mid_row_key = open_document(&rt.state).cached_row_keys[mid_idx].clone();
+        rt.update(|_, tx| {
+            tx.scroll_key_to(mid_row_key, 48.0);
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let preview_scroll_before = rt
+            .scroll_offset_f64("document-scroll")
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        assert!(preview_scroll_before > 200.0);
+        assert!(open_document(&rt.state).focused_block.is_none());
+
+        click(&mut rt, "mode-toggle");
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert!(doc.edit.focus > 0);
+            assert!(doc.edit.focus < doc.edit.text.len());
+            let source_scroll_y = rt
+                .scroll_offset_f64("source-scroll")
+                .map(|(_, y)| y)
+                .unwrap_or(0.0);
+            assert!(source_scroll_y > 0.0);
+        }
+
+        click(&mut rt, "mode-toggle");
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(doc.focused_block.is_none());
+            let preview_scroll_after = rt
+                .scroll_offset_f64("document-scroll")
+                .map(|(_, y)| y)
+                .unwrap_or(0.0);
+            assert!(
+                preview_scroll_after > 200.0,
+                "mid roundtrip should preserve scroll, got {preview_scroll_after}"
+            );
+        }
+
+        click(&mut rt, "mode-toggle");
+        let target_off = open_document(&rt.state)
+            .edit
+            .text
+            .find("Paragraph number 40")
+            .expect("target paragraph");
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret(target_off);
+        });
+        click(&mut rt, "mode-toggle");
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.focused_block.is_some());
+    }
+
+    #[test]
+    fn image_editor_open_switch_to_source_targets_image_block_offset() {
+        let md = "# Header\n\nIntro paragraph.\n\n![Diagram](diagram.png)\n\nClosing paragraph.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("img_switch.md"));
+        let mut tx = rune::Tx::default();
+        let img_id = doc.blocks.id_at(2).expect("image block");
+        assert!(doc.open_image_editor(img_id, ImageEditorField::Alt));
+        assert!(doc.image_editor.is_some());
+
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.image_editor.is_none());
+        let expected = md.find("![Diagram](diagram.png)").expect("image offset");
+        assert_eq!(doc.edit.focus, expected);
+    }
+
+    #[test]
+    fn mode_toggle_button_click_preserves_focused_block_offset_and_keyboard_focus() {
+        let md = "# Top Heading\n\nTarget paragraph here.\n\n```rust\nlet value = 42;\n```\n\n| ColA | ColB |\n| --- | --- |\n| alpha | beta |\n";
+        let mut rt = runtime_with_markdown(md);
+
+        let rich_id = open_document(&rt.state)
+            .blocks
+            .id_at(1)
+            .expect("rich block");
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(rich_id, Some(7));
+            tx.focus(format!("rich-block-{rich_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "mode-toggle");
+        let expected_rich = md.find("Target paragraph here.").unwrap() + 7;
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(open_document(&rt.state).edit.focus, expected_rich);
+
+        click(&mut rt, "mode-toggle");
+        let code_id = open_document(&rt.state)
+            .blocks
+            .id_at(2)
+            .expect("code block");
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::Code { edit, .. }) = doc.blocks.materialize_by_id_mut(code_id)
+            {
+                edit.set_caret(4);
+                edit.focused = true;
+            }
+            doc.focused_block = Some(code_id);
+            doc.active_code_block = Some(code_id);
+            doc.bump_block_rev(code_id);
+            tx.focus(format!("code-editor-{code_id}/input"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "mode-toggle");
+        let expected_code = md.find("value = 42").unwrap();
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(open_document(&rt.state).edit.focus, expected_code);
+
+        click(&mut rt, "mode-toggle");
+        let table_id = open_document(&rt.state)
+            .blocks
+            .id_at(3)
+            .expect("table block");
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                table.focus_cell_at(table_id, 1, 1, 2);
+            }
+            doc.focused_block = Some(table_id);
+            doc.bump_block_rev(table_id);
+            tx.focus(table::cell_key(table_id, 1, 1), false);
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "mode-toggle");
+        let expected_table = md.find("beta").unwrap() + 2;
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(open_document(&rt.state).edit.focus, expected_table);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("mode-toggle"));
+    }
+
+    #[test]
+    fn typewriter_and_focus_mode_preview_top_switch_to_source_stays_at_top() {
+        let mut md = String::from("# Opening Title\n\nFirst paragraph body.\n\n");
+        for i in 0..45 {
+            md.push_str(&format!("Later paragraph {i} for scrolling.\n\n"));
+        }
+        let mut rt = runtime_with_markdown(&md);
+        rt.update(|s, tx| {
+            s.set_typewriter_mode(true, tx);
+            s.focus_mode = true;
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|_, tx| {
+            tx.scroll_to_y("document-scroll", 80.0);
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(open_document(&rt.state).focused_block.is_none());
+
+        click(&mut rt, "mode-toggle");
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.focus, 0);
+        let focus_range =
+            crate::ui::preview::source_focus_paragraph_range(&doc.edit.text, doc.edit.focus);
+        assert_eq!(focus_range, Some(0.."# Opening Title".len()));
+        let source_scroll_y = rt
+            .scroll_offset_f64("source-scroll")
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        assert!(
+            source_scroll_y <= f64::from(doc.cached_mono_line_px * 2.0),
+            "typewriter switch at top must stay near top, got {source_scroll_y}"
+        );
+    }
+
+    #[test]
+    fn cross_mode_undo_redo_after_unfocused_top_switch_to_source() {
+        let md = "# Title\n\nBody text.\n\nFooter.\n";
+        let mut doc = OpenDocument::file(md.to_owned(), PathBuf::from("undo_top.md"));
+        let mut tx = rune::Tx::default();
+
+        let body_id = doc.blocks.id_at(1).expect("body block");
+        doc.focus_rich_block(body_id, Some("Body text.".len()));
+        doc.ensure_edit_snapshot(body_id, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(body_id) {
+            edit.text.push_str(" updated");
+            edit.set_caret(edit.text.len());
+        }
+        doc.mark_block_modified(body_id);
+        doc.commit_edit_snapshot(body_id, None, false);
+        doc.clear_editor_focus();
+
+        doc.switch_to_source_with_tx(&mut tx);
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert_eq!(doc.edit.focus, 0);
+        assert!(doc.replace_source_range(0..0, "<!-- top -->\n", false));
+        assert!(doc.edit.text.starts_with("<!-- top -->\n# Title"));
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.edit.text.starts_with("# Title"));
+        assert!(doc.edit.text.contains("Body text. updated"));
+        assert_eq!(doc.edit.focus, 0);
+
+        assert!(doc.apply_undo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(!doc.markdown_text().contains("updated"));
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Preview);
+        assert!(doc.markdown_text().contains("updated"));
+
+        assert!(doc.apply_redo(&mut tx));
+        assert_eq!(doc.mode, DocumentMode::Source);
+        assert!(doc.edit.text.starts_with("<!-- top -->\n# Title"));
     }
 
     #[test]

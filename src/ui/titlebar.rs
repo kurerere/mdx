@@ -1577,6 +1577,7 @@ pub(crate) fn mode_toggle(s: &State, mode: DocumentMode, lang: Language, k: &Kit
         button = button.help_keys(help_keys);
     }
     accessible_toggle_button(button, t.source, uses_source, true, k, toggle_document_mode)
+        .preserve_focus_on_press(true)
 }
 
 struct ModeChipSpec {

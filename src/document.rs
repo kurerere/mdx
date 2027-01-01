@@ -1377,7 +1377,7 @@ pub(crate) struct OpenDocument {
     mode_switch_snapshots: VecDeque<(u64, Vec<u64>, ModeSwitchStoreSnapshot)>,
     pub(crate) pending_edit_snapshot: Option<PendingEditSnapshot>,
     pub(crate) pending_source_snapshot: Option<SourceSnapshot>,
-    pub(crate) source_unfocused_top_rev: Option<u64>,
+    pub(crate) source_unfocused_entry: Option<(u64, usize)>,
     pub(crate) find_replace: FindReplaceState,
     #[cfg(test)]
     full_find_scan_count: usize,
@@ -1544,7 +1544,7 @@ impl OpenDocument {
             mode_switch_snapshots: VecDeque::new(),
             pending_edit_snapshot: None,
             pending_source_snapshot: None,
-            source_unfocused_top_rev: None,
+            source_unfocused_entry: None,
             find_replace: FindReplaceState::default(),
             #[cfg(test)]
             full_find_scan_count: 0,
@@ -1685,19 +1685,63 @@ impl OpenDocument {
 
     fn preview_top_visible_block_index(&self) -> Option<usize> {
         let vis_len = self.visible_row_count();
-        if vis_len == 0 || self.cached_row_offsets.is_empty() {
+        if vis_len == 0 {
             return None;
         }
         let viewport_top_doc_y = scaled_titlebar_height(self.cached_text_scale) - self.canvas_y;
-        if viewport_top_doc_y <= 48.0 {
-            return None;
+        if !self.block_doc_y.is_empty() {
+            let mut min_measured: Option<(usize, f32)> = None;
+            let mut at_or_above: Option<(usize, usize)> = None;
+            let mut first_visible: Option<(usize, usize)> = None;
+            for (&block_id, &top) in &self.block_doc_y {
+                let Some(block_idx) = self.blocks.position_by_id(block_id) else {
+                    continue;
+                };
+                let Some(vis_idx) = self.visible_index_for_block(block_idx) else {
+                    continue;
+                };
+                if min_measured.is_none_or(|(min_v, _)| vis_idx < min_v) {
+                    min_measured = Some((vis_idx, top));
+                }
+                if top <= viewport_top_doc_y
+                    && at_or_above.is_none_or(|(prev_v, _)| vis_idx > prev_v)
+                {
+                    at_or_above = Some((vis_idx, block_idx));
+                }
+                let height = self.block_rects.get(&block_id).map_or_else(
+                    || self.cached_row_heights.get(vis_idx).copied().unwrap_or(0.0),
+                    |r| r[3],
+                );
+                if top + height.max(0.0) > viewport_top_doc_y
+                    && first_visible.is_none_or(|(best_v, _)| vis_idx < best_v)
+                {
+                    first_visible = Some((vis_idx, block_idx));
+                }
+            }
+            if let Some((0, top0)) = min_measured
+                && viewport_top_doc_y < top0
+            {
+                return self.visible_block_at(0);
+            }
+            if let (Some((above_v, _)), Some((hit_v, hit_block))) = (at_or_above, first_visible)
+                && hit_v <= above_v + 1
+            {
+                return Some(hit_block);
+            }
+            if let Some((above_v, above_block)) = at_or_above
+                && above_v + 1 == vis_len
+            {
+                return Some(above_block);
+            }
+        }
+        if self.cached_row_offsets.is_empty() {
+            return self.visible_block_at(0);
         }
         let split = self
             .cached_row_offsets
             .partition_point(|&off| 48.0 + off <= viewport_top_doc_y);
         let vis_idx = split.saturating_sub(1).min(vis_len - 1);
-        let block_idx = self.visible_block_at(vis_idx)?;
-        (block_idx > 0).then_some(block_idx)
+        self.visible_block_at(vis_idx)
     }
 
     pub(crate) fn text_stats(&self) -> DocumentTextStats {
@@ -4896,6 +4940,7 @@ impl OpenDocument {
             return;
         }
         let from_mode = self.mode;
+        let active_image_block = self.image_editor.as_ref().map(|e| e.block_id);
         self.commit_image_editor();
         let before_focus = self.current_focus_anchor();
         let preview_was_touched = self.blocks.is_touched();
@@ -4914,9 +4959,9 @@ impl OpenDocument {
                 | history::FocusAnchor::FootnoteDef { block_id, .. }
                 | history::FocusAnchor::Table { block_id, .. },
             ) => self.blocks.position_by_id(block_id),
-            Some(history::FocusAnchor::Source { .. }) | None => {
-                self.preview_top_visible_block_index()
-            }
+            Some(history::FocusAnchor::Source { .. }) | None => active_image_block
+                .and_then(|id| self.blocks.position_by_id(id))
+                .or_else(|| self.preview_top_visible_block_index()),
         };
         let (text, mapped_offset) = self
             .blocks
@@ -4933,15 +4978,13 @@ impl OpenDocument {
         self.cached_block_text_stats.clear();
         self.cached_image_blocks.clear();
         self.cached_image_key_index = None;
+        self.typewriter_last_source_line = None;
         self.edit = TextEdit::new(text);
         self.invalidate_source_line_starts();
-        if let Some(offset) = mapped_offset {
-            let clamped = self.edit.text.floor_char_boundary(offset);
-            self.edit.set_caret(clamped);
-            self.source_unfocused_top_rev = None;
-        } else {
-            self.source_unfocused_top_rev = before_focus.is_none().then_some(self.edit_rev);
-        }
+        let target_offset = mapped_offset.unwrap_or(0);
+        let clamped = self.edit.text.floor_char_boundary(target_offset);
+        self.edit.set_caret(clamped);
+        self.source_unfocused_entry = before_focus.is_none().then_some((self.edit_rev, clamped));
         if before_focus.is_some() || tx.is_some() {
             self.edit.focused = true;
         }
@@ -5003,8 +5046,8 @@ impl OpenDocument {
             tx.focus("source-editor", false);
             if self.find_replace.open && !self.find_replace.matches.is_empty() {
                 self.scroll_to_current_find_match(tx);
-            } else if let Some(offset) = mapped_offset {
-                self.scroll_source_to_offset(offset, tx);
+            } else {
+                self.scroll_source_to_offset(clamped, tx);
             }
         }
     }
@@ -5024,9 +5067,9 @@ impl OpenDocument {
         let from_mode = self.mode;
         let source_anchor = self.edit.anchor.min(self.edit.text.len());
         let source_caret = self.edit.focus.min(self.edit.text.len());
-        let preserve_top = self.source_unfocused_top_rev == Some(self.edit_rev)
-            && source_caret == self.edit.text.len();
-        self.source_unfocused_top_rev = None;
+        let preserve_unfocused = self.source_unfocused_entry == Some((self.edit_rev, source_caret))
+            && source_anchor == source_caret;
+        self.source_unfocused_entry = None;
         let before_focus = Some(history::FocusAnchor::Source {
             anchor: source_anchor,
             caret: source_caret,
@@ -5041,6 +5084,7 @@ impl OpenDocument {
         self.source_metadata_debounce_at = None;
         self.cached_source_headings_dirty = false;
         self.cached_preview_snapshot = None;
+        self.typewriter_last_target = None;
         let text = std::mem::take(&mut self.edit.text);
         self.edit = TextEdit::new("");
         self.invalidate_source_line_starts();
@@ -5062,17 +5106,14 @@ impl OpenDocument {
         self.mode = DocumentMode::Preview;
         self.refresh_block_metadata();
 
-        let mapped = if preserve_top {
+        let mapped = self.blocks.map_source_offset_to_block(source_caret);
+        let mapped_anchor = if preserve_unfocused {
             None
         } else {
-            self.blocks.map_source_offset_to_block(source_caret)
+            mapped.and_then(|(_, _, anchor)| anchor).or_else(|| {
+                inserted_empty_id.map(|block_id| history::FocusAnchor::Rich { block_id, caret: 0 })
+            })
         };
-        let mapped_anchor = mapped.and_then(|(_, _, anchor)| anchor).or_else(|| {
-            (!preserve_top)
-                .then_some(inserted_empty_id)
-                .flatten()
-                .map(|block_id| history::FocusAnchor::Rich { block_id, caret: 0 })
-        });
         let focus_key = self.apply_focus_anchor_state(mapped_anchor);
         let after_focus = self.current_focus_anchor();
 
@@ -5125,7 +5166,7 @@ impl OpenDocument {
             if self.find_replace.open && !self.find_replace.matches.is_empty() {
                 self.scroll_to_current_find_match(tx);
             } else if let Some((block_idx, _, _)) = mapped
-                && (block_idx > 0 || source_caret > 0)
+                && (block_idx > 0 || (!preserve_unfocused && source_caret > 0))
                 && let Some(row_key) = self.cached_row_keys.get(block_idx).cloned()
             {
                 tx.scroll_key_to(row_key, 48.0);
