@@ -1394,14 +1394,25 @@ impl OpenDocument {
         origin: DocumentOrigin,
         text_scale: f32,
     ) -> Self {
+        Self::new_with_mode_and_text_scale(contents, origin, DocumentMode::Preview, text_scale)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_source(contents: String, origin: DocumentOrigin) -> Self {
+        Self::new_with_mode_and_text_scale(contents, origin, DocumentMode::Source, 1.0)
+    }
+
+    fn new_with_mode_and_text_scale(
+        contents: String,
+        origin: DocumentOrigin,
+        mode: DocumentMode,
+        text_scale: f32,
+    ) -> Self {
         let cached_text_scale = sanitize_effective_text_scale(text_scale);
-        let mode = match origin {
-            DocumentOrigin::Untitled => DocumentMode::Source,
-            DocumentOrigin::File(_) => DocumentMode::Preview,
-        };
         let line_ending = LineEnding::detect(&contents);
         let saved_fingerprint = ContentFingerprint::of_str(&contents);
         let mut next_block_id = 1u64;
+        let mut initial_focus_id = None;
         let (edit, blocks) = match mode {
             DocumentMode::Source => {
                 let mut e = TextEdit::new(contents);
@@ -1410,10 +1421,23 @@ impl OpenDocument {
                 }
                 (e, BlockStore::empty())
             }
-            DocumentMode::Preview => (
-                TextEdit::new(""),
-                BlockStore::from_markdown(contents, &mut next_block_id),
-            ),
+            DocumentMode::Preview => {
+                let mut blocks = BlockStore::from_markdown(contents, &mut next_block_id);
+                if matches!(origin, DocumentOrigin::Untitled) && blocks.is_empty() {
+                    let id = next_block_id;
+                    next_block_id += 1;
+                    blocks.insert_block(
+                        0,
+                        EditorBlock::Rich {
+                            id,
+                            kind: RichBlockKind::Paragraph,
+                            edit: new_rich_edit("", Vec::new()),
+                        },
+                    );
+                    initial_focus_id = Some(id);
+                }
+                (TextEdit::new(""), blocks)
+            }
         };
         let mut doc = Self {
             edit,
@@ -1526,7 +1550,12 @@ impl OpenDocument {
             source_line_starts_build_count: Cell::new(0),
         };
         match doc.mode {
-            DocumentMode::Preview => doc.refresh_block_metadata(),
+            DocumentMode::Preview => {
+                doc.refresh_block_metadata();
+                if let Some(id) = initial_focus_id {
+                    doc.focus_rich_block(id, Some(0));
+                }
+            }
             DocumentMode::Source => {
                 doc.refresh_source_headings();
                 if doc.edit.text.len() <= INLINE_FINGERPRINT_MAX_BYTES {
@@ -10420,12 +10449,20 @@ mod hit_test_doc_point_tests {
     #[test]
     fn cached_text_stats_handles_empty_documents_in_both_modes() {
         let untitled = OpenDocument::blank();
-        assert_eq!(untitled.mode, DocumentMode::Source);
+        assert_eq!(untitled.mode, DocumentMode::Preview);
         assert_eq!(
             untitled.text_stats(),
             DocumentTextStats { words: 0, chars: 0 }
         );
         assert_eq!(untitled.text_stats().estimated_reading_minutes(), 0);
+
+        let source_empty = OpenDocument::new_source(String::new(), DocumentOrigin::Untitled);
+        assert_eq!(source_empty.mode, DocumentMode::Source);
+        assert_eq!(
+            source_empty.text_stats(),
+            DocumentTextStats { words: 0, chars: 0 }
+        );
+        assert_eq!(source_empty.text_stats().estimated_reading_minutes(), 0);
 
         let empty_file = OpenDocument::file(String::new(), PathBuf::from("empty.md"));
         assert_eq!(empty_file.mode, DocumentMode::Preview);

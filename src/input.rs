@@ -168,7 +168,7 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             true
         }
         ShortcutAction::NewDocument => {
-            open_blank_document(s);
+            open_blank_document_with_tx(s, tx);
             true
         }
         ShortcutAction::NewTab => {

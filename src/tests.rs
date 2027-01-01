@@ -537,13 +537,15 @@ mod suite {
 
         click(&mut rt, "new-document");
 
-        assert_eq!(open_document(&rt.state).edit.text, "");
+        assert_eq!(open_document(&rt.state).markdown_text(), "");
+        assert!(!open_document(&rt.state).is_dirty());
         assert_eq!(open_document(&rt.state).path(), None);
-        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
         assert!(rt.state.errors.is_empty());
         assert!(rt.find("error-bar").is_none());
         assert!(rt.find("empty-state").is_none());
-        assert!(rt.find("source-editor").is_some());
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("source-editor").is_none());
     }
 
     #[test]
@@ -705,17 +707,59 @@ mod suite {
     }
 
     #[test]
-    fn new_document_opens_an_untitled_source_editor() {
+    fn new_document_opens_an_untitled_preview_editor() {
         let mut rt = runtime();
         close_active_tab_button(&mut rt);
         click(&mut rt, "new-document");
 
-        let document = open_document(&rt.state);
-        assert_eq!(document.title(Language::Zh), "未命名.md");
-        assert_eq!(document.mode, DocumentMode::Source);
-        assert_eq!(document.path(), None);
-        assert!(rt.find("source-editor").is_some());
+        let block_id = {
+            let document = open_document(&rt.state);
+            assert_eq!(document.title(Language::Zh), "未命名.md");
+            assert_eq!(document.mode, DocumentMode::Preview);
+            assert!(!document.is_dirty());
+            assert_eq!(document.markdown_text(), "");
+            assert_eq!(document.path(), None);
+            assert_eq!(document.blocks.len(), 1);
+            document
+                .focused_block
+                .expect("empty paragraph should be focused")
+        };
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(format!("rich-block-{block_id}").as_str())
+        );
+        assert!(rt.find("markdown-preview").is_some());
+        assert!(rt.find("source-editor").is_none());
         assert!(rt.find("empty-state").is_none());
+
+        rt.key(KeyEvent {
+            key: Key::Text("```c".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        let is_c_code_block = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                matches!(
+                    b,
+                    EditorBlock::Code {
+                        language: Some(lang),
+                        ..
+                    } if lang == "c"
+                )
+            })
+            .unwrap_or(false);
+        assert!(is_c_code_block);
+
+        click(&mut rt, "mode-toggle");
+        rt.frame(0.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert!(rt.find("source-editor").is_some());
     }
 
     #[test]
@@ -772,7 +816,7 @@ mod suite {
         });
         rt.frame(0.0);
         assert_eq!(open_document(&rt.state).title(Language::Zh), "未命名.md");
-        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
 
         rt.update(|s, tx| {
             let ev = KeyEvent {
@@ -8677,6 +8721,7 @@ mod suite {
         click(&mut rt, "new-document");
         rt.update(|s, _| {
             let doc = open_document_mut(s);
+            doc.switch_to_source();
             doc.edit.insert("Scratch");
             doc.update_dirty_flag();
         });
@@ -8726,6 +8771,7 @@ mod suite {
         let tab_a_id = rt.state.active_tab().key_id();
         rt.update(|s, _| {
             let doc = open_document_mut(s);
+            doc.switch_to_source();
             doc.edit.insert("Content A\n");
             doc.update_dirty_flag();
         });
@@ -13924,7 +13970,7 @@ let c = 3;
         }
 
         // 1. 500 sequential keystroke cycles (ensure_source_snapshot, 1-byte insert, commit_source_snapshot).
-        let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(fixture.clone(), DocumentOrigin::Untitled);
         let end_pos = doc.edit.text.len();
         doc.edit.set_caret(end_pos);
         doc.ensure_source_snapshot();
@@ -13939,7 +13985,7 @@ let c = 3;
         // 2. 50 undo/redo cycles on 50 non-coalesced edits.
         let mut rt = runtime();
         rt.update(|s, _| {
-            let mut d = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let mut d = OpenDocument::new_source(fixture.clone(), DocumentOrigin::Untitled);
             let pos = d.edit.text.len();
             d.edit.set_caret(pos);
             for i in 0..50 {
@@ -13962,7 +14008,7 @@ let c = 3;
         let undo_redo_elapsed = t1.elapsed();
 
         // 3. Retained bytes across 200 non-coalesced SourceText entries.
-        let mut mem_doc = OpenDocument::new(fixture, DocumentOrigin::Untitled);
+        let mut mem_doc = OpenDocument::new_source(fixture, DocumentOrigin::Untitled);
         let pos = mem_doc.edit.text.len();
         mem_doc.edit.set_caret(pos);
         for _ in 0..crate::history::MAX_HISTORY_ENTRIES {
@@ -13986,7 +14032,7 @@ let c = 3;
         let initial = "# Café 🌍\r\n\r\nfoo bar foo\r\n";
         let mut rt = runtime();
         rt.update(|s, _| {
-            let doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            let doc = OpenDocument::new_source(initial.to_owned(), DocumentOrigin::Untitled);
             *open_document_mut(s) = doc;
         });
 
@@ -14109,7 +14155,7 @@ let c = 3;
 
         let mut rt = runtime();
         rt.update(|s, _| {
-            let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let mut doc = OpenDocument::new_source(fixture.clone(), DocumentOrigin::Untitled);
             doc.edit.set_caret(0);
             doc.ensure_source_snapshot();
             let pre_commit_bytes = doc.pending_source_snapshot_heap_bytes();
@@ -14159,7 +14205,7 @@ let c = 3;
 
         let mut rt = runtime();
         rt.update(|s, _| {
-            let mut doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let mut doc = OpenDocument::new_source(fixture.clone(), DocumentOrigin::Untitled);
             doc.edit.set_caret(0);
             doc.ensure_source_snapshot();
             let pre_commit_bytes = doc.pending_source_snapshot_heap_bytes();
@@ -14188,7 +14234,7 @@ let c = 3;
 
         // Baseline: full-document duplicate buffer + full diff_source_text + replace_range at offset 0.
         let baseline_elapsed = {
-            let mut base_doc = OpenDocument::new(fixture.clone(), DocumentOrigin::Untitled);
+            let mut base_doc = OpenDocument::new_source(fixture.clone(), DocumentOrigin::Untitled);
             base_doc.edit.set_caret(0);
             let t_base = std::time::Instant::now();
             let mut dup = base_doc.edit.text.clone();
@@ -14239,7 +14285,8 @@ let c = 3;
 
         let mut rt = runtime();
         rt.update(|s, _| {
-            *open_document_mut(s) = OpenDocument::new(initial.clone(), DocumentOrigin::Untitled);
+            *open_document_mut(s) =
+                OpenDocument::new_source(initial.clone(), DocumentOrigin::Untitled);
         });
 
         // 1. Start-of-file typing + backspace (coalesced).
@@ -14377,7 +14424,7 @@ let c = 3;
 
         let mut rt = runtime();
         rt.update(|s, _| {
-            let mut doc = OpenDocument::new(initial.clone(), DocumentOrigin::Untitled);
+            let mut doc = OpenDocument::new_source(initial.clone(), DocumentOrigin::Untitled);
             // Record one valid edit so we can confirm existing history stays intact.
             doc.edit.set_caret(0);
             doc.ensure_source_snapshot();
@@ -20025,7 +20072,7 @@ let c = 3;
         use std::sync::Arc;
 
         let base = "# Cached Snapshot\n\nBody text line.\n".repeat(300);
-        let mut doc = OpenDocument::new(base.clone(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(base.clone(), DocumentOrigin::Untitled);
         assert_eq!(doc.mode, DocumentMode::Source);
 
         // 1. Repeated snapshots at the same edit_rev share the exact same Arc<str> allocation.
@@ -27032,6 +27079,7 @@ Tail paragraph
             }
             open_blank_document(&mut state);
             if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
                 doc.insert_source_text("# Crash Note\nDo not lose this.", true);
             }
 
@@ -29665,7 +29713,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
     #[test]
     fn mode_switch_preserves_undo_and_redo_stacks_without_clearing() {
-        let mut doc = OpenDocument::blank();
+        let mut doc = OpenDocument::new_source(String::new(), DocumentOrigin::Untitled);
         let mut tx = rune::Tx::default();
         assert_eq!(doc.mode, DocumentMode::Source);
 
@@ -29697,7 +29745,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
     #[test]
     fn cross_mode_undo_and_redo_source_then_preview_restores_text_and_caret() {
-        let mut doc = OpenDocument::blank();
+        let mut doc = OpenDocument::new_source(String::new(), DocumentOrigin::Untitled);
         let mut tx = rune::Tx::default();
         assert_eq!(doc.mode, DocumentMode::Source);
 
@@ -29793,7 +29841,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
     #[test]
     fn cross_mode_undo_with_find_open_resyncs_matches_for_target_mode() {
-        let mut doc = OpenDocument::new(
+        let mut doc = OpenDocument::new_source(
             "# One\n\nBody line\n\n# Two\n".to_owned(),
             DocumentOrigin::Untitled,
         );
@@ -32187,7 +32235,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // 1. Exact (case-sensitive), ASCII case-insensitive, and 'k'/Kelvin path.
         for (case_sensitive, query) in [(true, "Alpha"), (false, "alpha"), (false, "mark")] {
             let initial = "Alpha one\nalpha two Alpha\nmark MARK ma\u{212a}k\nlast Alpha line\n";
-            let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+            let mut doc = OpenDocument::new_source(initial.to_owned(), DocumentOrigin::Untitled);
             doc.find_replace.open = true;
             doc.find_replace.case_sensitive = case_sensitive;
             doc.find_replace.whole_word = false;
@@ -32230,7 +32278,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // 2. Unicode case-insensitive matching (Ä/ä, İ, Kelvin sign, CJK).
         let unicode_doc = "Über Äpfel\nİstanbul i\u{307}stanbul\n中文测试 Äpfel\n";
-        let mut doc = OpenDocument::new(unicode_doc.to_owned(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(unicode_doc.to_owned(), DocumentOrigin::Untitled);
         doc.find_replace.open = true;
         doc.find_replace.case_sensitive = false;
         doc.find_replace.query = rune::TextEdit::new("äpfel");
@@ -32243,7 +32291,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // 3. Whole-word boundary edits (forming/breaking words and merging lines).
         let word_doc = "foo bar foo\nfoo\nbar foo_bar\n";
-        let mut doc = OpenDocument::new(word_doc.to_owned(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(word_doc.to_owned(), DocumentOrigin::Untitled);
         doc.find_replace.open = true;
         doc.find_replace.case_sensitive = true;
         doc.find_replace.whole_word = true;
@@ -32267,7 +32315,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         // 4. Overlapping pattern ("aa" in "aaaa").
         let overlap_doc = "prefix\naaaa\nsuffix aa\n";
-        let mut doc = OpenDocument::new(overlap_doc.to_owned(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(overlap_doc.to_owned(), DocumentOrigin::Untitled);
         doc.find_replace.open = true;
         doc.find_replace.case_sensitive = false;
         doc.find_replace.whole_word = false;
@@ -32288,7 +32336,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         let md = "line 1 alpha alpha\nline 2 ALPHA\nline 3 alpha\nline 4 tail alpha\n";
         let mut rt = runtime();
         rt.update(|s, _| {
-            s.open_document_in_tab(OpenDocument::new(md.to_owned(), DocumentOrigin::Untitled));
+            s.open_document_in_tab(OpenDocument::new_source(
+                md.to_owned(),
+                DocumentOrigin::Untitled,
+            ));
             let doc = open_document_mut(s);
             doc.find_replace.open = true;
             doc.find_replace.replace_open = true;
@@ -32378,7 +32429,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     #[test]
     fn incremental_source_find_fallbacks_multiline_snapshot_miss_and_window_cap() {
         // 1. Multiline query falls back to full scan.
-        let mut doc = OpenDocument::new(
+        let mut doc = OpenDocument::new_source(
             "alpha\nbeta\ngamma\nalpha\nbeta\n".to_owned(),
             DocumentOrigin::Untitled,
         );
@@ -32397,7 +32448,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         assert_eq!(doc.find_replace.matches.len(), 1);
 
         // 2. Snapshot guard miss (commit without ensure_source_snapshot) falls back to full scan.
-        let mut doc = OpenDocument::new(
+        let mut doc = OpenDocument::new_source(
             "alpha one\nalpha two\n".to_owned(),
             DocumentOrigin::Untitled,
         );
@@ -32415,7 +32466,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // 3. Edited line exceeding MAX_INCREMENTAL_SOURCE_WINDOW_BYTES falls back to full scan.
         let mut long_line = "x".repeat(crate::document::MAX_INCREMENTAL_SOURCE_WINDOW_BYTES + 128);
         long_line.push_str(" alpha\nsecond alpha\n");
-        let mut doc = OpenDocument::new(long_line, DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(long_line, DocumentOrigin::Untitled);
         doc.find_replace.open = true;
         doc.find_replace.query = rune::TextEdit::new("alpha");
         doc.refresh_find_matches();
@@ -32430,7 +32481,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         // 4. replace_all_matches falls back to full scan.
         let mut rt = runtime();
         rt.update(|s, tx| {
-            s.open_document_in_tab(OpenDocument::new(
+            s.open_document_in_tab(OpenDocument::new_source(
                 "alpha 1\nalpha 2\nalpha 3\n".to_owned(),
                 DocumentOrigin::Untitled,
             ));
@@ -32448,7 +32499,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         });
 
         // 5. Regex queries fall back to full scan so anchors and cross-line patterns stay exact.
-        let mut doc = OpenDocument::new(
+        let mut doc = OpenDocument::new_source(
             "alpha one\nalpha two\n".to_owned(),
             DocumentOrigin::Untitled,
         );
@@ -32485,7 +32536,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
 
         let mut rt = runtime();
         rt.update(|s, tx| {
-            s.open_document_in_tab(OpenDocument::new(md, DocumentOrigin::Untitled));
+            s.open_document_in_tab(OpenDocument::new_source(md, DocumentOrigin::Untitled));
             let doc = open_document_mut(s);
             doc.find_replace.open = true;
             doc.find_replace.replace_open = true;
@@ -32584,7 +32635,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             s.tabs = vec![Tab::document(
                 1,
-                OpenDocument::new("hello world".to_owned(), DocumentOrigin::Untitled),
+                OpenDocument::new_source("hello world".to_owned(), DocumentOrigin::Untitled),
             )];
             s.active = 0;
         });
@@ -32697,7 +32748,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             s.tabs = vec![Tab::document(
                 1,
-                OpenDocument::new("- one\n- two\n- three".to_owned(), DocumentOrigin::Untitled),
+                OpenDocument::new_source(
+                    "- one\n- two\n- three".to_owned(),
+                    DocumentOrigin::Untitled,
+                ),
             )];
             s.active = 0;
         });
@@ -32790,7 +32844,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             s.tabs = vec![Tab::document(
                 1,
-                OpenDocument::new("- one\n- two".to_owned(), DocumentOrigin::Untitled),
+                OpenDocument::new_source("- one\n- two".to_owned(), DocumentOrigin::Untitled),
             )];
             s.active = 0;
         });
@@ -32858,7 +32912,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             s.tabs = vec![Tab::document(
                 1,
-                OpenDocument::new("hello world".to_owned(), DocumentOrigin::Untitled),
+                OpenDocument::new_source("hello world".to_owned(), DocumentOrigin::Untitled),
             )];
             s.active = 0;
         });
@@ -32955,7 +33009,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             s.appearance.language = Language::Zh;
             s.tabs = vec![Tab::document(
                 1,
-                OpenDocument::new("# Title".to_owned(), DocumentOrigin::Untitled),
+                OpenDocument::new_source("# Title".to_owned(), DocumentOrigin::Untitled),
             )];
             s.active = 0;
         });
@@ -33021,7 +33075,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, _| {
             s.tabs = vec![Tab::document(
                 1,
-                OpenDocument::new("read docs here".to_owned(), DocumentOrigin::Untitled),
+                OpenDocument::new_source("read docs here".to_owned(), DocumentOrigin::Untitled),
             )];
             s.active = 0;
         });
@@ -35549,6 +35603,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             }
             open_blank_document(&mut state);
             if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
                 doc.insert_source_text("# Unsaved untitled draft\n", true);
             }
             let mut tx = Tx::default();
@@ -35678,6 +35733,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             }
             open_blank_document(&mut state);
             if let Some(doc) = state.active_document_mut() {
+                doc.switch_to_source();
                 doc.insert_source_text("# Scratch\n", true);
             }
             let mut tx = Tx::default();
@@ -38548,7 +38604,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     #[test]
     fn source_regex_incremental_scan_for_single_line_and_full_fallback_for_multiline_or_anchored() {
         // 1. Single-line unanchored regex uses incremental source scan on single-line edit.
-        let mut doc = OpenDocument::new(
+        let mut doc = OpenDocument::new_source(
             "line 0: TODO_10\nline 1: plain text\nline 2: TODO_20\n".to_owned(),
             DocumentOrigin::Untitled,
         );
@@ -38582,7 +38638,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             r"\Aline 0",
             r"20\n\z",
         ] {
-            let mut doc = OpenDocument::new(
+            let mut doc = OpenDocument::new_source(
                 "line 0: TODO_10\nline 1: plain\nline 2: TODO_20\n".to_owned(),
                 DocumentOrigin::Untitled,
             );
@@ -38612,7 +38668,10 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         rt.update(|s, tx| {
             // Source mode: literal replacement reuses cached PreparedQuery and skips capture expansion.
             let initial = "alpha TODO_1 beta TODO_22 gamma TODO_333\n".to_owned();
-            s.open_document_in_tab(OpenDocument::new(initial.clone(), DocumentOrigin::Untitled));
+            s.open_document_in_tab(OpenDocument::new_source(
+                initial.clone(),
+                DocumentOrigin::Untitled,
+            ));
             let doc = open_document_mut(s);
             doc.find_replace.open = true;
             doc.find_replace.replace_open = true;
@@ -38639,7 +38698,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert_eq!(doc.edit.text, "alpha DONE beta DONE gamma DONE\n");
 
             // Compare literal output against capture-expanded replacement ($$ -> $, $1-$2).
-            let mut doc2 = OpenDocument::new(initial, DocumentOrigin::Untitled);
+            let mut doc2 = OpenDocument::new_source(initial, DocumentOrigin::Untitled);
             doc2.find_replace.open = true;
             doc2.find_replace.replace_open = true;
             doc2.find_replace.use_regex = true;
@@ -38796,7 +38855,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     #[test]
     fn switch_to_preview_skips_canonical_serialization_and_cancels_untouched_roundtrip() {
         let non_canonical = "*   First item\n*   Second item\n\nBody";
-        let mut doc = OpenDocument::new(non_canonical.to_owned(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(non_canonical.to_owned(), DocumentOrigin::Untitled);
         let mut tx = rune::Tx::default();
         assert_eq!(doc.mode, DocumentMode::Source);
 
@@ -38856,7 +38915,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     #[test]
     fn non_canonical_preview_edit_cross_mode_undo_redo_preserves_exact_source_bytes() {
         let initial = "*   alpha\n\nBody";
-        let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(initial.to_owned(), DocumentOrigin::Untitled);
         let mut tx = rune::Tx::default();
 
         // Source edit on non-canonical Markdown.
@@ -38918,7 +38977,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     #[test]
     fn non_canonical_preview_edit_undo_then_manual_switch_to_source_undo_preserves_source_bytes() {
         let initial = "*   alpha\n\nBody";
-        let mut doc = OpenDocument::new(initial.to_owned(), DocumentOrigin::Untitled);
+        let mut doc = OpenDocument::new_source(initial.to_owned(), DocumentOrigin::Untitled);
         let mut tx = rune::Tx::default();
 
         let end = doc.edit.text.len();
@@ -51328,7 +51387,7 @@ Trailing paragraph.
         };
         let mut rt = runtime();
         rt.update(|s, _| {
-            let mut doc = OpenDocument::new("```c".to_owned(), DocumentOrigin::Untitled);
+            let mut doc = OpenDocument::new_source("```c".to_owned(), DocumentOrigin::Untitled);
             doc.edit.set_caret(4);
             s.tabs = vec![Tab::document(1, doc)];
             s.active = 0;

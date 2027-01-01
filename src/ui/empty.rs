@@ -333,7 +333,7 @@ pub(crate) fn empty_state(s: &State, k: &Kit, body_h: f32, reduced_motion: bool)
         &glyphs::PLUS,
         t.new_document,
         (!new_shortcut.is_empty()).then_some(new_shortcut),
-        open_blank_document,
+        open_blank_document_with_tx,
     );
 
     let action_group = col()

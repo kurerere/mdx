@@ -7732,9 +7732,20 @@ pub(crate) fn request_pick_attachment_folder(s: &mut State, tx: &mut Tx) {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn open_blank_document(s: &mut State) {
     s.open_document_in_tab(OpenDocument::blank());
     s.errors.clear();
+}
+
+pub(crate) fn open_blank_document_with_tx(s: &mut State, tx: &mut Tx) {
+    let doc = OpenDocument::blank();
+    let focus_key = doc.focused_block.map(|id| format!("rich-block-{id}"));
+    s.open_document_in_tab(doc);
+    s.errors.clear();
+    if let Some(key) = focus_key {
+        tx.focus(key, false);
+    }
 }
 
 pub(crate) fn enqueue_document_save_for_tab_with_options(
