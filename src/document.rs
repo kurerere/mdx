@@ -4262,15 +4262,12 @@ impl OpenDocument {
     fn apply_text_delta_to_edit(
         edit: &mut TextEdit,
         start: usize,
-        remove_len: usize,
+        expected_removed: &str,
         insert: &str,
         marks: Option<&[MarkRange]>,
     ) -> bool {
-        let end = start.saturating_add(remove_len);
-        if end > edit.text.len()
-            || !edit.text.is_char_boundary(start)
-            || !edit.text.is_char_boundary(end)
-        {
+        let end = start.saturating_add(expected_removed.len());
+        if edit.text.get(start..end) != Some(expected_removed) {
             return false;
         }
         edit.text.replace_range(start..end, insert);
@@ -4452,14 +4449,15 @@ impl OpenDocument {
         if !has_target {
             return false;
         }
-        let mut crossed_mode_boundary = false;
-        while let Some(ms_entry) = match dir {
-            HistoryDirection::Undo => self.history.pop_undo_if_mode_switch(),
-            HistoryDirection::Redo => self.history.pop_redo_if_mode_switch(),
+        let mut popped_mode_switches = Vec::new();
+        while let Some(ms) = match dir {
+            HistoryDirection::Undo => self.history.pop_undo_mode_switch_tracked(),
+            HistoryDirection::Redo => self.history.pop_redo_mode_switch_tracked(),
         } {
-            self.apply_mode_switch_history(&ms_entry, dir);
-            crossed_mode_boundary = true;
+            self.apply_mode_switch_history(&ms.entry, dir);
+            popped_mode_switches.push(ms);
         }
+        let crossed_mode_boundary = !popped_mode_switches.is_empty();
         let entry = match dir {
             HistoryDirection::Undo => self.history.pop_undo(),
             HistoryDirection::Redo => self.history.pop_redo(),
@@ -4475,6 +4473,7 @@ impl OpenDocument {
         let mut fast_path_block: Option<(u64, bool)> = None;
         let mut fast_path_blocks: Option<Vec<usize>> = None;
         let mut fast_path_source_delta: Option<(usize, usize, usize)> = None;
+        let mut applied = true;
         match (self.mode, &entry.op) {
             (
                 DocumentMode::Preview,
@@ -4566,7 +4565,7 @@ impl OpenDocument {
                     HistoryDirection::Undo => before,
                     HistoryDirection::Redo => after,
                 };
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4583,11 +4582,12 @@ impl OpenDocument {
                         table.mark_cell_dirty(*r, *c);
                         true
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4598,7 +4598,7 @@ impl OpenDocument {
                     row_id,
                 },
             ) => {
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4613,11 +4613,12 @@ impl OpenDocument {
                             HistoryDirection::Redo => table.insert_blank_row_at(*row_idx, *row_id),
                         }
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4629,7 +4630,7 @@ impl OpenDocument {
                     cells,
                 },
             ) => {
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4646,11 +4647,12 @@ impl OpenDocument {
                             HistoryDirection::Redo => table.delete_row_at(*row_idx).is_some(),
                         }
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4662,7 +4664,7 @@ impl OpenDocument {
                     header,
                 },
             ) => {
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4679,11 +4681,12 @@ impl OpenDocument {
                             }
                         }
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4696,7 +4699,7 @@ impl OpenDocument {
                     cells,
                 },
             ) => {
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4717,11 +4720,12 @@ impl OpenDocument {
                             HistoryDirection::Redo => table.delete_col_at(*col_idx).is_some(),
                         }
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4737,7 +4741,7 @@ impl OpenDocument {
                     HistoryDirection::Undo => *before,
                     HistoryDirection::Redo => *after,
                 };
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4749,11 +4753,12 @@ impl OpenDocument {
                         };
                         table.set_col_align(*col_idx, target_align).is_some()
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4765,11 +4770,11 @@ impl OpenDocument {
                     inserted,
                 },
             ) => {
-                let (remove_len, insert) = match dir {
-                    HistoryDirection::Undo => (inserted.len(), removed.as_str()),
-                    HistoryDirection::Redo => (removed.len(), inserted.as_str()),
+                let (expected_removed, insert) = match dir {
+                    HistoryDirection::Undo => (inserted.as_str(), removed.as_str()),
+                    HistoryDirection::Redo => (removed.as_str(), inserted.as_str()),
                 };
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4782,13 +4787,14 @@ impl OpenDocument {
                         else {
                             return false;
                         };
-                        Self::apply_text_delta_to_edit(edit, *start, remove_len, insert, None)
+                        Self::apply_text_delta_to_edit(edit, *start, expected_removed, insert, None)
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Preview,
@@ -4801,23 +4807,23 @@ impl OpenDocument {
                     marks,
                 },
             ) => {
-                let (remove_len, insert, target_marks) = match dir {
+                let (expected_removed, insert, target_marks) = match dir {
                     HistoryDirection::Undo => (
-                        inserted.len(),
+                        inserted.as_str(),
                         removed.as_str(),
                         marks
                             .as_ref()
                             .map(|(before_marks, _)| before_marks.as_slice()),
                     ),
                     HistoryDirection::Redo => (
-                        removed.len(),
+                        removed.as_str(),
                         inserted.as_str(),
                         marks
                             .as_ref()
                             .map(|(_, after_marks)| after_marks.as_slice()),
                     ),
                 };
-                let Some((bid, height_changed)) = Self::try_edit_block_in_place(
+                if let Some((bid, height_changed)) = Self::try_edit_block_in_place(
                     &mut self.blocks,
                     &self.expanded_code,
                     *index,
@@ -4832,16 +4838,17 @@ impl OpenDocument {
                         Self::apply_text_delta_to_edit(
                             edit,
                             *start,
-                            remove_len,
+                            expected_removed,
                             insert,
                             target_marks,
                         )
                     },
-                ) else {
-                    return false;
-                };
-                bumped_block_ids.push(bid);
-                fast_path_block = Some((bid, height_changed));
+                ) {
+                    bumped_block_ids.push(bid);
+                    fast_path_block = Some((bid, height_changed));
+                } else {
+                    applied = false;
+                }
             }
             (
                 DocumentMode::Source,
@@ -4851,25 +4858,38 @@ impl OpenDocument {
                     inserted,
                 },
             ) => {
-                let (remove_len, insert) = match dir {
-                    HistoryDirection::Undo => (inserted.len(), removed.as_str()),
-                    HistoryDirection::Redo => (removed.len(), inserted.as_str()),
+                let (expected_removed, insert) = match dir {
+                    HistoryDirection::Undo => (inserted.as_str(), removed.as_str()),
+                    HistoryDirection::Redo => (removed.as_str(), inserted.as_str()),
                 };
-                let end = start.saturating_add(remove_len);
-                let old_len = self.edit.text.len();
-                if end > old_len
-                    || !self.edit.text.is_char_boundary(*start)
-                    || !self.edit.text.is_char_boundary(end)
-                {
-                    return false;
+                let end = start.saturating_add(expected_removed.len());
+                if self.edit.text.get(*start..end) != Some(expected_removed) {
+                    applied = false;
+                } else {
+                    self.edit.text.replace_range(*start..end, insert);
+                    *self.cached_source_line_starts.borrow_mut() = None;
+                    let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
+                    self.edit.set_caret(clamped);
+                    fast_path_source_delta = Some((*start, expected_removed.len(), insert.len()));
                 }
-                self.edit.text.replace_range(*start..end, insert);
-                *self.cached_source_line_starts.borrow_mut() = None;
-                let clamped = self.edit.text.floor_char_boundary(self.edit.focus);
-                self.edit.set_caret(clamped);
-                fast_path_source_delta = Some((*start, remove_len, insert.len()));
             }
-            _ => return false,
+            _ => {
+                applied = false;
+            }
+        }
+        if !applied {
+            let opposite = match dir {
+                HistoryDirection::Undo => HistoryDirection::Redo,
+                HistoryDirection::Redo => HistoryDirection::Undo,
+            };
+            for ms in popped_mode_switches.iter().rev() {
+                self.apply_mode_switch_history(&ms.entry, opposite);
+            }
+            match dir {
+                HistoryDirection::Undo => self.history.rollback_pop_undo(popped_mode_switches),
+                HistoryDirection::Redo => self.history.rollback_pop_redo(popped_mode_switches),
+            }
+            return false;
         }
         for bid in bumped_block_ids {
             self.bump_block_rev(bid);
@@ -6127,48 +6147,96 @@ impl OpenDocument {
         }
         match self.mode {
             DocumentMode::Source => {
-                let mut touched = false;
-                for (old, new) in replacements {
-                    let formatted_new = crate::format::format_markdown_destination(new);
-                    let wrapped_old = format!("<{old}>");
-                    if self.edit.text.contains(&wrapped_old) {
-                        self.edit.text = self.edit.text.replace(&wrapped_old, &formatted_new);
-                        touched = true;
-                    }
-                    if self.edit.text.contains(old.as_str()) {
-                        self.edit.text = self.edit.text.replace(old.as_str(), &formatted_new);
-                        touched = true;
-                    }
+                let rewritten =
+                    crate::format::rewrite_urls_with_spans(&self.edit.text, replacements, true);
+                let source_spans = rewritten
+                    .as_ref()
+                    .map(|(_, spans)| spans.clone())
+                    .unwrap_or_default();
+                if self.history.has_any_entries() {
+                    let ctx = history::HistoryRewriteContext {
+                        source_spans,
+                        block_spans: HashMap::new(),
+                        table_cell_spans: HashMap::new(),
+                        current_blocks: None,
+                        mode_switch_snapshots: &self.mode_switch_snapshots,
+                    };
+                    self.history.rewrite_urls(replacements, &ctx);
                 }
-                if touched {
-                    let len = self.edit.text.len();
-                    self.edit.anchor = self.edit.anchor.min(len);
-                    self.edit.focus = self.edit.focus.min(len);
-                    self.cached_source_snapshot = None;
-                    self.invalidate_source_line_starts();
+                for (_, _, snap) in &mut self.mode_switch_snapshots {
+                    snap.rewrite_urls(replacements);
                 }
-                touched
+                let Some((new_text, spans)) = rewritten else {
+                    return false;
+                };
+                crate::format::apply_rewritten_text_edit(
+                    &mut self.edit,
+                    new_text,
+                    &spans,
+                    replacements,
+                );
+                self.pending_source_snapshot = None;
+                self.cached_source_snapshot = None;
+                self.invalidate_source_line_starts();
+                self.typewriter_last_source_line = None;
+                self.update_source_metadata_or_mark_dirty();
+                self.sync_find_matches();
+                true
             }
             DocumentMode::Preview => {
+                if self.history.has_any_entries() {
+                    let (block_spans, table_cell_spans) = self
+                        .blocks
+                        .collect_url_rewrite_spans(replacements, self.focused_block);
+                    let ctx = history::HistoryRewriteContext {
+                        source_spans: Vec::new(),
+                        block_spans,
+                        table_cell_spans,
+                        current_blocks: Some(&self.blocks),
+                        mode_switch_snapshots: &self.mode_switch_snapshots,
+                    };
+                    self.history.rewrite_urls(replacements, &ctx);
+                }
+                for (_, _, snap) in &mut self.mode_switch_snapshots {
+                    snap.rewrite_urls(replacements);
+                }
+                let mut image_editor_touched_block = None;
                 if let Some(ed) = self.image_editor.as_mut() {
-                    for (old, new) in replacements {
-                        if ed.url_edit.text.contains(old.as_str()) {
-                            ed.url_edit.text = ed.url_edit.text.replace(old.as_str(), new);
-                            let len = ed.url_edit.text.len();
-                            ed.url_edit.anchor = ed.url_edit.anchor.min(len);
-                            ed.url_edit.focus = ed.url_edit.focus.min(len);
-                        }
+                    let url_touched = crate::format::rewrite_text_edit_urls(
+                        &mut ed.url_edit,
+                        replacements,
+                        false,
+                    )
+                    .is_some();
+                    let snap_touched =
+                        ed.before_snapshot.as_mut().is_some_and(|(_, block, _, _)| {
+                            crate::doc_store::rewrite_editor_block_urls(block, replacements)
+                        });
+                    if url_touched || snap_touched {
+                        image_editor_touched_block = Some(ed.block_id);
                     }
                 }
-                let changed_ids = self.blocks.rewrite_urls(replacements);
-                for id in &changed_ids {
-                    self.bump_block_rev(*id);
-                }
-                if !changed_ids.is_empty() {
+                let (changed_ids, ref_defs_changed) = self.blocks.rewrite_urls(replacements);
+                let any_changed = !changed_ids.is_empty()
+                    || ref_defs_changed
+                    || image_editor_touched_block.is_some();
+                if any_changed {
+                    self.pending_edit_snapshot = None;
                     self.cached_preview_snapshot = None;
                     self.cached_image_key_index = None;
+                    for id in &changed_ids {
+                        self.bump_block_rev(*id);
+                        self.evict_block_layout_cache(*id);
+                        self.refresh_single_block_metadata(*id);
+                    }
+                    if let Some(ed_bid) = image_editor_touched_block
+                        && !changed_ids.contains(&ed_bid)
+                    {
+                        self.bump_block_rev(ed_bid);
+                    }
+                    self.sync_find_matches();
                 }
-                !changed_ids.is_empty()
+                any_changed
             }
         }
     }

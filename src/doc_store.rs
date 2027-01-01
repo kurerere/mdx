@@ -755,12 +755,372 @@ pub(crate) enum BlockSlotSnapshot {
     Edited(EditorBlock),
 }
 
+pub(crate) type BlockUrlSpansMap = HashMap<u64, Vec<crate::format::TextReplacementSpan>>;
+pub(crate) type TableCellUrlSpansMap =
+    HashMap<(u64, (usize, usize)), Vec<crate::format::TextReplacementSpan>>;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ModeSwitchStoreSnapshot {
     raw_source: Arc<str>,
     ref_defs: String,
     slots: Vec<BlockSlotSnapshot>,
     touched: bool,
+}
+
+fn remap_raw_block_meta(
+    meta: &mut RawBlockMeta,
+    spans: &[crate::format::TextReplacementSpan],
+    replacements: &[(String, String)],
+) -> bool {
+    let range_hit = spans
+        .iter()
+        .any(|s| s.old_start < meta.source_range.end && meta.source_range.start < s.old_end);
+    meta.source_range = crate::format::remap_offset(
+        meta.source_range.start,
+        spans,
+        crate::format::RemapBias::Start,
+    )
+        ..crate::format::remap_offset(meta.source_range.end, spans, crate::format::RemapBias::End);
+    meta.block_range = crate::format::remap_offset(
+        meta.block_range.start,
+        spans,
+        crate::format::RemapBias::Start,
+    )
+        ..crate::format::remap_offset(meta.block_range.end, spans, crate::format::RemapBias::End);
+    let mut summary_hit = false;
+    match &mut meta.summary {
+        RawBlockSummary::Image { url, .. } => {
+            if let Some((new_url, _)) =
+                crate::format::rewrite_urls_with_spans(url, replacements, false)
+            {
+                *url = new_url;
+                summary_hit = true;
+            }
+        }
+        RawBlockSummary::Rich {
+            heading_text: Some(text),
+            ..
+        } => {
+            if let Some((new_text, _)) =
+                crate::format::rewrite_urls_with_spans(text, replacements, true)
+            {
+                *text = new_text;
+                summary_hit = true;
+            }
+        }
+        _ => {}
+    }
+    range_hit || summary_hit
+}
+
+impl ModeSwitchStoreSnapshot {
+    pub(crate) fn to_markdown_for_history(&self) -> String {
+        if !self.touched {
+            return self.raw_source.as_ref().to_owned();
+        }
+        BlockStore::restore_from_mode_switch(self).to_markdown()
+    }
+
+    pub(crate) fn collect_slot_spans(
+        &self,
+        slot: &BlockSlotSnapshot,
+        replacements: &[(String, String)],
+        block_spans: &mut BlockUrlSpansMap,
+        table_cell_spans: &mut TableCellUrlSpansMap,
+    ) {
+        let ref_map = parse_link_ref_defs(&self.ref_defs);
+        collect_slot_snapshot_url_spans(
+            slot,
+            &self.raw_source,
+            &ref_map,
+            replacements,
+            block_spans,
+            table_cell_spans,
+        );
+    }
+
+    pub(crate) fn collect_url_rewrite_spans(
+        &self,
+        replacements: &[(String, String)],
+    ) -> (BlockUrlSpansMap, TableCellUrlSpansMap) {
+        let mut block_spans = HashMap::new();
+        let mut table_cell_spans = HashMap::new();
+        let ref_map = parse_link_ref_defs(&self.ref_defs);
+        for slot in &self.slots {
+            collect_slot_snapshot_url_spans(
+                slot,
+                &self.raw_source,
+                &ref_map,
+                replacements,
+                &mut block_spans,
+                &mut table_cell_spans,
+            );
+        }
+        (block_spans, table_cell_spans)
+    }
+
+    pub(crate) fn rewrite_slot_snapshot(
+        &self,
+        slot: &mut BlockSlotSnapshot,
+        replacements: &[(String, String)],
+    ) -> bool {
+        let ref_map = parse_link_ref_defs(&self.ref_defs);
+        rewrite_slot_snapshot_with_raw(slot, &self.raw_source, &ref_map, replacements)
+    }
+
+    pub(crate) fn rewrite_urls(&mut self, replacements: &[(String, String)]) -> bool {
+        if replacements.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if !self.touched {
+            if let Some((new_raw, spans)) =
+                crate::format::rewrite_urls_with_spans(&self.raw_source, replacements, true)
+            {
+                self.raw_source = Arc::from(new_raw);
+                changed = true;
+                for slot in &mut self.slots {
+                    match slot {
+                        BlockSlotSnapshot::Raw(meta) => {
+                            let _ = remap_raw_block_meta(meta, &spans, replacements);
+                        }
+                        BlockSlotSnapshot::Edited(block) => {
+                            let _ = rewrite_editor_block_urls(block, replacements);
+                        }
+                    }
+                }
+            } else {
+                for slot in &mut self.slots {
+                    if let BlockSlotSnapshot::Edited(block) = slot
+                        && rewrite_editor_block_urls(block, replacements)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            if let Some((new_defs, _)) =
+                crate::format::rewrite_urls_with_spans(&self.ref_defs, replacements, true)
+            {
+                self.ref_defs = new_defs;
+                changed = true;
+            }
+            return changed;
+        }
+        let ref_map = parse_link_ref_defs(&self.ref_defs);
+        for slot in &mut self.slots {
+            if rewrite_slot_snapshot_with_raw(slot, &self.raw_source, &ref_map, replacements) {
+                changed = true;
+            }
+        }
+        if let Some((new_defs, _)) =
+            crate::format::rewrite_urls_with_spans(&self.ref_defs, replacements, true)
+        {
+            self.ref_defs = new_defs;
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn text_edit_has_any_url(edit: &TextEdit, replacements: &[(String, String)]) -> bool {
+    replacements.iter().any(|(old, _)| {
+        !old.is_empty()
+            && (edit.text.contains(old.as_str())
+                || edit
+                    .marks()
+                    .iter()
+                    .any(|m| matches!(&m.mark, rune::Mark::Link(u) if u.contains(old.as_str()))))
+    })
+}
+
+fn editor_block_has_any_url(block: &EditorBlock, replacements: &[(String, String)]) -> bool {
+    match block {
+        EditorBlock::Image { url, .. } => replacements
+            .iter()
+            .any(|(old, _)| !old.is_empty() && url.contains(old.as_str())),
+        EditorBlock::Rich { edit, .. }
+        | EditorBlock::FootnoteDef { edit, .. }
+        | EditorBlock::Code { edit, .. }
+        | EditorBlock::Frontmatter { edit, .. }
+        | EditorBlock::MathBlock { edit, .. } => text_edit_has_any_url(edit, replacements),
+        EditorBlock::Html { raw, .. } => replacements
+            .iter()
+            .any(|(old, _)| !old.is_empty() && raw.contains(old.as_str())),
+        EditorBlock::Table { table, .. } => table
+            .headers
+            .iter()
+            .chain(table.rows.iter().flatten())
+            .any(|cell| text_edit_has_any_url(cell, replacements)),
+        EditorBlock::Rule { .. } | EditorBlock::Toc { .. } => false,
+    }
+}
+
+fn raw_meta_has_any_url(
+    meta: &RawBlockMeta,
+    raw_source: &str,
+    replacements: &[(String, String)],
+) -> bool {
+    match &meta.summary {
+        RawBlockSummary::Image { url, .. } => replacements
+            .iter()
+            .any(|(old, _)| !old.is_empty() && url.contains(old.as_str())),
+        _ => {
+            let slice = raw_source.get(meta.source_range.clone()).unwrap_or("");
+            replacements
+                .iter()
+                .any(|(old, _)| !old.is_empty() && slice.contains(old.as_str()))
+        }
+    }
+}
+
+pub(crate) fn collect_editor_block_url_spans(
+    block: &EditorBlock,
+    replacements: &[(String, String)],
+    block_spans: &mut BlockUrlSpansMap,
+    table_cell_spans: &mut TableCellUrlSpansMap,
+) {
+    match block {
+        EditorBlock::Rich { id, edit, .. }
+        | EditorBlock::FootnoteDef { id, edit, .. }
+        | EditorBlock::Code { id, edit, .. }
+        | EditorBlock::Frontmatter { id, edit, .. }
+        | EditorBlock::MathBlock { id, edit, .. } => {
+            if let Some((_, spans)) =
+                crate::format::rewrite_urls_with_spans(&edit.text, replacements, true)
+            {
+                block_spans.insert(*id, spans);
+            } else {
+                block_spans.remove(id);
+            }
+        }
+        EditorBlock::Table { id, table } => {
+            for (c_idx, cell) in table.headers.iter().enumerate() {
+                if let Some((_, spans)) =
+                    crate::format::rewrite_urls_with_spans(&cell.text, replacements, true)
+                {
+                    table_cell_spans.insert((*id, (0, c_idx)), spans);
+                } else {
+                    table_cell_spans.remove(&(*id, (0, c_idx)));
+                }
+            }
+            for (r_idx, row) in table.rows.iter().enumerate() {
+                for (c_idx, cell) in row.iter().enumerate() {
+                    if let Some((_, spans)) =
+                        crate::format::rewrite_urls_with_spans(&cell.text, replacements, true)
+                    {
+                        table_cell_spans.insert((*id, (r_idx + 1, c_idx)), spans);
+                    } else {
+                        table_cell_spans.remove(&(*id, (r_idx + 1, c_idx)));
+                    }
+                }
+            }
+        }
+        EditorBlock::Image { .. }
+        | EditorBlock::Html { .. }
+        | EditorBlock::Rule { .. }
+        | EditorBlock::Toc { .. } => {}
+    }
+}
+
+fn collect_slot_snapshot_url_spans(
+    slot: &BlockSlotSnapshot,
+    raw_source: &str,
+    ref_map: &LinkRefMap,
+    replacements: &[(String, String)],
+    block_spans: &mut BlockUrlSpansMap,
+    table_cell_spans: &mut TableCellUrlSpansMap,
+) {
+    match slot {
+        BlockSlotSnapshot::Edited(block) => {
+            collect_editor_block_url_spans(block, replacements, block_spans, table_cell_spans);
+        }
+        BlockSlotSnapshot::Raw(meta) => {
+            if raw_meta_has_any_url(meta, raw_source, replacements) {
+                let block = materialize_raw_block(meta, raw_source, ref_map);
+                collect_editor_block_url_spans(&block, replacements, block_spans, table_cell_spans);
+            } else {
+                block_spans.remove(&meta.id);
+            }
+        }
+    }
+}
+
+pub(crate) fn rewrite_editor_block_urls(
+    block: &mut EditorBlock,
+    replacements: &[(String, String)],
+) -> bool {
+    match block {
+        EditorBlock::Image { url, .. } => {
+            if let Some((new_url, _)) =
+                crate::format::rewrite_urls_with_spans(url, replacements, false)
+            {
+                *url = new_url;
+                true
+            } else {
+                false
+            }
+        }
+        EditorBlock::Rich { edit, .. }
+        | EditorBlock::FootnoteDef { edit, .. }
+        | EditorBlock::Code { edit, .. }
+        | EditorBlock::Frontmatter { edit, .. }
+        | EditorBlock::MathBlock { edit, .. } => {
+            crate::format::rewrite_text_edit_urls(edit, replacements, true).is_some()
+        }
+        EditorBlock::Html { raw, .. } => {
+            if let Some((new_raw, _)) =
+                crate::format::rewrite_urls_with_spans(raw, replacements, true)
+            {
+                *raw = new_raw;
+                true
+            } else {
+                false
+            }
+        }
+        EditorBlock::Table { table, .. } => {
+            let mut dirty_cells = Vec::new();
+            for (c_idx, cell) in table.headers.iter_mut().enumerate() {
+                if crate::format::rewrite_text_edit_urls(cell, replacements, true).is_some() {
+                    dirty_cells.push((0, c_idx));
+                }
+            }
+            for (r_idx, row) in table.rows.iter_mut().enumerate() {
+                for (c_idx, cell) in row.iter_mut().enumerate() {
+                    if crate::format::rewrite_text_edit_urls(cell, replacements, true).is_some() {
+                        dirty_cells.push((r_idx + 1, c_idx));
+                    }
+                }
+            }
+            let touched = !dirty_cells.is_empty();
+            for (r_idx, c_idx) in dirty_cells {
+                table.mark_cell_dirty(r_idx, c_idx);
+            }
+            touched
+        }
+        EditorBlock::Rule { .. } | EditorBlock::Toc { .. } => false,
+    }
+}
+
+fn rewrite_slot_snapshot_with_raw(
+    slot: &mut BlockSlotSnapshot,
+    raw_source: &str,
+    ref_map: &LinkRefMap,
+    replacements: &[(String, String)],
+) -> bool {
+    match slot {
+        BlockSlotSnapshot::Edited(block) => rewrite_editor_block_urls(block, replacements),
+        BlockSlotSnapshot::Raw(meta) => {
+            if !raw_meta_has_any_url(meta, raw_source, replacements) {
+                return false;
+            }
+            let mut block = materialize_raw_block(meta, raw_source, ref_map);
+            let changed = rewrite_editor_block_urls(&mut block, replacements);
+            if changed {
+                *slot = BlockSlotSnapshot::Edited(block);
+            }
+            changed
+        }
+    }
 }
 
 enum BlockSlot {
@@ -2893,118 +3253,129 @@ impl BlockStore {
         }
     }
 
-    pub(crate) fn rewrite_urls(&mut self, replacements: &[(String, String)]) -> Vec<u64> {
+    pub(crate) fn collect_slot_spans(
+        &self,
+        slot: &BlockSlotSnapshot,
+        replacements: &[(String, String)],
+        block_spans: &mut BlockUrlSpansMap,
+        table_cell_spans: &mut TableCellUrlSpansMap,
+    ) {
+        collect_slot_snapshot_url_spans(
+            slot,
+            &self.raw_source,
+            &self.ref_map,
+            replacements,
+            block_spans,
+            table_cell_spans,
+        );
+    }
+
+    pub(crate) fn collect_url_rewrite_spans(
+        &self,
+        replacements: &[(String, String)],
+        focused_block: Option<u64>,
+    ) -> (BlockUrlSpansMap, TableCellUrlSpansMap) {
+        let mut block_spans = HashMap::new();
+        let mut table_cell_spans = HashMap::new();
         if replacements.is_empty() {
-            return Vec::new();
+            return (block_spans, table_cell_spans);
+        }
+        for idx in 0..self.slots.len() {
+            let needs = match &self.slots[idx] {
+                BlockSlot::Raw(meta) => raw_meta_has_any_url(meta, &self.raw_source, replacements),
+                BlockSlot::Edited(block) => editor_block_has_any_url(block, replacements),
+            };
+            if !needs {
+                continue;
+            }
+            let _ = self.with_block(idx, focused_block, |block| {
+                collect_editor_block_url_spans(
+                    block,
+                    replacements,
+                    &mut block_spans,
+                    &mut table_cell_spans,
+                );
+            });
+        }
+        (block_spans, table_cell_spans)
+    }
+
+    pub(crate) fn rewrite_slot_snapshot(
+        &self,
+        slot: &mut BlockSlotSnapshot,
+        replacements: &[(String, String)],
+    ) -> bool {
+        rewrite_slot_snapshot_with_raw(slot, &self.raw_source, &self.ref_map, replacements)
+    }
+
+    pub(crate) fn rewrite_urls(&mut self, replacements: &[(String, String)]) -> (Vec<u64>, bool) {
+        if replacements.is_empty() {
+            return (Vec::new(), false);
         }
         let mut changed_ids = Vec::new();
+        let mut ref_defs_changed = false;
+        if !self.touched {
+            if let Some((new_raw, spans)) =
+                crate::format::rewrite_urls_with_spans(&self.raw_source, replacements, true)
+            {
+                self.raw_source = Arc::from(new_raw);
+                for slot in &mut self.slots {
+                    match slot {
+                        BlockSlot::Raw(meta) => {
+                            if remap_raw_block_meta(meta, &spans, replacements) {
+                                self.live_cache.borrow_mut().entries.remove(&meta.id);
+                                self.search_cache.borrow_mut().remove(meta.id);
+                                changed_ids.push(meta.id);
+                            }
+                        }
+                        BlockSlot::Edited(block) => {
+                            if rewrite_editor_block_urls(block, replacements) {
+                                changed_ids.push(block.id());
+                            }
+                        }
+                    }
+                }
+            } else {
+                for slot in &mut self.slots {
+                    if let BlockSlot::Edited(block) = slot
+                        && rewrite_editor_block_urls(block, replacements)
+                    {
+                        changed_ids.push(block.id());
+                    }
+                }
+            }
+            if let Some((new_defs, _)) =
+                crate::format::rewrite_urls_with_spans(&self.ref_defs, replacements, true)
+            {
+                self.ref_defs = new_defs;
+                self.ref_map = parse_link_ref_defs(&self.ref_defs);
+                ref_defs_changed = true;
+            }
+            return (changed_ids, ref_defs_changed);
+        }
         for idx in 0..self.slots.len() {
             let needs_rewrite = match &self.slots[idx] {
-                BlockSlot::Raw(RawBlockMeta {
-                    summary: RawBlockSummary::Image { url, .. },
-                    ..
-                }) => replacements
-                    .iter()
-                    .any(|(old, _)| url.contains(old.as_str())),
-                BlockSlot::Raw(meta) => {
-                    let slice = self.raw_source.get(meta.source_range.clone()).unwrap_or("");
-                    replacements
-                        .iter()
-                        .any(|(old, _)| slice.contains(old.as_str()))
-                }
-                BlockSlot::Edited(block) => match block.as_ref() {
-                    EditorBlock::Image { url, .. } => replacements
-                        .iter()
-                        .any(|(old, _)| url.contains(old.as_str())),
-                    EditorBlock::Rich { edit, .. } => replacements
-                        .iter()
-                        .any(|(old, _)| edit.text.contains(old.as_str())),
-                    EditorBlock::Table { table, .. } => table
-                        .headers
-                        .iter()
-                        .chain(table.rows.iter().flatten())
-                        .any(|c| {
-                            replacements
-                                .iter()
-                                .any(|(old, _)| c.text.contains(old.as_str()))
-                        }),
-                    _ => false,
-                },
+                BlockSlot::Raw(meta) => raw_meta_has_any_url(meta, &self.raw_source, replacements),
+                BlockSlot::Edited(block) => editor_block_has_any_url(block, replacements),
             };
             if !needs_rewrite {
                 continue;
             }
             if let Some(block) = self.materialize_mut(idx) {
                 let id = block.id();
-                let mut touched = false;
-                match block {
-                    EditorBlock::Image { url, .. } => {
-                        for (old, new) in replacements {
-                            if url.contains(old.as_str()) {
-                                *url = url.replace(old.as_str(), new.as_str());
-                                touched = true;
-                            }
-                        }
-                    }
-                    EditorBlock::Rich { edit, .. } => {
-                        for (old, new) in replacements {
-                            if edit.text.contains(old.as_str()) {
-                                edit.text = edit.text.replace(old.as_str(), new.as_str());
-                                let len = edit.text.len();
-                                edit.anchor = edit.anchor.min(len);
-                                edit.focus = edit.focus.min(len);
-                                touched = true;
-                            }
-                        }
-                    }
-                    EditorBlock::Table { table, .. } => {
-                        let mut dirty_cells = Vec::new();
-                        for (c_idx, cell) in table.headers.iter_mut().enumerate() {
-                            let mut cell_touched = false;
-                            for (old, new) in replacements {
-                                if cell.text.contains(old.as_str()) {
-                                    cell.text = cell.text.replace(old.as_str(), new.as_str());
-                                    let len = cell.text.len();
-                                    cell.anchor = cell.anchor.min(len);
-                                    cell.focus = cell.focus.min(len);
-                                    cell_touched = true;
-                                    touched = true;
-                                }
-                            }
-                            if cell_touched {
-                                dirty_cells.push((0, c_idx));
-                            }
-                        }
-                        for (r_idx, row) in table.rows.iter_mut().enumerate() {
-                            for (c_idx, cell) in row.iter_mut().enumerate() {
-                                let mut cell_touched = false;
-                                for (old, new) in replacements {
-                                    if cell.text.contains(old.as_str()) {
-                                        cell.text = cell.text.replace(old.as_str(), new.as_str());
-                                        let len = cell.text.len();
-                                        cell.anchor = cell.anchor.min(len);
-                                        cell.focus = cell.focus.min(len);
-                                        cell_touched = true;
-                                        touched = true;
-                                    }
-                                }
-                                if cell_touched {
-                                    dirty_cells.push((r_idx + 1, c_idx));
-                                }
-                            }
-                        }
-                        for (r_idx, c_idx) in dirty_cells {
-                            table.mark_cell_dirty(r_idx, c_idx);
-                        }
-                    }
-                    _ => {}
-                }
-                if touched {
+                if rewrite_editor_block_urls(block, replacements) {
                     changed_ids.push(id);
                 }
             }
         }
-        changed_ids
+        if let Some((new_defs, _)) =
+            crate::format::rewrite_urls_with_spans(&self.ref_defs, replacements, true)
+        {
+            self.ref_defs = new_defs;
+            self.ref_map = parse_link_ref_defs(&self.ref_defs);
+            ref_defs_changed = true;
+        }
+        (changed_ids, ref_defs_changed)
     }
 
     pub(crate) fn kind_tag_at(&self, index: usize) -> Option<BlockKindTag> {

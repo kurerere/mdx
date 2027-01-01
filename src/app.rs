@@ -5604,9 +5604,15 @@ impl State {
                             if !migrated_images.is_empty() {
                                 let replacements: Vec<(String, String)> = migrated_images
                                     .iter()
-                                    .map(|m| (m.old_url.clone(), m.new_url.clone()))
+                                    .flat_map(|m| {
+                                        m.old_urls
+                                            .iter()
+                                            .map(move |old| (old.clone(), m.new_url.clone()))
+                                    })
                                     .collect();
-                                doc.rewrite_staged_image_urls(&replacements);
+                                if doc.rewrite_staged_image_urls(&replacements) {
+                                    doc.schedule_source_metadata_debounce(tx);
+                                }
                             }
                             doc.saved_fingerprint = fingerprint;
                             doc.disk_metadata = disk_metadata;

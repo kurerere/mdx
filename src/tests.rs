@@ -47288,6 +47288,668 @@ See ![inline icon](icons/star.png) inside a prose sentence.
     }
 
     #[test]
+    fn staged_image_save_in_source_preserves_cursor_selection_utf8_undo_redo_find_outline_and_stats()
+     {
+        let dir = make_temp_test_dir("staged-source-full");
+        let save_path = dir.join("note.md");
+        let initial_text =
+            "前文段落\n\n后方正文needle和中文测试内容\n\n## 后方标题\n\n结尾needle词";
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc =
+                OpenDocument::new_source(initial_text.to_owned(), DocumentOrigin::Untitled);
+            let insert_pos = "前文段落\n".len();
+            doc.edit.set_caret(insert_pos);
+            doc.edit.focused = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            doc.edit.set_caret("前文段落\n".len());
+        });
+
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+        rt.frame(1.0 / 60.0);
+
+        let staged_dir_path = open_document(&rt.state).staged_assets_dirs[0]
+            .path()
+            .to_path_buf();
+        assert!(open_document(&rt.state).edit.text.contains("mdx-staged-"));
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let tail_pos = doc.edit.text.find("中文测试").expect("cjk anchor");
+            doc.edit.set_caret(tail_pos);
+            doc.insert_source_text("追加", false);
+            let sel_start = doc.edit.text.find("中文测试").expect("sel start");
+            let sel_end = sel_start + "中文测试".len();
+            doc.edit.set_selection(sel_start, sel_end);
+            doc.find_replace.open = true;
+            doc.find_replace.replace_open = true;
+            doc.find_replace.query = rune::TextEdit::new("needle");
+            doc.find_replace.replacement = rune::TextEdit::new("FOUND");
+            doc.refresh_find_matches();
+            assert_eq!(doc.find_replace.matches.len(), 2);
+            doc.flush_source_metadata(true);
+            let _ = tx;
+        });
+
+        let rev_before_save = open_document(&rt.state).edit_rev;
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(1.0 / 60.0);
+
+        let disk_md = std::fs::read_to_string(&save_path).expect("read saved md");
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.edit_rev, rev_before_save);
+        assert!(!doc.is_dirty());
+        assert!(doc.staged_assets_dirs.is_empty());
+        assert!(!staged_dir_path.exists());
+        assert_eq!(doc.edit.text, disk_md);
+        assert!(doc.edit.text.contains("](assets/paste-"));
+        assert!(!doc.edit.text.contains("mdx-staged-"));
+
+        assert!(doc.edit.text.is_char_boundary(doc.edit.anchor));
+        assert!(doc.edit.text.is_char_boundary(doc.edit.focus));
+        assert_eq!(doc.edit.selected(), "中文测试");
+
+        let expected_heading_off = doc.edit.text.find("## 后方标题").expect("heading in text");
+        let heading = doc
+            .cached_headings
+            .iter()
+            .find(|h| h.text == "后方标题")
+            .expect("cached heading");
+        assert_eq!(heading.offset, expected_heading_off);
+
+        assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
+
+        assert_eq!(doc.find_replace.matches.len(), 2);
+        for m in &doc.find_replace.matches {
+            let range = m.range();
+            assert_eq!(&doc.edit.text[range], "needle");
+        }
+        let kit = crate::ui::kit_with_scale(false, 1.0);
+        let hls = crate::ui::preview::source_text_highlights(doc, false, &kit);
+        assert_eq!(hls.len(), 2);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.replace_current_match(tx));
+        });
+        assert!(
+            open_document(&rt.state)
+                .edit
+                .text
+                .contains("后方正文FOUND和追加中文测试内容")
+        );
+        assert!(open_document(&rt.state).edit.text.contains("结尾needle词"));
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert_eq!(doc.replace_all_matches(tx), 1);
+        });
+        assert!(open_document(&rt.state).edit.text.contains("结尾FOUND词"));
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text, disk_md);
+            assert!(doc.apply_undo(tx));
+            assert!(!doc.edit.text.contains("追加中文测试"));
+            assert!(doc.edit.text.contains("后方正文needle和中文测试内容"));
+            assert!(doc.edit.text.contains("](assets/paste-"));
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text, initial_text);
+            assert!(doc.apply_redo(tx));
+            assert!(doc.edit.text.contains("](assets/paste-"));
+            assert!(!doc.edit.text.contains("mdx-staged-"));
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.edit.text, disk_md);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_image_save_multiple_images_repeated_refs_and_spaces_in_path() {
+        let dir = make_temp_test_dir("staged-multi-spaces");
+        let save_path = dir.join("my note.md");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+            s.set_attachment_subfolder("${filename}.assets");
+            let mut doc = OpenDocument::new_source(
+                "顶部\n\n中间\n\n底部中文结尾".to_owned(),
+                DocumentOrigin::Untitled,
+            );
+            doc.edit.set_caret("顶部\n".len());
+            doc.edit.focused = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret("顶部\n".len());
+        });
+
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+
+        let first_link = {
+            let text = &open_document(&rt.state).edit.text;
+            let s = text.find("![paste-").expect("first link start");
+            let e = text[s..].find(')').expect("first link end") + s + 1;
+            text[s..e].to_owned()
+        };
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let mid = doc.edit.text.find("中间\n").expect("mid") + "中间\n".len();
+            doc.edit.set_caret(mid);
+            doc.insert_source_text(&format!("{first_link}\n"), false);
+        });
+
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(96)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+
+        rt.update(|s, _| {
+            let doc = open_document_mut(s);
+            let pos = doc.edit.text.find("结尾").expect("tail pos");
+            doc.edit.set_caret(pos);
+        });
+
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(1.0 / 60.0);
+
+        let disk_md = std::fs::read_to_string(&save_path).expect("read saved md");
+        let doc = open_document(&rt.state);
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.edit.text, disk_md);
+        assert!(!doc.edit.text.contains("mdx-staged-"));
+        assert_eq!(doc.edit.text.matches("<my note.assets/paste-").count(), 3);
+        assert!(doc.edit.text.is_char_boundary(doc.edit.focus));
+        assert_eq!(&doc.edit.text[doc.edit.focus..], "结尾");
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text.matches("<my note.assets/paste-").count(), 2);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text.matches("<my note.assets/paste-").count(), 1);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text, "顶部\n\n中间\n\n底部中文结尾");
+            assert!(doc.apply_redo(tx));
+            assert!(doc.apply_redo(tx));
+            assert!(doc.apply_redo(tx));
+            assert_eq!(doc.edit.text, disk_md);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_image_save_in_preview_preserves_rich_marks_table_footnote_image_editor_find_and_undo()
+    {
+        let dir = make_temp_test_dir("staged-preview-full");
+        let save_path = dir.join("my preview.md");
+        let staged_dir = Arc::new(
+            tempfile::Builder::new()
+                .prefix("mdx-staged space-")
+                .tempdir()
+                .expect("staged tempdir"),
+        );
+        let img1 = staged_dir.path().join("shot-1.png");
+        let img2 = staged_dir.path().join("shot-2.png");
+        let img3 = staged_dir.path().join("shot-3.png");
+        let img4 = staged_dir.path().join("shot-4.png");
+        std::fs::write(&img1, b"png1").expect("write img1");
+        std::fs::write(&img2, b"png2").expect("write img2");
+        std::fs::write(&img3, b"png3").expect("write img3");
+        std::fs::write(&img4, b"png4").expect("write img4");
+
+        let url1 = img1.to_string_lossy().replace('\\', "/");
+        let md2 = crate::format::markdown_image_for_path(&img2, None);
+        let md3 = crate::format::markdown_image_for_path(&img3, None);
+        let md4 = crate::format::markdown_image_for_path(&img4, None);
+
+        let mut rt = runtime();
+        let (img_bid, rich_bid, table_bid, fn_bid) = {
+            let mut img_bid = 0u64;
+            let mut rich_bid = 0u64;
+            let mut table_bid = 0u64;
+            let mut fn_bid = 0u64;
+            rt.update(|s, _| {
+                s.set_attachment_folder_mode(settings::AttachmentFolderMode::Subfolder);
+                s.set_attachment_subfolder("${filename}.assets");
+                let mut doc = OpenDocument::new(String::new(), DocumentOrigin::Untitled);
+                doc.blocks.clear();
+                doc.record_staged_assets_dir(Arc::clone(&staged_dir));
+
+                img_bid = doc.alloc_block_id();
+                doc.blocks.push_block(EditorBlock::Image {
+                    id: img_bid,
+                    alt: "cover".to_owned(),
+                    url: url1.clone(),
+                    title: None,
+                });
+
+                rich_bid = doc.alloc_block_id();
+                let mut rich_edit = new_rich_edit(
+                    "prefix bold link target中文",
+                    vec![
+                        rune::MarkRange::new(7..11, rune::Mark::Bold),
+                        rune::MarkRange::new(
+                            12..16,
+                            rune::Mark::Link("https://example.com".to_owned()),
+                        ),
+                    ],
+                );
+                rich_edit.set_caret("prefix ".len());
+                doc.blocks.push_block(EditorBlock::Rich {
+                    id: rich_bid,
+                    kind: RichBlockKind::Paragraph,
+                    edit: rich_edit,
+                });
+
+                table_bid = doc.alloc_block_id();
+                let mut cell_edit = new_rich_edit(
+                    "cell strong target",
+                    vec![rune::MarkRange::new(5..11, rune::Mark::Bold)],
+                );
+                cell_edit.set_caret("cell ".len());
+                let tbl = table::TableEditState::from_grid(vec![
+                    vec![new_rich_edit("Col", Vec::new())],
+                    vec![cell_edit],
+                ])
+                .expect("table");
+                doc.blocks.push_block(EditorBlock::Table {
+                    id: table_bid,
+                    table: Box::new(tbl),
+                });
+
+                fn_bid = doc.alloc_block_id();
+                let mut fn_edit = new_rich_edit("note target", Vec::new());
+                fn_edit.set_caret("note ".len());
+                doc.blocks.push_block(EditorBlock::FootnoteDef {
+                    id: fn_bid,
+                    label: "1".to_owned(),
+                    edit: fn_edit,
+                });
+
+                doc.refresh_block_metadata();
+
+                doc.ensure_edit_snapshot(rich_bid, None);
+                if let Some(EditorBlock::Rich { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(rich_bid)
+                {
+                    edit.insert(&format!("{md2} "));
+                    let end = edit.text.find("中文").expect("cjk");
+                    edit.set_caret(end);
+                }
+                doc.mark_block_modified(rich_bid);
+                doc.commit_edit_snapshot(rich_bid, None, false);
+
+                doc.ensure_edit_snapshot(table_bid, Some((1, 0)));
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(table_bid)
+                    && let Some(cell) = table.cell_mut(1, 0)
+                {
+                    cell.insert(&format!("{md3} "));
+                    let end = cell.text.len();
+                    cell.set_caret(end);
+                    table.mark_cell_dirty(1, 0);
+                }
+                doc.mark_block_modified(table_bid);
+                doc.commit_edit_snapshot(table_bid, Some((1, 0)), false);
+
+                doc.ensure_edit_snapshot(fn_bid, None);
+                if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                    doc.blocks.materialize_by_id_mut(fn_bid)
+                {
+                    edit.insert(&format!("{md4} "));
+                    let end = edit.text.len();
+                    edit.set_caret(end);
+                }
+                doc.mark_block_modified(fn_bid);
+                doc.commit_edit_snapshot(fn_bid, None, false);
+
+                assert!(doc.open_image_editor(img_bid, ImageEditorField::Url));
+                doc.find_replace.open = true;
+                doc.find_replace.replace_open = true;
+                doc.find_replace.query = rune::TextEdit::new("target");
+                doc.find_replace.replacement = rune::TextEdit::new("OK");
+                doc.refresh_find_matches();
+                assert_eq!(doc.find_replace.matches.len(), 3);
+
+                s.tabs = vec![Tab::document(1, doc)];
+                s.active = 0;
+            });
+            (img_bid, rich_bid, table_bid, fn_bid)
+        };
+        drop(staged_dir);
+
+        let rev_before_save = open_document(&rt.state).edit_rev;
+        write_document_to_path(&mut rt.state, save_path.clone());
+        rt.frame(1.0 / 60.0);
+
+        let disk_md = std::fs::read_to_string(&save_path).expect("read saved preview md");
+        let doc = open_document(&rt.state);
+        assert_eq!(doc.edit_rev, rev_before_save);
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.markdown_text(), disk_md);
+        assert!(!disk_md.contains("mdx-staged"));
+        assert!(disk_md.contains("<my preview.assets/shot-2.png>"));
+        assert!(disk_md.contains("<my preview.assets/shot-3.png>"));
+        assert!(disk_md.contains("<my preview.assets/shot-4.png>"));
+
+        let ed = doc.image_editor.as_ref().expect("image editor still open");
+        assert_eq!(ed.url_edit.text, "my preview.assets/shot-1.png");
+        assert_eq!(ed.url_edit.focus, ed.url_edit.text.len());
+
+        let rich_idx = doc.blocks.position_by_id(rich_bid).expect("rich idx");
+        doc.blocks
+            .with_block(rich_idx, doc.focused_block, |block| {
+                let EditorBlock::Rich { edit, .. } = block else {
+                    panic!("expected rich block");
+                };
+                assert!(edit.text.contains("<my preview.assets/shot-2.png>"));
+                assert!(edit.text.is_char_boundary(edit.focus));
+                assert_eq!(&edit.text[edit.focus..], "中文");
+                let bold = edit
+                    .marks()
+                    .iter()
+                    .find(|m| m.mark == rune::Mark::Bold)
+                    .expect("bold mark preserved");
+                assert_eq!(&edit.text[bold.start..bold.end], "bold");
+                let link = edit
+                    .marks()
+                    .iter()
+                    .find(|m| matches!(m.mark, rune::Mark::Link(_)))
+                    .expect("link mark preserved");
+                assert_eq!(&edit.text[link.start..link.end], "link");
+            })
+            .expect("rich block inspect");
+
+        let table_idx = doc.blocks.position_by_id(table_bid).expect("table idx");
+        doc.blocks
+            .with_block(table_idx, doc.focused_block, |block| {
+                let EditorBlock::Table { table, .. } = block else {
+                    panic!("expected table block");
+                };
+                let cell = table.cell(1, 0).expect("table cell");
+                assert!(cell.text.contains("<my preview.assets/shot-3.png>"));
+                assert_eq!(cell.focus, cell.text.len());
+                let bold = cell
+                    .marks()
+                    .iter()
+                    .find(|m| m.mark == rune::Mark::Bold)
+                    .expect("table bold mark preserved");
+                assert_eq!(&cell.text[bold.start..bold.end], "strong");
+            })
+            .expect("table block inspect");
+
+        let fn_idx = doc.blocks.position_by_id(fn_bid).expect("fn idx");
+        doc.blocks
+            .with_block(fn_idx, doc.focused_block, |block| {
+                let EditorBlock::FootnoteDef { edit, .. } = block else {
+                    panic!("expected footnote def");
+                };
+                assert!(edit.text.contains("<my preview.assets/shot-4.png>"));
+                assert!(!edit.text.contains("mdx-staged"));
+                assert_eq!(edit.focus, edit.text.len());
+            })
+            .expect("footnote inspect");
+
+        assert_eq!(doc.find_replace.matches.len(), 3);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.commit_image_editor());
+            assert!(!doc.is_dirty());
+            assert!(doc.replace_current_match(tx));
+        });
+        let rich_after_replace = {
+            let doc = open_document(&rt.state);
+            let idx = doc.blocks.position_by_id(rich_bid).expect("rich idx");
+            doc.blocks
+                .with_block(idx, doc.focused_block, |b| {
+                    let EditorBlock::Rich { edit, .. } = b else {
+                        panic!("expected rich");
+                    };
+                    edit.text.clone()
+                })
+                .expect("rich text")
+        };
+        assert!(rich_after_replace.contains("OK中文"));
+        assert!(!rich_after_replace.contains("target中文"));
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert!(doc.apply_undo(tx));
+            assert!(doc.apply_undo(tx));
+            assert!(doc.apply_undo(tx));
+            let rich_idx = doc.blocks.position_by_id(rich_bid).expect("rich idx");
+            doc.blocks
+                .with_block(rich_idx, doc.focused_block, |b| {
+                    let EditorBlock::Rich { edit, .. } = b else {
+                        panic!("expected rich");
+                    };
+                    assert_eq!(edit.text, "prefix bold link target中文");
+                    let bold = edit
+                        .marks()
+                        .iter()
+                        .find(|m| m.mark == rune::Mark::Bold)
+                        .expect("bold after undo");
+                    assert_eq!(&edit.text[bold.start..bold.end], "bold");
+                })
+                .expect("rich undo check");
+
+            assert!(doc.apply_redo(tx));
+            assert!(doc.apply_redo(tx));
+            assert!(doc.apply_redo(tx));
+            let md = doc.markdown_text();
+            assert!(!md.contains("mdx-staged"));
+            assert!(md.contains("<my preview.assets/shot-2.png>"));
+            assert!(md.contains("<my preview.assets/shot-3.png>"));
+            assert!(md.contains("<my preview.assets/shot-4.png>"));
+            let _ = img_bid;
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_image_save_in_flight_edit_and_mode_switch_keep_history_and_content_consistent() {
+        let dir = make_temp_test_dir("staged-inflight-modeswitch");
+        let save_path_a = dir.join("inflight.md");
+        let save_path_b = dir.join("modeswitch.md");
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc =
+                OpenDocument::new_source("开头\n\n结尾正文".to_owned(), DocumentOrigin::Untitled);
+            doc.edit.set_caret("开头\n".len());
+            doc.edit.focused = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.update(|s, _| {
+            open_document_mut(s).edit.set_caret("开头\n".len());
+        });
+
+        rt.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
+        rt.frame(1.0 / 60.0);
+        rt.state.image_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+
+        rt.update(|s, _| {
+            let tab_id = s.active_tab().id;
+            assert!(write_document_to_path_for_tab(
+                s,
+                tab_id,
+                save_path_a.clone()
+            ));
+            let doc = open_document_mut(s);
+            let pos = doc.edit.text.find("正文").expect("in-flight edit pos");
+            doc.edit.set_caret(pos);
+            doc.insert_source_text("在途编辑", false);
+        });
+
+        rt.state.doc_save_worker.flush();
+        rt.update(|s, tx| {
+            assert!(s.apply_completed_document_saves(tx));
+        });
+
+        let doc_a = open_document(&rt.state);
+        assert!(doc_a.is_dirty());
+        assert!(!doc_a.edit.text.contains("mdx-staged-"));
+        assert!(doc_a.edit.text.contains("](assets/paste-"));
+        assert!(doc_a.edit.text.contains("结尾在途编辑正文"));
+        assert!(doc_a.edit.text.is_char_boundary(doc_a.edit.focus));
+        assert_eq!(&doc_a.edit.text[doc_a.edit.focus..], "正文");
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert!(doc.edit.text.contains("结尾正文"));
+            assert!(!doc.edit.text.contains("在途编辑"));
+            assert!(doc.edit.text.contains("](assets/paste-"));
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.edit.text, "开头\n\n结尾正文");
+            assert!(doc.apply_redo(tx));
+            assert!(doc.apply_redo(tx));
+            assert!(doc.edit.text.contains("](assets/paste-"));
+            assert!(doc.edit.text.contains("结尾在途编辑正文"));
+        });
+
+        let mut rt2 = runtime();
+        rt2.update(|s, _| {
+            let mut doc =
+                OpenDocument::new_source("顶部\n\n底部文字".to_owned(), DocumentOrigin::Untitled);
+            doc.edit.set_caret("顶部\n".len());
+            doc.edit.focused = true;
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt2.frame(1.0 / 60.0);
+        click(&mut rt2, "input");
+        rt2.update(|s, _| {
+            open_document_mut(s).edit.set_caret("顶部\n".len());
+        });
+
+        rt2.paste_content(rune::ClipboardContent::new("").with_image(synthetic_clipboard_png(64)));
+        rt2.frame(1.0 / 60.0);
+        rt2.state.image_save_worker.flush();
+        rt2.update(|s, tx| {
+            assert!(poll_app(s, tx.clock(), tx));
+        });
+
+        rt2.update(|s, tx| {
+            open_document_mut(s).switch_to_preview_with_tx(tx);
+        });
+        assert_eq!(open_document(&rt2.state).mode, DocumentMode::Preview);
+        assert!(!open_document(&rt2.state).blocks.is_touched());
+
+        write_document_to_path(&mut rt2.state, save_path_b.clone());
+        let disk_b = std::fs::read_to_string(&save_path_b).expect("read saved modeswitch md");
+        assert_eq!(open_document(&rt2.state).markdown_text(), disk_b);
+        assert!(disk_b.contains("](assets/paste-"));
+        assert!(!disk_b.contains("mdx-staged-"));
+
+        rt2.update(|s, tx| {
+            let doc = open_document_mut(s);
+            assert!(doc.apply_undo(tx));
+            assert_eq!(doc.mode, DocumentMode::Source);
+            assert_eq!(doc.edit.text, "顶部\n\n底部文字");
+            assert!(doc.apply_redo(tx));
+            assert!(doc.edit.text.contains("](assets/paste-"));
+            assert!(!doc.edit.text.contains("mdx-staged-"));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_history_slice_mismatch_and_partial_url_edit_safety_defense() {
+        let mut src_doc =
+            OpenDocument::new_source("hello world".to_owned(), DocumentOrigin::Untitled);
+        src_doc.edit.set_caret(6);
+        src_doc.insert_source_text("rust ", false);
+        assert_eq!(src_doc.edit.text, "hello rust world");
+        let undo_before = src_doc.history.undo_len();
+        let redo_before = src_doc.history.redo_len();
+        src_doc.edit.text = "hello XXXX world".to_owned();
+        let mut tx = Tx::default();
+        assert!(!src_doc.apply_undo(&mut tx));
+        assert_eq!(src_doc.edit.text, "hello XXXX world");
+        assert_eq!(src_doc.history.undo_len(), undo_before);
+        assert_eq!(src_doc.history.redo_len(), redo_before);
+
+        let mut prev_doc = OpenDocument::new("hello world".to_owned(), DocumentOrigin::Untitled);
+        let bid = prev_doc.blocks.id_at(0).expect("first block");
+        prev_doc.ensure_edit_snapshot(bid, None);
+        if let Some(EditorBlock::Rich { edit, .. }) = prev_doc.blocks.materialize_by_id_mut(bid) {
+            edit.set_caret(6);
+            edit.insert("rust ");
+        }
+        prev_doc.mark_block_modified(bid);
+        prev_doc.commit_edit_snapshot(bid, None, false);
+        let p_undo_before = prev_doc.history.undo_len();
+        let p_redo_before = prev_doc.history.redo_len();
+        if let Some(EditorBlock::Rich { edit, .. }) = prev_doc.blocks.materialize_by_id_mut(bid) {
+            edit.text = "hello XXXX world".to_owned();
+        }
+        assert!(!prev_doc.apply_undo(&mut tx));
+        assert_eq!(prev_doc.history.undo_len(), p_undo_before);
+        assert_eq!(prev_doc.history.redo_len(), p_redo_before);
+
+        let mut partial_doc = OpenDocument::new_source(
+            "prefix ![p](C:/tmp/staged/pic.pn) suffix".to_owned(),
+            DocumentOrigin::Untitled,
+        );
+        let pos = partial_doc.edit.text.find(") suffix").expect("paren");
+        partial_doc.edit.set_caret(pos);
+        partial_doc.insert_source_text("g", false);
+        assert_eq!(
+            partial_doc.edit.text,
+            "prefix ![p](C:/tmp/staged/pic.png) suffix"
+        );
+        assert_eq!(partial_doc.history.undo_len(), 1);
+        assert!(partial_doc.rewrite_staged_image_urls(&[(
+            "C:/tmp/staged/pic.png".to_owned(),
+            "assets/pic.png".to_owned(),
+        )]));
+        assert_eq!(partial_doc.edit.text, "prefix ![p](assets/pic.png) suffix");
+        assert_eq!(partial_doc.history.undo_len(), 0);
+        assert!(!partial_doc.apply_undo(&mut tx));
+        assert_eq!(partial_doc.edit.text, "prefix ![p](assets/pic.png) suffix");
+    }
+
+    #[test]
     fn scaled_dialog_width_clamps_narrow_and_preserves_desktop() {
         let k1 = crate::ui::kit_with_scale(false, 1.0);
         let k2 = crate::ui::kit_with_scale(false, 2.0);

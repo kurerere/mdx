@@ -3,8 +3,15 @@ use std::sync::Arc;
 
 use rune::{MarkRange, TextEdit};
 
-use crate::doc_store::BlockSlotSnapshot;
+use crate::doc_store::{
+    BlockSlotSnapshot, BlockStore, BlockUrlSpansMap, ModeSwitchStoreSnapshot, TableCellUrlSpansMap,
+    collect_editor_block_url_spans, rewrite_editor_block_urls,
+};
 use crate::document::DocumentMode;
+use crate::format::{
+    RemapBias, TextReplacementSpan, remap_mark_ranges, remap_offset, remap_selection_offsets,
+    rewrite_text_edit_urls, rewrite_urls_with_spans,
+};
 use crate::rich_md::EditorBlock;
 
 pub(crate) const MAX_HISTORY_ENTRIES: usize = 200;
@@ -271,6 +278,606 @@ pub(crate) struct HistoryEntry {
     pub(crate) timestamp_ms: u64,
 }
 
+pub(crate) struct PoppedModeSwitch {
+    pub(crate) entry: HistoryEntry,
+    cancelled_inverse: Option<HistoryEntry>,
+}
+
+pub(crate) struct HistoryRewriteContext<'a> {
+    pub(crate) source_spans: Vec<TextReplacementSpan>,
+    pub(crate) block_spans: BlockUrlSpansMap,
+    pub(crate) table_cell_spans: TableCellUrlSpansMap,
+    pub(crate) current_blocks: Option<&'a BlockStore>,
+    pub(crate) mode_switch_snapshots: &'a VecDeque<(u64, Vec<u64>, ModeSwitchStoreSnapshot)>,
+}
+
+enum PreviewRawCtx<'a> {
+    Live(&'a BlockStore),
+    Snapshot(&'a ModeSwitchStoreSnapshot),
+    None,
+}
+
+impl<'a> PreviewRawCtx<'a> {
+    fn collect_slot_spans(
+        &self,
+        slot: &BlockSlotSnapshot,
+        replacements: &[(String, String)],
+        block_spans: &mut BlockUrlSpansMap,
+        table_cell_spans: &mut TableCellUrlSpansMap,
+    ) {
+        match self {
+            Self::Live(blocks) => {
+                blocks.collect_slot_spans(slot, replacements, block_spans, table_cell_spans);
+            }
+            Self::Snapshot(snap) => {
+                snap.collect_slot_spans(slot, replacements, block_spans, table_cell_spans);
+            }
+            Self::None => {
+                if let BlockSlotSnapshot::Edited(block) = slot {
+                    collect_editor_block_url_spans(
+                        block,
+                        replacements,
+                        block_spans,
+                        table_cell_spans,
+                    );
+                }
+            }
+        }
+    }
+
+    fn rewrite_slot_snapshot(
+        &self,
+        slot: &mut BlockSlotSnapshot,
+        replacements: &[(String, String)],
+    ) -> bool {
+        match self {
+            Self::Live(blocks) => blocks.rewrite_slot_snapshot(slot, replacements),
+            Self::Snapshot(snap) => snap.rewrite_slot_snapshot(slot, replacements),
+            Self::None => match slot {
+                BlockSlotSnapshot::Edited(block) => rewrite_editor_block_urls(block, replacements),
+                BlockSlotSnapshot::Raw(_) => false,
+            },
+        }
+    }
+}
+
+struct HistoryWalkState<'a> {
+    source_spans: Vec<TextReplacementSpan>,
+    block_spans: BlockUrlSpansMap,
+    table_cell_spans: TableCellUrlSpansMap,
+    preview_raw: PreviewRawCtx<'a>,
+}
+
+impl<'a> HistoryWalkState<'a> {
+    fn from_context(ctx: &HistoryRewriteContext<'a>) -> Self {
+        Self {
+            source_spans: ctx.source_spans.clone(),
+            block_spans: ctx.block_spans.clone(),
+            table_cell_spans: ctx.table_cell_spans.clone(),
+            preview_raw: match ctx.current_blocks {
+                Some(blocks) => PreviewRawCtx::Live(blocks),
+                None => PreviewRawCtx::None,
+            },
+        }
+    }
+
+    fn remap_focus(&self, focus: Option<FocusAnchor>) -> Option<FocusAnchor> {
+        let focus = focus?;
+        Some(match focus {
+            FocusAnchor::Source { anchor, caret } => {
+                let (a, c) = remap_selection_offsets(anchor, caret, &self.source_spans);
+                FocusAnchor::Source {
+                    anchor: a,
+                    caret: c,
+                }
+            }
+            FocusAnchor::Rich { block_id, caret } => FocusAnchor::Rich {
+                block_id,
+                caret: self
+                    .block_spans
+                    .get(&block_id)
+                    .map_or(caret, |s| remap_offset(caret, s, RemapBias::End)),
+            },
+            FocusAnchor::Code { block_id, caret } => FocusAnchor::Code {
+                block_id,
+                caret: self
+                    .block_spans
+                    .get(&block_id)
+                    .map_or(caret, |s| remap_offset(caret, s, RemapBias::End)),
+            },
+            FocusAnchor::Frontmatter { block_id, caret } => FocusAnchor::Frontmatter {
+                block_id,
+                caret: self
+                    .block_spans
+                    .get(&block_id)
+                    .map_or(caret, |s| remap_offset(caret, s, RemapBias::End)),
+            },
+            FocusAnchor::MathBlock { block_id, caret } => FocusAnchor::MathBlock {
+                block_id,
+                caret: self
+                    .block_spans
+                    .get(&block_id)
+                    .map_or(caret, |s| remap_offset(caret, s, RemapBias::End)),
+            },
+            FocusAnchor::FootnoteDef { block_id, caret } => FocusAnchor::FootnoteDef {
+                block_id,
+                caret: self
+                    .block_spans
+                    .get(&block_id)
+                    .map_or(caret, |s| remap_offset(caret, s, RemapBias::End)),
+            },
+            FocusAnchor::Table {
+                block_id,
+                cell,
+                caret,
+            } => FocusAnchor::Table {
+                block_id,
+                cell,
+                caret: self
+                    .table_cell_spans
+                    .get(&(block_id, cell))
+                    .map_or(caret, |s| remap_offset(caret, s, RemapBias::End)),
+            },
+        })
+    }
+}
+
+fn step_text_delta_spans(
+    start: &mut usize,
+    removed: &mut String,
+    inserted: &mut String,
+    current_spans: &mut Vec<TextReplacementSpan>,
+    replacements: &[(String, String)],
+    backward: bool,
+) -> Result<(Vec<TextReplacementSpan>, Vec<TextReplacementSpan>), ()> {
+    let edit_start = *start;
+    let (active_str, opposite_str) = if backward {
+        (inserted, removed)
+    } else {
+        (removed, inserted)
+    };
+    let active_len = active_str.len();
+    let opposite_len = opposite_str.len();
+    let edit_active_end = edit_start.checked_add(active_len).ok_or(())?;
+    let right_shift = opposite_len as isize - active_len as isize;
+
+    let active_spans = current_spans.clone();
+    let mut left_spans = Vec::new();
+    let mut expected_inside = Vec::new();
+    let mut right_spans = Vec::new();
+    let mut left_delta: isize = 0;
+
+    for span in &active_spans {
+        if span.old_end <= edit_start {
+            left_spans.push(*span);
+            left_delta += span.new_len as isize - (span.old_end - span.old_start) as isize;
+        } else if span.old_start >= edit_active_end {
+            let shifted_start = span.old_start.checked_add_signed(right_shift).ok_or(())?;
+            let shifted_end = span.old_end.checked_add_signed(right_shift).ok_or(())?;
+            right_spans.push(TextReplacementSpan {
+                old_start: shifted_start,
+                old_end: shifted_end,
+                new_len: span.new_len,
+            });
+        } else if edit_start <= span.old_start && span.old_end <= edit_active_end {
+            expected_inside.push(TextReplacementSpan {
+                old_start: span.old_start - edit_start,
+                old_end: span.old_end - edit_start,
+                new_len: span.new_len,
+            });
+        } else {
+            return Err(());
+        }
+    }
+
+    let rewritten_active = rewrite_urls_with_spans(active_str, replacements, true);
+    match (rewritten_active, expected_inside.is_empty()) {
+        (Some((new_active, actual_inside)), false) if actual_inside == expected_inside => {
+            *active_str = new_active;
+        }
+        (None, true) => {}
+        _ => return Err(()),
+    }
+
+    let mut opposite_inside_spans = Vec::new();
+    if let Some((new_opposite, local_spans)) =
+        rewrite_urls_with_spans(opposite_str, replacements, true)
+    {
+        *opposite_str = new_opposite;
+        for ls in local_spans {
+            opposite_inside_spans.push(TextReplacementSpan {
+                old_start: edit_start + ls.old_start,
+                old_end: edit_start + ls.old_end,
+                new_len: ls.new_len,
+            });
+        }
+    }
+
+    let mut next_spans =
+        Vec::with_capacity(left_spans.len() + opposite_inside_spans.len() + right_spans.len());
+    next_spans.extend(left_spans);
+    next_spans.extend(opposite_inside_spans);
+    next_spans.extend(right_spans);
+
+    *start = edit_start.checked_add_signed(left_delta).ok_or(())?;
+    *current_spans = next_spans.clone();
+
+    if backward {
+        Ok((next_spans, active_spans))
+    } else {
+        Ok((active_spans, next_spans))
+    }
+}
+
+fn find_mode_switch_snapshot<'a>(
+    snapshots: &'a VecDeque<(u64, Vec<u64>, ModeSwitchStoreSnapshot)>,
+    rev: u64,
+    preview_block_ids: &[u64],
+) -> Option<&'a ModeSwitchStoreSnapshot> {
+    snapshots
+        .iter()
+        .rev()
+        .find(|(r, ids, _)| *r == rev && ids.as_slice() == preview_block_ids)
+        .map(|(_, _, snap)| snap)
+}
+
+fn rewrite_history_entry<'a>(
+    entry: &mut HistoryEntry,
+    replacements: &[(String, String)],
+    state: &mut HistoryWalkState<'a>,
+    snapshots: &'a VecDeque<(u64, Vec<u64>, ModeSwitchStoreSnapshot)>,
+    backward: bool,
+) -> Result<(), ()> {
+    match &mut entry.op {
+        HistoryOp::SourceText {
+            start,
+            removed,
+            inserted,
+        } => {
+            let (before_spans, after_spans) = step_text_delta_spans(
+                start,
+                removed,
+                inserted,
+                &mut state.source_spans,
+                replacements,
+                backward,
+            )?;
+            if let Some(FocusAnchor::Source { anchor, caret }) = entry.before_focus {
+                let (a, c) = remap_selection_offsets(anchor, caret, &before_spans);
+                entry.before_focus = Some(FocusAnchor::Source {
+                    anchor: a,
+                    caret: c,
+                });
+            }
+            if let Some(FocusAnchor::Source { anchor, caret }) = entry.after_focus {
+                let (a, c) = remap_selection_offsets(anchor, caret, &after_spans);
+                entry.after_focus = Some(FocusAnchor::Source {
+                    anchor: a,
+                    caret: c,
+                });
+            }
+            Ok(())
+        }
+        HistoryOp::CodeText {
+            block_id,
+            start,
+            removed,
+            inserted,
+            ..
+        } => {
+            let mut spans = state.block_spans.remove(block_id).unwrap_or_default();
+            let (before_spans, after_spans) = step_text_delta_spans(
+                start,
+                removed,
+                inserted,
+                &mut spans,
+                replacements,
+                backward,
+            )?;
+            if !spans.is_empty() {
+                state.block_spans.insert(*block_id, spans);
+            }
+            if let Some(
+                FocusAnchor::Code {
+                    block_id: bid,
+                    caret,
+                }
+                | FocusAnchor::Frontmatter {
+                    block_id: bid,
+                    caret,
+                }
+                | FocusAnchor::MathBlock {
+                    block_id: bid,
+                    caret,
+                },
+            ) = &mut entry.before_focus
+                && *bid == *block_id
+            {
+                *caret = remap_offset(*caret, &before_spans, RemapBias::End);
+            }
+            if let Some(
+                FocusAnchor::Code {
+                    block_id: bid,
+                    caret,
+                }
+                | FocusAnchor::Frontmatter {
+                    block_id: bid,
+                    caret,
+                }
+                | FocusAnchor::MathBlock {
+                    block_id: bid,
+                    caret,
+                },
+            ) = &mut entry.after_focus
+                && *bid == *block_id
+            {
+                *caret = remap_offset(*caret, &after_spans, RemapBias::End);
+            }
+            Ok(())
+        }
+        HistoryOp::RichText {
+            block_id,
+            start,
+            removed,
+            inserted,
+            marks,
+            ..
+        } => {
+            let mut spans = state.block_spans.remove(block_id).unwrap_or_default();
+            let (before_spans, after_spans) = step_text_delta_spans(
+                start,
+                removed,
+                inserted,
+                &mut spans,
+                replacements,
+                backward,
+            )?;
+            if !spans.is_empty() {
+                state.block_spans.insert(*block_id, spans);
+            }
+            if let Some((before_marks, after_marks)) = marks {
+                let (next_before, _) =
+                    remap_mark_ranges(before_marks, &before_spans, replacements, None);
+                let (next_after, _) =
+                    remap_mark_ranges(after_marks, &after_spans, replacements, None);
+                *before_marks = next_before;
+                *after_marks = next_after;
+            }
+            if let Some(
+                FocusAnchor::Rich {
+                    block_id: bid,
+                    caret,
+                }
+                | FocusAnchor::FootnoteDef {
+                    block_id: bid,
+                    caret,
+                },
+            ) = &mut entry.before_focus
+                && *bid == *block_id
+            {
+                *caret = remap_offset(*caret, &before_spans, RemapBias::End);
+            }
+            if let Some(
+                FocusAnchor::Rich {
+                    block_id: bid,
+                    caret,
+                }
+                | FocusAnchor::FootnoteDef {
+                    block_id: bid,
+                    caret,
+                },
+            ) = &mut entry.after_focus
+                && *bid == *block_id
+            {
+                *caret = remap_offset(*caret, &after_spans, RemapBias::End);
+            }
+            Ok(())
+        }
+        HistoryOp::SpliceBlocks { before, after, .. } => {
+            if backward {
+                entry.after_focus = state.remap_focus(entry.after_focus);
+                for slot in before.iter() {
+                    state.preview_raw.collect_slot_spans(
+                        slot,
+                        replacements,
+                        &mut state.block_spans,
+                        &mut state.table_cell_spans,
+                    );
+                }
+                entry.before_focus = state.remap_focus(entry.before_focus);
+            } else {
+                entry.before_focus = state.remap_focus(entry.before_focus);
+                for slot in after.iter() {
+                    state.preview_raw.collect_slot_spans(
+                        slot,
+                        replacements,
+                        &mut state.block_spans,
+                        &mut state.table_cell_spans,
+                    );
+                }
+                entry.after_focus = state.remap_focus(entry.after_focus);
+            }
+            for slot in before.iter_mut() {
+                state.preview_raw.rewrite_slot_snapshot(slot, replacements);
+            }
+            for slot in after.iter_mut() {
+                state.preview_raw.rewrite_slot_snapshot(slot, replacements);
+            }
+            Ok(())
+        }
+        HistoryOp::PatchBlocks { patches } => {
+            if backward {
+                entry.after_focus = state.remap_focus(entry.after_focus);
+                for (_, before_block, _) in patches.iter() {
+                    collect_editor_block_url_spans(
+                        before_block,
+                        replacements,
+                        &mut state.block_spans,
+                        &mut state.table_cell_spans,
+                    );
+                }
+                entry.before_focus = state.remap_focus(entry.before_focus);
+            } else {
+                entry.before_focus = state.remap_focus(entry.before_focus);
+                for (_, _, after_block) in patches.iter() {
+                    collect_editor_block_url_spans(
+                        after_block,
+                        replacements,
+                        &mut state.block_spans,
+                        &mut state.table_cell_spans,
+                    );
+                }
+                entry.after_focus = state.remap_focus(entry.after_focus);
+            }
+            for (_, before_block, after_block) in patches.iter_mut() {
+                rewrite_editor_block_urls(before_block, replacements);
+                rewrite_editor_block_urls(after_block, replacements);
+            }
+            Ok(())
+        }
+        HistoryOp::TableCell {
+            block_id,
+            cell,
+            before,
+            after,
+            ..
+        } => {
+            let before_spans =
+                rewrite_text_edit_urls(before, replacements, true).unwrap_or_default();
+            let after_spans = rewrite_text_edit_urls(after, replacements, true).unwrap_or_default();
+            let next_spans = if backward {
+                before_spans.clone()
+            } else {
+                after_spans.clone()
+            };
+            if next_spans.is_empty() {
+                state.table_cell_spans.remove(&(*block_id, *cell));
+            } else {
+                state
+                    .table_cell_spans
+                    .insert((*block_id, *cell), next_spans);
+            }
+            if let Some(FocusAnchor::Table {
+                block_id: bid,
+                cell: c,
+                caret,
+            }) = &mut entry.before_focus
+                && *bid == *block_id
+                && *c == *cell
+            {
+                *caret = remap_offset(*caret, &before_spans, RemapBias::End);
+            }
+            if let Some(FocusAnchor::Table {
+                block_id: bid,
+                cell: c,
+                caret,
+            }) = &mut entry.after_focus
+                && *bid == *block_id
+                && *c == *cell
+            {
+                *caret = remap_offset(*caret, &after_spans, RemapBias::End);
+            }
+            Ok(())
+        }
+        HistoryOp::TableDeleteRow { cells, .. } => {
+            entry.before_focus = state.remap_focus(entry.before_focus);
+            entry.after_focus = state.remap_focus(entry.after_focus);
+            for cell in cells.iter_mut() {
+                rewrite_text_edit_urls(cell, replacements, true);
+            }
+            Ok(())
+        }
+        HistoryOp::TableInsertCol { header, .. } => {
+            entry.before_focus = state.remap_focus(entry.before_focus);
+            entry.after_focus = state.remap_focus(entry.after_focus);
+            rewrite_text_edit_urls(header, replacements, true);
+            Ok(())
+        }
+        HistoryOp::TableDeleteCol { header, cells, .. } => {
+            entry.before_focus = state.remap_focus(entry.before_focus);
+            entry.after_focus = state.remap_focus(entry.after_focus);
+            rewrite_text_edit_urls(header, replacements, true);
+            for cell in cells.iter_mut() {
+                rewrite_text_edit_urls(cell, replacements, true);
+            }
+            Ok(())
+        }
+        HistoryOp::MoveBlock { .. }
+        | HistoryOp::TableInsertRow { .. }
+        | HistoryOp::TableSetColAlign { .. } => {
+            entry.before_focus = state.remap_focus(entry.before_focus);
+            entry.after_focus = state.remap_focus(entry.after_focus);
+            Ok(())
+        }
+        HistoryOp::ModeSwitch {
+            from_mode,
+            to_mode,
+            diff,
+            preview_block_ids,
+        } => {
+            let (target_mode, target_rev) = if backward {
+                (*from_mode, entry.before_rev)
+            } else {
+                (*to_mode, entry.after_rev)
+            };
+            if backward {
+                entry.after_focus = state.remap_focus(entry.after_focus);
+            } else {
+                entry.before_focus = state.remap_focus(entry.before_focus);
+            }
+            let rewritten_deferred = match diff {
+                ModeSwitchDiff::Deferred(raw_source) => {
+                    rewrite_urls_with_spans(raw_source, replacements, true)
+                }
+                ModeSwitchDiff::None | ModeSwitchDiff::Touched => None,
+            };
+            match target_mode {
+                DocumentMode::Source => {
+                    state.source_spans = if let Some((_, ref spans)) = rewritten_deferred {
+                        spans.clone()
+                    } else if matches!(diff, ModeSwitchDiff::Deferred(_)) {
+                        Vec::new()
+                    } else if let Some(snap) =
+                        find_mode_switch_snapshot(snapshots, target_rev, preview_block_ids)
+                    {
+                        let md = snap.to_markdown_for_history();
+                        rewrite_urls_with_spans(&md, replacements, true)
+                            .map(|(_, spans)| spans)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                }
+                DocumentMode::Preview => {
+                    if let Some(snap) =
+                        find_mode_switch_snapshot(snapshots, target_rev, preview_block_ids)
+                    {
+                        let (bs, tcs) = snap.collect_url_rewrite_spans(replacements);
+                        state.block_spans = bs;
+                        state.table_cell_spans = tcs;
+                        state.preview_raw = PreviewRawCtx::Snapshot(snap);
+                    } else {
+                        state.block_spans.clear();
+                        state.table_cell_spans.clear();
+                        state.preview_raw = PreviewRawCtx::None;
+                    }
+                }
+            }
+            if backward {
+                entry.before_focus = state.remap_focus(entry.before_focus);
+            } else {
+                entry.after_focus = state.remap_focus(entry.after_focus);
+            }
+            if let (ModeSwitchDiff::Deferred(raw_source), Some((new_raw, _))) =
+                (diff, rewritten_deferred)
+            {
+                *raw_source = Arc::from(new_raw);
+            }
+            Ok(())
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentHistory {
     undo_stack: VecDeque<HistoryEntry>,
@@ -513,7 +1120,7 @@ impl DocumentHistory {
         self.redo_stack.iter().any(|e| !e.op.is_mode_switch())
     }
 
-    pub(crate) fn pop_undo_if_mode_switch(&mut self) -> Option<HistoryEntry> {
+    pub(crate) fn pop_undo_mode_switch_tracked(&mut self) -> Option<PoppedModeSwitch> {
         if !self
             .undo_stack
             .back()
@@ -526,15 +1133,19 @@ impl DocumentHistory {
             .redo_stack
             .last()
             .is_some_and(|top| top.op.is_inverse_noop_mode_switch(&entry.op));
-        if cancels_redo {
-            self.redo_stack.pop();
+        let cancelled_inverse = if cancels_redo {
+            self.redo_stack.pop()
         } else {
             self.redo_stack.push(entry.clone());
-        }
-        Some(entry)
+            None
+        };
+        Some(PoppedModeSwitch {
+            entry,
+            cancelled_inverse,
+        })
     }
 
-    pub(crate) fn pop_redo_if_mode_switch(&mut self) -> Option<HistoryEntry> {
+    pub(crate) fn pop_redo_mode_switch_tracked(&mut self) -> Option<PoppedModeSwitch> {
         if !self
             .redo_stack
             .last()
@@ -547,16 +1158,105 @@ impl DocumentHistory {
             .undo_stack
             .back()
             .is_some_and(|top| top.op.is_inverse_noop_mode_switch(&entry.op));
-        if cancels_undo {
-            self.undo_stack.pop_back();
+        let cancelled_inverse = if cancels_undo {
+            self.undo_stack.pop_back()
         } else {
             if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
                 self.undo_stack.pop_front();
                 self.trim_leading_mode_switches();
             }
             self.undo_stack.push_back(entry.clone());
+            None
+        };
+        Some(PoppedModeSwitch {
+            entry,
+            cancelled_inverse,
+        })
+    }
+
+    pub(crate) fn rollback_pop_undo(&mut self, popped_switches: Vec<PoppedModeSwitch>) {
+        if let Some(entry) = self.redo_stack.pop() {
+            self.undo_stack.push_back(entry);
         }
-        Some(entry)
+        for ms in popped_switches.into_iter().rev() {
+            if let Some(inv) = ms.cancelled_inverse {
+                self.redo_stack.push(inv);
+            } else {
+                let _ = self.redo_stack.pop();
+            }
+            self.undo_stack.push_back(ms.entry);
+        }
+    }
+
+    pub(crate) fn rollback_pop_redo(&mut self, popped_switches: Vec<PoppedModeSwitch>) {
+        if let Some(entry) = self.undo_stack.pop_back() {
+            self.redo_stack.push(entry);
+        }
+        for ms in popped_switches.into_iter().rev() {
+            if let Some(inv) = ms.cancelled_inverse {
+                self.undo_stack.push_back(inv);
+            } else {
+                let _ = self.undo_stack.pop_back();
+            }
+            self.redo_stack.push(ms.entry);
+        }
+    }
+
+    pub(crate) fn rewrite_urls(
+        &mut self,
+        replacements: &[(String, String)],
+        ctx: &HistoryRewriteContext<'_>,
+    ) {
+        if replacements.is_empty() || !self.has_any_entries() {
+            return;
+        }
+        let mut undo_state = HistoryWalkState::from_context(ctx);
+        let mut incompatible_undo: Option<usize> = None;
+        for idx in (0..self.undo_stack.len()).rev() {
+            if rewrite_history_entry(
+                &mut self.undo_stack[idx],
+                replacements,
+                &mut undo_state,
+                ctx.mode_switch_snapshots,
+                true,
+            )
+            .is_err()
+            {
+                incompatible_undo = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = incompatible_undo {
+            self.undo_stack.drain(0..=idx);
+            self.trim_leading_mode_switches();
+        }
+
+        let mut redo_state = HistoryWalkState::from_context(ctx);
+        let mut incompatible_redo: Option<usize> = None;
+        for idx in (0..self.redo_stack.len()).rev() {
+            if rewrite_history_entry(
+                &mut self.redo_stack[idx],
+                replacements,
+                &mut redo_state,
+                ctx.mode_switch_snapshots,
+                false,
+            )
+            .is_err()
+            {
+                incompatible_redo = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = incompatible_redo {
+            self.redo_stack.drain(0..=idx);
+            while self
+                .redo_stack
+                .first()
+                .is_some_and(|e| e.op.is_mode_switch())
+            {
+                self.redo_stack.remove(0);
+            }
+        }
     }
 
     pub(crate) fn pop_undo(&mut self) -> Option<&HistoryEntry> {

@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::ops::Range;
@@ -6,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, Orientation, ScrollSpec,
-    Side, TextEdit, Tx, col, el, icon, row, text, text_input,
+    Align, Block, ClipboardContent, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, Orientation,
+    ScrollSpec, Side, TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -901,10 +903,233 @@ fn save_pasted_png_in_dir_with_millis(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MigratedImage {
-    pub(crate) old_url: String,
+    pub(crate) old_urls: Vec<String>,
     pub(crate) new_url: String,
     pub(crate) old_path: PathBuf,
     pub(crate) new_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextReplacementSpan {
+    pub(crate) old_start: usize,
+    pub(crate) old_end: usize,
+    pub(crate) new_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemapBias {
+    Start,
+    End,
+}
+
+fn build_url_replacement_patterns(
+    replacements: &[(String, String)],
+    format_dest: bool,
+) -> Vec<(String, String)> {
+    let mut raw: Vec<(usize, String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, (old, new)) in replacements.iter().enumerate() {
+        if old.is_empty() {
+            continue;
+        }
+        if format_dest {
+            let dest = format_markdown_destination(new);
+            let wrapped = format!("<{old}>");
+            if wrapped != dest && seen.insert(wrapped.clone()) {
+                raw.push((idx * 2, wrapped, dest.clone()));
+            }
+            if *old != dest && seen.insert(old.clone()) {
+                raw.push((idx * 2 + 1, old.clone(), dest));
+            }
+        } else if old != new && seen.insert(old.clone()) {
+            raw.push((idx, old.clone(), new.clone()));
+        }
+    }
+    raw.sort_by_key(|(idx, pat, _)| (Reverse(pat.len()), *idx));
+    raw.into_iter().map(|(_, pat, repl)| (pat, repl)).collect()
+}
+
+pub(crate) fn rewrite_urls_with_spans(
+    text: &str,
+    replacements: &[(String, String)],
+    format_dest: bool,
+) -> Option<(String, Vec<TextReplacementSpan>)> {
+    if text.is_empty() || replacements.is_empty() {
+        return None;
+    }
+    let patterns = build_url_replacement_patterns(replacements, format_dest);
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut next_pos: Vec<Option<usize>> = patterns.iter().map(|(pat, _)| text.find(pat)).collect();
+    if next_pos.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, pos_opt) in next_pos.iter().enumerate() {
+            let Some(pos) = *pos_opt else {
+                continue;
+            };
+            if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                best = Some((pos, i));
+            }
+        }
+        let Some((match_start, pat_idx)) = best else {
+            break;
+        };
+        let (pat, repl) = &patterns[pat_idx];
+        let match_end = match_start + pat.len();
+        out.push_str(&text[cursor..match_start]);
+        out.push_str(repl);
+        spans.push(TextReplacementSpan {
+            old_start: match_start,
+            old_end: match_end,
+            new_len: repl.len(),
+        });
+        cursor = match_end;
+        for (j, pos_opt) in next_pos.iter_mut().enumerate() {
+            if pos_opt.is_some_and(|p| p < cursor) {
+                *pos_opt = text[cursor..].find(&patterns[j].0).map(|rel| cursor + rel);
+            }
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some((out, spans))
+}
+
+pub(crate) fn remap_offset(pos: usize, spans: &[TextReplacementSpan], bias: RemapBias) -> usize {
+    let mut delta: isize = 0;
+    for span in spans {
+        if pos <= span.old_start {
+            break;
+        }
+        if pos >= span.old_end {
+            delta += span.new_len as isize - (span.old_end - span.old_start) as isize;
+        } else {
+            let new_start = (span.old_start as isize + delta).max(0) as usize;
+            return match bias {
+                RemapBias::Start => new_start,
+                RemapBias::End => new_start + span.new_len,
+            };
+        }
+    }
+    (pos as isize + delta).max(0) as usize
+}
+
+pub(crate) fn remap_selection_offsets(
+    anchor: usize,
+    focus: usize,
+    spans: &[TextReplacementSpan],
+) -> (usize, usize) {
+    if anchor == focus {
+        let p = remap_offset(focus, spans, RemapBias::End);
+        (p, p)
+    } else if anchor < focus {
+        (
+            remap_offset(anchor, spans, RemapBias::Start),
+            remap_offset(focus, spans, RemapBias::End),
+        )
+    } else {
+        (
+            remap_offset(anchor, spans, RemapBias::End),
+            remap_offset(focus, spans, RemapBias::Start),
+        )
+    }
+}
+
+pub(crate) fn remap_mark_ranges(
+    marks: &[MarkRange],
+    spans: &[TextReplacementSpan],
+    replacements: &[(String, String)],
+    new_text: Option<&str>,
+) -> (Vec<MarkRange>, bool) {
+    let mut out = Vec::with_capacity(marks.len());
+    let mut changed = false;
+    for m in marks {
+        let mut start = remap_offset(m.start, spans, RemapBias::Start);
+        let mut end = remap_offset(m.end, spans, RemapBias::End);
+        if let Some(text) = new_text {
+            start = text.floor_char_boundary(start);
+            end = text.floor_char_boundary(end);
+        }
+        if start != m.start || end != m.end {
+            changed = true;
+        }
+        if start >= end {
+            changed = true;
+            continue;
+        }
+        let mark = match &m.mark {
+            Mark::Link(url) => {
+                if let Some((new_url, _)) = rewrite_urls_with_spans(url, replacements, false) {
+                    changed = true;
+                    Mark::Link(new_url)
+                } else {
+                    m.mark.clone()
+                }
+            }
+            other => other.clone(),
+        };
+        out.push(MarkRange::new(start..end, mark));
+    }
+    (out, changed)
+}
+
+pub(crate) fn apply_rewritten_text_edit(
+    edit: &mut TextEdit,
+    new_text: String,
+    spans: &[TextReplacementSpan],
+    replacements: &[(String, String)],
+) {
+    let (raw_anchor, raw_focus) = remap_selection_offsets(edit.anchor, edit.focus, spans);
+    let new_anchor = new_text.floor_char_boundary(raw_anchor);
+    let new_focus = new_text.floor_char_boundary(raw_focus);
+    let (new_marks, _) = remap_mark_ranges(edit.marks(), spans, replacements, Some(&new_text));
+    let soft_breaks = edit.soft_breaks().to_vec();
+    let blocks = if edit.blocks().iter().any(|b| *b != Block::Paragraph) {
+        edit.blocks().to_vec()
+    } else {
+        Vec::new()
+    };
+    edit.replace_text(new_text);
+    if !blocks.is_empty() {
+        edit.set_blocks(blocks);
+    }
+    if !soft_breaks.is_empty() {
+        edit.set_soft_breaks(soft_breaks);
+    }
+    if !new_marks.is_empty() {
+        edit.set_marks(new_marks);
+    }
+    edit.set_selection(new_anchor, new_focus);
+}
+
+pub(crate) fn rewrite_text_edit_urls(
+    edit: &mut TextEdit,
+    replacements: &[(String, String)],
+    format_dest: bool,
+) -> Option<Vec<TextReplacementSpan>> {
+    if let Some((new_text, spans)) = rewrite_urls_with_spans(&edit.text, replacements, format_dest)
+    {
+        apply_rewritten_text_edit(edit, new_text, &spans, replacements);
+        return Some(spans);
+    }
+    if !edit.marks().is_empty() {
+        let (new_marks, marks_changed) =
+            remap_mark_ranges(edit.marks(), &[], replacements, Some(&edit.text));
+        if marks_changed {
+            edit.set_marks(new_marks);
+            return Some(Vec::new());
+        }
+    }
+    None
 }
 
 fn move_file_cross_device(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -982,13 +1207,12 @@ pub(crate) fn migrate_staged_images_in_markdown(
             if let Some(canon) = canon_url {
                 candidate_urls.push(canon);
             }
-            let matched_url = candidate_urls
+            let has_match = candidate_urls
                 .iter()
-                .find(|u| rewritten.contains(u.as_str()) || rewritten.contains(&format!("<{u}>")))
-                .cloned();
-            let Some(matched_old_url) = matched_url else {
+                .any(|u| rewritten.contains(u.as_str()) || rewritten.contains(&format!("<{u}>")));
+            if !has_match {
                 continue;
-            };
+            }
             if !assets_created {
                 std::fs::create_dir_all(&assets_dir)?;
                 assets_created = true;
@@ -1001,18 +1225,15 @@ pub(crate) fn migrate_staged_images_in_markdown(
             move_file_cross_device(&src_path, &dst_path)?;
 
             let new_url = relative_image_url_for_doc(&dst_path, Some(target_doc_path));
-            let new_dest = format_markdown_destination(&new_url);
-            for candidate in &candidate_urls {
-                let wrapped = format!("<{candidate}>");
-                if rewritten.contains(&wrapped) {
-                    rewritten = rewritten.replace(&wrapped, &new_dest);
-                }
-                if rewritten.contains(candidate.as_str()) {
-                    rewritten = rewritten.replace(candidate.as_str(), &new_dest);
-                }
+            let pairs: Vec<(String, String)> = candidate_urls
+                .iter()
+                .map(|c| (c.clone(), new_url.clone()))
+                .collect();
+            if let Some((next_rewritten, _)) = rewrite_urls_with_spans(&rewritten, &pairs, true) {
+                rewritten = next_rewritten;
             }
             migrated.push(MigratedImage {
-                old_url: matched_old_url,
+                old_urls: candidate_urls,
                 new_url,
                 old_path: src_path,
                 new_path: dst_path,
