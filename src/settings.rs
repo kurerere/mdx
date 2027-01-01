@@ -1719,7 +1719,7 @@ fn theme_card(
         .radius(6.0)
         .fill(preview_kit.c.page)
         .border(0.5, preview_hairline)
-        .clip_rounded(7.0)
+        .clip_rounded(6.0)
         .a11y_hidden()
         .child(
             text(preview_title)
@@ -1805,6 +1805,8 @@ fn theme_card(
         .child(row().w_full().child(preview_surface.grow(1.0).min_w(0.0)));
     if selected {
         card = card.border(2.0, k.c.border_focus);
+    } else {
+        card = card.padding(2.0);
     }
     crate::ui::accessible_option_button(card, title, selected, true, k, move |s: &mut State| {
         s.appearance.select_preset(preset);
@@ -1838,7 +1840,13 @@ pub(crate) const SETTINGS_NARROW_BREAKPOINT: f32 = 540.0;
 
 fn settings_row(key: &'static str, narrow: bool, label: El, control: El) -> El {
     if narrow {
-        col().key(key).w_full().gap(8.0).child(label).child(control)
+        col()
+            .key(key)
+            .w_full()
+            .items_start()
+            .gap(8.0)
+            .child(label)
+            .child(control)
     } else {
         row()
             .key(key)
@@ -2098,81 +2106,69 @@ pub fn settings_dialog(
                 is_system,
             );
 
-            let theme_cards = col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .items_stretch()
-                        .gap(10.0)
-                        .child(theme_card(
-                            k,
-                            ThemePreset::Light,
-                            theme_preset_name(lang, ThemePreset::Light),
-                            t.markdown_preview_sample,
-                            t.markdown_preview_body,
-                            t.follow_system,
-                            &s.appearance,
-                            system_dark,
-                        ))
-                        .child(theme_card(
-                            k,
-                            ThemePreset::Sepia,
-                            theme_preset_name(lang, ThemePreset::Sepia),
-                            t.markdown_preview_sample,
-                            t.markdown_preview_body,
-                            t.follow_system,
-                            &s.appearance,
-                            system_dark,
-                        ))
-                        .child(theme_card(
-                            k,
-                            ThemePreset::SolarizedLight,
-                            theme_preset_name(lang, ThemePreset::SolarizedLight),
-                            t.markdown_preview_sample,
-                            t.markdown_preview_body,
-                            t.follow_system,
-                            &s.appearance,
-                            system_dark,
-                        )),
+            let make_theme_card = |preset: ThemePreset| {
+                theme_card(
+                    k,
+                    preset,
+                    theme_preset_name(lang, preset),
+                    t.markdown_preview_sample,
+                    t.markdown_preview_body,
+                    t.follow_system,
+                    &s.appearance,
+                    system_dark,
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .items_stretch()
-                        .gap(10.0)
-                        .child(theme_card(
-                            k,
-                            ThemePreset::Dark,
-                            theme_preset_name(lang, ThemePreset::Dark),
-                            t.markdown_preview_sample,
-                            t.markdown_preview_body,
-                            t.follow_system,
-                            &s.appearance,
-                            system_dark,
-                        ))
-                        .child(theme_card(
-                            k,
-                            ThemePreset::Nord,
-                            theme_preset_name(lang, ThemePreset::Nord),
-                            t.markdown_preview_sample,
-                            t.markdown_preview_body,
-                            t.follow_system,
-                            &s.appearance,
-                            system_dark,
-                        ))
-                        .child(theme_card(
-                            k,
-                            ThemePreset::SolarizedDark,
-                            theme_preset_name(lang, ThemePreset::SolarizedDark),
-                            t.markdown_preview_sample,
-                            t.markdown_preview_body,
-                            t.follow_system,
-                            &s.appearance,
-                            system_dark,
-                        )),
-                );
+            };
+            let theme_cards = if is_narrow {
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_stretch()
+                            .gap(8.0)
+                            .child(make_theme_card(ThemePreset::Light))
+                            .child(make_theme_card(ThemePreset::Dark)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_stretch()
+                            .gap(8.0)
+                            .child(make_theme_card(ThemePreset::Sepia))
+                            .child(make_theme_card(ThemePreset::Nord)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_stretch()
+                            .gap(8.0)
+                            .child(make_theme_card(ThemePreset::SolarizedLight))
+                            .child(make_theme_card(ThemePreset::SolarizedDark)),
+                    )
+            } else {
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_stretch()
+                            .gap(10.0)
+                            .child(make_theme_card(ThemePreset::Light))
+                            .child(make_theme_card(ThemePreset::Sepia))
+                            .child(make_theme_card(ThemePreset::SolarizedLight)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_stretch()
+                            .gap(10.0)
+                            .child(make_theme_card(ThemePreset::Dark))
+                            .child(make_theme_card(ThemePreset::Nord))
+                            .child(make_theme_card(ThemePreset::SolarizedDark)),
+                    )
+            };
 
             let lang_zh = crate::ui::with_selected_state(
                 if lang == Language::Zh {
@@ -2473,21 +2469,22 @@ pub fn settings_dialog(
                 typewriter_mode_enabled,
             );
 
-            let mut export_css_col = col().key("setting-export-css").w_full().gap(6.0).child(
-                row()
+            let mut export_css_col =
+                col()
+                    .key("setting-export-css")
                     .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(16.0)
-                    .child(text(t.export_css).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(
+                    .gap(6.0)
+                    .child(settings_row(
+                        "setting-export-css-row",
+                        is_narrow,
+                        text(t.export_css).font(k.ty.ui_medium).color(k.c.text_base),
                         row()
+                            .flex_wrap()
                             .center_y()
                             .gap(8.0)
                             .child(export_css_choose_btn)
                             .child(export_css_clear_btn),
-                    ),
-            );
+                    ));
             if let Some(readout) = export_css_readout {
                 export_css_col = export_css_col.child(readout);
             }
@@ -2843,7 +2840,7 @@ pub fn settings_dialog(
 
             match attachment_mode {
                 AttachmentFolderMode::Subfolder => {
-                    let mut subfolder_input = crate::ui::scaled_row_height(
+                    let subfolder_input = crate::ui::scaled_row_height(
                         text_input(&dialog.attachment_subfolder_edit, k.ty.ui_compact)
                             .single_line()
                             .key("attachment-subfolder-input")
@@ -2856,6 +2853,14 @@ pub fn settings_dialog(
                     .px(8.0)
                     .radius(6.0)
                     .fill(surface.recessed)
+                    .border(
+                        1.0,
+                        crate::ui::focus_border_color(
+                            dialog.attachment_subfolder_edit.focused,
+                            crate::ui::control_border(k),
+                            k,
+                        ),
+                    )
                     .color(k.c.text_base)
                     .caret(k.c.text_base, k.selection())
                     .placeholder("assets / ${filename}.assets", k.c.text_faint)
@@ -2904,9 +2909,6 @@ pub fn settings_dialog(
                         }
                         false
                     });
-                    if dialog.attachment_subfolder_edit.focused {
-                        subfolder_input = subfolder_input.border(1.5, k.c.border_focus);
-                    }
 
                     let mut subfolder_col = col()
                         .key("setting-attachment-subfolder")
@@ -2982,25 +2984,19 @@ pub fn settings_dialog(
                             .key("setting-attachment-custom-folder")
                             .w_full()
                             .gap(6.0)
-                            .child(
+                            .child(settings_row(
+                                "setting-attachment-custom-folder-row",
+                                is_narrow,
+                                text(t.attachment_custom_folder)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
                                 row()
-                                    .w_full()
+                                    .flex_wrap()
                                     .center_y()
-                                    .justify_between()
-                                    .gap(16.0)
-                                    .child(
-                                        text(t.attachment_custom_folder)
-                                            .font(k.ty.ui_medium)
-                                            .color(k.c.text_base),
-                                    )
-                                    .child(
-                                        row()
-                                            .center_y()
-                                            .gap(8.0)
-                                            .child(choose_btn)
-                                            .child(clear_btn),
-                                    ),
-                            )
+                                    .gap(8.0)
+                                    .child(choose_btn)
+                                    .child(clear_btn),
+                            ))
                             .child(custom_folder_readout),
                     );
                 }
@@ -3110,6 +3106,8 @@ pub fn settings_dialog(
             let mut page = col().w_full().px(content_px).py(18.0).gap(14.0).child(
                 row()
                     .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
                     .center_y()
                     .justify_between()
                     .child(text(t.shortcuts).font(heading_style).color(k.c.text_base))
@@ -3135,7 +3133,7 @@ pub fn settings_dialog(
                     let caps = s.shortcuts.keycaps(action);
                     let is_bound = !caps.is_empty();
 
-                    let mut right = row().center_y().gap(6.0);
+                    let mut right = row().flex_wrap().center_y().gap(6.0);
                     if !is_default {
                         let reset_btn = Button::new(t.shortcut_reset)
                             .variant(ButtonVariant::Ghost)
@@ -3237,15 +3235,17 @@ pub fn settings_dialog(
                         row()
                             .key(format!("shortcut-row-{}", action.id()))
                             .w_full()
+                            .flex_wrap()
                             .min_h(k.text_size(34.0).round())
                             .py(3.0)
                             .center_y()
                             .justify_between()
-                            .gap(16.0)
+                            .gap(if is_narrow { 8.0 } else { 16.0 })
                             .child(
                                 text(action.label(lang))
                                     .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
+                                    .color(k.c.text_base)
+                                    .min_w(0.0),
                             )
                             .child(right),
                     );
@@ -3375,6 +3375,8 @@ pub fn settings_dialog(
         content.h_full()
     };
 
+    let content_scrolled =
+        ScrollBar::scroll_bar_styled(content, crate::table::subtle_scrollbar_style(k));
     let body = if is_narrow {
         col()
             .w_full()
@@ -3382,7 +3384,7 @@ pub fn settings_dialog(
             .min_h(0.0)
             .child(sidebar)
             .child(subtle_horizontal_rule(k))
-            .child(content.scroll_bar(k))
+            .child(content_scrolled)
     } else {
         row()
             .w_full()
@@ -3390,7 +3392,7 @@ pub fn settings_dialog(
             .min_h(0.0)
             .child(sidebar)
             .child(subtle_vertical_rule(k))
-            .child(content.scroll_bar(k))
+            .child(content_scrolled)
     };
 
     let panel = col()

@@ -867,7 +867,8 @@ pub(crate) fn code_lang_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
         let lang_id = choice.id.clone();
         let row_key = option_key(choice);
         let mut item = crate::ui::scaled_row_height(row().key(row_key).w_full(), k, 28.0, 3.0)
-            .px(8.0)
+            .pl(8.0)
+            .pr(14.0)
             .center_y()
             .justify_between()
             .radius(6.0)

@@ -452,7 +452,8 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
     } else {
         OUTLINE_DRAWER_SPRING
     };
-    let slot_w = if s.sidebar_open {
+    let show_outline = s.sidebar_open && s.active_document().is_some();
+    let slot_w = if show_outline {
         outline_w + OUTLINE_DIVIDER_WIDTH
     } else {
         0.0
@@ -466,7 +467,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         .h_full()
         .clip_soft(0.0)
         .motion(drawer_spring);
-    if s.sidebar_open {
+    if show_outline {
         let drawer_transition = if dragging_outline || cx.is_reduced_motion() {
             Transition::none()
         } else {
@@ -517,6 +518,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
                 height,
                 s.focus_mode,
                 s.typewriter_mode,
+                show_outline,
                 drawer_spring,
                 cx.is_reduced_motion(),
             ),
@@ -532,7 +534,7 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
         .min_h(0.0)
         .child(outline_slot)
         .child(main_pane);
-    if s.sidebar_open {
+    if show_outline {
         body = body.child(outline_resize_handle(
             outline_w,
             body_w,
@@ -559,9 +561,9 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             k,
         ));
     }
-    body = body.child(outline_toggle(s, lang, k));
     if let Some(document) = s.active_document() {
         body = body
+            .child(outline_toggle(s, lang, k))
             .child(mode_toggle(s, document.mode, lang, k))
             .child(document_action_rail(
                 s,
@@ -573,7 +575,11 @@ pub(crate) fn workspace_body(s: &State, lang: Language, k: &Kit, cx: &Cx<State>)
             .child(document_status_cluster(s, document, lang, k));
         if document.find_replace.open {
             body = body.child(crate::find_replace::find_replace_bar(
-                document, pane_w, lang, k,
+                document,
+                pane_w,
+                show_outline,
+                lang,
+                k,
             ));
         }
     }
@@ -657,12 +663,10 @@ pub(crate) fn error_banner_item(
 
     let banner_bg = surface::error_banner_fill(k);
     let action_kit = surface::compact_button_kit(k, 24.0, 10.0);
-    let mut actions = row().gap(6.0).center_y();
-    let mut has_actions = false;
+    let mut action_items: Vec<El> = Vec::new();
 
     if item.error.can_retry() {
-        has_actions = true;
-        actions = actions.child(
+        action_items.push(
             surface::error_banner_action_button(t.error_retry, &action_kit, banner_bg)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.retry_error_banner(id, tx))
                 .build(&action_kit)
@@ -670,9 +674,8 @@ pub(crate) fn error_banner_item(
         );
     }
     if let Some(fallback_path) = item.error.export_fallback_path() {
-        has_actions = true;
         let uri = crate::export::file_path_to_uri(fallback_path);
-        actions = actions.child(
+        action_items.push(
             surface::error_banner_action_button(t.open_print_html, &action_kit, banner_bg)
                 .on_press(move |_s: &mut State, tx: &mut Tx| {
                     let _ = tx.open_url(&uri);
@@ -682,8 +685,7 @@ pub(crate) fn error_banner_item(
         );
     }
     if item.error.save_as_tab_id().is_some() {
-        has_actions = true;
-        actions = actions.child(
+        action_items.push(
             surface::error_banner_action_button(t.error_save_as, &action_kit, banner_bg)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.save_as_from_error_banner(id, tx))
                 .build(&action_kit)
@@ -691,23 +693,21 @@ pub(crate) fn error_banner_item(
         );
     }
     if item.error.can_open_another() {
-        has_actions = true;
-        actions = actions.child(
+        action_items.push(
             Button::new(t.error_open_another_file)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     s.open_another_from_error_banner(id, tx)
                 })
-                .build(k)
+                .build(&action_kit)
                 .key(open_key),
         );
     }
     let detail = item.error.detail().map(|d| d.into_owned());
     if let Some(ref detail_str) = detail {
-        has_actions = true;
         let clear_copy_key = copy_details_key.clone();
-        actions = actions.child(accessible_disclosure_button(
+        action_items.push(accessible_disclosure_button(
             Button::new(if item.details_expanded {
                 t.error_hide_details
             } else {
@@ -719,20 +719,20 @@ pub(crate) fn error_banner_item(
                 s.errors.toggle_details(id);
                 s.copy_status.clear_if(&clear_copy_key);
             })
-            .build(k)
+            .build(&action_kit)
             .key(details_key),
             item.details_expanded,
             Some(detail_text_key.as_str()),
         ));
         if item.details_expanded {
             let copied = copy_status.is_copied(&copy_details_key);
-            actions = actions.child(copy_details_with_status(
+            action_items.push(copy_details_with_status(
                 copy_details_key,
                 t.error_copy_details,
                 t.copied,
                 detail_str.clone(),
                 copied,
-                k,
+                &action_kit,
                 |s: &mut State, key| s.copy_status.mark_copied(key),
             ));
         }
@@ -765,7 +765,7 @@ pub(crate) fn error_banner_item(
                 .child(
                     IconButton::new(k.glyph.close)
                         .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                        .control_size(ControlSize::Small)
                         .label(t.dismiss_error)
                         .on_press(move |s: &mut State| {
                             s.errors.dismiss(id);
@@ -775,8 +775,8 @@ pub(crate) fn error_banner_item(
                 ),
         );
 
-    if has_actions {
-        banner = banner.child(actions);
+    if !action_items.is_empty() {
+        banner = banner.child(wrapping_banner_actions(action_items));
     }
     if item.details_expanded
         && let Some(detail_str) = detail
@@ -989,7 +989,7 @@ pub(crate) fn export_notice_bar(
             .grow(1.0)
             .min_w(0.0),
     );
-    let mut actions = row().gap(6.0).center_y();
+    let mut action_items: Vec<El> = Vec::new();
     if let Some(open_path) = notice.open_path.clone() {
         let file_uri = crate::export::file_path_to_uri(&open_path);
         let (open_label, open_key) = if matches!(
@@ -1001,7 +1001,7 @@ pub(crate) fn export_notice_bar(
         } else {
             (t.export_open_file, "export-notice-open")
         };
-        actions = actions.child(
+        action_items.push(
             surface::compact_secondary_button(open_label, &action_kit, banner_bg)
                 .on_press(move |_s: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&file_uri);
@@ -1011,7 +1011,7 @@ pub(crate) fn export_notice_bar(
         );
         let folder_uri =
             crate::export::file_path_to_uri(&crate::export::reveal_folder_path(&open_path));
-        actions = actions.child(
+        action_items.push(
             surface::compact_secondary_button(t.export_reveal_folder, &action_kit, banner_bg)
                 .on_press(move |_s: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&folder_uri);
@@ -1020,7 +1020,7 @@ pub(crate) fn export_notice_bar(
                 .key("export-notice-reveal-folder"),
         );
     }
-    actions = actions.child(
+    action_items.push(
         IconButton::new(k.glyph.close)
             .variant(IconButtonVariant::Ghost)
             .control_size(ControlSize::Small)
@@ -1029,20 +1029,14 @@ pub(crate) fn export_notice_bar(
             .build(k)
             .key("export-notice-close"),
     );
-    let bar = row()
+    let bar = wrapping_banner_row(lead, wrapping_banner_actions(action_items))
         .key("export-notice-bar")
         .label(notice.message.clone())
-        .w_full()
         .min_h(k.text_size(32.0).round())
         .pl(14.0)
         .pr(6.0)
         .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .fill(banner_bg)
-        .child(lead)
-        .child(actions);
+        .fill(banner_bg);
     status_region(bar)
 }
 
@@ -1058,7 +1052,7 @@ pub(crate) fn config_alert_bar(
         ConfigAlert::SaveFailed { error } => (
             error_save_config(lang),
             error.as_str(),
-            k.c.danger.bg,
+            surface::error_banner_fill(k),
             k.c.danger.fg,
             true,
         ),
@@ -1082,11 +1076,9 @@ pub(crate) fn config_alert_bar(
     };
 
     let action_kit = surface::compact_button_kit(k, 24.0, 10.0);
-    let mut actions = row().gap(6.0).center_y();
-    let mut has_actions = false;
+    let mut action_items: Vec<El> = Vec::new();
     if show_retry {
-        has_actions = true;
-        actions = actions.child(
+        action_items.push(
             surface::error_banner_action_button(t.config_retry, &action_kit, bg)
                 .on_press(|s: &mut State, tx: &mut Tx| s.retry_persist_config(Some(tx)))
                 .build(&action_kit)
@@ -1094,8 +1086,7 @@ pub(crate) fn config_alert_bar(
         );
     }
     if let Some(ref detail_str) = detail {
-        has_actions = true;
-        actions = actions.child(accessible_disclosure_button(
+        action_items.push(accessible_disclosure_button(
             Button::new(if details_expanded {
                 t.error_hide_details
             } else {
@@ -1109,19 +1100,19 @@ pub(crate) fn config_alert_bar(
                     s.copy_status.clear_if("config-alert-copy-details");
                 }
             })
-            .build(k)
+            .build(&action_kit)
             .key("config-alert-details"),
             details_expanded,
             Some("config-alert-detail-text"),
         ));
         if details_expanded {
-            actions = actions.child(copy_details_with_status(
+            action_items.push(copy_details_with_status(
                 "config-alert-copy-details",
                 t.error_copy_details,
                 t.copied,
                 detail_str.clone(),
                 copy_status.is_copied("config-alert-copy-details"),
-                k,
+                &action_kit,
                 |s: &mut State, key| s.copy_status.mark_copied(key),
             ));
         }
@@ -1162,8 +1153,8 @@ pub(crate) fn config_alert_bar(
                 ),
         );
 
-    if has_actions {
-        banner = banner.child(actions);
+    if !action_items.is_empty() {
+        banner = banner.child(wrapping_banner_actions(action_items));
     }
     if details_expanded && let Some(detail_str) = detail {
         banner = banner.child(
@@ -1204,9 +1195,11 @@ pub(crate) fn kit_with_preset(preset: crate::settings::ThemePreset, text_scale: 
     k.c.danger.fg = palette.danger_fg;
     k.c.danger.border = palette.danger_border;
     k.c.danger.icon = palette.danger_fg;
+    k.c.danger.bg = surface::danger_soft_fill(&k, k.c.page);
     k.c.warning.fg = palette.warning_fg;
     k.c.warning.border = palette.warning_border;
     k.c.warning.icon = palette.warning_fg;
+    k.c.warning.bg = surface::warning_soft_fill(&k, k.c.page);
     let surface = surface::surface_tokens(&k);
     k.c.surface_raised = surface.card;
     k.c.surface_raised_base = surface.card;
@@ -1276,10 +1269,159 @@ pub(crate) fn view_rebuild_count() -> usize {
     VIEW_REBUILD_COUNT.with(std::cell::Cell::get)
 }
 
+fn parse_dropped_image_lines(md: &str) -> Option<Vec<(String, String)>> {
+    let mut parsed = Vec::new();
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rest = trimmed.strip_prefix("![")?;
+        if !rest.ends_with(')') {
+            return None;
+        }
+        let sep = if rest.ends_with(">)") {
+            rest.rfind("](<")?
+        } else {
+            rest.rfind("](")?
+        };
+        let alt = rest[..sep].to_owned();
+        let raw_dest = &rest[sep + 2..rest.len() - 1];
+        let url = crate::image_loader::strip_angle_brackets(raw_dest).to_owned();
+        if url.is_empty() {
+            return None;
+        }
+        parsed.push((alt, url));
+    }
+    (!parsed.is_empty()).then_some(parsed)
+}
+
 pub(crate) fn insert_dropped_markdown_into_document(doc: &mut OpenDocument, md: String) {
     if doc.mode.uses_source_buffer() {
         doc.insert_source_text(&md, true);
-    } else if let Some(fid) = doc.focused_block {
+        doc.copied_block = None;
+        return;
+    }
+
+    if let Some(images) = parse_dropped_image_lines(&md) {
+        if let Some(fid) = doc.focused_block
+            && doc
+                .blocks
+                .with_block_by_id(fid, doc.focused_block, |b| {
+                    matches!(b, EditorBlock::Table { .. })
+                })
+                .unwrap_or(false)
+        {
+            let snap = doc.snapshot_block_for_history(fid);
+            let mut edited = false;
+            if let Some(EditorBlock::Table { table, .. }) = doc.blocks.materialize_by_id_mut(fid) {
+                let (ar, ac) = table.active_cell;
+                if let Some(cell) = table.cell_mut(ar, ac) {
+                    cell.insert(&md);
+                    table.mark_cell_dirty(ar, ac);
+                    edited = true;
+                }
+            }
+            if edited {
+                doc.bump_block_rev(fid);
+                doc.refresh_single_block_metadata(fid);
+                doc.mark_blocks_modified();
+                doc.record_block_history(snap, false);
+            }
+            doc.copied_block = None;
+            return;
+        }
+
+        let replace_idx = if let Some(fid) = doc.focused_block {
+            doc.blocks.position_by_id(fid).filter(|&idx| {
+                doc.blocks
+                    .with_block(idx, doc.focused_block, |b| {
+                        matches!(
+                            b,
+                            EditorBlock::Rich {
+                                kind: RichBlockKind::Paragraph,
+                                edit,
+                                ..
+                            } if edit.text.trim().is_empty()
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+        } else if doc.blocks.len() == 1 {
+            doc.blocks
+                .with_block(0, doc.focused_block, |b| {
+                    matches!(
+                        b,
+                        EditorBlock::Rich {
+                            kind: RichBlockKind::Paragraph,
+                            edit,
+                            ..
+                        } if edit.text.trim().is_empty()
+                    )
+                })
+                .unwrap_or(false)
+                .then_some(0)
+        } else {
+            None
+        };
+
+        let mut last_id = None;
+        if let Some(idx) = replace_idx {
+            let count = images.len();
+            let tok = doc.begin_splice_history(idx, idx + 1);
+            for (offset, (alt, url)) in images.into_iter().enumerate() {
+                let new_id = doc.alloc_block_id();
+                let block = EditorBlock::Image {
+                    id: new_id,
+                    alt,
+                    url,
+                    title: None,
+                };
+                if offset == 0 {
+                    doc.blocks.replace_block(idx, block);
+                } else {
+                    doc.blocks.insert_block(idx + offset, block);
+                }
+                doc.bump_block_rev(new_id);
+                last_id = Some(new_id);
+            }
+            doc.focused_block = last_id;
+            doc.clear_layout_caches();
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, idx + count);
+        } else {
+            let insert_pos = doc
+                .focused_block
+                .and_then(|fid| doc.blocks.position_by_id(fid).map(|idx| idx + 1))
+                .unwrap_or(doc.blocks.len());
+            let count = images.len();
+            let tok = doc.begin_splice_history(insert_pos, insert_pos);
+            for (offset, (alt, url)) in images.into_iter().enumerate() {
+                let new_id = doc.alloc_block_id();
+                doc.blocks.insert_block(
+                    insert_pos + offset,
+                    EditorBlock::Image {
+                        id: new_id,
+                        alt,
+                        url,
+                        title: None,
+                    },
+                );
+                doc.bump_block_rev(new_id);
+                last_id = Some(new_id);
+            }
+            doc.focused_block = last_id;
+            doc.clear_layout_caches();
+            doc.refresh_block_metadata();
+            doc.mark_blocks_modified();
+            doc.finish_splice_history(tok, insert_pos + count);
+        }
+        doc.copied_block = None;
+        return;
+    }
+
+    if let Some(fid) = doc.focused_block {
         let snap = doc.snapshot_block_for_history(fid);
         let mut insert_after_pos = None;
         let mut handled = false;
@@ -1574,8 +1716,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         updater::update_dialog(s, &k, viewport, &mut overlays);
     } else if s.command_palette.is_some() {
         crate::palette::command_palette_overlay(s, &k, viewport, &mut overlays);
-    } else {
-        updater::update_dialog(s, &k, viewport, &mut overlays);
     }
     drop_indicator_overlay(s, &k, &mut overlays);
     rune_kit::root(base, overlays).on_paste_content(|s: &mut State, content, tx| {

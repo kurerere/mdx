@@ -369,6 +369,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
         }
     };
 
+    let diff_height = (scaled_dialog_max_height(viewport) * 0.45).clamp(72.0, 340.0);
     let mut diff_list = col().w_full();
     if let Some(fallback) = diff.fallback {
         let note = match fallback {
@@ -468,9 +469,10 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
             }
         }
     } else {
+        let mut side_col = col().w_full().min_h(diff_height);
         for pair in diff.side_by_side_rows() {
             if let Some(skipped) = pair.separator_skipped {
-                diff_list = diff_list.child(
+                side_col = side_col.child(
                     row()
                         .w_full()
                         .px(10.0)
@@ -521,11 +523,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                             .unwrap_or(" "),
                     )
                     .font(mono_style)
-                    .color(if pair.disk_removed {
-                        removed_fg
-                    } else {
-                        k.c.text_base
-                    })
+                    .color(k.c.text_base)
                     .wrap()
                     .grow(1.0)
                     .min_w(0.0),
@@ -570,11 +568,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                             .unwrap_or(" "),
                     )
                     .font(mono_style)
-                    .color(if pair.memory_added {
-                        added_fg
-                    } else {
-                        k.c.text_base
-                    })
+                    .color(k.c.text_base)
                     .wrap()
                     .grow(1.0)
                     .min_w(0.0),
@@ -583,7 +577,7 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                 right = right.fill(added_bg);
             }
 
-            diff_list = diff_list.child(
+            side_col = side_col.child(
                 row()
                     .w_full()
                     .child(left)
@@ -591,9 +585,18 @@ pub(crate) fn save_conflict_dialog(s: &State, k: &Kit, viewport: [f32; 2], overl
                     .child(right),
             );
         }
+        side_col = side_col.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(el().grow(1.0).min_w(0.0))
+                .child(subtle_vertical_rule(k))
+                .child(el().grow(1.0).min_w(0.0)),
+        );
+        diff_list = diff_list.child(side_col);
     }
 
-    let diff_height = (scaled_dialog_max_height(viewport) * 0.45).clamp(72.0, 340.0);
     let mut diff_frame = col()
         .w_full()
         .fill(surface_bg)
@@ -1041,6 +1044,7 @@ pub(crate) fn tab_bar(
     let tab_labels = disambiguated_tab_labels(&s.tabs, lang);
     let items = s.tabs.iter().zip(tab_labels).map(|(tab, label)| {
         let tab_id = tab.id;
+        let min_y_fallback = height;
         let doc = tab.as_document();
         let dirty = doc.is_some_and(OpenDocument::is_dirty);
         let status = if s.is_tab_busy(tab_id)
@@ -1068,11 +1072,18 @@ pub(crate) fn tab_bar(
         }
         item.decorate(move |el, _| {
             el.on_secondary_press(move |s: &mut State, press, _| {
+                s.document_actions_menu = None;
+                s.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
+                let min_y = s
+                    .window_meta
+                    .get(&s.loaded_window)
+                    .and_then(|m| m.tab_bar_rect)
+                    .map_or(min_y_fallback, |[_, by, _, bh]| by + bh);
                 s.push_overlay_focus(OverlayKind::TabContextMenu, format!("t-{tab_id}"), false);
                 s.tab_context_menu = Some(TabContextMenuState {
                     tab_id,
                     x: press.x,
-                    y: press.y,
+                    y: press.y.max(min_y),
                 });
             })
             .on_key(move |s: &mut State, ev, tx| {
@@ -1102,7 +1113,7 @@ pub(crate) fn tab_bar(
         .control_size(ControlSize::Regular)
         .label(t.new_tab_action)
         .help(new_tab_help)
-        .on_press(State::new_empty_tab)
+        .on_press(|s: &mut State, tx: &mut Tx| s.new_empty_tab_with_tx(tx))
         .build(k)
         .key("new-tab-button")
         .no_window_drag();
@@ -1123,9 +1134,9 @@ pub(crate) fn tab_bar(
         .hover_none(true)
         .tabs(items)
         .trailing_action(new_tab)
-        .on_select(|s: &mut State, id, _| s.select_tab_by_id(id))
+        .on_select(|s: &mut State, id, tx| s.select_tab_by_id_with_tx(id, tx))
         .on_close(|s: &mut State, id, tx| {
-            if s.request_close_tab_by_id(id) {
+            if s.request_close_tab_by_id_with_tx(id, tx) {
                 s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
             }
         })
@@ -1257,7 +1268,10 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
             MenuItem::new(t.print_document)
                 .key("tab-ctx-print")
                 .disabled(!is_document_tab || s.is_tab_printing(tab_id))
-                .on_select(move |s: &mut State| {
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tab_context_menu = None;
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
                     let _ = request_print_for_tab(s, tab_id);
                 }),
         )
@@ -1269,6 +1283,9 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                         || s.is_tab_exporting(tab_id, crate::export::ExportFormat::Html),
                 )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tab_context_menu = None;
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Html, tx);
                 }),
         )
@@ -1280,6 +1297,9 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                         || s.is_tab_exporting(tab_id, crate::export::ExportFormat::Pdf),
                 )
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tab_context_menu = None;
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
                     request_export_for_tab(s, tab_id, crate::export::ExportFormat::Pdf, tx);
                 }),
         )
@@ -1289,6 +1309,9 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .key("tab-ctx-copy-html")
                 .disabled(!is_document_tab)
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tab_context_menu = None;
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
                     let _ = copy_tab_as_html(s, tab_id, tx);
                 }),
         )
@@ -1297,6 +1320,9 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .key("tab-ctx-copy-markdown")
                 .disabled(!is_document_tab)
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tab_context_menu = None;
+                    let fallback = format!("t-{tab_id}");
+                    s.restore_overlay_focus(OverlayKind::TabContextMenu, Some(&fallback), tx);
                     let _ = copy_tab_as_markdown(s, tab_id, tx);
                 }),
         )
@@ -1306,7 +1332,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .key("tab-ctx-close")
                 .disabled(!can_close)
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    if s.request_close_tab_by_id(&id_close) {
+                    if s.request_close_tab_by_id_with_tx(&id_close, tx) {
                         s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
                     }
                 }),
@@ -1317,7 +1343,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .key("tab-ctx-close-others")
                 .disabled(!can_close_others)
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    if s.request_close_other_tabs(&id_others) {
+                    if s.request_close_other_tabs_with_tx(&id_others, tx) {
                         s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
                     }
                 }),
@@ -1327,7 +1353,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .key("tab-ctx-close-left")
                 .disabled(!can_close_left)
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    if s.request_close_tabs_to_left(&id_left) {
+                    if s.request_close_tabs_to_left_with_tx(&id_left, tx) {
                         s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
                     }
                 }),
@@ -1337,7 +1363,7 @@ pub(crate) fn tab_context_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El
                 .key("tab-ctx-close-right")
                 .disabled(!can_close_right)
                 .on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                    if s.request_close_tabs_to_right(&id_right) {
+                    if s.request_close_tabs_to_right_with_tx(&id_right, tx) {
                         s.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
                     }
                 }),
@@ -1435,9 +1461,10 @@ pub(crate) fn document_actions_menu_overlay(s: &State, k: &Kit, overlays: &mut V
         copy_md_item = copy_md_item.shortcut(copy_md_sc);
     }
 
-    let _ = Menu::new("document-actions-menu")
+    Menu::new("document-actions-menu")
         .label(t.document_more_actions)
-        .at(menu.x, menu.y)
+        .placement(rune_kit::Placement::LeftStart)
+        .gutter(6.0)
         .min_width(210.0)
         .open(true)
         .focus_return("action-more")
@@ -1450,7 +1477,7 @@ pub(crate) fn document_actions_menu_overlay(s: &State, k: &Kit, overlays: &mut V
         .separator()
         .item(copy_html_item)
         .item(copy_md_item)
-        .build(k, overlays);
+        .build_overlay(k, overlays);
 }
 
 pub(crate) fn settings_button(s: &State, k: &Kit) -> El {
@@ -1733,6 +1760,7 @@ fn rail_icon_button(
             .radius(8.0)
             .fill(fill)
             .border(1.0, surface.chrome_border)
+            .hit()
             .child(visual),
         surface,
     );
@@ -1893,10 +1921,15 @@ pub(crate) fn document_action_rail(
             if s.document_actions_menu.is_some() {
                 s.dismiss_document_actions_menu(tx);
             } else {
-                s.open_document_actions_menu(tab_id, true, tx);
+                let keyboard = tx.by_keys() || tx.focus_visible();
+                s.open_document_actions_menu(tab_id, keyboard);
             }
         },
     );
+    let more_trigger = Menu::new("document-actions-menu")
+        .trigger(more_btn)
+        .open(more_open)
+        .build_trigger(k);
 
     col()
         .key("document-action-rail")
@@ -1906,7 +1939,7 @@ pub(crate) fn document_action_rail(
         .child(find_btn)
         .child(save_btn)
         .child(reload_btn)
-        .child(more_btn)
+        .child(more_trigger)
 }
 
 pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
@@ -1916,7 +1949,7 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     let open = s.sidebar_open;
     let mut button = row()
         .key("outline-toggle")
-        .help(t.shortcut_toggle_sidebar)
+        .help(t.shortcut_toggle_outline)
         .help_side(Side::Right)
         .absolute(10.0, 10.0)
         .w(32.0)
@@ -1938,18 +1971,18 @@ pub(crate) fn outline_toggle(s: &State, lang: Language, k: &Kit) -> El {
     if !open {
         button = surface::apply_chrome_shadow(button.border(1.0, surface.chrome_border), surface);
     }
-    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleSidebar);
+    let help_keys = s.shortcuts.help_keys(ShortcutAction::ToggleOutline);
     if !help_keys.is_empty() {
         button = button.help_keys(help_keys);
     }
     accessible_expandable_button(
         button,
-        t.shortcut_toggle_sidebar,
+        t.shortcut_toggle_outline,
         open,
         true,
         k,
         |s: &mut State| {
-            s.toggle_sidebar();
+            s.toggle_outline();
         },
     )
 }

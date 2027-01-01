@@ -755,6 +755,14 @@ pub(crate) enum BlockSlotSnapshot {
     Edited(EditorBlock),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ModeSwitchStoreSnapshot {
+    raw_source: Arc<str>,
+    ref_defs: String,
+    slots: Vec<BlockSlotSnapshot>,
+    touched: bool,
+}
+
 enum BlockSlot {
     Raw(RawBlockMeta),
     Edited(Box<EditorBlock>),
@@ -2254,6 +2262,65 @@ impl BlockStore {
         Arc::clone(&self.raw_source)
     }
 
+    pub(crate) fn snapshot_for_mode_switch(&self) -> ModeSwitchStoreSnapshot {
+        let slots = self
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                BlockSlot::Raw(meta) => BlockSlotSnapshot::Raw(meta.clone()),
+                BlockSlot::Edited(block) => BlockSlotSnapshot::Edited((**block).clone()),
+            })
+            .collect();
+        ModeSwitchStoreSnapshot {
+            raw_source: Arc::clone(&self.raw_source),
+            ref_defs: self.ref_defs.clone(),
+            slots,
+            touched: self.touched,
+        }
+    }
+
+    pub(crate) fn restore_from_mode_switch(snap: &ModeSwitchStoreSnapshot) -> Self {
+        let raw_source = Arc::clone(&snap.raw_source);
+        let ref_defs = snap.ref_defs.clone();
+        let ref_map = parse_link_ref_defs(&ref_defs);
+        let slots: Vec<BlockSlot> = snap
+            .slots
+            .iter()
+            .map(|s| match s {
+                BlockSlotSnapshot::Raw(meta) => BlockSlot::Raw(meta.clone()),
+                BlockSlotSnapshot::Edited(block) => BlockSlot::Edited(Box::new(block.clone())),
+            })
+            .collect();
+        let mut id_to_index = HashMap::with_capacity(slots.len());
+        let mut footnote_index = FootnoteIndex::default();
+        for (idx, slot) in slots.iter().enumerate() {
+            id_to_index.insert(slot.id(), idx);
+            footnote_index.insert_slot(slot, &raw_source);
+        }
+        footnote_index.rev = 0;
+        Self {
+            raw_source,
+            ref_defs,
+            ref_map,
+            slots,
+            id_to_index,
+            focused_candidates: HashSet::new(),
+            footnote_index: Box::new(footnote_index),
+            live_cache: RefCell::new(LazyBlockCache::default()),
+            search_cache: RefCell::new(SearchTextCache::default()),
+            touched: snap.touched,
+            pending_metadata_delta: PendingMetadataDelta::Full,
+            #[cfg(test)]
+            raw_materializations: Cell::new(0),
+            #[cfg(test)]
+            searchable_block_visits: Cell::new(0),
+            #[cfg(test)]
+            raw_height_scans: Cell::new(0),
+            #[cfg(test)]
+            focus_clear_visits: Cell::new(0),
+        }
+    }
+
     fn record_splice(&mut self, start: usize, old_end: usize, new_end: usize, removed_ids: &[u64]) {
         let is_single_in_place = old_end == start + 1 && new_end == start + 1;
         match &mut self.pending_metadata_delta {
@@ -2981,19 +3048,18 @@ impl BlockStore {
             .map(BlockSlot::id)
     }
 
-    pub(crate) fn prev_rich_id_before(&self, idx: usize) -> Option<u64> {
-        self.slots
-            .get(..idx)?
-            .iter()
-            .rev()
-            .find_map(|s| s.is_rich().then_some(s.id()))
-    }
-
-    pub(crate) fn next_rich_id_after(&self, idx: usize) -> Option<u64> {
-        self.slots
-            .get(idx + 1..)?
-            .iter()
-            .find_map(|s| s.is_rich().then_some(s.id()))
+    pub(crate) fn is_editable_at(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(|s| {
+            matches!(
+                s.kind_tag(),
+                BlockKindTag::Rich(_)
+                    | BlockKindTag::Code
+                    | BlockKindTag::Table
+                    | BlockKindTag::Frontmatter
+                    | BlockKindTag::MathBlock
+                    | BlockKindTag::FootnoteDef
+            )
+        })
     }
 
     fn step_ordered_counter(slot: &BlockSlot, counters: &mut [usize; 4]) -> Option<usize> {

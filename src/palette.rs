@@ -865,7 +865,7 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
             s.clear_overlay_focus(OverlayKind::CommandPalette);
             if tab_idx < s.tabs.len() {
                 let id = s.tabs[tab_idx].key_id();
-                s.select_tab_by_id(&id);
+                s.select_tab_by_id_with_tx(&id, tx);
                 if let Some((target, keyboard)) = s.fallback_focus_target() {
                     s.focus_validated_target(target, keyboard, tx);
                 }
@@ -904,34 +904,45 @@ pub(crate) fn execute_palette_item(s: &mut State, item: PaletteItem, tx: &mut Tx
                 s.command_palette = None;
                 let prev_focus = s.remove_overlay_focus(OverlayKind::CommandPalette);
                 crate::input::dispatch_shortcut_action(s, action, tx);
-                let preserves_previous_focus = matches!(
-                    action,
-                    ShortcutAction::ZoomIn
-                        | ShortcutAction::ZoomOut
-                        | ShortcutAction::ZoomReset
-                        | ShortcutAction::ToggleSidebar
-                        | ShortcutAction::ToggleOutline
-                        | ShortcutAction::ToggleFocusMode
-                        | ShortcutAction::ToggleTypewriterMode
-                        | ShortcutAction::ToggleFold
-                        | ShortcutAction::FoldAll
-                        | ShortcutAction::UnfoldAll
-                        | ShortcutAction::Save
-                        | ShortcutAction::ExportHtml
-                        | ShortcutAction::ExportPdf
-                        | ShortcutAction::Print
-                        | ShortcutAction::CopyAsHtml
-                        | ShortcutAction::CopyAsMarkdown
-                        | ShortcutAction::Reload
-                );
-                if preserves_previous_focus
-                    && s.settings.is_none()
-                    && s.unsaved_confirm.is_none()
-                    && s.save_conflict.is_none()
-                    && s.command_palette.is_none()
-                    && let Some(entry) = prev_focus
-                {
-                    s.focus_validated_target(entry.trigger_key, entry.keyboard, tx);
+                if action == ShortcutAction::OpenSettings && s.settings.is_some() {
+                    if let Some(entry) = prev_focus {
+                        s.push_overlay_focus(
+                            OverlayKind::Settings,
+                            entry.trigger_key,
+                            entry.keyboard,
+                        );
+                    } else {
+                        s.clear_overlay_focus(OverlayKind::Settings);
+                    }
+                } else {
+                    let preserves_previous_focus = matches!(
+                        action,
+                        ShortcutAction::ZoomIn
+                            | ShortcutAction::ZoomOut
+                            | ShortcutAction::ZoomReset
+                            | ShortcutAction::ToggleOutline
+                            | ShortcutAction::ToggleFocusMode
+                            | ShortcutAction::ToggleTypewriterMode
+                            | ShortcutAction::ToggleFold
+                            | ShortcutAction::FoldAll
+                            | ShortcutAction::UnfoldAll
+                            | ShortcutAction::Save
+                            | ShortcutAction::ExportHtml
+                            | ShortcutAction::ExportPdf
+                            | ShortcutAction::Print
+                            | ShortcutAction::CopyAsHtml
+                            | ShortcutAction::CopyAsMarkdown
+                            | ShortcutAction::Reload
+                    );
+                    if preserves_previous_focus
+                        && s.settings.is_none()
+                        && s.unsaved_confirm.is_none()
+                        && s.save_conflict.is_none()
+                        && s.command_palette.is_none()
+                        && let Some(entry) = prev_focus
+                    {
+                        s.focus_validated_target(entry.trigger_key, entry.keyboard, tx);
+                    }
                 }
             }
             appearance_cmd => {
@@ -1477,15 +1488,21 @@ pub(crate) fn command_palette_overlay(
                         .child(text(result_count).font(k.ty.small).color(c.text_faint)),
                 ))
                 .child(
-                    text(t.palette_hint_tab)
-                        .font(k.ty.small)
-                        .color(c.text_faint),
+                    text(match mode {
+                        CommandPaletteMode::Files => t.palette_hint_tab,
+                        CommandPaletteMode::Commands => t.palette_hint_tab_commands,
+                    })
+                    .font(k.ty.small)
+                    .color(c.text_faint),
                 ),
         )
         .child(
-            text(t.palette_hint_nav)
-                .font(k.ty.small)
-                .color(c.text_faint),
+            text(match mode {
+                CommandPaletteMode::Files => t.palette_hint_nav,
+                CommandPaletteMode::Commands => t.palette_hint_nav_commands,
+            })
+            .font(k.ty.small)
+            .color(c.text_faint),
         );
 
     let panel = panel
@@ -1642,7 +1659,6 @@ mod tests {
         assert!(!actions.contains(&ShortcutAction::ToggleMode));
         assert!(!actions.contains(&ShortcutAction::ToggleOutline));
         assert!(actions.contains(&ShortcutAction::OpenFile));
-        assert!(actions.contains(&ShortcutAction::ToggleSidebar));
         assert!(actions.contains(&ShortcutAction::OpenSettings));
 
         // With active document -> document commands appear and execute via shared dispatch
@@ -2285,7 +2301,7 @@ mod tests {
 
     #[test]
     fn palette_appearance_commands_filter_all_variants_and_track_active_badges() {
-        assert_eq!(ShortcutAction::ALL.len(), 30);
+        assert_eq!(ShortcutAction::ALL.len(), 29);
 
         let mut s = State::default();
         s.appearance.language = Language::En;

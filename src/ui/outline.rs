@@ -67,6 +67,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> E
     let t = strings(lang);
     let c = &k.c;
     let dark = k.dark;
+    let preset = crate::settings::ThemePreset::from_kit(k);
     let text_scale_bits = k.text_scale().to_bits();
     let tab_id = s.active_tab().id;
 
@@ -84,7 +85,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> E
                 .pb(48.0)
                 .growth(GrowthSpec::default())
                 .virtual_overscan(0.5, 0.5)
-                .virtual_rows_version((tab_id, structure_rev, lang, dark, text_scale_bits))
+                .virtual_rows_version((tab_id, structure_rev, lang, preset, text_scale_bits))
                 .virtual_rows(
                     headings.len(),
                     row_height,
@@ -115,7 +116,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> E
                                 doc.structure_rev,
                                 is_active,
                                 lang,
-                                dark,
+                                preset,
                                 text_scale_bits,
                             ),
                             || {
@@ -216,11 +217,7 @@ pub(crate) fn outline_panel(s: &State, width: f32, lang: Language, k: &Kit) -> E
                     .px(10.0)
                     .py(4.0)
                     .center_y()
-                    .child(
-                        text(t.outline_no_document)
-                            .font(k.ty.small)
-                            .color(c.text_faint),
-                    ),
+                    .child(text(t.no_headings).font(k.ty.small).color(c.text_faint)),
             ),
     };
 
@@ -439,7 +436,7 @@ pub(crate) fn outline_minimap(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let dark = k.dark;
+    let preset = crate::settings::ThemePreset::from_kit(k);
 
     let child = if expanded {
         let minimap_kit = k.clone();
@@ -452,7 +449,7 @@ pub(crate) fn outline_minimap(
             .padding(6.0)
             .growth(GrowthSpec::default())
             .virtual_overscan(0.5, 0.5)
-            .virtual_rows_version((tab_id, structure_rev, lang, dark, text_scale_bits))
+            .virtual_rows_version((tab_id, structure_rev, lang, preset, text_scale_bits))
             .virtual_rows(
                 headings.len(),
                 row_height,
@@ -476,7 +473,6 @@ pub(crate) fn outline_minimap(
                     let doc_tab_id = s.active_tab().id;
                     let is_active = doc.active_heading_key() == Some(h.key.as_str());
                     let row_key = format!("minimap-row-{}", h.key);
-                    let preset = crate::settings::ThemePreset::from_kit(&minimap_kit);
                     memo(
                         row_key,
                         (
@@ -642,7 +638,7 @@ pub(crate) fn outline_minimap(
             };
             dashes = dashes.child(memo(
                 format!("minimap-dash-{}", h.key),
-                (tab_id, structure_rev, is_active, dark),
+                (tab_id, structure_rev, is_active, preset),
                 || {
                     #[cfg(test)]
                     MINIMAP_DASHES_REBUILDS.with(|count| count.set(count.get() + 1));

@@ -33,7 +33,7 @@ pub(crate) struct SurfaceTokens {
     pub(crate) status_pill_fill: Color,
     pub(crate) status_chip_fill: Color,
     pub(crate) shadows: [Shadow; 3],
-    pub(crate) floating_shadows: [Shadow; 2],
+    pub(crate) floating_shadows: [Shadow; 3],
 }
 
 pub(crate) type ConfirmSurfaceTokens = SurfaceTokens;
@@ -155,6 +155,14 @@ pub(crate) fn surface_tokens(k: &Kit) -> SurfaceTokens {
                 color: Color::BLACK.alpha(0.32),
                 inset: false,
             },
+            Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 1.0,
+                color: k.alpha(k.c.text_base, 0.12),
+                inset: false,
+            },
         ]
     } else {
         [
@@ -172,6 +180,14 @@ pub(crate) fn surface_tokens(k: &Kit) -> SurfaceTokens {
                 blur: 8.0,
                 spread: -1.0,
                 color: Color::BLACK.alpha(0.07),
+                inset: false,
+            },
+            Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 1.0,
+                color: k.alpha(k.c.text_base, 0.10),
                 inset: false,
             },
         ]
@@ -287,7 +303,8 @@ pub(crate) fn secondary_skin(k: &Kit, base: Color) -> ButtonSkin {
 
 pub(crate) fn danger_soft_fill(k: &Kit, base: Color) -> Color {
     if k.dark {
-        rune::oklch(0.28, 0.055, 22.0)
+        let dimmed = rune_kit::over(Color::BLACK.alpha(0.50), base);
+        rune_kit::over(k.alpha(k.c.danger.fg, 0.14), dimmed)
     } else {
         rune_kit::over(k.alpha(k.c.danger.fg, 0.09), base)
     }
@@ -295,7 +312,8 @@ pub(crate) fn danger_soft_fill(k: &Kit, base: Color) -> Color {
 
 pub(crate) fn warning_soft_fill(k: &Kit, base: Color) -> Color {
     if k.dark {
-        rune::oklch(0.28, 0.045, 78.0)
+        let dimmed = rune_kit::over(Color::BLACK.alpha(0.50), base);
+        rune_kit::over(k.alpha(k.c.warning.fg, 0.13), dimmed)
     } else {
         rune_kit::over(k.alpha(k.c.warning.fg, 0.09), base)
     }
@@ -303,7 +321,8 @@ pub(crate) fn warning_soft_fill(k: &Kit, base: Color) -> Color {
 
 pub(crate) fn error_banner_fill(k: &Kit) -> Color {
     if k.dark {
-        rune::oklch(0.26, 0.05, 22.0)
+        let dimmed = rune_kit::over(Color::BLACK.alpha(0.36), k.c.page);
+        rune_kit::over(k.alpha(k.c.danger.fg, 0.12), dimmed)
     } else {
         rune_kit::over(k.alpha(k.c.danger.fg, 0.07), k.c.page)
     }

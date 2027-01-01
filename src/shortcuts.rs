@@ -44,7 +44,6 @@ pub enum ShortcutAction {
     CopyAsMarkdown,
     ToggleMode,
     ToggleOutline,
-    ToggleSidebar,
     ToggleFocusMode,
     ToggleTypewriterMode,
     ToggleFold,
@@ -78,7 +77,6 @@ impl ShortcutAction {
         Self::CopyAsMarkdown,
         Self::ToggleMode,
         Self::ToggleOutline,
-        Self::ToggleSidebar,
         Self::ToggleFocusMode,
         Self::ToggleTypewriterMode,
         Self::ToggleFold,
@@ -124,7 +122,6 @@ impl ShortcutAction {
             &[
                 Self::ToggleMode,
                 Self::ToggleOutline,
-                Self::ToggleSidebar,
                 Self::ToggleFocusMode,
                 Self::ToggleTypewriterMode,
                 Self::ToggleFold,
@@ -160,7 +157,6 @@ impl ShortcutAction {
             | Self::CopyAsMarkdown => ShortcutGroup::File,
             Self::ToggleMode
             | Self::ToggleOutline
-            | Self::ToggleSidebar
             | Self::ToggleFocusMode
             | Self::ToggleTypewriterMode
             | Self::ToggleFold
@@ -195,7 +191,6 @@ impl ShortcutAction {
             Self::CopyAsMarkdown => "copy-as-markdown",
             Self::ToggleMode => "toggle-mode",
             Self::ToggleOutline => "toggle-outline",
-            Self::ToggleSidebar => "toggle-sidebar",
             Self::ToggleFocusMode => "toggle-focus-mode",
             Self::ToggleTypewriterMode => "toggle-typewriter-mode",
             Self::ToggleFold => "toggle-fold",
@@ -229,8 +224,7 @@ impl ShortcutAction {
             Self::CopyAsHtml => "mod+shift+c",
             Self::CopyAsMarkdown => "mod+alt+c",
             Self::ToggleMode => "mod+/",
-            Self::ToggleOutline => "mod+shift+o",
-            Self::ToggleSidebar => "mod+shift+b",
+            Self::ToggleOutline => "mod+shift+b",
             Self::ToggleFocusMode => "f8",
             Self::ToggleTypewriterMode => "f9",
             Self::ToggleFold => "mod+alt+[",
@@ -270,7 +264,6 @@ impl ShortcutAction {
             Self::CopyAsMarkdown => t.copy_as_markdown,
             Self::ToggleMode => t.shortcut_toggle_mode,
             Self::ToggleOutline => t.shortcut_toggle_outline,
-            Self::ToggleSidebar => t.shortcut_toggle_sidebar,
             Self::ToggleFocusMode => t.shortcut_toggle_focus_mode,
             Self::ToggleTypewriterMode => t.shortcut_toggle_typewriter_mode,
             Self::ToggleFold => t.shortcut_toggle_fold,
@@ -284,8 +277,7 @@ impl ShortcutAction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ShortcutConfig {
     pub quick_switcher: String,
     pub command_palette: String,
@@ -307,7 +299,6 @@ pub struct ShortcutConfig {
     pub copy_as_markdown: String,
     pub toggle_mode: String,
     pub toggle_outline: String,
-    pub toggle_sidebar: String,
     pub toggle_focus_mode: String,
     pub toggle_typewriter_mode: String,
     pub toggle_fold: String,
@@ -317,6 +308,132 @@ pub struct ShortcutConfig {
     pub zoom_out: String,
     pub zoom_reset: String,
     pub open_settings: String,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct ShortcutConfigDe {
+    quick_switcher: String,
+    command_palette: String,
+    find: String,
+    replace: String,
+    reload: String,
+    find_next: String,
+    find_prev: String,
+    open_file: String,
+    new_document: String,
+    new_tab: String,
+    close_tab: String,
+    save: String,
+    save_as: String,
+    export_html: String,
+    export_pdf: String,
+    print: String,
+    copy_as_html: String,
+    copy_as_markdown: String,
+    toggle_mode: String,
+    toggle_outline: Option<String>,
+    toggle_sidebar: Option<String>,
+    toggle_focus_mode: String,
+    toggle_typewriter_mode: String,
+    toggle_fold: String,
+    fold_all: String,
+    unfold_all: String,
+    zoom_in: String,
+    zoom_out: String,
+    zoom_reset: String,
+    open_settings: String,
+}
+
+impl Default for ShortcutConfigDe {
+    fn default() -> Self {
+        let d = ShortcutConfig::default();
+        Self {
+            quick_switcher: d.quick_switcher,
+            command_palette: d.command_palette,
+            find: d.find,
+            replace: d.replace,
+            reload: d.reload,
+            find_next: d.find_next,
+            find_prev: d.find_prev,
+            open_file: d.open_file,
+            new_document: d.new_document,
+            new_tab: d.new_tab,
+            close_tab: d.close_tab,
+            save: d.save,
+            save_as: d.save_as,
+            export_html: d.export_html,
+            export_pdf: d.export_pdf,
+            print: d.print,
+            copy_as_html: d.copy_as_html,
+            copy_as_markdown: d.copy_as_markdown,
+            toggle_mode: d.toggle_mode,
+            toggle_outline: None,
+            toggle_sidebar: None,
+            toggle_focus_mode: d.toggle_focus_mode,
+            toggle_typewriter_mode: d.toggle_typewriter_mode,
+            toggle_fold: d.toggle_fold,
+            fold_all: d.fold_all,
+            unfold_all: d.unfold_all,
+            zoom_in: d.zoom_in,
+            zoom_out: d.zoom_out,
+            zoom_reset: d.zoom_reset,
+            open_settings: d.open_settings,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ShortcutConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = ShortcutConfigDe::deserialize(deserializer)?;
+        let toggle_outline = match (raw.toggle_outline, raw.toggle_sidebar) {
+            (Some(outline), Some(sidebar)) => {
+                if outline.trim().eq_ignore_ascii_case("mod+shift+o") && !sidebar.trim().is_empty()
+                {
+                    sidebar
+                } else {
+                    outline
+                }
+            }
+            (Some(outline), None) => outline,
+            (None, Some(sidebar)) => sidebar,
+            (None, None) => ShortcutAction::ToggleOutline.default_spec().to_owned(),
+        };
+        Ok(Self {
+            quick_switcher: raw.quick_switcher,
+            command_palette: raw.command_palette,
+            find: raw.find,
+            replace: raw.replace,
+            reload: raw.reload,
+            find_next: raw.find_next,
+            find_prev: raw.find_prev,
+            open_file: raw.open_file,
+            new_document: raw.new_document,
+            new_tab: raw.new_tab,
+            close_tab: raw.close_tab,
+            save: raw.save,
+            save_as: raw.save_as,
+            export_html: raw.export_html,
+            export_pdf: raw.export_pdf,
+            print: raw.print,
+            copy_as_html: raw.copy_as_html,
+            copy_as_markdown: raw.copy_as_markdown,
+            toggle_mode: raw.toggle_mode,
+            toggle_outline,
+            toggle_focus_mode: raw.toggle_focus_mode,
+            toggle_typewriter_mode: raw.toggle_typewriter_mode,
+            toggle_fold: raw.toggle_fold,
+            fold_all: raw.fold_all,
+            unfold_all: raw.unfold_all,
+            zoom_in: raw.zoom_in,
+            zoom_out: raw.zoom_out,
+            zoom_reset: raw.zoom_reset,
+            open_settings: raw.open_settings,
+        })
+    }
 }
 
 impl Default for ShortcutConfig {
@@ -342,7 +459,6 @@ impl Default for ShortcutConfig {
             copy_as_markdown: ShortcutAction::CopyAsMarkdown.default_spec().to_owned(),
             toggle_mode: ShortcutAction::ToggleMode.default_spec().to_owned(),
             toggle_outline: ShortcutAction::ToggleOutline.default_spec().to_owned(),
-            toggle_sidebar: ShortcutAction::ToggleSidebar.default_spec().to_owned(),
             toggle_focus_mode: ShortcutAction::ToggleFocusMode.default_spec().to_owned(),
             toggle_typewriter_mode: ShortcutAction::ToggleTypewriterMode
                 .default_spec()
@@ -381,7 +497,6 @@ impl ShortcutConfig {
             ShortcutAction::CopyAsMarkdown => &self.copy_as_markdown,
             ShortcutAction::ToggleMode => &self.toggle_mode,
             ShortcutAction::ToggleOutline => &self.toggle_outline,
-            ShortcutAction::ToggleSidebar => &self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &self.toggle_focus_mode,
             ShortcutAction::ToggleTypewriterMode => &self.toggle_typewriter_mode,
             ShortcutAction::ToggleFold => &self.toggle_fold,
@@ -416,7 +531,6 @@ impl ShortcutConfig {
             ShortcutAction::CopyAsMarkdown => &mut self.copy_as_markdown,
             ShortcutAction::ToggleMode => &mut self.toggle_mode,
             ShortcutAction::ToggleOutline => &mut self.toggle_outline,
-            ShortcutAction::ToggleSidebar => &mut self.toggle_sidebar,
             ShortcutAction::ToggleFocusMode => &mut self.toggle_focus_mode,
             ShortcutAction::ToggleTypewriterMode => &mut self.toggle_typewriter_mode,
             ShortcutAction::ToggleFold => &mut self.toggle_fold,
@@ -606,19 +720,53 @@ mod tests {
         assert_eq!(cfg.spec(ShortcutAction::Replace), "mod+h");
         assert_eq!(cfg.spec(ShortcutAction::FindNext), "mod+g");
         assert_eq!(cfg.spec(ShortcutAction::FindPrev), "mod+shift+g");
-        assert_eq!(cfg.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
+        assert_eq!(cfg.spec(ShortcutAction::ToggleOutline), "mod+shift+b");
         assert!(cfg.chord(ShortcutAction::ToggleOutline).is_some());
 
         let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("toggle_sidebar"));
         let parsed: ShortcutConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
 
-        // Legacy partial JSON fills missing fields with defaults.
         let legacy: ShortcutConfig = serde_json::from_str(r#"{"reload":"f5"}"#).unwrap();
         assert_eq!(legacy.spec(ShortcutAction::Reload), "f5");
         assert_eq!(legacy.spec(ShortcutAction::Find), "mod+f");
         assert_eq!(legacy.spec(ShortcutAction::Replace), "mod+h");
-        assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+shift+o");
+        assert_eq!(legacy.spec(ShortcutAction::ToggleOutline), "mod+shift+b");
+
+        let migrated_only: ShortcutConfig =
+            serde_json::from_str(r#"{"toggle_sidebar":"mod+b"}"#).unwrap();
+        assert_eq!(migrated_only.spec(ShortcutAction::ToggleOutline), "mod+b");
+
+        let migrated_both: ShortcutConfig =
+            serde_json::from_str(r#"{"toggle_outline":"mod+shift+o","toggle_sidebar":"mod+b"}"#)
+                .unwrap();
+        assert_eq!(migrated_both.spec(ShortcutAction::ToggleOutline), "mod+b");
+
+        let migrated_defaults: ShortcutConfig = serde_json::from_str(
+            r#"{"toggle_outline":"mod+shift+o","toggle_sidebar":"mod+shift+b"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            migrated_defaults.spec(ShortcutAction::ToggleOutline),
+            "mod+shift+b"
+        );
+
+        let preserved_custom_outline: ShortcutConfig = serde_json::from_str(
+            r#"{"toggle_outline":"mod+alt+o","toggle_sidebar":"mod+shift+b"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            preserved_custom_outline.spec(ShortcutAction::ToggleOutline),
+            "mod+alt+o"
+        );
+
+        let explicit_new_outline: ShortcutConfig =
+            serde_json::from_str(r#"{"toggle_outline":"mod+shift+o"}"#).unwrap();
+        assert_eq!(
+            explicit_new_outline.spec(ShortcutAction::ToggleOutline),
+            "mod+shift+o"
+        );
     }
 
     #[test]

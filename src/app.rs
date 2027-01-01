@@ -174,8 +174,6 @@ pub(crate) struct TabContextMenuState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DocumentActionsMenuState {
     pub(crate) tab_id: u64,
-    pub(crate) x: f32,
-    pub(crate) y: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -829,8 +827,6 @@ pub(crate) struct State {
     pub(crate) overlay_focus_stack: Vec<OverlayFocusEntry>,
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
-    pub(crate) internal_watcher_paths_config: Option<PathBuf>,
-    pub(crate) internal_watcher_paths: Vec<PathBuf>,
     pub(crate) last_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) pending_persisted_config: Option<settings::PersistedConfig>,
     pub(crate) config_writer: settings::ConfigWriter,
@@ -2185,7 +2181,6 @@ pub(crate) enum ImageSavePayload {
 pub(crate) struct ImageSaveJob {
     pub(crate) tab_id: u64,
     pub(crate) doc_path: Option<PathBuf>,
-    pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) attachments: settings::AttachmentSettings,
     pub(crate) staged_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) payload: ImageSavePayload,
@@ -2241,7 +2236,6 @@ impl WorkerPolicy for ImageSavePolicy {
                 let (staged_dir, outcome) = execute_image_save_target(
                     image.png(),
                     job.doc_path.as_deref(),
-                    job.workspace_root.as_deref(),
                     &job.attachments,
                     job.staged_dir,
                 );
@@ -2258,7 +2252,6 @@ impl WorkerPolicy for ImageSavePolicy {
                 let (staged_dir, copied) = execute_dropped_image_copies(
                     &images,
                     job.doc_path.as_deref(),
-                    job.workspace_root.as_deref(),
                     &job.attachments,
                     job.staged_dir,
                 );
@@ -2287,14 +2280,13 @@ pub(crate) type ImageSaveWorker = SingleThreadWorker<ImageSavePolicy>;
 fn execute_image_save_target(
     png: &[u8],
     doc_path: Option<&Path>,
-    workspace_root: Option<&Path>,
     attachments: &settings::AttachmentSettings,
     existing_staged_dir: Option<Arc<tempfile::TempDir>>,
 ) -> (Option<Arc<tempfile::TempDir>>, std::io::Result<PathBuf>) {
     if let Some(doc_path) = doc_path {
         (
             None,
-            crate::format::save_pasted_png(png, doc_path, workspace_root, attachments),
+            crate::format::save_pasted_png(png, doc_path, None, attachments),
         )
     } else {
         let dir = match existing_staged_dir {
@@ -2312,13 +2304,11 @@ fn execute_image_save_target(
 fn execute_dropped_image_copies(
     images: &[PathBuf],
     doc_path: Option<&Path>,
-    workspace_root: Option<&Path>,
     attachments: &settings::AttachmentSettings,
     existing_staged_dir: Option<Arc<tempfile::TempDir>>,
 ) -> (Option<Arc<tempfile::TempDir>>, Vec<CopiedDroppedImage>) {
     if let Some(doc_path) = doc_path {
-        let target_dir =
-            crate::format::resolve_attachment_dir(doc_path, workspace_root, attachments);
+        let target_dir = crate::format::resolve_attachment_dir(doc_path, None, attachments);
         let copied = images
             .iter()
             .map(
@@ -2397,8 +2387,6 @@ impl Default for State {
             overlay_focus_stack: Vec::new(),
             recent: Vec::new(),
             config_path: None,
-            internal_watcher_paths_config: None,
-            internal_watcher_paths: Vec::new(),
             last_persisted_config: None,
             pending_persisted_config: None,
             config_writer: settings::ConfigWriter::new(),
@@ -2960,24 +2948,7 @@ impl State {
     }
 
     pub(crate) fn set_config_path(&mut self, path: Option<PathBuf>) {
-        self.config_path = path.clone();
-        self.internal_watcher_paths_config = path.clone();
-        self.internal_watcher_paths.clear();
-        let Some(cfg_path) = path.as_deref() else {
-            return;
-        };
-        for p in [
-            cfg_path.to_path_buf(),
-            session::session_manifest_path(cfg_path),
-            session::recovery_dir_path(cfg_path),
-        ] {
-            if let Some(canon) = canonicalize_or_parent(&p)
-                && canon != p
-            {
-                self.internal_watcher_paths.push(canon);
-            }
-            self.internal_watcher_paths.push(p);
-        }
+        self.config_path = path;
     }
 
     pub(crate) fn apply_loaded_config(
@@ -3171,6 +3142,16 @@ impl State {
         if let Some(doc) = self.active_document_mut() {
             doc.clear_editor_focus();
         }
+        self.overlay_focus_stack.retain(|entry| {
+            !matches!(
+                entry.kind,
+                OverlayKind::CodeLangPicker
+                    | OverlayKind::AlertPicker
+                    | OverlayKind::BlockMenu
+                    | OverlayKind::FormatBlockPicker
+                    | OverlayKind::LinkPopover
+            )
+        });
     }
 
     fn default_editor_wake(&self) -> Option<Box<dyn FnOnce() + Send>> {
@@ -3242,11 +3223,33 @@ impl State {
 
     fn is_text_input_focus_key(key: &str) -> bool {
         key == "source-editor"
+            || key == "input"
+            || key == "find-input"
+            || key == "replace-input"
+            || key == "link-url-input"
+            || key == "code-lang-search"
             || key == "attachment-subfolder-input"
             || key.starts_with("rich-block-")
             || key.starts_with("footnote-block-")
+            || key.starts_with("frontmatter-editor-")
+            || key.starts_with("math-editor-")
+            || key.starts_with("image-alt-input-")
+            || key.starts_with("image-url-input-")
             || key.ends_with("/input")
             || (key.starts_with("table-") && key.contains("-cell-"))
+    }
+
+    pub(crate) fn is_outline_minimap_viewport_wide(&self) -> bool {
+        let raw = f32::from_bits(
+            self.last_body_width
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let body_w = if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            DEFAULT_WINDOW_WIDTH
+        };
+        body_w >= 960.0
     }
 
     pub(crate) fn is_focus_key_valid(&self, key: &str) -> bool {
@@ -3256,8 +3259,40 @@ impl State {
         if key == "settings-button" {
             return true;
         }
-        if key == "action-find" || key == "action-more" {
+        if matches!(
+            key,
+            "outline-toggle" | "mode-toggle" | "action-find" | "action-more"
+        ) {
             return self.active_document().is_some();
+        }
+        if key == "action-save" {
+            return self.active_document().is_some() && !self.is_tab_saving(self.active_tab().id);
+        }
+        if key == "action-reload" {
+            return self
+                .active_document()
+                .is_some_and(|doc| doc.path().is_some())
+                && !self.is_tab_reloading(self.active_tab().id);
+        }
+        if key == "find-input" {
+            return self
+                .active_document()
+                .is_some_and(OpenDocument::find_replace_open);
+        }
+        if key == "replace-input" {
+            return self
+                .active_document()
+                .is_some_and(|doc| doc.find_replace.open && doc.find_replace.replace_open);
+        }
+        if key == "link-url-input" {
+            return self
+                .active_document()
+                .is_some_and(|doc| doc.link_popover.is_some());
+        }
+        if key == "code-lang-search" {
+            return self
+                .active_document()
+                .is_some_and(|doc| doc.code_lang_picker.is_some());
         }
         if key == "update-indicator" {
             return !matches!(self.updater.phase, updater::UpdatePhase::Idle);
@@ -3287,7 +3322,7 @@ impl State {
                 )
             });
         }
-        if key == "open-button" {
+        if key == "open-button" || key == "new-document" {
             return self.active_document().is_none();
         }
         if key == "recent-files-clear" {
@@ -3313,13 +3348,14 @@ impl State {
                 .ok()
                 .is_some_and(|tab_id| self.tabs.iter().any(|t| t.id == tab_id));
         }
-        if key == "source-editor" {
+        if key == "source-editor" || key == "input" {
             return self
                 .active_document()
                 .is_some_and(|doc| doc.mode == DocumentMode::Source);
         }
         if key == "outline-minimap" {
             return !self.sidebar_open
+                && self.is_outline_minimap_viewport_wide()
                 && self.active_document().is_some_and(|doc| {
                     doc.mode == DocumentMode::Preview && !doc.cached_headings.is_empty()
                 });
@@ -3330,6 +3366,76 @@ impl State {
                 .is_some_and(OpenDocument::has_rich_format_selection);
         }
         let preview_rendered = |doc: &OpenDocument| doc.mode == DocumentMode::Preview;
+        if let Some(rest) = key.strip_prefix("alert-header-") {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    preview_rendered(doc)
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| {
+                                matches!(
+                                    b,
+                                    crate::rich_md::EditorBlock::Rich {
+                                        kind: crate::rich_md::RichBlockKind::Quote {
+                                            alert: Some(_),
+                                            ..
+                                        },
+                                        ..
+                                    }
+                                )
+                            })
+                            .unwrap_or(false)
+                })
+            });
+        }
+        if let Some(rest) = key
+            .strip_prefix("frontmatter-editor-")
+            .and_then(|s| s.strip_suffix("/input"))
+            .or_else(|| key.strip_prefix("frontmatter-edit-"))
+        {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    preview_rendered(doc)
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| {
+                                matches!(b, crate::rich_md::EditorBlock::Frontmatter { .. })
+                            })
+                            .unwrap_or(false)
+                })
+            });
+        }
+        if let Some(rest) = key
+            .strip_prefix("math-editor-")
+            .and_then(|s| s.strip_suffix("/input"))
+            .or_else(|| key.strip_prefix("math-card-"))
+        {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    preview_rendered(doc)
+                        && doc
+                            .blocks
+                            .with_block_by_id(block_id, doc.focused_block, |b| {
+                                matches!(b, crate::rich_md::EditorBlock::MathBlock { .. })
+                            })
+                            .unwrap_or(false)
+                })
+            });
+        }
+        if let Some(rest) = key
+            .strip_prefix("image-alt-input-")
+            .or_else(|| key.strip_prefix("image-url-input-"))
+        {
+            return rest.parse::<u64>().ok().is_some_and(|block_id| {
+                self.active_document().is_some_and(|doc| {
+                    preview_rendered(doc)
+                        && doc
+                            .image_editor
+                            .as_ref()
+                            .is_some_and(|ed| ed.block_id == block_id)
+                })
+            });
+        }
         if let Some(rest) = key.strip_prefix("block-drag-") {
             return rest.parse::<u64>().ok().is_some_and(|block_id| {
                 self.active_document().is_some_and(|doc| {
@@ -3423,6 +3529,16 @@ impl State {
                     {
                         return Some((format!("code-editor-{code_id}/input"), false));
                     }
+                    if let Some(fm_id) = doc.active_frontmatter_block
+                        && doc.blocks.position_by_id(fm_id).is_some()
+                    {
+                        return Some((format!("frontmatter-editor-{fm_id}/input"), false));
+                    }
+                    if let Some(math_id) = doc.active_math_block
+                        && doc.blocks.position_by_id(math_id).is_some()
+                    {
+                        return Some((format!("math-editor-{math_id}/input"), false));
+                    }
                     if let Some(fid) = doc.focused_block
                         && let Some(target) = doc
                             .blocks
@@ -3432,6 +3548,12 @@ impl State {
                                 }
                                 crate::rich_md::EditorBlock::FootnoteDef { .. } => {
                                     Some(format!("footnote-block-{fid}"))
+                                }
+                                crate::rich_md::EditorBlock::Frontmatter { .. } => {
+                                    Some(format!("frontmatter-editor-{fid}/input"))
+                                }
+                                crate::rich_md::EditorBlock::MathBlock { .. } => {
+                                    Some(format!("math-editor-{fid}/input"))
                                 }
                                 crate::rich_md::EditorBlock::Table { table, .. } => {
                                     let (r, c) = table.active_cell;
@@ -3461,7 +3583,12 @@ impl State {
         let Some((target, kb)) = resolved else {
             return;
         };
-        if let Some(rest) = target
+        if (target == "source-editor" || target == "input")
+            && let Some(doc) = self.active_document_mut()
+            && doc.mode == DocumentMode::Source
+        {
+            doc.edit.focused = true;
+        } else if let Some(rest) = target
             .strip_prefix("code-editor-")
             .and_then(|s| s.strip_suffix("/input"))
             && let Ok(block_id) = rest.parse::<u64>()
@@ -3471,6 +3598,30 @@ impl State {
         {
             edit.focused = true;
             doc.active_code_block = Some(block_id);
+            doc.focused_block = Some(block_id);
+            doc.bump_block_rev(block_id);
+        } else if let Some(rest) = target
+            .strip_prefix("frontmatter-editor-")
+            .and_then(|s| s.strip_suffix("/input"))
+            && let Ok(block_id) = rest.parse::<u64>()
+            && let Some(doc) = self.active_document_mut()
+            && let Some(crate::rich_md::EditorBlock::Frontmatter { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.focused = true;
+            doc.active_frontmatter_block = Some(block_id);
+            doc.focused_block = Some(block_id);
+            doc.bump_block_rev(block_id);
+        } else if let Some(rest) = target
+            .strip_prefix("math-editor-")
+            .and_then(|s| s.strip_suffix("/input"))
+            && let Ok(block_id) = rest.parse::<u64>()
+            && let Some(doc) = self.active_document_mut()
+            && let Some(crate::rich_md::EditorBlock::MathBlock { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(block_id)
+        {
+            edit.focused = true;
+            doc.active_math_block = Some(block_id);
             doc.focused_block = Some(block_id);
             doc.bump_block_rev(block_id);
         } else if let Some(rest) = target.strip_prefix("rich-block-")
@@ -3488,6 +3639,25 @@ impl State {
                 doc.blocks.materialize_by_id_mut(block_id)
         {
             edit.focused = true;
+            doc.focused_block = Some(block_id);
+            doc.bump_block_rev(block_id);
+        } else if let Some(rest) = target.strip_prefix("table-")
+            && let Some((id_part, cell_part)) = rest.split_once("-cell-")
+            && let Some((r_part, c_part)) = cell_part.split_once('-')
+            && let (Ok(block_id), Ok(r), Ok(c)) = (
+                id_part.parse::<u64>(),
+                r_part.parse::<usize>(),
+                c_part.parse::<usize>(),
+            )
+            && let Some(doc) = self.active_document_mut()
+            && let Some(crate::rich_md::EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(block_id)
+            && table.cell(r, c).is_some()
+        {
+            table.active_cell = (r, c);
+            if let Some(cell) = table.cell_mut(r, c) {
+                cell.focused = true;
+            }
             doc.focused_block = Some(block_id);
             doc.bump_block_rev(block_id);
         }
@@ -3558,12 +3728,25 @@ impl State {
     fn current_find_replace_editor_focus(&self) -> Option<(String, bool)> {
         let doc = self.active_document()?;
         match doc.mode {
-            DocumentMode::Source => Some(("source-editor".to_owned(), false)),
+            DocumentMode::Source => doc
+                .edit
+                .focused
+                .then(|| ("source-editor".to_owned(), false)),
             DocumentMode::Preview => {
                 if let Some(code_id) = doc.active_code_block
                     && doc.blocks.position_by_id(code_id).is_some()
                 {
                     return Some((format!("code-editor-{code_id}/input"), false));
+                }
+                if let Some(fm_id) = doc.active_frontmatter_block
+                    && doc.blocks.position_by_id(fm_id).is_some()
+                {
+                    return Some((format!("frontmatter-editor-{fm_id}/input"), false));
+                }
+                if let Some(math_id) = doc.active_math_block
+                    && doc.blocks.position_by_id(math_id).is_some()
+                {
+                    return Some((format!("math-editor-{math_id}/input"), false));
                 }
                 let fid = doc.focused_block?;
                 doc.blocks
@@ -3576,6 +3759,12 @@ impl State {
                         }
                         crate::rich_md::EditorBlock::Code { .. } => {
                             Some((format!("code-editor-{fid}/input"), false))
+                        }
+                        crate::rich_md::EditorBlock::Frontmatter { .. } => {
+                            Some((format!("frontmatter-editor-{fid}/input"), false))
+                        }
+                        crate::rich_md::EditorBlock::MathBlock { .. } => {
+                            Some((format!("math-editor-{fid}/input"), false))
                         }
                         crate::rich_md::EditorBlock::Table { table, .. } => {
                             let (r, c) = table.active_cell;
@@ -3607,8 +3796,20 @@ impl State {
         } else {
             None
         };
+        let focused_prior = if !bar_focused {
+            tx.focused()
+                .filter(|k| !k.is_empty() && *k != "find-input" && *k != "replace-input")
+                .map(|k| {
+                    let keyboard =
+                        (tx.by_keys() || tx.focus_visible()) && !Self::is_text_input_focus_key(k);
+                    (k.to_owned(), keyboard)
+                })
+        } else {
+            None
+        };
         if !was_open {
             let prior = editor_focus
+                .or(focused_prior)
                 .or_else(|| fallback_trigger.map(|(k, kb)| (k.to_owned(), kb)))
                 .or_else(|| self.fallback_focus_target());
             if let Some((key, keyboard)) = prior {
@@ -3630,11 +3831,8 @@ impl State {
             self.clear_overlay_focus(OverlayKind::FindReplace);
             return;
         };
-        if mode == DocumentMode::Source {
-            self.clear_overlay_focus(OverlayKind::FindReplace);
-        } else {
-            self.restore_overlay_focus(OverlayKind::FindReplace, None, tx);
-        }
+        let fallback = (mode == DocumentMode::Source).then_some("source-editor");
+        self.restore_overlay_focus(OverlayKind::FindReplace, fallback, tx);
     }
 
     pub(crate) fn open_tab_context_menu_for_anchor(
@@ -3648,6 +3846,8 @@ impl State {
         if !self.tabs.iter().any(|t| t.id == tab_id) {
             return;
         }
+        self.document_actions_menu = None;
+        self.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
         let (fallback_x, fallback_y) = self
             .window_meta
             .get(&self.loaded_window)
@@ -3680,16 +3880,10 @@ impl State {
         true
     }
 
-    pub(crate) fn open_document_actions_menu(&mut self, tab_id: u64, keyboard: bool, tx: &mut Tx) {
+    pub(crate) fn open_document_actions_menu(&mut self, tab_id: u64, keyboard: bool) {
         if self.active_document().is_none() || self.active_tab().id != tab_id {
             return;
         }
-        let body_w = f32::from_bits(
-            self.last_body_width
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        let fallback_x = (body_w - 258.0).max(8.0);
-        let fallback_y = TITLEBAR_HEIGHT + 162.0;
         self.tab_context_menu = None;
         self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.push_overlay_focus(
@@ -3697,20 +3891,7 @@ impl State {
             "action-more".to_owned(),
             keyboard,
         );
-        self.document_actions_menu = Some(DocumentActionsMenuState {
-            tab_id,
-            x: fallback_x,
-            y: fallback_y,
-        });
-        tx.read_layout("action-more", move |s: &mut State, rect, _| {
-            if let Some([x, y, _, _]) = rect
-                && let Some(menu) = &mut s.document_actions_menu
-                && menu.tab_id == tab_id
-            {
-                menu.x = (x - 216.0).max(8.0);
-                menu.y = y;
-            }
-        });
+        self.document_actions_menu = Some(DocumentActionsMenuState { tab_id });
     }
 
     pub(crate) fn dismiss_document_actions_menu(&mut self, tx: &mut Tx) -> bool {
@@ -3809,6 +3990,15 @@ impl State {
         if !self.outline_minimap_open {
             return false;
         }
+        let minimap_visible = !self.sidebar_open
+            && self.is_outline_minimap_viewport_wide()
+            && self.active_document().is_some_and(|doc| {
+                doc.mode == DocumentMode::Preview && !doc.cached_headings.is_empty()
+            });
+        if !minimap_visible {
+            self.reset_outline_minimap_state();
+            return false;
+        }
         self.outline_minimap_open = false;
         if self.outline_minimap_hovered {
             self.outline_minimap_dismissed_while_hovered = true;
@@ -3874,10 +4064,10 @@ impl State {
         if self.dismiss_command_palette(tx) {
             return true;
         }
-        if self.dismiss_tab_context_menu(tx) {
+        if self.dismiss_document_actions_menu(tx) {
             return true;
         }
-        if self.dismiss_document_actions_menu(tx) {
+        if self.dismiss_tab_context_menu(tx) {
             return true;
         }
         if self.dismiss_code_lang_picker(tx) {
@@ -3911,6 +4101,10 @@ impl State {
     pub(crate) fn open_updater_indicator_dialog(&mut self, tx: &mut Tx) {
         self.command_palette = None;
         self.clear_overlay_focus(OverlayKind::CommandPalette);
+        self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
+        self.document_actions_menu = None;
+        self.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
         self.settings = None;
         self.clear_overlay_focus(OverlayKind::Settings);
         if matches!(
@@ -4471,22 +4665,30 @@ impl State {
         self.errors.clear();
     }
 
-    pub(crate) fn new_empty_tab(&mut self) {
-        self.commit_active_document_block();
+    fn clear_transient_tab_overlays(&mut self) {
         self.tab_context_menu = None;
+        self.clear_overlay_focus(OverlayKind::TabContextMenu);
         self.document_actions_menu = None;
+        self.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
         self.outline_drag = None;
         self.reset_outline_minimap_state();
+    }
+
+    pub(crate) fn new_empty_tab(&mut self) {
+        self.commit_active_document_block();
+        self.clear_transient_tab_overlays();
         let id = self.alloc_tab_id();
         self.tabs.push(Tab::empty(id));
         self.active = self.tabs.len() - 1;
     }
 
+    pub(crate) fn new_empty_tab_with_tx(&mut self, tx: &mut Tx) {
+        self.new_empty_tab();
+        tx.blur();
+    }
+
     pub(crate) fn select_tab_by_id(&mut self, id: &str) {
-        self.tab_context_menu = None;
-        self.document_actions_menu = None;
-        self.outline_drag = None;
-        self.reset_outline_minimap_state();
+        self.clear_transient_tab_overlays();
         if let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) {
             self.commit_active_document_block();
             self.active = idx;
@@ -4500,14 +4702,22 @@ impl State {
         }
     }
 
+    pub(crate) fn select_tab_by_id_with_tx(&mut self, id: &str, tx: &mut Tx) {
+        let prev_id = self.tabs.get(self.active).map(|t| t.id);
+        self.select_tab_by_id(id);
+        if self.tabs.get(self.active).map(|t| t.id) != prev_id {
+            tx.blur();
+        }
+    }
+
     pub(crate) fn close_tab_by_id(&mut self, id: &str) {
-        self.tab_context_menu = None;
-        self.document_actions_menu = None;
-        self.outline_drag = None;
-        self.reset_outline_minimap_state();
+        self.clear_transient_tab_overlays();
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
+        if idx == self.active {
+            self.commit_active_document_block();
+        }
         if let Some(doc) = self.tabs[idx].as_document() {
             let draft_id = doc.recovery_id.clone();
             self.delete_recovery_draft_by_id(&draft_id);
@@ -4534,8 +4744,19 @@ impl State {
         self.reconcile_file_watcher();
     }
 
+    pub(crate) fn close_tab_by_id_with_tx(&mut self, id: &str, tx: &mut Tx) {
+        let prev_id = self.tabs.get(self.active).map(|t| t.id);
+        let prev_empty = self.tabs.get(self.active).is_some_and(Tab::is_empty);
+        self.close_tab_by_id(id);
+        let cur_id = self.tabs.get(self.active).map(|t| t.id);
+        let cur_empty = self.tabs.get(self.active).is_some_and(Tab::is_empty);
+        if cur_id != prev_id || cur_empty != prev_empty {
+            tx.blur();
+        }
+    }
+
     pub(crate) fn close_other_tabs(&mut self, id: &str) {
-        self.tab_context_menu = None;
+        self.clear_transient_tab_overlays();
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
@@ -4566,8 +4787,16 @@ impl State {
         self.reconcile_file_watcher();
     }
 
+    pub(crate) fn close_other_tabs_with_tx(&mut self, id: &str, tx: &mut Tx) {
+        let prev_id = self.tabs.get(self.active).map(|t| t.id);
+        self.close_other_tabs(id);
+        if self.tabs.get(self.active).map(|t| t.id) != prev_id {
+            tx.blur();
+        }
+    }
+
     pub(crate) fn close_tabs_to_left(&mut self, id: &str) {
-        self.tab_context_menu = None;
+        self.clear_transient_tab_overlays();
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
@@ -4596,8 +4825,16 @@ impl State {
         self.reconcile_file_watcher();
     }
 
+    pub(crate) fn close_tabs_to_left_with_tx(&mut self, id: &str, tx: &mut Tx) {
+        let prev_id = self.tabs.get(self.active).map(|t| t.id);
+        self.close_tabs_to_left(id);
+        if self.tabs.get(self.active).map(|t| t.id) != prev_id {
+            tx.blur();
+        }
+    }
+
     pub(crate) fn close_tabs_to_right(&mut self, id: &str) {
-        self.tab_context_menu = None;
+        self.clear_transient_tab_overlays();
         let Some(idx) = self.tabs.iter().position(|t| t.key_id() == id) else {
             return;
         };
@@ -4624,6 +4861,14 @@ impl State {
         }
         self.mark_session_manifest_dirty();
         self.reconcile_file_watcher();
+    }
+
+    pub(crate) fn close_tabs_to_right_with_tx(&mut self, id: &str, tx: &mut Tx) {
+        let prev_id = self.tabs.get(self.active).map(|t| t.id);
+        self.close_tabs_to_right(id);
+        if self.tabs.get(self.active).map(|t| t.id) != prev_id {
+            tx.blur();
+        }
     }
 
     pub(crate) fn affected_tab_ids(&self, action: UnsavedConfirmAction) -> Vec<u64> {
@@ -4951,17 +5196,23 @@ impl State {
                         && let Some((matched_win_key, tab_idx)) =
                             self.find_open_file_cached_across_windows(&path, doc.canonical_path())
                     {
-                        self.with_window_slot(&matched_win_key, |s| {
-                            s.tab_context_menu = None;
-                            s.outline_drag = None;
-                            s.outline_minimap_open = false;
-                            if s.active != tab_idx {
+                        let same_window = matched_win_key == self.loaded_window;
+                        let switched = self.with_window_slot(&matched_win_key, |s| {
+                            s.clear_transient_tab_overlays();
+                            let moved = if s.active != tab_idx {
                                 s.commit_active_document_block();
                                 s.active = tab_idx;
                                 s.sync_active_document_text_scale();
-                            }
+                                true
+                            } else {
+                                false
+                            };
                             s.errors.clear_for_path(&path);
+                            moved
                         });
+                        if same_window && switched {
+                            tx.blur();
+                        }
                         self.note_window_focus(&matched_win_key);
                         tx.focus_window(matched_win_key);
                         if let OpenPersistPolicy::Batch(batch_id) = persist {
@@ -4976,12 +5227,15 @@ impl State {
                         }
                         continue;
                     }
+                    let same_window = window_key == self.loaded_window;
                     let (loaded, pruned_recent) =
                         self.with_window_slot(&window_key, |s| match outcome {
                             Ok(doc) => {
-                                s.outline_drag = None;
-                                s.outline_minimap_open = false;
-                                s.open_document_in_tab(*doc);
+                                if same_window {
+                                    s.open_document_in_tab_with_tx(*doc, tx);
+                                } else {
+                                    s.open_document_in_tab(*doc);
+                                }
                                 s.errors.clear_for_path(&path);
                                 record_recent(&mut s.recent, path.clone());
                                 (true, false)
@@ -5689,7 +5943,6 @@ impl State {
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id: req.tab_id,
             doc_path: req.doc_path,
-            workspace_root: None,
             attachments: self.attachments.clone(),
             staged_dir,
             payload: ImageSavePayload::ClipboardPng {
@@ -5723,7 +5976,6 @@ impl State {
         self.image_save_worker.enqueue(ImageSaveJob {
             tab_id,
             doc_path,
-            workspace_root: None,
             attachments: self.attachments.clone(),
             staged_dir,
             payload: ImageSavePayload::DroppedImages { images },
@@ -7165,8 +7417,13 @@ impl State {
                     continue;
                 };
                 if rec.is_untitled {
+                    let same_window = win_key == self.loaded_window;
                     self.with_window_slot(&win_key, |s| {
-                        s.close_tab_by_id(&rec.tab_id.to_string());
+                        if same_window {
+                            s.close_tab_by_id_with_tx(&rec.tab_id.to_string(), tx);
+                        } else {
+                            s.close_tab_by_id(&rec.tab_id.to_string());
+                        }
                     });
                 } else {
                     self.with_window_slot(&win_key, |s| {
@@ -7262,6 +7519,7 @@ impl State {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn request_close_tab_by_id(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return false;
@@ -7277,6 +7535,22 @@ impl State {
         }
     }
 
+    pub(crate) fn request_close_tab_by_id_with_tx(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
+            return false;
+        };
+        let action = UnsavedConfirmAction::CloseTab(tab_id);
+        self.reconcile_dirty_flags_for(action);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tab_by_id_with_tx(id, tx);
+            false
+        } else {
+            self.open_unsaved_confirm(action);
+            true
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_close_other_tabs(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return false;
@@ -7292,6 +7566,22 @@ impl State {
         }
     }
 
+    pub(crate) fn request_close_other_tabs_with_tx(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
+            return false;
+        };
+        let action = UnsavedConfirmAction::CloseOtherTabs(tab_id);
+        self.reconcile_dirty_flags_for(action);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_other_tabs_with_tx(id, tx);
+            false
+        } else {
+            self.open_unsaved_confirm(action);
+            true
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_close_tabs_to_left(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return false;
@@ -7307,6 +7597,22 @@ impl State {
         }
     }
 
+    pub(crate) fn request_close_tabs_to_left_with_tx(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
+            return false;
+        };
+        let action = UnsavedConfirmAction::CloseTabsToLeft(tab_id);
+        self.reconcile_dirty_flags_for(action);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tabs_to_left_with_tx(id, tx);
+            false
+        } else {
+            self.open_unsaved_confirm(action);
+            true
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_close_tabs_to_right(&mut self, id: &str) -> bool {
         let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
             return false;
@@ -7322,12 +7628,27 @@ impl State {
         }
     }
 
-    pub(crate) fn request_close_active_tab(&mut self, tx: &Tx) -> bool {
+    pub(crate) fn request_close_tabs_to_right_with_tx(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Some(tab_id) = self.tabs.iter().find(|t| t.key_id() == id).map(|t| t.id) else {
+            return false;
+        };
+        let action = UnsavedConfirmAction::CloseTabsToRight(tab_id);
+        self.reconcile_dirty_flags_for(action);
+        if self.dirty_tabs_for(action).is_empty() {
+            self.close_tabs_to_right_with_tx(id, tx);
+            false
+        } else {
+            self.open_unsaved_confirm(action);
+            true
+        }
+    }
+
+    pub(crate) fn request_close_active_tab(&mut self, tx: &mut Tx) -> bool {
         if self.tabs.len() == 1 && self.tabs[0].is_empty() {
             return false;
         }
         let id = self.active_tab().key_id();
-        if self.request_close_tab_by_id(&id) {
+        if self.request_close_tab_by_id_with_tx(&id, tx) {
             self.capture_overlay_focus(OverlayKind::UnsavedConfirm, tx);
         }
         true
@@ -7350,10 +7671,7 @@ impl State {
     }
 
     pub(crate) fn cycle_tab(&mut self, delta: isize) {
-        self.tab_context_menu = None;
-        self.document_actions_menu = None;
-        self.outline_drag = None;
-        self.outline_minimap_open = false;
+        self.clear_transient_tab_overlays();
         let len = self.tabs.len();
         if len <= 1 {
             return;
@@ -7365,11 +7683,16 @@ impl State {
         self.mark_session_manifest_dirty();
     }
 
+    pub(crate) fn cycle_tab_with_tx(&mut self, delta: isize, tx: &mut Tx) {
+        let prev_id = self.tabs.get(self.active).map(|t| t.id);
+        self.cycle_tab(delta);
+        if self.tabs.get(self.active).map(|t| t.id) != prev_id {
+            tx.blur();
+        }
+    }
+
     pub(crate) fn open_document_in_tab(&mut self, doc: OpenDocument) {
-        self.tab_context_menu = None;
-        self.document_actions_menu = None;
-        self.outline_drag = None;
-        self.outline_minimap_open = false;
+        self.clear_transient_tab_overlays();
         self.drag_over = false;
         if let DocumentOrigin::File(ref path) = doc.origin
             && let Some(idx) = self.tabs.iter().position(|t| {
@@ -7410,9 +7733,17 @@ impl State {
         self.reconcile_file_watcher();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self) {
+    pub(crate) fn open_document_in_tab_with_tx(&mut self, doc: OpenDocument, tx: &mut Tx) {
+        self.open_document_in_tab(doc);
+        tx.blur();
+    }
+
+    pub(crate) fn toggle_outline(&mut self) {
         self.outline_drag = None;
         self.reset_outline_minimap_state();
+        if self.active_document().is_none() {
+            return;
+        }
         if self.sidebar_open {
             self.sidebar_open = false;
             self.mark_session_manifest_dirty();
@@ -7741,7 +8072,7 @@ pub(crate) fn open_blank_document(s: &mut State) {
 pub(crate) fn open_blank_document_with_tx(s: &mut State, tx: &mut Tx) {
     let doc = OpenDocument::blank();
     let focus_key = doc.focused_block.map(|id| format!("rich-block-{id}"));
-    s.open_document_in_tab(doc);
+    s.open_document_in_tab_with_tx(doc, tx);
     s.errors.clear();
     if let Some(key) = focus_key {
         tx.focus(key, false);
@@ -8238,19 +8569,19 @@ pub(crate) fn save_active_document(s: &mut State, tx: &mut Tx) {
 pub(crate) fn execute_close_action_force(s: &mut State, action: UnsavedConfirmAction, tx: &mut Tx) {
     match action {
         UnsavedConfirmAction::CloseTab(id) => {
-            s.close_tab_by_id(&id.to_string());
+            s.close_tab_by_id_with_tx(&id.to_string(), tx);
             s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseOtherTabs(id) => {
-            s.close_other_tabs(&id.to_string());
+            s.close_other_tabs_with_tx(&id.to_string(), tx);
             s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseTabsToLeft(id) => {
-            s.close_tabs_to_left(&id.to_string());
+            s.close_tabs_to_left_with_tx(&id.to_string(), tx);
             s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseTabsToRight(id) => {
-            s.close_tabs_to_right(&id.to_string());
+            s.close_tabs_to_right_with_tx(&id.to_string(), tx);
             s.restore_overlay_focus(OverlayKind::UnsavedConfirm, None, tx);
         }
         UnsavedConfirmAction::CloseWindow => {
@@ -8600,16 +8931,6 @@ pub(crate) fn poll_app(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || source_metadata_changed
         || default_editor_changed
         || updater_changed
-}
-
-fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
-    }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
-    let name = path.file_name()?;
-    let parent_canon = std::fs::canonicalize(parent).ok()?;
-    Some(parent_canon.join(name))
 }
 
 #[cfg(test)]

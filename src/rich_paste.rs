@@ -202,6 +202,17 @@ fn looks_like_markdown_normalized(normalized: &str) -> bool {
     has_inline_markdown_marks(normalized)
 }
 
+pub(crate) fn has_rich_clipboard_payload(content: &ClipboardContent) -> bool {
+    if content.html().is_some_and(|h| !h.trim().is_empty()) {
+        return true;
+    }
+    let normalized = normalize_line_endings(content.text());
+    if normalized.contains('\n') {
+        return true;
+    }
+    looks_like_markdown_normalized(&normalized)
+}
+
 pub(crate) fn parse_clipboard_blocks(
     content: &ClipboardContent,
     next_id: &mut u64,

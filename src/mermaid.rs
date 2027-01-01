@@ -232,7 +232,7 @@ pub(crate) struct MermaidCacheKey {
     content_hash: u64,
     body: Arc<str>,
     quantized_w_bits: u32,
-    dark: bool,
+    preset: crate::settings::ThemePreset,
     text_scale_bits: u32,
     style_hash: u64,
 }
@@ -251,7 +251,7 @@ impl MermaidCacheKey {
             content_hash,
             body: Arc::from(body),
             quantized_w_bits: quantized_w.to_bits(),
-            dark: k.dark,
+            preset: crate::settings::ThemePreset::from_kit(k),
             text_scale_bits: k.text_scale().to_bits(),
             style_hash,
         }
@@ -1158,13 +1158,14 @@ where
 {
     let quantized_w = quantize_mermaid_width(max_width);
     let quantized_w_bits = quantized_w.to_bits();
+    let preset = crate::settings::ThemePreset::from_kit(k);
     let text_scale_bits = k.text_scale().to_bits();
     let inner_max_w = (quantized_w - 32.0).max(200.0);
 
     let mut hasher = DefaultHasher::new();
     content_version.hash(&mut hasher);
     quantized_w_bits.hash(&mut hasher);
-    k.dark.hash(&mut hasher);
+    preset.hash(&mut hasher);
     text_scale_bits.hash(&mut hasher);
     lang.hash(&mut hasher);
     mermaid_rev.hash(&mut hasher);
@@ -1175,7 +1176,7 @@ where
         (
             content_version,
             quantized_w_bits,
-            k.dark,
+            preset,
             text_scale_bits,
             lang,
             mermaid_rev,

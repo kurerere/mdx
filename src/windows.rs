@@ -519,6 +519,7 @@ fn work_area_for_point(
 
 pub(crate) fn handle_tab_tear_move(s: &mut State, mv: TabTearMove, _tx: &mut Tx) {
     s.tab_context_menu = None;
+    s.document_actions_menu = None;
     let source_key = s.loaded_window.clone();
     if !mv.torn {
         s.tab_tear = None;
@@ -561,6 +562,8 @@ pub(crate) fn move_tab_to_window(
 ) -> bool {
     s.tab_context_menu = None;
     s.clear_overlay_focus(OverlayKind::TabContextMenu);
+    s.document_actions_menu = None;
+    s.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
     let source_key = s.loaded_window.clone();
     s.clear_all_incoming_tab_drags();
     if tab_idx >= s.tabs.len()
@@ -584,6 +587,13 @@ pub(crate) fn move_tab_to_window(
     target_slot.active = idx;
     target_slot.errors.clear();
     target_slot.tab_context_menu = None;
+    target_slot.document_actions_menu = None;
+    target_slot.overlay_focus_stack.retain(|entry| {
+        !matches!(
+            entry.kind,
+            OverlayKind::TabContextMenu | OverlayKind::DocumentActionsMenu
+        )
+    });
     s.note_window_focus(&target_key);
     tx.focus_window(target_key);
 
@@ -592,9 +602,12 @@ pub(crate) fn move_tab_to_window(
         s.tabs.push(Tab::empty(empty_id));
         s.active = 0;
         s.tab_drag = TabDragState::default();
+        s.document_actions_menu = None;
+        s.command_palette = None;
+        s.overlay_focus_stack.clear();
         s.sidebar_open = false;
         s.outline_drag = None;
-        s.outline_minimap_open = false;
+        s.reset_outline_minimap_state();
         s.unsaved_confirm = None;
         s.save_conflict = None;
         s.pending_after_save = None;
@@ -624,6 +637,8 @@ pub(crate) fn detach_tab_to_new_window(
 ) -> Option<String> {
     s.tab_context_menu = None;
     s.clear_overlay_focus(OverlayKind::TabContextMenu);
+    s.document_actions_menu = None;
+    s.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
     s.clear_all_incoming_tab_drags();
     if s.tabs.len() <= 1 || tab_idx >= s.tabs.len() {
         return None;
@@ -696,6 +711,7 @@ pub(crate) fn detach_tab_to_new_window(
 
 pub(crate) fn handle_tab_tear_out(s: &mut State, tear: TabTearOut, tx: &mut Tx) {
     s.tab_context_menu = None;
+    s.document_actions_menu = None;
     let source_key = s.loaded_window.clone();
     let session = s.tab_tear.take();
 
@@ -786,14 +802,18 @@ pub(crate) fn handle_window_close(s: &mut State, tx: &mut Tx) {
         s.active = 0;
         s.tab_drag = TabDragState::default();
         s.tab_context_menu = None;
+        s.document_actions_menu = None;
+        s.command_palette = None;
+        s.overlay_focus_stack.clear();
         s.sidebar_open = false;
         s.outline_drag = None;
-        s.outline_minimap_open = false;
+        s.reset_outline_minimap_state();
         s.unsaved_confirm = None;
         s.save_conflict = None;
         s.pending_after_save = None;
         s.settings = None;
         s.drag_over = false;
+        s.export_notice = None;
         s.errors.clear();
     } else {
         s.window_meta.remove(&key);
@@ -874,8 +894,11 @@ pub(crate) fn open_external_paths(s: &mut State, paths: &[PathBuf], tx: &mut Tx)
         if let Some((win_key, tab_idx)) = existing_match {
             s.with_window_slot(&win_key, |s| {
                 s.tab_context_menu = None;
+                s.clear_overlay_focus(OverlayKind::TabContextMenu);
+                s.document_actions_menu = None;
+                s.clear_overlay_focus(OverlayKind::DocumentActionsMenu);
                 s.outline_drag = None;
-                s.outline_minimap_open = false;
+                s.reset_outline_minimap_state();
                 s.commit_active_document_block();
                 s.active = tab_idx;
                 s.sync_active_document_text_scale();

@@ -356,7 +356,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 block_rev,
                 language,
                 expanded,
-                k.dark,
+                crate::settings::ThemePreset::from_kit(k),
                 k.text_scale().to_bits(),
                 prose_width,
             ),
@@ -390,7 +390,7 @@ pub(crate) fn render_code_card(spec: CodeCardSpec<'_>, prose_w: f32, k: &Kit) ->
                 block_rev,
                 language,
                 expanded,
-                k.dark,
+                crate::settings::ThemePreset::from_kit(k),
                 k.text_scale().to_bits(),
                 prose_width,
                 find_sig,
@@ -418,6 +418,7 @@ pub(crate) fn render_code_editor_card(
     k: &Kit,
     copied: bool,
     picker_open: bool,
+    auto_pair_enabled: bool,
     lang: Language,
     mermaid_worker: &mermaid::MermaidWorker,
     mermaid_rev: u64,
@@ -467,6 +468,8 @@ pub(crate) fn render_code_editor_card(
     let lines = edit.text.split('\n').take(24).count().clamp(3, 24);
     let width_cap = prose_width.max_width().unwrap_or(prose_w);
     let editor_w = (prose_w.min(width_cap) - 1.0).max(120.0);
+    let lang_key = format!("code-lang-{block_id}");
+    let copy_key = format!("copy-code-{code_index}");
     let editor = CodeEditor::new(edit)
         .language_opt(language.map(str::to_owned))
         .style(TextStyle {
@@ -476,6 +479,7 @@ pub(crate) fn render_code_editor_card(
         })
         .line_numbers(true)
         .wrap_anywhere(true)
+        .auto_close_pairs(auto_pair_enabled)
         .width(Some(editor_w))
         .plain()
         .rows(lines)
@@ -488,6 +492,38 @@ pub(crate) fn render_code_editor_card(
                 .expect("code editor requires an open document");
             doc.ensure_edit_snapshot(block_id, None);
             find_code_block_mut(&mut doc.blocks, block_id).unwrap_or(&mut doc.fallback_edit)
+        })
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            if let Some(doc) = s.active_document_mut() {
+                if focused {
+                    doc.focused_block = Some(block_id);
+                    doc.active_code_block = Some(block_id);
+                    doc.active_frontmatter_block = None;
+                    doc.flush_math_preview_debounce(None);
+                    doc.active_math_block = None;
+                    doc.block_menu = None;
+                } else {
+                    let keep_open = doc.code_lang_picker.is_some()
+                        || tx.focused().is_some_and(|f| {
+                            f == lang_key
+                                || f == copy_key
+                                || f == "finish-code-edit"
+                                || f == "code-lang-search"
+                                || f.starts_with("code-lang-item-")
+                                || f == "find-input"
+                                || f == "replace-input"
+                        });
+                    if !keep_open && doc.active_code_block == Some(block_id) {
+                        doc.flush_mermaid_preview_debounce(Some(block_id));
+                        doc.active_code_block = None;
+                        if doc.focused_block == Some(block_id) {
+                            doc.focused_block = None;
+                        }
+                        doc.blocks.clear_focus();
+                        doc.bump_block_rev(block_id);
+                    }
+                }
+            }
         })
         .on_change(move |s: &mut State, tx: &mut Tx| {
             if let Some(doc) = s.active_document_mut() {
@@ -517,10 +553,93 @@ pub(crate) fn render_code_editor_card(
                     doc.clear_editor_focus();
                 }
                 crate::ui::exit_block_editor_focus(tx, format!("code-block-{block_id}"));
-                true
-            } else {
-                false
+                return true;
             }
+            let Some(doc) = s.active_document_mut() else {
+                return false;
+            };
+            let Some(idx) = doc.blocks.position_by_id(block_id) else {
+                return false;
+            };
+            if ev.key == Key::Backspace
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+                && !ev.mods.shift
+            {
+                let empty_at_start = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        crate::rich_md::EditorBlock::Code { edit, .. } => {
+                            edit.text.is_empty() && edit.anchor == 0 && edit.focus == 0
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if empty_at_start {
+                    let tok = doc.begin_splice_history(idx, idx + 1);
+                    let para_id = doc.alloc_block_id();
+                    let mut para_edit = crate::rich_md::new_rich_edit("", Vec::new());
+                    para_edit.focused = true;
+                    doc.blocks.replace_block(
+                        idx,
+                        crate::rich_md::EditorBlock::Rich {
+                            id: para_id,
+                            kind: crate::rich_md::RichBlockKind::Paragraph,
+                            edit: para_edit,
+                        },
+                    );
+                    doc.active_code_block = None;
+                    doc.focused_block = Some(para_id);
+                    doc.clear_layout_caches();
+                    doc.refresh_block_metadata();
+                    doc.mark_blocks_modified();
+                    doc.finish_splice_history(tok, idx + 1);
+                    tx.focus(format!("rich-block-{para_id}"), false);
+                    return true;
+                }
+            }
+            if !ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Up | Key::Down)
+            {
+                let at_edge = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match b {
+                        crate::rich_md::EditorBlock::Code { edit, .. } => {
+                            if edit.anchor != edit.focus {
+                                return false;
+                            }
+                            let caret = edit
+                                .text
+                                .floor_char_boundary(edit.focus.min(edit.text.len()));
+                            match ev.key {
+                                Key::Up => !edit.text[..caret].contains('\n'),
+                                Key::Down => !edit.text[caret..].contains('\n'),
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if at_edge {
+                    if ev.key == Key::Up
+                        && let Some(prev_idx) = doc.prev_visible_editable_before(idx)
+                        && doc.focus_editable_block(prev_idx, true, tx)
+                    {
+                        return true;
+                    }
+                    if ev.key == Key::Down
+                        && let Some(next_idx) = doc.next_visible_editable_after(idx)
+                        && doc.focus_editable_block(next_idx, false, tx)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
         })
         .build(k)
         .key(format!("code-editor-{block_id}"));

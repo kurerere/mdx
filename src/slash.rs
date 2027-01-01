@@ -301,7 +301,8 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 34.0,
                 4.0,
             )
-            .px(8.0)
+            .pl(8.0)
+            .pr(14.0)
             .center_y()
             .justify_between()
             .radius(6.0)
@@ -365,19 +366,14 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         .child(list)
         .scroll_bar(k);
 
-    let mut menu = crate::ui::accessible_listbox(
-        col()
-            .key("slash-menu")
-            .w(crate::ui::scaled_width(k, 244.0))
-            .radius(10.0)
-            .fill(surface.card)
-            .clip_rounded(10.0)
-            .child(scroll_list),
-        t.slash_menu_label,
-    );
+    let mut inner = col()
+        .w_full()
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .child(scroll_list);
     if commands_len > 0 {
         let count_msg = crate::i18n::slash_result_count(lang, commands_len);
-        menu = menu.child(crate::ui::status_region(
+        inner = inner.child(crate::ui::status_region(
             row()
                 .key("slash-status")
                 .label(count_msg.clone())
@@ -387,6 +383,15 @@ pub(crate) fn slash_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 .child(text(count_msg).font(k.ty.small).color(c.text_faint)),
         ));
     }
+    let menu = crate::ui::accessible_listbox(
+        col()
+            .key("slash-menu")
+            .w(crate::ui::scaled_width(k, 244.0))
+            .radius(10.0)
+            .fill(surface.card)
+            .child(inner),
+        t.slash_menu_label,
+    );
     let menu = crate::ui::surface::apply_floating_shadows(menu, surface).anchored_fit(
         format!("rich-block-{focused_id}"),
         Side::Bottom,
@@ -659,10 +664,17 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
                 doc.block_menu = None;
                 if doc.active_code_block == Some(block_id) {
                     Some(format!("code-editor-{block_id}/input"))
+                } else if doc.active_frontmatter_block == Some(block_id) {
+                    Some(format!("frontmatter-editor-{block_id}/input"))
+                } else if doc.active_math_block == Some(block_id) {
+                    Some(format!("math-editor-{block_id}/input"))
                 } else if doc.focused_block == Some(block_id) {
                     doc.blocks
                         .with_block_by_id(block_id, doc.focused_block, |b| match b {
                             EditorBlock::Rich { .. } => Some(format!("rich-block-{block_id}")),
+                            EditorBlock::FootnoteDef { .. } => {
+                                Some(format!("footnote-block-{block_id}"))
+                            }
                             EditorBlock::Table { table, .. } => {
                                 let (r, c) = table.active_cell;
                                 table
@@ -746,15 +758,15 @@ pub(crate) fn block_menu_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
         ));
 
     let menu_w = crate::ui::scaled_width(k, if rich_kind.is_some() { 156.0 } else { 140.0 });
+    let inner = col().w_full().radius(10.0).clip_rounded(10.0).child(items);
     let menu = col()
         .key("block-menu")
         .role("menu")
         .label(t.block_menu_label)
         .w(menu_w)
         .radius(10.0)
-        .clip_rounded(10.0)
         .fill(surface.card)
-        .child(items);
+        .child(inner);
     let menu = crate::ui::surface::apply_floating_shadows(menu, surface)
         .anchored_fit(
             format!("block-drag-{block_id}"),

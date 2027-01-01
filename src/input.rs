@@ -34,7 +34,6 @@ pub(crate) fn is_shortcut_action_available(s: &State, action: ShortcutAction) ->
         | ShortcutAction::NewDocument
         | ShortcutAction::NewTab
         | ShortcutAction::CloseTab
-        | ShortcutAction::ToggleSidebar
         | ShortcutAction::ToggleFocusMode
         | ShortcutAction::ToggleTypewriterMode
         | ShortcutAction::ZoomIn
@@ -56,9 +55,11 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
         }
         ShortcutAction::OpenSettings => {
             s.tab_context_menu = None;
+            s.clear_overlay_focus(OverlayKind::TabContextMenu);
             if s.settings.is_some() {
                 s.close_settings(tx);
             } else {
+                s.capture_overlay_focus(OverlayKind::Settings, tx);
                 s.open_settings();
             }
             true
@@ -172,7 +173,7 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
             true
         }
         ShortcutAction::NewTab => {
-            s.new_empty_tab();
+            s.new_empty_tab_with_tx(tx);
             true
         }
         ShortcutAction::CloseTab => s.request_close_active_tab(tx),
@@ -184,13 +185,9 @@ pub(crate) fn dispatch_shortcut_action(s: &mut State, action: ShortcutAction, tx
                 false
             }
         }
-        ShortcutAction::ToggleSidebar => {
-            s.toggle_sidebar();
-            true
-        }
         ShortcutAction::ToggleOutline => {
             if s.active_document().is_some() {
-                toggle_outline(s);
+                s.toggle_outline();
                 true
             } else {
                 false
@@ -257,12 +254,22 @@ fn is_inline_link_editor_focused(s: &State, tx: &Tx) -> bool {
         || doc.link_popover.is_some()
         || doc.code_lang_picker.is_some()
         || doc.alert_picker.is_some()
+        || doc.active_code_block.is_some()
+        || doc.active_frontmatter_block.is_some()
+        || doc.active_math_block.is_some()
+        || doc.image_editor.is_some()
     {
         return true;
     }
     if let Some(focused) = tx.focused()
         && (focused == "source-editor"
+            || focused == "input"
             || focused.starts_with("rich-block-")
+            || focused.starts_with("footnote-block-")
+            || focused.starts_with("frontmatter-editor-")
+            || focused.starts_with("math-editor-")
+            || focused.starts_with("image-alt-input-")
+            || focused.starts_with("image-url-input-")
             || (focused.starts_with("table-") && focused.contains("-cell-"))
             || focused.ends_with("/input"))
     {
@@ -280,24 +287,6 @@ pub(crate) fn toggle_document_mode(s: &mut State, tx: &mut Tx) {
             DocumentMode::Source => document.switch_to_preview_with_tx(tx),
         }
         s.mark_session_manifest_dirty();
-    }
-}
-
-pub(crate) fn toggle_outline(s: &mut State) {
-    s.outline_drag = None;
-    s.reset_outline_minimap_state();
-    if s.active_document().is_none() {
-        return;
-    }
-    if s.sidebar_open {
-        s.sidebar_open = false;
-    } else {
-        s.sidebar_open = true;
-        if let Some(document) = s.active_document_mut()
-            && document.mode.uses_source_buffer()
-        {
-            document.refresh_source_headings_if_dirty();
-        }
     }
 }
 
@@ -413,6 +402,21 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.command_palette.is_some() {
         return false;
+    }
+    if ev.key == Key::Escape
+        && let Some(doc) = s.active_document_mut()
+        && doc.mode == DocumentMode::Preview
+        && !doc.find_replace_input_focused()
+        && let Some(focused_id) = doc.focused_block
+        && doc
+            .blocks
+            .with_block_by_id(focused_id, doc.focused_block, |block| {
+                crate::slash::active_slash_query(block, doc.slash_dismissed_block).is_some()
+            })
+            .unwrap_or(false)
+    {
+        doc.slash_dismissed_block = Some(focused_id);
+        return true;
     }
     if ev.key == Key::Escape
         && s.active_document()
@@ -660,7 +664,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt {
-        s.cycle_tab(if ev.mods.shift { -1 } else { 1 });
+        s.cycle_tab_with_tx(if ev.mods.shift { -1 } else { 1 }, tx);
         return true;
     }
 
@@ -677,7 +681,6 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ShortcutAction::NewTab,
         ShortcutAction::CloseTab,
         ShortcutAction::ToggleMode,
-        ShortcutAction::ToggleSidebar,
         ShortcutAction::ToggleOutline,
         ShortcutAction::ToggleFocusMode,
         ShortcutAction::ToggleTypewriterMode,
@@ -716,13 +719,10 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(n) = ch.to_digit(10)
         && (1..=9).contains(&n)
     {
-        s.tab_context_menu = None;
-        s.outline_drag = None;
-        s.outline_minimap_open = false;
         if n == 9 {
             if s.tabs.len() > 1 {
                 let id = s.tabs[s.tabs.len() - 1].key_id();
-                s.select_tab_by_id(&id);
+                s.select_tab_by_id_with_tx(&id, tx);
                 true
             } else {
                 false
@@ -731,7 +731,7 @@ pub(crate) fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let idx = (n - 1) as usize;
             if idx < s.tabs.len() {
                 let id = s.tabs[idx].key_id();
-                s.select_tab_by_id(&id);
+                s.select_tab_by_id_with_tx(&id, tx);
                 true
             } else {
                 false

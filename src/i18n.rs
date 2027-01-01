@@ -207,7 +207,6 @@ pub struct Strings {
     pub release_notes_label: &'static str,
     pub outline_minimap: &'static str,
     pub no_headings: &'static str,
-    pub outline_no_document: &'static str,
     pub resize_outline: &'static str,
     pub copy: &'static str,
     pub copied: &'static str,
@@ -538,7 +537,6 @@ pub struct Strings {
     pub shortcut_save: &'static str,
     pub shortcut_save_as: &'static str,
     pub shortcut_toggle_mode: &'static str,
-    pub shortcut_toggle_sidebar: &'static str,
     pub shortcut_toggle_outline: &'static str,
     pub shortcut_toggle_focus_mode: &'static str,
     pub shortcut_toggle_typewriter_mode: &'static str,
@@ -573,6 +571,8 @@ pub struct Strings {
     pub palette_no_commands: &'static str,
     pub palette_hint_tab: &'static str,
     pub palette_hint_nav: &'static str,
+    pub palette_hint_tab_commands: &'static str,
+    pub palette_hint_nav_commands: &'static str,
 }
 
 pub static ZH: Strings = Strings {
@@ -605,7 +605,6 @@ pub static ZH: Strings = Strings {
     release_notes_label: "更新日志",
     outline_minimap: "文档大纲",
     no_headings: "暂无标题",
-    outline_no_document: "未打开文档",
     resize_outline: "调整大纲宽度",
     copy: "复制",
     copied: "已复制",
@@ -936,7 +935,6 @@ pub static ZH: Strings = Strings {
     shortcut_save: "保存",
     shortcut_save_as: "另存为",
     shortcut_toggle_mode: "切换预览 / 源码",
-    shortcut_toggle_sidebar: "切换侧边栏",
     shortcut_toggle_outline: "切换大纲",
     shortcut_toggle_focus_mode: "切换专注模式",
     shortcut_toggle_typewriter_mode: "切换打字机模式",
@@ -971,6 +969,8 @@ pub static ZH: Strings = Strings {
     palette_no_commands: "没有匹配的命令",
     palette_hint_tab: "Tab 切换焦点 · > 命令",
     palette_hint_nav: "↑↓ 选择 · Enter 打开 · Esc 关闭",
+    palette_hint_tab_commands: "Tab 切换焦点",
+    palette_hint_nav_commands: "↑↓ 选择 · Enter 运行 · Esc 关闭",
 };
 
 pub static EN: Strings = Strings {
@@ -1003,7 +1003,6 @@ pub static EN: Strings = Strings {
     release_notes_label: "Release notes",
     outline_minimap: "Document outline",
     no_headings: "No headings",
-    outline_no_document: "No document open",
     resize_outline: "Resize outline",
     copy: "Copy",
     copied: "Copied",
@@ -1334,7 +1333,6 @@ pub static EN: Strings = Strings {
     shortcut_save: "Save",
     shortcut_save_as: "Save As",
     shortcut_toggle_mode: "Toggle Preview / Source",
-    shortcut_toggle_sidebar: "Toggle Sidebar",
     shortcut_toggle_outline: "Toggle Outline",
     shortcut_toggle_focus_mode: "Toggle Focus Mode",
     shortcut_toggle_typewriter_mode: "Toggle Typewriter Mode",
@@ -1369,6 +1367,8 @@ pub static EN: Strings = Strings {
     palette_no_commands: "No matching commands",
     palette_hint_tab: "Tab focus · > commands",
     palette_hint_nav: "↑↓ select · Enter open · Esc close",
+    palette_hint_tab_commands: "Tab focus",
+    palette_hint_nav_commands: "↑↓ select · Enter run · Esc close",
 };
 
 pub fn folded_blocks_label(lang: Language, count: usize) -> String {

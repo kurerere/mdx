@@ -12,10 +12,14 @@ use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 use crate::doc_store::BlockStore;
 use crate::find_replace::highlights_for_ranges;
 use crate::format::{
-    copy_rich_target, handle_rich_format_shortcut, handle_rich_target_paste, selection_range,
+    apply_auto_pair_backspace, apply_auto_pair_text, copy_rich_target,
+    handle_rich_format_shortcut_with_state, handle_rich_target_paste, is_auto_pair_char,
+    is_markdown_delimiter, selection_range, single_char_text,
 };
 use crate::i18n::{Language, strings, table_cell_label, table_column_header, table_label};
-use crate::rich_md::{EditorBlock, parse_inline_markdown, serialize_inline_markdown};
+use crate::rich_md::{
+    EditorBlock, apply_inline_input_rule, parse_inline_markdown, serialize_inline_markdown,
+};
 use crate::{DocumentMode, State};
 
 pub(crate) const CELL_PAD_X: f32 = 12.0;
@@ -2378,18 +2382,35 @@ fn table_cell_widget(
             }
             &mut doc.fallback_edit
         })
-        .on_focus_change(move |s: &mut State, focused, _| {
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            let moving_to_related_control = !focused
+                && tx.focused().is_some_and(|k| {
+                    k.starts_with("format-")
+                        || k.starts_with("link-")
+                        || matches!(
+                            k,
+                            "table-add-row"
+                                | "table-add-col"
+                                | "table-del-row"
+                                | "table-del-col"
+                                | "table-align-col"
+                                | "table-copy"
+                        )
+                });
             if let Some(doc) = s.active_document_mut() {
                 if focused {
                     doc.focused_block = Some(block_id);
                     doc.focused_table_toolbar = None;
                     doc.active_code_block = None;
+                    doc.active_frontmatter_block = None;
+                    doc.flush_math_preview_debounce(None);
+                    doc.active_math_block = None;
                     doc.block_menu = None;
                     if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
                         table.active_cell = (r, c_idx);
                     }
                     doc.bump_block_rev(block_id);
-                } else if doc.link_popover.is_none() {
+                } else if doc.link_popover.is_none() && !moving_to_related_control {
                     doc.format_block_picker = false;
                     let still_on_this_cell = doc.focused_block == Some(block_id)
                         && doc.focused_table_toolbar != Some(block_id)
@@ -2417,6 +2438,9 @@ fn table_cell_widget(
         .on_input_change(move |s: &mut State, _| {
             if let Some(doc) = s.active_document_mut() {
                 if let Some(table) = find_table_mut(&mut doc.blocks, block_id) {
+                    if let Some(cell) = table.cell_mut(r, c_idx) {
+                        apply_inline_input_rule(cell);
+                    }
                     table.mark_cell_dirty(r, c_idx);
                 }
                 doc.bump_block_rev(block_id);
@@ -2429,6 +2453,10 @@ fn table_cell_widget(
             handle_rich_target_paste(s, block_id, Some((r, c_idx)), content, tx)
         })
         .on_input_key(move |s: &mut State, ev, tx| {
+            let auto_pair_enabled = s.auto_pair_enabled;
+            if handle_rich_format_shortcut_with_state(s, block_id, Some((r, c_idx)), ev, tx) {
+                return true;
+            }
             let Some(doc) = s.active_document_mut() else {
                 return false;
             };
@@ -2490,8 +2518,8 @@ fn table_cell_widget(
                     if ev.key == Key::Up
                         && r == 0
                         && focus_off == 0
-                        && idx > 0
-                        && let Some(prev_id) = doc.blocks.id_at(idx - 1)
+                        && let Some(prev_idx) = doc.prev_visible_block_before(idx)
+                        && let Some(prev_id) = doc.blocks.id_at(prev_idx)
                     {
                         doc.clear_editor_focus();
                         doc.selection_drag = None;
@@ -2513,12 +2541,12 @@ fn table_cell_widget(
                     if ev.key == Key::Down
                         && r + 1 == total_rows
                         && focus_off == len
-                        && idx + 1 < doc.blocks.len()
-                        && let Some(next_id) = doc.blocks.id_at(idx + 1)
+                        && let Some(next_idx) = doc.next_visible_block_after(idx)
+                        && let Some(next_id) = doc.blocks.id_at(next_idx)
                     {
                         let next_len = doc
                             .blocks
-                            .with_block(idx + 1, doc.focused_block, |b| {
+                            .with_block(next_idx, doc.focused_block, |b| {
                                 b.rich_edit().map_or(1, |e| e.text.len())
                             })
                             .unwrap_or(1);
@@ -2554,28 +2582,50 @@ fn table_cell_widget(
                 && !ev.mods.alt
                 && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
             {
-                let at_edge = doc
+                let edge_info = doc
                     .blocks
                     .with_block(idx, doc.focused_block, |b| match b {
                         EditorBlock::Table { table, .. } => table.cell(r, c_idx).map(|cell| {
-                            cell.anchor == cell.focus
+                            let caret = cell
+                                .text
+                                .floor_char_boundary(cell.anchor.min(cell.text.len()));
+                            let at_edge = cell.anchor == cell.focus
                                 && match ev.key {
-                                    Key::Left | Key::Up => cell.anchor == 0,
-                                    Key::Right | Key::Down => cell.anchor == cell.text.len(),
+                                    Key::Left => caret == 0,
+                                    Key::Right => caret == cell.text.len(),
+                                    Key::Up => !cell.text[..caret].contains('\n'),
+                                    Key::Down => !cell.text[caret..].contains('\n'),
                                     _ => false,
-                                }
+                                };
+                            (at_edge, table.total_rows(), table.col_count())
                         }),
                         _ => None,
                     })
-                    .flatten()
-                    .unwrap_or(false);
-                if at_edge
-                    && let Some(key) = find_table_mut(&mut doc.blocks, block_id)
+                    .flatten();
+                if let Some((true, total_rows, cols)) = edge_info {
+                    if let Some(key) = find_table_mut(&mut doc.blocks, block_id)
                         .and_then(|table| table.move_arrow_cell(block_id, ev.key.clone()))
-                {
-                    doc.bump_block_rev(block_id);
-                    tx.focus(key, false);
-                    return true;
+                    {
+                        doc.bump_block_rev(block_id);
+                        tx.focus(key, false);
+                        return true;
+                    }
+                    let exit_prev =
+                        ev.key == Key::Up || (ev.key == Key::Left && r == 0 && c_idx == 0);
+                    let exit_next = ev.key == Key::Down
+                        || (ev.key == Key::Right && r + 1 == total_rows && c_idx + 1 == cols);
+                    if exit_prev
+                        && let Some(prev_idx) = doc.prev_visible_editable_before(idx)
+                        && doc.focus_editable_block(prev_idx, true, tx)
+                    {
+                        return true;
+                    }
+                    if exit_next
+                        && let Some(next_idx) = doc.next_visible_editable_after(idx)
+                        && doc.focus_editable_block(next_idx, false, tx)
+                    {
+                        return true;
+                    }
                 }
             }
 
@@ -2625,8 +2675,61 @@ fn table_cell_widget(
                 doc.exit_table_focus(block_id, true, tx);
                 return true;
             }
-            if handle_rich_format_shortcut(doc, block_id, Some((r, c_idx)), ev, tx) {
-                return true;
+            if auto_pair_enabled && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
+                if ev.key == Key::Backspace {
+                    doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
+                    let deleted = find_table_mut(&mut doc.blocks, block_id).is_some_and(|table| {
+                        let ok = table
+                            .cell_mut(r, c_idx)
+                            .is_some_and(apply_auto_pair_backspace);
+                        if ok {
+                            table.mark_cell_dirty(r, c_idx);
+                        }
+                        ok
+                    });
+                    if deleted {
+                        doc.bump_block_rev(block_id);
+                        doc.refresh_single_block_metadata(block_id);
+                        doc.mark_block_modified(block_id);
+                        doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
+                        return true;
+                    }
+                } else if let Key::Text(txt) = &ev.key
+                    && let Some(ch) = single_char_text(txt)
+                    && is_auto_pair_char(ch)
+                {
+                    doc.ensure_edit_snapshot(block_id, Some((r, c_idx)));
+                    let outcome = find_table_mut(&mut doc.blocks, block_id).and_then(|table| {
+                        let cell = table.cell_mut(r, c_idx)?;
+                        let res = apply_auto_pair_text(cell, ch);
+                        let mut changed = matches!(
+                            res,
+                            crate::format::AutoPairOutcome::InsertedPair
+                                | crate::format::AutoPairOutcome::WrappedSelection
+                        );
+                        if let crate::format::AutoPairOutcome::SkippedClosing(skipped) = res
+                            && is_markdown_delimiter(skipped)
+                            && apply_inline_input_rule(cell)
+                        {
+                            changed = true;
+                        }
+                        if changed {
+                            table.mark_cell_dirty(r, c_idx);
+                        }
+                        Some((res, changed))
+                    });
+                    if let Some((res, changed)) = outcome
+                        && !matches!(res, crate::format::AutoPairOutcome::NotHandled)
+                    {
+                        if changed {
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_single_block_metadata(block_id);
+                            doc.mark_block_modified(block_id);
+                            doc.commit_edit_snapshot(block_id, Some((r, c_idx)), false);
+                        }
+                        return true;
+                    }
+                }
             }
             false
         })
@@ -2966,7 +3069,7 @@ pub(crate) fn render_table_block(
             w.to_bits().hash(&mut h);
         }
         table.alignments.hash(&mut h);
-        k.dark.hash(&mut h);
+        crate::settings::ThemePreset::from_kit(k).hash(&mut h);
         lang.hash(&mut h);
         header_label_rev.hash(&mut h);
         style_fp.hash_into(&mut h);
@@ -3479,11 +3582,23 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
         })
     };
 
+    let win_w = s
+        .window_size
+        .map_or(crate::DEFAULT_WINDOW_WIDTH, |(w, _)| w);
+    let sidebar_w = if s.sidebar_open && s.active_document().is_some() {
+        s.outline_width
+    } else {
+        0.0
+    };
+    let max_toolbar_w = (win_w - sidebar_w - 72.0).max(180.0);
+
     let bar = row()
         .key("table-toolbar")
         .role("toolbar")
         .label(t.table_toolbar)
         .orientation(Orientation::Horizontal)
+        .flex_wrap()
+        .max_w(max_toolbar_w)
         .padding(4.0)
         .gap(4.0)
         .center_y()
@@ -3611,6 +3726,8 @@ pub(crate) fn table_toolbar_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) 
                         if let Some(clip) = clip {
                             tx.copy_rich(clip);
                             doc.copied_block = Some(block_id);
+                            doc.focused_block = Some(block_id);
+                            doc.focused_table_toolbar = Some(block_id);
                         }
                     }
                 },

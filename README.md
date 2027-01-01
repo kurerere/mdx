@@ -81,9 +81,13 @@ xattr -d com.apple.quarantine /Applications/mdx.app
 | `Ctrl/Cmd + Shift + S` | 另存为 |
 | `Ctrl/Cmd + Shift + E` / `Ctrl/Cmd + Alt + P` | 导出 HTML / 导出 PDF |
 | `Ctrl/Cmd + Shift + Alt + P` | 打印当前文档 |
+| `Ctrl/Cmd + Shift + C` / `Ctrl/Cmd + Alt + C` | 复制为 HTML / 复制为 Markdown |
 | `Ctrl/Cmd + /` | 切换预览 / 源码模式 |
 | `Ctrl/Cmd + Shift + B` | 展开 / 收起左侧大纲抽屉 |
 | `F8` / `F9` | 切换专注模式 / 打字机模式 |
+| `Ctrl/Cmd + Alt + [` | 折叠 / 展开当前区块（预览模式） |
+| `Ctrl/Cmd + Shift + Alt + [` / `Ctrl/Cmd + Shift + Alt + ]` | 全部折叠 / 全部展开（预览模式） |
+| `Ctrl/Cmd + =` / `Ctrl/Cmd + -` / `Ctrl/Cmd + 0` | 放大 / 缩小 / 重置界面缩放 |
 | `Ctrl/Cmd + F` | 查找文本 |
 | `Ctrl/Cmd + H` | 查找并替换 |
 | `Ctrl/Cmd + G` / `Ctrl/Cmd + Shift + G`（或 `F3` / `Shift + F3`） | 跳转到下一个 / 上一个匹配项 |
@@ -97,7 +101,7 @@ xattr -d com.apple.quarantine /Applications/mdx.app
 | `Ctrl/Cmd + I` | 斜体 |
 | `Ctrl/Cmd + E` 或 `` Ctrl/Cmd + ` `` | 行内代码 |
 | `Ctrl/Cmd + Shift + X` | 删除线 |
-| `Ctrl/Cmd + K` | 插入 / 编辑链接 |
+| `Ctrl/Cmd + K` | 编辑区聚焦时插入 / 编辑链接；未聚焦编辑区时打开快速切换器 |
 
 ## 从源码构建与验证
 

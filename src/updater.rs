@@ -1247,7 +1247,16 @@ pub fn spawn_changelog_fetch(
                 return;
             };
             handle.update(move |s, tx| {
-                s.updater.show_changelog_if_idle(changelog, tx);
+                if s.updater.dialog.is_none() {
+                    s.tab_context_menu = None;
+                    s.clear_overlay_focus(crate::app::OverlayKind::TabContextMenu);
+                    s.document_actions_menu = None;
+                    s.clear_overlay_focus(crate::app::OverlayKind::DocumentActionsMenu);
+                    s.command_palette = None;
+                    s.clear_overlay_focus(crate::app::OverlayKind::CommandPalette);
+                    s.capture_overlay_focus(crate::app::OverlayKind::UpdaterChangelog, tx);
+                    s.updater.show_changelog_if_idle(changelog, tx);
+                }
             });
         })
         .ok();
@@ -3051,7 +3060,7 @@ pub fn update_dialog(s: &State, k: &Kit, viewport: [f32; 2], overlays: &mut Vec<
                 viewport,
                 overlays,
                 |s: &mut State, tx: &mut Tx| {
-                    s.updater.changelog = None;
+                    s.updater.close_changelog(tx);
                     s.restore_overlay_focus(crate::app::OverlayKind::UpdaterChangelog, None, tx);
                 },
             );

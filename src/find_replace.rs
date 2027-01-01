@@ -2441,6 +2441,7 @@ fn action_pill_button(
 pub(crate) fn find_replace_bar(
     document: &OpenDocument,
     pane_w: f32,
+    outline_open: bool,
     lang: Language,
     k: &Kit,
 ) -> El {
@@ -2645,7 +2646,8 @@ pub(crate) fn find_replace_bar(
     } else {
         count_min_w
     };
-    let max_bar_w = (pane_w - 54.0 - 12.0).max(0.0);
+    let left_clearance = if outline_open { 12.0 } else { 52.0 };
+    let max_bar_w = (pane_w - 54.0 - left_clearance).max(0.0);
     let inner_w = (max_bar_w - 18.0).max(0.0);
     let base_shell_w = (244.0 * k.text_scale().clamp(1.0, 1.25)).round();
     let min_input_w = (120.0 * k.text_scale().clamp(1.0, 1.25)).round();

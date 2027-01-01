@@ -2957,8 +2957,13 @@ fn apply_block_input_rule_once(kind: &mut RichBlockKind, edit: &mut TextEdit) ->
             return true;
         }
         if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
+            let consume = if text == "* *" && edit.anchor == 2 && edit.focus == 2 {
+                3
+            } else {
+                2
+            };
             *kind = RichBlockKind::Bullet { level: 0, heading };
-            shift_edit_prefix(edit, 2);
+            shift_edit_prefix(edit, consume);
             return true;
         }
         let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();

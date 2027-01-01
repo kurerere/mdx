@@ -9,7 +9,7 @@ use crate::document::*;
 use crate::find_replace::{find_highlight_colors, highlights_for_ranges};
 use crate::format::{
     self, SmartPasteOutcome, copy_rich_target, format_shortcut_for_key,
-    handle_rich_format_shortcut, handle_rich_target_paste,
+    handle_rich_format_shortcut_with_state, handle_rich_target_paste,
 };
 use crate::hit_test::*;
 use crate::i18n::{Language, strings};
@@ -28,7 +28,7 @@ use rune::{
     Phase, PointerButton, RichStyle, ScrollSpec, Side, Spring, TextEdit, TextHighlight, TextStyle,
     Tx, col, el, icon, memo, rich, row, text, text_input,
 };
-use rune_kit::{FieldMetrics, Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
+use rune_kit::{Kit, Markdown, ScrollBar, TextAreaMetrics, glyphs};
 
 pub(crate) const FOCUS_DIMMED_OPACITY: f32 = 0.28;
 
@@ -364,6 +364,18 @@ fn rich_focused_field(
                 .map_or(&mut doc.fallback_edit, |(_, _, e)| e)
         })
         .on_focus_change(move |s: &mut State, focused, tx| {
+            let moved_to_external = !focused
+                && tx.focused().is_some_and(|f| {
+                    !f.starts_with("rich-block-")
+                        && !f.starts_with("footnote-block-")
+                        && !f.starts_with("format-")
+                        && !f.starts_with("link-")
+                        && !f.starts_with("slash-")
+                        && !f.starts_with("block-")
+                        && !f.starts_with("alert-")
+                        && !f.starts_with("find-")
+                        && !f.starts_with("replace-")
+                });
             if let Some(doc) = s.active_document_mut() {
                 if focused {
                     if doc.slash_dismissed_block != Some(block_id) {
@@ -376,8 +388,21 @@ fn rich_focused_field(
                     doc.flush_math_preview_debounce(None);
                     doc.active_math_block = None;
                     doc.block_menu = None;
-                } else if doc.slash_dismissed_block == Some(block_id) {
-                    doc.slash_dismissed_block = None;
+                } else {
+                    if doc.slash_dismissed_block == Some(block_id) {
+                        doc.slash_dismissed_block = None;
+                    }
+                    if moved_to_external
+                        && doc.link_popover.is_none()
+                        && !doc.format_block_picker
+                        && doc.alert_picker.is_none()
+                        && doc.block_menu.is_none()
+                        && doc.focused_block == Some(block_id)
+                    {
+                        doc.focused_block = None;
+                        doc.blocks.clear_focus();
+                        doc.bump_block_rev(block_id);
+                    }
                 }
             }
             if focused {
@@ -452,6 +477,9 @@ fn rich_focused_field(
 fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let lang = s.appearance.language;
     let auto_pair_enabled = s.auto_pair_enabled;
+    if handle_rich_format_shortcut_with_state(s, block_id, None, ev, tx) {
+        return true;
+    }
     let Some(doc) = s.active_document_mut() else {
         return false;
     };
@@ -487,12 +515,12 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
         if let Some((anchor_off, focus_off, len)) = info {
             if ev.key == Key::Down
                 && focus_off == len
-                && idx + 1 < doc.blocks.len()
-                && let Some(next_id) = doc.blocks.id_at(idx + 1)
+                && let Some(next_idx) = doc.next_visible_block_after(idx)
+                && let Some(next_id) = doc.blocks.id_at(next_idx)
             {
                 let next_len = doc
                     .blocks
-                    .with_block(idx + 1, doc.focused_block, |b| {
+                    .with_block(next_idx, doc.focused_block, |b| {
                         b.rich_edit().map_or(1, |e| e.text.len())
                     })
                     .unwrap_or(1);
@@ -515,8 +543,8 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
             }
             if ev.key == Key::Up
                 && focus_off == 0
-                && idx > 0
-                && let Some(prev_id) = doc.blocks.id_at(idx - 1)
+                && let Some(prev_idx) = doc.prev_visible_block_before(idx)
+                && let Some(prev_id) = doc.blocks.id_at(prev_idx)
             {
                 doc.clear_editor_focus();
                 doc.selection_drag = None;
@@ -579,8 +607,34 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
         }
     }
 
-    if handle_rich_format_shortcut(doc, block_id, None, ev, tx) {
-        return true;
+    if auto_pair_enabled
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.logo
+        && matches!(&ev.key, Key::Text(txt) if txt == " ")
+    {
+        let strip_leading_paired_star = doc
+            .blocks
+            .with_block(idx, doc.focused_block, |b| match b {
+                EditorBlock::Rich { kind, edit, .. } => {
+                    matches!(*kind, RichBlockKind::Paragraph | RichBlockKind::Heading(_))
+                        && edit.anchor == 1
+                        && edit.focus == 1
+                        && edit.text.starts_with("**")
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if strip_leading_paired_star {
+            doc.ensure_edit_snapshot(block_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_mut(idx)
+                && edit.text.starts_with("**")
+            {
+                edit.text.remove(1);
+            }
+            return false;
+        }
     }
 
     if ev.key == Key::Tab
@@ -637,10 +691,16 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                     return true;
                 }
             }
-            if idx > 0 {
-                if doc.blocks.is_rich_at(idx - 1) {
-                    let tok = doc.begin_splice_history(idx - 1, idx + 1);
-                    let prev_rich = doc.blocks.id_at(idx - 1).unwrap_or(0);
+            if let Some(prev_idx) = doc.prev_visible_block_before(idx) {
+                let is_empty_para = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| {
+                        matches!(b, EditorBlock::Rich { kind: RichBlockKind::Paragraph, edit, .. } if edit.text.is_empty())
+                    })
+                    .unwrap_or(false);
+                if prev_idx + 1 == idx && doc.blocks.is_rich_at(prev_idx) {
+                    let tok = doc.begin_splice_history(prev_idx, idx + 1);
+                    let prev_rich = doc.blocks.id_at(prev_idx).unwrap_or(0);
                     let removed = doc.blocks.remove_block_taking(idx);
                     if let (
                         Some(EditorBlock::Rich {
@@ -649,7 +709,7 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                         Some(EditorBlock::Rich {
                             edit: right_edit, ..
                         }),
-                    ) = (doc.blocks.materialize_mut(idx - 1), removed)
+                    ) = (doc.blocks.materialize_mut(prev_idx), removed)
                     {
                         merge_rich_edits(left_edit, &right_edit);
                         doc.focused_block = Some(prev_rich);
@@ -660,12 +720,26 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
                         tx.focus(format!("rich-block-{prev_rich}"), false);
                         return true;
                     }
-                } else if doc.blocks.is_rule_at(idx - 1) {
-                    let tok = doc.begin_splice_history(idx - 1, idx);
-                    doc.blocks.remove_block(idx - 1);
+                } else if prev_idx + 1 == idx && doc.blocks.is_rule_at(prev_idx) {
+                    let tok = doc.begin_splice_history(prev_idx, idx);
+                    doc.blocks.remove_block(prev_idx);
                     doc.refresh_block_metadata();
                     doc.mark_blocks_modified();
-                    doc.finish_splice_history(tok, idx - 1);
+                    doc.finish_splice_history(tok, prev_idx);
+                    return true;
+                } else if is_empty_para {
+                    let tok = doc.begin_splice_history(idx, idx + 1);
+                    if let Some(removed_id) = doc.blocks.remove_block(idx) {
+                        doc.cleanup_removed_block(removed_id);
+                    }
+                    doc.clear_layout_caches();
+                    doc.refresh_block_metadata();
+                    doc.mark_blocks_modified();
+                    doc.finish_splice_history(tok, idx);
+                    doc.focus_block_on_collapse(prev_idx, true, tx);
+                    return true;
+                } else if prev_idx + 1 < idx {
+                    doc.focus_block_on_collapse(prev_idx, true, tx);
                     return true;
                 }
             }
@@ -684,31 +758,73 @@ fn handle_rich_input_key(s: &mut State, block_id: u64, ev: &KeyEvent, tx: &mut T
         }
     }
 
+    if ev.key == Key::Delete && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
+        let at_end = doc
+            .blocks
+            .with_block(idx, doc.focused_block, |b| {
+                b.rich_edit()
+                    .is_some_and(|e| e.anchor == e.focus && e.focus == e.text.len())
+            })
+            .unwrap_or(false);
+        if at_end
+            && let Some(next_idx) = doc.next_visible_block_after(idx)
+            && next_idx == idx + 1
+        {
+            if doc.blocks.is_rich_at(next_idx) {
+                let tok = doc.begin_splice_history(idx, next_idx + 1);
+                let removed = doc.blocks.remove_block_taking(next_idx);
+                if let (
+                    Some(EditorBlock::Rich {
+                        edit: left_edit, ..
+                    }),
+                    Some(EditorBlock::Rich {
+                        edit: right_edit, ..
+                    }),
+                ) = (doc.blocks.materialize_mut(idx), removed)
+                {
+                    let caret = left_edit.text.len();
+                    merge_rich_edits(left_edit, &right_edit);
+                    left_edit.set_caret(caret);
+                    doc.focused_block = Some(block_id);
+                    doc.bump_block_rev(block_id);
+                    doc.refresh_block_metadata();
+                    doc.mark_blocks_modified();
+                    doc.finish_splice_history(tok, idx + 1);
+                    return true;
+                }
+            } else if doc.blocks.is_rule_at(next_idx) {
+                let tok = doc.begin_splice_history(next_idx, next_idx + 1);
+                doc.blocks.remove_block(next_idx);
+                doc.refresh_block_metadata();
+                doc.mark_blocks_modified();
+                doc.finish_splice_history(tok, next_idx);
+                return true;
+            }
+        }
+    }
+
     if !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         let caret_info = doc
             .blocks
             .with_block(idx, doc.focused_block, |b| {
-                b.rich_edit()
-                    .map(|e| (e.anchor, e.focus, e.text.len(), e.text.contains('\n')))
+                b.rich_edit().map(|e| (e.anchor, e.focus, e.text.len()))
             })
             .flatten();
-        if let Some((a, f, len, multiline)) = caret_info
+        if let Some((a, f, len)) = caret_info
             && a == f
         {
-            if (ev.key == Key::Left || (ev.key == Key::Up && !multiline))
+            if matches!(ev.key, Key::Left | Key::Up)
                 && a == 0
-                && let Some(prev_id) = doc.blocks.prev_rich_id_before(idx)
+                && let Some(prev_idx) = doc.prev_visible_editable_before(idx)
+                && doc.focus_editable_block(prev_idx, true, tx)
             {
-                doc.focus_rich_block(prev_id, Some(usize::MAX));
-                tx.focus(format!("rich-block-{prev_id}"), false);
                 return true;
             }
-            if (ev.key == Key::Right || (ev.key == Key::Down && !multiline))
+            if matches!(ev.key, Key::Right | Key::Down)
                 && a == len
-                && let Some(next_id) = doc.blocks.next_rich_id_after(idx)
+                && let Some(next_idx) = doc.next_visible_editable_after(idx)
+                && doc.focus_editable_block(next_idx, false, tx)
             {
-                doc.focus_rich_block(next_id, Some(0));
-                tx.focus(format!("rich-block-{next_id}"), false);
                 return true;
             }
         }
@@ -793,7 +909,7 @@ fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
         })
         .unwrap_or((false, String::new()));
 
-    if is_paragraph && (trimmed == "---" || trimmed == "***") {
+    if is_paragraph && (trimmed == "---" || trimmed == "***" || trimmed == "___") {
         let tok = doc.begin_splice_history(idx, idx + 1);
         let rule_id = doc.alloc_block_id();
         doc.blocks
@@ -803,9 +919,42 @@ fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
         return;
     }
 
-    if is_paragraph && let Some(info) = trimmed.strip_prefix("```") {
+    if is_paragraph && trimmed == "$$" {
+        let tok = doc.begin_splice_history(idx, idx + 1);
+        let math_id = doc.alloc_block_id();
+        let mut edit = TextEdit::new("");
+        edit.focused = true;
+        doc.blocks
+            .replace_block(idx, EditorBlock::MathBlock { id: math_id, edit });
+        doc.focused_block = Some(math_id);
+        doc.active_code_block = None;
+        doc.active_frontmatter_block = None;
+        doc.active_math_block = Some(math_id);
+        doc.refresh_block_metadata();
+        doc.mark_blocks_modified();
+        doc.finish_splice_history(tok, idx + 1);
+        tx.focus(format!("math-editor-{math_id}/input"), false);
+        return;
+    }
+
+    if is_paragraph && trimmed.eq_ignore_ascii_case("[toc]") {
+        let tok = doc.begin_splice_history(idx, idx + 1);
+        let toc_id = doc.alloc_block_id();
+        doc.blocks
+            .replace_block(idx, EditorBlock::Toc { id: toc_id });
+        doc.insert_paragraph_at_inner(idx + 1, tx);
+        doc.finish_splice_history(tok, idx + 2);
+        return;
+    }
+
+    if is_paragraph
+        && let Some((marker, info)) = trimmed
+            .strip_prefix("```")
+            .map(|i| ('`', i))
+            .or_else(|| trimmed.strip_prefix("~~~").map(|i| ('~', i)))
+    {
         let lang_tok = info.trim();
-        if !lang_tok.contains(char::is_whitespace) && !lang_tok.contains('`') {
+        if !lang_tok.contains(char::is_whitespace) && !lang_tok.contains(marker) {
             let tok = doc.begin_splice_history(idx, idx + 1);
             let code_id = doc.alloc_block_id();
             let language = (!lang_tok.is_empty()).then(|| lang_tok.to_owned());
@@ -817,7 +966,7 @@ fn handle_rich_submit(s: &mut State, block_id: u64, tx: &mut Tx) {
                     id: code_id,
                     language,
                     fence: FenceKind::Fenced {
-                        marker: '`',
+                        marker,
                         len: 3,
                         info: lang_tok.to_owned(),
                         indent: String::new(),
@@ -1372,14 +1521,14 @@ pub(crate) fn alert_picker_overlay(s: &State, k: &Kit, overlays: &mut Vec<El>) {
     ));
 
     let menu_w = crate::ui::scaled_width(k, 168.0);
+    let menu_inner = col().w_full().radius(9.0).clip_rounded(9.0).child(list);
     let menu = crate::ui::accessible_menu(
         col()
             .key("alert-picker-menu")
             .w(menu_w)
             .radius(9.0)
-            .clip_rounded(9.0)
             .fill(surface.card)
-            .child(list),
+            .child(menu_inner),
         t.change_block_type,
     );
 
@@ -2062,7 +2211,23 @@ fn raw_block_text_input(
                 _ => &mut doc.fallback_edit,
             }
         })
-        .on_focus_change(move |s: &mut State, focused, _| {
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            let keep_open = !focused
+                && tx.focused().is_some_and(|f| {
+                    f.starts_with("find-")
+                        || f.starts_with("replace-")
+                        || match kind {
+                            RawBlockEditorKind::Frontmatter => {
+                                f == format!("frontmatter-copy-{block_id}")
+                                    || f == format!("frontmatter-edit-{block_id}")
+                                    || f == format!("frontmatter-toggle-{block_id}")
+                            }
+                            RawBlockEditorKind::MathBlock => {
+                                f == format!("math-copy-{block_id}")
+                                    || f == format!("math-done-{block_id}")
+                            }
+                        }
+                });
             if let Some(doc) = s.active_document_mut() {
                 if focused {
                     doc.focused_block = Some(block_id);
@@ -2078,7 +2243,7 @@ fn raw_block_text_input(
                             doc.active_frontmatter_block = None;
                         }
                     }
-                } else {
+                } else if !keep_open {
                     let active_slot = match kind {
                         RawBlockEditorKind::Frontmatter => &mut doc.active_frontmatter_block,
                         RawBlockEditorKind::MathBlock => &mut doc.active_math_block,
@@ -2126,7 +2291,101 @@ fn raw_block_text_input(
                 exit_block_editor_focus(tx, target_key);
                 return true;
             }
+            if ev.key == Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo
+            {
+                let changed = if let Some(doc) = s.active_document_mut() {
+                    doc.ensure_edit_snapshot(block_id, None);
+                    match (kind, doc.blocks.materialize_by_id_mut(block_id)) {
+                        (
+                            RawBlockEditorKind::Frontmatter,
+                            Some(EditorBlock::Frontmatter { edit, .. }),
+                        )
+                        | (
+                            RawBlockEditorKind::MathBlock,
+                            Some(EditorBlock::MathBlock { edit, .. }),
+                        ) => format::indent_source_lines(edit, ev.mods.shift),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    if matches!(kind, RawBlockEditorKind::MathBlock)
+                        && let Some(doc) = s.active_document_mut()
+                    {
+                        let prev_rev = doc.block_revs.get(&block_id).copied().unwrap_or(0);
+                        doc.schedule_math_preview_debounce(block_id, prev_rev, tx);
+                    }
+                    commit_block_input_change(s, block_id);
+                }
+                return true;
+            }
+            if !ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Up | Key::Down)
+                && let Some(doc) = s.active_document_mut()
+                && let Some(idx) = doc.blocks.position_by_id(block_id)
+            {
+                let at_edge = doc
+                    .blocks
+                    .with_block(idx, doc.focused_block, |b| match (kind, b) {
+                        (
+                            RawBlockEditorKind::Frontmatter,
+                            EditorBlock::Frontmatter { edit, .. },
+                        )
+                        | (RawBlockEditorKind::MathBlock, EditorBlock::MathBlock { edit, .. }) => {
+                            if edit.anchor != edit.focus {
+                                return false;
+                            }
+                            let caret = edit
+                                .text
+                                .floor_char_boundary(edit.focus.min(edit.text.len()));
+                            match ev.key {
+                                Key::Up => !edit.text[..caret].contains('\n'),
+                                Key::Down => !edit.text[caret..].contains('\n'),
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if at_edge {
+                    if ev.key == Key::Up
+                        && let Some(prev_idx) = doc.prev_visible_editable_before(idx)
+                        && doc.focus_editable_block(prev_idx, true, tx)
+                    {
+                        return true;
+                    }
+                    if ev.key == Key::Down
+                        && let Some(next_idx) = doc.next_visible_editable_after(idx)
+                        && doc.focus_editable_block(next_idx, false, tx)
+                    {
+                        return true;
+                    }
+                }
+            }
             false
+        })
+        .on_submit(move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.active_document_mut() {
+                match kind {
+                    RawBlockEditorKind::Frontmatter => doc.active_frontmatter_block = None,
+                    RawBlockEditorKind::MathBlock => {
+                        doc.flush_math_preview_debounce(Some(block_id));
+                        doc.active_math_block = None;
+                    }
+                }
+                doc.focused_block = None;
+                doc.blocks.clear_focus();
+                doc.bump_block_rev(block_id);
+            }
+            let target_key = match kind {
+                RawBlockEditorKind::Frontmatter => format!("frontmatter-edit-{block_id}"),
+                RawBlockEditorKind::MathBlock => format!("math-card-{block_id}"),
+            };
+            exit_block_editor_focus(tx, target_key);
         });
     apply_find_highlights(field, find_ranges, &edit.text, k)
 }
@@ -2641,7 +2900,7 @@ fn render_math_block_card(
                 tab_id,
                 reload_gen,
                 block_rev,
-                k.dark,
+                crate::settings::ThemePreset::from_kit(k),
                 k.text_scale().to_bits(),
                 lang,
                 has_find,
@@ -2787,23 +3046,49 @@ fn render_footnote_def_block(
                     &mut doc.fallback_edit
                 }
             })
-            .on_focus_change(move |s: &mut State, focused, _| {
-                if focused && let Some(doc) = s.active_document_mut() {
-                    doc.blocks.clear_focus_except(Some(block_id));
-                    doc.focused_block = Some(block_id);
-                    doc.active_code_block = None;
-                    doc.active_frontmatter_block = None;
-                    doc.flush_math_preview_debounce(None);
-                    doc.active_math_block = None;
+            .on_focus_change(move |s: &mut State, focused, tx| {
+                let keep_focused = !focused
+                    && tx.focused().is_some_and(|f| {
+                        f.starts_with("format-")
+                            || f.starts_with("link-")
+                            || f.starts_with("find-")
+                            || f.starts_with("replace-")
+                            || f == format!("footnote-backref-{block_id}")
+                    });
+                if let Some(doc) = s.active_document_mut() {
+                    if focused {
+                        doc.blocks.clear_focus_except(Some(block_id));
+                        doc.focused_block = Some(block_id);
+                        doc.active_code_block = None;
+                        doc.active_frontmatter_block = None;
+                        doc.flush_math_preview_debounce(None);
+                        doc.active_math_block = None;
+                    } else if !keep_focused
+                        && doc.link_popover.is_none()
+                        && doc.focused_block == Some(block_id)
+                    {
+                        doc.focused_block = None;
+                        doc.blocks.clear_focus();
+                        doc.bump_block_rev(block_id);
+                    }
                 }
             })
             .on_input_selection(|_: &mut State, _| {})
             .on_input_copy(move |s: &mut State, _, _| copy_rich_target(s, block_id, None))
-            .on_input_change(move |s: &mut State, _| commit_block_input_change(s, block_id))
+            .on_input_change(move |s: &mut State, _| {
+                if let Some(doc) = s.active_document_mut()
+                    && let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                        doc.blocks.materialize_by_id_mut(block_id)
+                {
+                    apply_inline_input_rule(edit);
+                }
+                commit_block_input_change(s, block_id);
+            })
             .on_input_paste(move |s: &mut State, content, tx| {
                 handle_rich_target_paste(s, block_id, None, content, tx)
             })
             .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                let auto_pair_enabled = s.auto_pair_enabled;
                 if ev.key == Key::Escape {
                     if let Some(doc) = s.active_document_mut() {
                         doc.clear_editor_focus();
@@ -2811,12 +3096,137 @@ fn render_footnote_def_block(
                     exit_block_editor_focus(tx, format!("footnote-block-{block_id}"));
                     return true;
                 }
-                if let Some(doc) = s.active_document_mut()
-                    && handle_rich_format_shortcut(doc, block_id, None, ev, tx)
-                {
+                if handle_rich_format_shortcut_with_state(s, block_id, None, ev, tx) {
                     return true;
                 }
+                let Some(doc) = s.active_document_mut() else {
+                    return false;
+                };
+                let Some(idx) = doc.blocks.position_by_id(block_id) else {
+                    return false;
+                };
+                if ev.key == Key::Backspace
+                    && !ev.mods.ctrl
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && !ev.mods.shift
+                {
+                    let empty_at_start = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| match b {
+                            EditorBlock::FootnoteDef { edit, .. } => {
+                                edit.text.is_empty() && edit.anchor == 0 && edit.focus == 0
+                            }
+                            _ => false,
+                        })
+                        .unwrap_or(false);
+                    if empty_at_start
+                        && let Some(prev_idx) = doc.prev_visible_editable_before(idx)
+                        && doc.focus_editable_block(prev_idx, true, tx)
+                    {
+                        return true;
+                    }
+                }
+                if !ev.mods.shift
+                    && !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt
+                    && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
+                {
+                    let caret_info = doc
+                        .blocks
+                        .with_block(idx, doc.focused_block, |b| match b {
+                            EditorBlock::FootnoteDef { edit, .. } => {
+                                if edit.anchor != edit.focus {
+                                    return None;
+                                }
+                                let caret = edit
+                                    .text
+                                    .floor_char_boundary(edit.focus.min(edit.text.len()));
+                                Some((
+                                    caret,
+                                    edit.text.len(),
+                                    !edit.text[..caret].contains('\n'),
+                                    !edit.text[caret..].contains('\n'),
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .flatten();
+                    if let Some((caret, len, on_first, on_last)) = caret_info {
+                        if ((ev.key == Key::Left && caret == 0) || (ev.key == Key::Up && on_first))
+                            && let Some(prev_idx) = doc.prev_visible_editable_before(idx)
+                            && doc.focus_editable_block(prev_idx, true, tx)
+                        {
+                            return true;
+                        }
+                        if ((ev.key == Key::Right && caret == len)
+                            || (ev.key == Key::Down && on_last))
+                            && let Some(next_idx) = doc.next_visible_editable_after(idx)
+                            && doc.focus_editable_block(next_idx, false, tx)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if auto_pair_enabled
+                    && !ev.mods.ctrl
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && !ev.mods.logo
+                {
+                    if ev.key == Key::Backspace {
+                        let snap = doc.snapshot_block_for_history(block_id);
+                        if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                            && format::apply_auto_pair_backspace(edit)
+                        {
+                            doc.bump_block_rev(block_id);
+                            doc.refresh_single_block_metadata(block_id);
+                            doc.mark_block_modified(block_id);
+                            doc.record_block_history(snap, false);
+                            return true;
+                        }
+                    } else if let Key::Text(txt) = &ev.key
+                        && let Some(ch) = format::single_char_text(txt)
+                        && format::is_auto_pair_char(ch)
+                    {
+                        let snap = doc.snapshot_block_for_history(block_id);
+                        if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                            doc.blocks.materialize_by_id_mut(block_id)
+                        {
+                            match format::apply_auto_pair_text(edit, ch) {
+                                format::AutoPairOutcome::NotHandled => {}
+                                format::AutoPairOutcome::InsertedPair
+                                | format::AutoPairOutcome::WrappedSelection => {
+                                    doc.bump_block_rev(block_id);
+                                    doc.refresh_single_block_metadata(block_id);
+                                    doc.mark_block_modified(block_id);
+                                    doc.record_block_history(snap, false);
+                                    return true;
+                                }
+                                format::AutoPairOutcome::SkippedClosing(skipped) => {
+                                    if format::is_markdown_delimiter(skipped)
+                                        && apply_inline_input_rule(edit)
+                                    {
+                                        doc.bump_block_rev(block_id);
+                                        doc.refresh_single_block_metadata(block_id);
+                                        doc.mark_block_modified(block_id);
+                                        doc.record_block_history(snap, false);
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
                 false
+            })
+            .on_submit(move |s: &mut State, tx: &mut Tx| {
+                if let Some(doc) = s.active_document_mut() {
+                    doc.clear_editor_focus();
+                }
+                exit_block_editor_focus(tx, format!("footnote-block-{block_id}"));
             });
         let hls = highlights_for_ranges(find_ranges, &edit.text, k);
         if !hls.is_empty() {
@@ -2889,7 +3299,13 @@ fn render_footnote_def_block(
                     .focusable(true)
                     .press_on_return()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if tx.mods().shift || tx.mods().cmd {
+                            return;
+                        }
                         if let Some(doc) = s.active_document_mut() {
+                            if doc.focused_block == Some(block_id) || doc.selection.is_some() {
+                                return;
+                            }
                             doc.clear_editor_focus();
                             if let Some(EditorBlock::FootnoteDef { edit, .. }) =
                                 doc.blocks.materialize_by_id_mut(block_id)
@@ -2899,6 +3315,13 @@ fn render_footnote_def_block(
                             doc.focused_block = Some(block_id);
                             doc.bump_block_rev(block_id);
                             tx.focus(format!("footnote-block-{block_id}"), false);
+                        }
+                    })
+                    .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                        if let Some(doc) = s.active_document_mut() {
+                            doc.atomic_drag_start(block_id, d, tx);
+                        } else {
+                            tx.live_only();
                         }
                     })
                     .child(content),
@@ -3679,6 +4102,7 @@ pub(crate) struct GutterBlockSpec {
     pub(crate) drop_here: bool,
     pub(crate) focus_dimmed: bool,
     pub(crate) prose_width: crate::settings::ProseWidth,
+    pub(crate) gutter_w: f32,
 }
 
 fn fold_disclosure_button(block_id: u64, folded: bool, lang: Language, k: &Kit) -> El {
@@ -3786,6 +4210,7 @@ pub(crate) fn render_block_with_gutter(
         drop_here,
         focus_dimmed,
         prose_width,
+        gutter_w,
     } = spec;
     let t = strings(lang);
     let c = &k.c;
@@ -3979,7 +4404,7 @@ pub(crate) fn render_block_with_gutter(
         menu_open,
     );
 
-    let gutter_w = crate::ui::gutter_width(k);
+    let compact_gutter = gutter_w < crate::ui::gutter_width(k) - 1.0;
     let mut handles = row().gap(2.0).center_y().child(add_btn).child(drag_btn);
     if !always_show_handles && !menu_open && !dragging_this {
         handles = handles.group_opacity(0.0, 1.0);
@@ -3991,12 +4416,13 @@ pub(crate) fn render_block_with_gutter(
         }
         fold_btn
     } else {
-        el().w(24.0)
+        el().key(format!("fold-spacer-{block_id}"))
+            .w(if compact_gutter { 16.0 } else { 24.0 })
     };
     let gutter = row()
         .key("gutter")
         .w(gutter_w)
-        .pr(6.0)
+        .pr(if compact_gutter { 4.0 } else { 6.0 })
         .pt(handle_top_offset)
         .gap(2.0)
         .center_y()
@@ -4081,13 +4507,12 @@ pub(crate) fn render_block_with_gutter(
     }
     let mut wrapped = col().w_full().pt(top_gap).hover_group();
     if drop_here {
-        wrapped = wrapped.child(drop_indicator_row(k, prose_width));
+        wrapped = wrapped.child(drop_indicator_row(k, prose_width, gutter_w));
     }
     wrapped.child(line_row)
 }
 
-pub(crate) fn drop_indicator_row(k: &Kit, prose_width: crate::settings::ProseWidth) -> El {
-    let gutter_w = crate::ui::gutter_width(k);
+fn drop_indicator_row(k: &Kit, prose_width: crate::settings::ProseWidth, gutter_w: f32) -> El {
     let prose_max_w = prose_width.max_width();
     let column_max_w = prose_max_w.map(|w| w + gutter_w);
     apply_optional_max_w(
@@ -4129,19 +4554,19 @@ pub(crate) fn edit_visual_sig(edit: &TextEdit) -> EditVisualSig {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn markdown_document(
+fn markdown_document(
     document: &OpenDocument,
     tab_id: u64,
     lang: Language,
     k: &Kit,
     prose_w: f32,
+    gutter_w: f32,
     layout: PreviewLayoutSpec,
 ) -> El {
     let t = strings(lang);
     let prose_width = layout.prose_width;
     let line_height = crate::settings::sanitize_line_height(layout.line_height);
     let focus_mode = layout.focus_mode;
-    let gutter_w = crate::ui::gutter_width(k);
     let column_max_w = prose_width.max_width().map(|w| w + gutter_w);
     let total_blocks = document.blocks.len();
     let visible_blocks_len = document.visible_row_count();
@@ -4188,7 +4613,8 @@ pub(crate) fn markdown_document(
         crate::mermaid::quantize_mermaid_width((prose_w.min(diagram_cap) - 2.0).max(240.0)) as u32;
     let rich_style = rich_style_for_kit(k);
     let row_kit = Rc::new(k.clone());
-    let dark = k.dark;
+    let theme_preset = crate::settings::ThemePreset::from_kit(k);
+    let gutter_w_bits = gutter_w.to_bits();
     let text_scale = k.text_scale();
     let text_scale_bits = text_scale.to_bits();
     let line_height_bits = line_height.to_bits();
@@ -4211,6 +4637,8 @@ pub(crate) fn markdown_document(
             text_scale_bits,
             prose_width,
             line_height_bits,
+            gutter_w_bits,
+            theme_preset,
         ))
         .virtual_row_heights(move |s: &State, i: usize| -> Option<f32> {
             let doc = s.document_by_tab_id(tab_id)?;
@@ -4280,7 +4708,14 @@ pub(crate) fn markdown_document(
                     let append_label = strings(lang).insert_block_below;
                     return memo(
                         format!("doc-append-{doc_tab_id}"),
-                        (drop_at_end, dark, lang, text_scale_bits, prose_width),
+                        (
+                            drop_at_end,
+                            theme_preset,
+                            lang,
+                            text_scale_bits,
+                            prose_width,
+                            gutter_w_bits,
+                        ),
                         || {
                             let append = accessible_button(
                                 el().w_full().min_h(96.0).fill(Color::TRANSPARENT),
@@ -4298,7 +4733,7 @@ pub(crate) fn markdown_document(
                             if drop_at_end {
                                 col()
                                     .w_full()
-                                    .child(drop_indicator_row(&row_kit, prose_width))
+                                    .child(drop_indicator_row(&row_kit, prose_width, gutter_w))
                                     .child(append)
                             } else {
                                 append
@@ -4505,6 +4940,8 @@ pub(crate) fn markdown_document(
                             ordered_num: Option<usize>,
                             code_idx: Option<usize>,
                             flags: u32,
+                            theme_preset: crate::settings::ThemePreset,
+                            gutter_w_bits: u32,
                             edit_sig: E,
                             sel_range: Option<(usize, usize)>,
                             table_sel: selection::TableVisualSelection,
@@ -4571,19 +5008,18 @@ pub(crate) fn markdown_document(
                             | (u32::from(dragging_this) << 6)
                             | (u32::from(dragging_moved) << 7)
                             | (u32::from(drop_here) << 8)
-                            | (u32::from(dark) << 9)
-                            | (u32::from(gutter_focused_here) << 10)
-                            | (u32::from(is_heading) << 11)
-                            | (u32::from(active_frontmatter_here) << 12)
-                            | (u32::from(collapsed_frontmatter_here) << 13)
-                            | (u32::from(active_math_here) << 14)
-                            | (u32::from(focus_dimmed) << 15)
-                            | (u32::from(slash_open_here) << 16)
-                            | (u32::from(alert_picker_here) << 17)
-                            | (u32::from(alert_join_prev) << 18)
-                            | (u32::from(alert_join_next) << 19)
-                            | (u32::from(foldable_here) << 20)
-                            | (u32::from(folded_here) << 21);
+                            | (u32::from(gutter_focused_here) << 9)
+                            | (u32::from(is_heading) << 10)
+                            | (u32::from(active_frontmatter_here) << 11)
+                            | (u32::from(collapsed_frontmatter_here) << 12)
+                            | (u32::from(active_math_here) << 13)
+                            | (u32::from(focus_dimmed) << 14)
+                            | (u32::from(slash_open_here) << 15)
+                            | (u32::from(alert_picker_here) << 16)
+                            | (u32::from(alert_join_prev) << 17)
+                            | (u32::from(alert_join_next) << 18)
+                            | (u32::from(foldable_here) << 19)
+                            | (u32::from(folded_here) << 20);
                         let footnote_rev = match block {
                             EditorBlock::Rich { .. } | EditorBlock::FootnoteDef { .. } => {
                                 doc.blocks.footnote_index_rev()
@@ -4600,6 +5036,8 @@ pub(crate) fn markdown_document(
                             ordered_num,
                             code_idx,
                             flags,
+                            theme_preset,
+                            gutter_w_bits,
                             edit_sig,
                             sel_range,
                             table_sel,
@@ -4672,6 +5110,7 @@ pub(crate) fn markdown_document(
                                             &row_kit,
                                             copied_here,
                                             lang_picker_here,
+                                            s.auto_pair_enabled,
                                             lang,
                                             &s.mermaid_worker,
                                             mermaid_rev,
@@ -4805,7 +5244,7 @@ pub(crate) fn markdown_document(
                                         (
                                             doc.reload_gen,
                                             block_rev,
-                                            row_kit.dark,
+                                            theme_preset,
                                             row_kit.text_scale().to_bits(),
                                             prose_width,
                                         ),
@@ -4912,6 +5351,7 @@ pub(crate) fn markdown_document(
                                     drop_here,
                                     focus_dimmed,
                                     prose_width,
+                                    gutter_w,
                                 },
                                 content,
                                 lang,
@@ -4965,18 +5405,32 @@ pub(crate) fn preview_content(
     drawer_spring: Spring,
 ) -> El {
     let prose_width = layout.prose_width;
-    let gutter_w = crate::ui::gutter_width(k);
-    let (extra_right, prose_w) = match prose_width.max_width() {
+    const RIGHT_RAIL_CLEARANCE: f32 = 58.0;
+    let full_gutter_w = crate::ui::gutter_width(k);
+    let compact_narrow = pane_w < 560.0;
+    let left_pad = if compact_narrow { 12.0 } else { 22.0 };
+    let gutter_w = if compact_narrow {
+        (full_gutter_w - 24.0).max(76.0)
+    } else {
+        full_gutter_w
+    };
+    let (right_pad, prose_w) = match prose_width.max_width() {
         Some(max_w) => {
-            let extra = (pane_w - (max_w + 48.0 + gutter_w))
+            let extra = (pane_w - (max_w + left_pad * 2.0 + gutter_w))
                 .clamp(0.0, gutter_w)
                 .floor();
-            let prose = (pane_w - 48.0 - extra - gutter_w)
+            let rp = (left_pad + extra).max(RIGHT_RAIL_CLEARANCE);
+            let prose = (pane_w - left_pad - rp - gutter_w)
                 .clamp(200.0, max_w)
                 .floor();
-            (extra, prose)
+            (rp, prose)
         }
-        None => (0.0, (pane_w - 48.0 - gutter_w).max(200.0).floor()),
+        None => (
+            RIGHT_RAIL_CLEARANCE,
+            (pane_w - left_pad - RIGHT_RAIL_CLEARANCE - gutter_w)
+                .max(200.0)
+                .floor(),
+        ),
     };
     let vertical_pad = if layout.typewriter_mode {
         (layout.viewport_h * 0.5).max(48.0).round()
@@ -5435,16 +5889,55 @@ pub(crate) fn preview_content(
                     col()
                         .key("document-canvas")
                         .w_full()
-                        .pl(24.0)
-                        .pr(24.0 + extra_right)
+                        .min_h(layout.viewport_h.max(0.0))
+                        .pl(left_pad)
+                        .pr(right_pad)
                         .py(vertical_pad)
                         .on_press(move |s: &mut State, tx: &mut Tx| {
-                            if let Some(doc) = s.document_by_tab_id_mut(tab_id)
-                                && doc.selection.is_some()
-                            {
-                                doc.selection = None;
-                                doc.selection_drag = None;
-                                doc.clear_editor_focus();
+                            if tx.mods().shift || tx.mods().cmd {
+                                return;
+                            }
+                            let (has_sel, has_link, has_picker, has_image_editor, has_card_editor) =
+                                s.document_by_tab_id(tab_id).map_or(
+                                    (false, false, false, false, false),
+                                    |doc| {
+                                        (
+                                            doc.selection.is_some(),
+                                            doc.link_popover.is_some(),
+                                            doc.format_block_picker,
+                                            doc.image_editor.is_some(),
+                                            doc.active_code_block.is_some()
+                                                || doc.active_frontmatter_block.is_some()
+                                                || doc.active_math_block.is_some(),
+                                        )
+                                    },
+                                );
+                            if has_sel {
+                                if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
+                                    doc.selection = None;
+                                    doc.selection_drag = None;
+                                    doc.clear_editor_focus();
+                                }
+                                tx.blur();
+                                return;
+                            }
+                            if has_link {
+                                s.dismiss_link_popover(tx);
+                                return;
+                            }
+                            if has_picker {
+                                s.dismiss_format_block_picker(tx);
+                                return;
+                            }
+                            if has_image_editor {
+                                commit_active_image_editor(s);
+                                tx.blur();
+                                return;
+                            }
+                            if has_card_editor {
+                                if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
+                                    doc.clear_editor_focus();
+                                }
                                 tx.blur();
                             }
                         })
@@ -5488,10 +5981,75 @@ pub(crate) fn preview_content(
                                 .self_center()
                                 .motion(drawer_spring)
                                 .child(markdown_document(
-                                    document, tab_id, lang, k, prose_w, layout,
+                                    document, tab_id, lang, k, prose_w, gutter_w, layout,
                                 )),
                             column_max_w,
-                        )),
+                        ))
+                        .child(
+                            el().key(format!("document-tail-{tab_id}"))
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .cursor(Cursor::Text)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    if tx.mods().shift || tx.mods().cmd {
+                                        return;
+                                    }
+                                    let (
+                                        has_sel,
+                                        has_link,
+                                        has_picker,
+                                        has_image_editor,
+                                        has_card_editor,
+                                    ) = s.document_by_tab_id(tab_id).map_or(
+                                        (false, false, false, false, false),
+                                        |doc| {
+                                            (
+                                                doc.selection.is_some(),
+                                                doc.link_popover.is_some(),
+                                                doc.format_block_picker,
+                                                doc.image_editor.is_some(),
+                                                doc.active_code_block.is_some()
+                                                    || doc.active_frontmatter_block.is_some()
+                                                    || doc.active_math_block.is_some(),
+                                            )
+                                        },
+                                    );
+                                    if has_sel {
+                                        if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
+                                            doc.selection = None;
+                                            doc.selection_drag = None;
+                                            doc.clear_editor_focus();
+                                        }
+                                        tx.blur();
+                                        return;
+                                    }
+                                    if has_link {
+                                        s.dismiss_link_popover(tx);
+                                        return;
+                                    }
+                                    if has_picker {
+                                        s.dismiss_format_block_picker(tx);
+                                        return;
+                                    }
+                                    if has_image_editor {
+                                        commit_active_image_editor(s);
+                                        tx.blur();
+                                        return;
+                                    }
+                                    if has_card_editor {
+                                        if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
+                                            doc.clear_editor_focus();
+                                        }
+                                        tx.blur();
+                                        return;
+                                    }
+                                    if let Some(doc) = s.document_by_tab_id_mut(tab_id) {
+                                        doc.append_new_block(tx);
+                                    }
+                                    s.sync_typewriter_scroll(tx);
+                                }),
+                        ),
                 )
                 .scroll_bar(k),
         )
@@ -5603,6 +6161,7 @@ pub(crate) fn source_content(
     height: f32,
     focus_mode: bool,
     typewriter_mode: bool,
+    outline_open: bool,
     drawer_spring: Spring,
     reduced_motion: bool,
 ) -> El {
@@ -5613,11 +6172,8 @@ pub(crate) fn source_content(
         .text_area
         .unwrap_or_else(|| TextAreaMetrics::kit(k));
     let style = metrics.style;
-    let padding = metrics.padding;
-    let min_height = k.metrics.text_area_min_height.unwrap_or(80.0).max(0.0);
     let line = style.line_px();
-    let max_inner = (height - 2.0 * padding).max(line);
-    let min_inner = (28.0 * line).max(min_height - 2.0 * padding).min(max_inner);
+    let max_inner = (height - 34.0).max(line);
     let source_rich_style = rich_style_for_kit(k);
     let mut field = text_input(&document.edit, style)
         .key("input")
@@ -5629,6 +6185,7 @@ pub(crate) fn source_content(
         .description_static(t.source_editor_a11y_description)
         .return_inserts_newline(true)
         .w_full()
+        .min_h(if typewriter_mode { line } else { max_inner })
         .on_edit(move |s: &mut State| {
             let doc = s
                 .document_by_tab_id_mut(tab_id)
@@ -5680,43 +6237,41 @@ pub(crate) fn source_content(
     let viewport = col()
         .key("source-scroll")
         .w_full()
-        .shrink()
-        .min_h(min_inner)
+        .grow(1.0)
+        .min_h(max_inner)
         .max_h(max_inner)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(doc) = s.document_by_tab_id_mut(tab_id)
+                && !doc.edit.focused
+            {
+                let end = doc.edit.text.len();
+                doc.edit.set_caret(end);
+                doc.edit.focused = true;
+                tx.focus("source-editor/input", false);
+            }
+        })
         .child(scroll_child);
     let scrolled = ScrollBar::scroll_bar(viewport, k);
-    let field_metrics = k.metrics.field.unwrap_or_else(|| FieldMetrics::kit(k));
     let shell = col()
         .key("source-editor")
         .role("textbox")
         .description_static(t.source_editor_a11y_description)
         .w_full()
-        .min_h(min_inner + 2.0 * padding)
-        .padding(padding)
-        .radius(field_metrics.radius)
-        .fill(c.bg_base)
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(c.page)
         .child(scrolled);
-    let shell = if document.edit.focused {
-        shell.outline(
-            field_metrics.focus_width,
-            field_metrics.focus_offset,
-            c.border_focus,
-        )
-    } else {
-        k.elevate(shell, k.elevation.input())
-    };
     let inner = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .pt(48.0)
-        .pl(18.0)
+        .pl(56.0)
         .pr(58.0)
-        .pb(18.0)
-        .gap(8.0);
+        .pb(52.0);
     let mut pane = col()
         .key("content-pane")
         .motion(drawer_spring)
@@ -5725,11 +6280,12 @@ pub(crate) fn source_content(
         .h_full()
         .fill(k.c.page)
         .child(inner.child(shell));
-    if document.edit.focused {
+    if document.edit.focused && !document.find_replace.open {
         let surface = crate::ui::surface::surface_tokens(k);
+        let hint_left = if outline_open { 14.0 } else { 54.0 };
         let hint_pill = row()
             .key("source-editor-exit-hint-pill")
-            .pin(Some(54.0), Some(15.0), None, None)
+            .pin(Some(hint_left), Some(15.0), None, None)
             .px(8.0)
             .py(4.0)
             .center()

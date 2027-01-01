@@ -448,7 +448,7 @@ mod suite {
 
         assert!(rt.state.active_document().is_none());
         assert!(rt.find("mode-toggle").is_none());
-        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("outline-toggle").is_none());
         assert!(rt.find("markdown-preview").is_none());
         assert!(rt.find("empty-toolbar").is_none());
         assert!(rt.find("empty-state").is_some());
@@ -12090,12 +12090,11 @@ let c = 3;
             ..Mods::default()
         };
 
-        // Press mod+shift+o to open outline in preview mode, then again to close it.
         assert!(!rt.state.sidebar_open);
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('o'),
+                key: Key::Command('b'),
                 mods: outline_mods,
             },
         ));
@@ -12104,20 +12103,19 @@ let c = 3;
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('o'),
+                key: Key::Command('b'),
                 mods: outline_mods,
             },
         ));
         assert!(!rt.state.sidebar_open);
 
-        // From Source mode, pressing the outline shortcut opens outline in Source mode without switching modes.
         rt.update(toggle_document_mode);
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(dispatch_key(
             &mut rt,
             KeyEvent {
-                key: Key::Command('o'),
+                key: Key::Command('b'),
                 mods: outline_mods,
             },
         ));
@@ -22845,8 +22843,8 @@ let c = 3;
                 .is_empty()
         );
 
-        let mod_shift_o = KeyEvent {
-            key: Key::Command('o'),
+        let mod_shift_b = KeyEvent {
+            key: Key::Command('b'),
             mods: Mods {
                 cmd: cfg!(target_os = "macos"),
                 ctrl: !cfg!(target_os = "macos"),
@@ -22855,28 +22853,26 @@ let c = 3;
             },
         };
 
-        // In Preview mode, mod+shift+o opens and closes the outline.
         rt.update(|s, tx| {
-            assert!(handle_key(s, &mod_shift_o, tx));
+            assert!(handle_key(s, &mod_shift_b, tx));
         });
         rt.frame(1.0 / 60.0);
         assert!(rt.state.sidebar_open);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
 
         rt.update(|s, tx| {
-            assert!(handle_key(s, &mod_shift_o, tx));
+            assert!(handle_key(s, &mod_shift_b, tx));
         });
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.sidebar_open);
 
-        // In Source mode, mod+shift+o opens the outline while staying in Source mode.
         rt.update(toggle_document_mode);
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
         assert!(!rt.state.sidebar_open);
 
         rt.update(|s, tx| {
-            assert!(handle_key(s, &mod_shift_o, tx));
+            assert!(handle_key(s, &mod_shift_b, tx));
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
@@ -37235,8 +37231,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert_eq!(doc.text_stats(), expected_stats);
         }
 
-        // Opening the outline via toggle_outline immediately refreshes dirty headings and jumps to exact byte offset.
-        rt.update(|s, _| toggle_outline(s));
+        rt.update(|s, _| s.toggle_outline());
         rt.frame(1.0 / 60.0);
         {
             let doc = open_document(&rt.state);
@@ -37346,7 +37341,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             doc.commit_source_snapshot_with_tx(tx);
         });
         assert!(open_document(&rt.state).cached_source_headings_dirty);
-        rt.update(|s, _| s.toggle_sidebar());
+        rt.update(|s, _| s.toggle_outline());
         assert!(!open_document(&rt.state).cached_source_headings_dirty);
         assert_eq!(
             open_document(&rt.state)
@@ -43147,31 +43142,31 @@ See ![inline icon](icons/star.png) inside a prose sentence.
         }
 
         assert!(rt.state.active_document().is_none());
-        let a11y = rt.accessibility_json();
-        let tree_en = a11y.to_string();
-        assert!(tree_en.contains(crate::i18n::EN.outline_no_document));
-        assert!(!tree_en.contains(crate::i18n::EN.no_headings));
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-drawer").is_none());
+        assert!(rt.find("outline-toggle").is_none());
 
         rt.update(|s, _| {
-            s.appearance.language = crate::i18n::Language::Zh;
-        });
-        rt.frame(1.0 / 60.0);
-        let tree_zh = rt.accessibility_json().to_string();
-        assert!(tree_zh.contains(crate::i18n::ZH.outline_no_document));
-        assert!(!tree_zh.contains(crate::i18n::ZH.no_headings));
-
-        rt.update(|s, _| {
-            s.appearance.language = crate::i18n::Language::En;
             let doc = OpenDocument::new(
                 "Just a paragraph without headings.\n".to_owned(),
                 DocumentOrigin::Untitled,
             );
             s.open_document_in_tab(doc);
         });
-        rt.frame(1.0 / 60.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("outline-drawer").is_some());
+        assert!(rt.find("outline-toggle").is_some());
         let tree_doc = rt.accessibility_json().to_string();
         assert!(tree_doc.contains(crate::i18n::EN.no_headings));
-        assert!(!tree_doc.contains(crate::i18n::EN.outline_no_document));
+
+        rt.update(|s, _| {
+            s.appearance.language = crate::i18n::Language::Zh;
+        });
+        rt.frame(1.0 / 60.0);
+        let tree_zh = rt.accessibility_json().to_string();
+        assert!(tree_zh.contains(crate::i18n::ZH.no_headings));
     }
 
     #[test]
@@ -44837,8 +44832,7 @@ See ![inline icon](icons/star.png) inside a prose sentence.
             assert_eq!(doc.text_stats(), count_text_stats(&doc.edit.text));
         }
 
-        // Opening outline refreshes headings on demand.
-        rt.update(|s, _| toggle_outline(s));
+        rt.update(|s, _| s.toggle_outline());
         rt.frame(1.0 / 60.0);
         {
             let doc = open_document(&rt.state);
@@ -51528,5 +51522,604 @@ Trailing paragraph.
         rt.frame(1.0 / 60.0);
         dispatch_key(&mut rt, enter);
         assert_eq!(open_document(&rt.state).blocks.len(), initial_blocks + 1);
+    }
+
+    #[test]
+    fn tab_context_menu_document_actions_close_menu_and_restore_focus() {
+        let mut rt = runtime_with_markdown("# Tab Context Test\n\nBody.\n");
+        let tab_id = rt.state.active_tab().id;
+        let tab_key = format!("t-{tab_id}");
+
+        for item_key in [
+            "tab-ctx-copy-html",
+            "tab-ctx-copy-markdown",
+            "tab-ctx-print",
+            "tab-ctx-export-html",
+            "tab-ctx-export-pdf",
+        ] {
+            rt.update(|s, tx| {
+                s.push_overlay_focus(OverlayKind::TabContextMenu, tab_key.clone(), true);
+                s.tab_context_menu = Some(TabContextMenuState {
+                    tab_id,
+                    x: 80.0,
+                    y: TITLEBAR_HEIGHT,
+                });
+                tx.focus(tab_key.clone(), true);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.tab_context_menu.is_some());
+            click(&mut rt, item_key);
+            assert!(
+                rt.state.tab_context_menu.is_none(),
+                "{item_key} must close tab_context_menu"
+            );
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some(tab_key.as_str()),
+                "{item_key} must restore focus to {tab_key}"
+            );
+            rt.update(|s, _| {
+                s.clear_tab_io_activity(tab_id);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn multi_tab_switch_clears_focus_without_cross_tab_leakage() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut d1 = OpenDocument::new("# Source One\n".to_owned(), DocumentOrigin::Untitled);
+            d1.switch_to_source();
+            let mut d2 = OpenDocument::new("# Source Two\n".to_owned(), DocumentOrigin::Untitled);
+            d2.switch_to_source();
+            s.tabs = vec![Tab::document(1, d1), Tab::document(2, d2)];
+            s.active = 0;
+            s.next_tab_id = 3;
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, tx| {
+            open_document_mut(s).edit.focused = true;
+            tx.focus("source-editor", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+
+        let ctrl_tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, ctrl_tab.clone()));
+        assert_eq!(rt.state.active, 1);
+        assert!(!rt.state.tabs[0].as_document().unwrap().edit.focused);
+        assert!(!rt.state.tabs[1].as_document().unwrap().edit.focused);
+        assert!(focused_key(&rt).is_none());
+
+        rt.update(|s, _| {
+            let d1 = OpenDocument::new("Preview One\n".to_owned(), DocumentOrigin::Untitled);
+            let d2 = OpenDocument::new("Preview Two\n".to_owned(), DocumentOrigin::Untitled);
+            s.tabs = vec![Tab::document(10, d1), Tab::document(11, d2)];
+            s.active = 0;
+            s.next_tab_id = 12;
+        });
+        rt.frame(1.0 / 60.0);
+        let b1 = rt.state.tabs[0]
+            .as_document()
+            .unwrap()
+            .blocks
+            .id_at(0)
+            .unwrap();
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(b1, Some(0));
+            tx.focus(format!("rich-block-{b1}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).focused_block, Some(b1));
+
+        click(&mut rt, "t-11");
+        assert_eq!(rt.state.active, 1);
+        assert!(
+            rt.state.tabs[0]
+                .as_document()
+                .unwrap()
+                .focused_block
+                .is_none()
+        );
+        assert!(
+            rt.state.tabs[1]
+                .as_document()
+                .unwrap()
+                .focused_block
+                .is_none()
+        );
+
+        rt.update(|s, tx| {
+            s.active = 0;
+            s.open_find_replace(false, None, tx);
+            s.active = 1;
+            s.open_find_replace(false, None, tx);
+            s.active = 0;
+            s.tabs[0]
+                .as_document_mut()
+                .unwrap()
+                .find_replace
+                .query
+                .focused = true;
+            tx.focus("find-input", false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(dispatch_key(&mut rt, ctrl_tab));
+        assert_eq!(rt.state.active, 1);
+        assert!(
+            !rt.state.tabs[0]
+                .as_document()
+                .unwrap()
+                .find_replace
+                .query
+                .focused
+        );
+        assert!(
+            !rt.state.tabs[1]
+                .as_document()
+                .unwrap()
+                .find_replace
+                .query
+                .focused
+        );
+        assert!(focused_key(&rt).is_none());
+    }
+
+    #[test]
+    fn single_cursor_rich_paste_splits_blocks_and_expands_table_grid() {
+        let mut rt = runtime_with_markdown("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+        let table_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            open_document_mut(s).insert_paragraph_at(0, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let para_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(para_id, Some(0));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.paste_content(rune::ClipboardContent::new(
+            "# Pasted Heading\n\nSecond line\n\n- List item",
+        ));
+        rt.frame(1.0 / 60.0);
+
+        let md = open_document(&rt.state).markdown_text();
+        assert!(md.contains("# Pasted Heading"), "got: {md}");
+        assert!(md.contains("Second line"), "got: {md}");
+        assert!(md.contains("- List item"), "got: {md}");
+        assert_eq!(open_document(&rt.state).blocks.len(), 4);
+
+        let cell_key = crate::table::cell_key(table_id, 0, 0);
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            doc.focused_block = Some(table_id);
+            if let Some(EditorBlock::Table { table, .. }) =
+                doc.blocks.materialize_by_id_mut(table_id)
+            {
+                table.active_cell = (0, 0);
+                if let Some(c) = table.cell_mut(0, 0) {
+                    c.focused = true;
+                    c.set_caret(0);
+                }
+            }
+            doc.bump_block_rev(table_id);
+            tx.focus(cell_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.paste_content(rune::ClipboardContent::new("H1\tH2\tH3\nR1\tR2\tR3"));
+        rt.frame(1.0 / 60.0);
+
+        let table_info = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(
+                table_id,
+                open_document(&rt.state).focused_block,
+                |b| match b {
+                    EditorBlock::Table { table, .. } => Some((
+                        table.col_count(),
+                        table.cell(0, 0).map(|c| c.text.clone()),
+                        table.cell(0, 2).map(|c| c.text.clone()),
+                        table.cell(1, 2).map(|c| c.text.clone()),
+                    )),
+                    _ => None,
+                },
+            )
+            .flatten()
+            .expect("table present");
+        assert_eq!(table_info.0, 3);
+        assert_eq!(table_info.1.as_deref(), Some("H1"));
+        assert_eq!(table_info.2.as_deref(), Some("H3"));
+        assert_eq!(table_info.3.as_deref(), Some("R3"));
+    }
+
+    #[test]
+    fn auto_pair_star_space_creates_clean_bullet_without_trailing_star() {
+        let mut rt = runtime_with_markdown("");
+        rt.update(|s, tx| {
+            s.auto_pair_enabled = true;
+            let first_id = open_document(s).blocks.id_at(0).unwrap();
+            open_document_mut(s).focus_rich_block(first_id, Some(0));
+            tx.focus(format!("rich-block-{first_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        for ch in ["*", " ", "Clean item"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(1.0 / 60.0);
+
+        let ok = open_document(&rt.state)
+            .blocks
+            .with_block(0, open_document(&rt.state).focused_block, |b| {
+                matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Bullet { level: 0, .. },
+                        edit,
+                        ..
+                    } if edit.text == "Clean item"
+                )
+            })
+            .unwrap_or(false);
+        assert!(
+            ok,
+            "got markdown: {}",
+            open_document(&rt.state).markdown_text()
+        );
+        assert!(!open_document(&rt.state).markdown_text().contains('*'));
+    }
+
+    #[test]
+    fn cross_mode_undo_with_empty_paragraphs_preserves_history() {
+        let mut rt = runtime_with_markdown("# Title\n\nBody\n");
+        let body_id = open_document(&rt.state).blocks.id_at(1).unwrap();
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            let len = doc.blocks.len();
+            doc.insert_paragraph_at(len, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.focus_rich_block(body_id, Some(4));
+            doc.ensure_edit_snapshot(body_id, None);
+            if let Some(EditorBlock::Rich { edit, .. }) = doc.blocks.materialize_by_id_mut(body_id)
+            {
+                edit.insert(" edited");
+            }
+            doc.bump_block_rev(body_id);
+            doc.refresh_single_block_metadata(body_id);
+            doc.mark_block_modified(body_id);
+            doc.commit_edit_snapshot(body_id, None, false);
+            tx.focus(format!("rich-block-{body_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Body edited")
+        );
+
+        rt.update(|s, tx| {
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Source);
+
+        let undo = KeyEvent {
+            key: Key::Command('z'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let redo = KeyEvent {
+            key: Key::Command('z'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(dispatch_key(&mut rt, undo.clone()));
+        assert_eq!(open_document(&rt.state).mode, DocumentMode::Preview);
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+        assert!(
+            !open_document(&rt.state)
+                .markdown_text()
+                .contains("Body edited")
+        );
+        assert!(open_document(&rt.state).markdown_text().contains("Body"));
+
+        assert!(dispatch_key(&mut rt, undo));
+        assert_eq!(open_document(&rt.state).blocks.len(), 2);
+
+        assert!(dispatch_key(&mut rt, redo.clone()));
+        assert_eq!(open_document(&rt.state).blocks.len(), 3);
+        assert!(dispatch_key(&mut rt, redo));
+        assert!(
+            open_document(&rt.state)
+                .markdown_text()
+                .contains("Body edited")
+        );
+    }
+
+    #[test]
+    fn empty_preview_invariant_for_zero_byte_file_mode_switch_and_delete_last_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty_path = dir.path().join("empty.md");
+        std::fs::write(&empty_path, "").expect("write empty file");
+
+        let mut rt = runtime();
+        rt.update(|s, _| load_file(s, &empty_path));
+        rt.frame(1.0 / 60.0);
+
+        {
+            let doc = open_document(&rt.state);
+            assert_eq!(doc.mode, DocumentMode::Preview);
+            assert!(!doc.is_dirty());
+            assert_eq!(doc.blocks.len(), 1);
+            assert!(
+                doc.blocks
+                    .with_block(0, doc.focused_block, |b| matches!(
+                        b,
+                        EditorBlock::Rich {
+                            kind: RichBlockKind::Paragraph,
+                            edit,
+                            ..
+                        } if edit.text.is_empty()
+                    ))
+                    .unwrap_or(false)
+            );
+        }
+
+        rt.update(|s, tx| {
+            open_document_mut(s).switch_to_source_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            open_document_mut(s).switch_to_preview_with_tx(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 1);
+
+        rt.update(|s, _| {
+            open_document_mut(s).delete_editor_block(0);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(open_document(&rt.state).blocks.len(), 1);
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block(0, open_document(&rt.state).focused_block, |b| matches!(
+                    b,
+                    EditorBlock::Rich {
+                        kind: RichBlockKind::Paragraph,
+                        edit,
+                        ..
+                    } if edit.text.is_empty()
+                ))
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn dollar_submit_creates_math_block_and_mod_enter_exits_raw_and_footnote_blocks() {
+        let mut rt = runtime_with_markdown("");
+        let first_id = open_document(&rt.state).blocks.id_at(0).unwrap();
+        rt.update(|s, tx| {
+            open_document_mut(s).focus_rich_block(first_id, Some(0));
+            tx.focus(format!("rich-block-{first_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Text("$$".into()),
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let created_math_id = open_document(&rt.state)
+            .active_math_block
+            .expect("$$ + Enter must create and activate a MathBlock");
+        assert!(
+            open_document(&rt.state)
+                .blocks
+                .with_block_by_id(
+                    created_math_id,
+                    open_document(&rt.state).focused_block,
+                    |b| matches!(b, EditorBlock::MathBlock { .. }),
+                )
+                .unwrap_or(false)
+        );
+
+        let md = "---\ntitle: Demo\n---\n\n$$\nx = 1\n$$\n\n[^n1]: Note body\n";
+        let mut rt2 = runtime_with_markdown(md);
+        let (fm_id, math_id, fn_id) = {
+            let doc = open_document(&rt2.state);
+            let mut fm = None;
+            let mut math = None;
+            let mut fndef = None;
+            for idx in 0..doc.blocks.len() {
+                doc.blocks.with_block(idx, None, |b| match b {
+                    EditorBlock::Frontmatter { id, .. } => fm = Some(*id),
+                    EditorBlock::MathBlock { id, .. } => math = Some(*id),
+                    EditorBlock::FootnoteDef { id, .. } => fndef = Some(*id),
+                    _ => {}
+                });
+            }
+            (fm.unwrap(), math.unwrap(), fndef.unwrap())
+        };
+
+        let mod_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..Mods::default()
+            },
+        };
+
+        rt2.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fm_id)
+            {
+                edit.focused = true;
+            }
+            doc.focused_block = Some(fm_id);
+            doc.active_frontmatter_block = Some(fm_id);
+            doc.bump_block_rev(fm_id);
+            tx.focus(format!("frontmatter-editor-{fm_id}/input"), false);
+        });
+        rt2.frame(1.0 / 60.0);
+        dispatch_key(&mut rt2, mod_enter.clone());
+        assert!(open_document(&rt2.state).active_frontmatter_block.is_none());
+
+        rt2.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::MathBlock { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(math_id)
+            {
+                edit.focused = true;
+            }
+            doc.focused_block = Some(math_id);
+            doc.active_math_block = Some(math_id);
+            doc.bump_block_rev(math_id);
+            tx.focus(format!("math-editor-{math_id}/input"), false);
+        });
+        rt2.frame(1.0 / 60.0);
+        dispatch_key(&mut rt2, mod_enter.clone());
+        assert!(open_document(&rt2.state).active_math_block.is_none());
+
+        rt2.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                edit.focused = true;
+            }
+            doc.focused_block = Some(fn_id);
+            doc.bump_block_rev(fn_id);
+            tx.focus(format!("footnote-block-{fn_id}"), false);
+        });
+        rt2.frame(1.0 / 60.0);
+        dispatch_key(&mut rt2, mod_enter);
+        assert!(open_document(&rt2.state).focused_block.is_none());
+    }
+
+    #[test]
+    fn toggle_outline_default_shortcut_migration_and_empty_tab_preference() {
+        let defaults = crate::shortcuts::ShortcutConfig::default();
+        assert_eq!(
+            defaults.spec(crate::shortcuts::ShortcutAction::ToggleOutline),
+            "mod+shift+b"
+        );
+        let serialized = serde_json::to_string(&defaults).unwrap();
+        assert!(!serialized.contains("toggle_sidebar"));
+        assert!(serialized.contains("toggle_outline"));
+
+        let from_legacy_sidebar: crate::shortcuts::ShortcutConfig =
+            serde_json::from_str(r#"{"toggle_sidebar":"mod+b"}"#).unwrap();
+        assert_eq!(
+            from_legacy_sidebar.spec(crate::shortcuts::ShortcutAction::ToggleOutline),
+            "mod+b"
+        );
+
+        let from_legacy_both: crate::shortcuts::ShortcutConfig =
+            serde_json::from_str(r#"{"toggle_outline":"mod+shift+o","toggle_sidebar":"mod+b"}"#)
+                .unwrap();
+        assert_eq!(
+            from_legacy_both.spec(crate::shortcuts::ShortcutAction::ToggleOutline),
+            "mod+b"
+        );
+
+        let mut rt = runtime_with_markdown("# Heading\n\nBody.\n");
+        let doc_tab_id = rt.state.active_tab().id;
+        rt.update(|s, _| s.toggle_outline());
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("outline-drawer").is_some());
+
+        rt.update(|s, tx| s.new_empty_tab_with_tx(tx));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.active_document().is_none());
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-toggle").is_none());
+        assert!(rt.find("outline-drawer").is_none());
+
+        rt.update(|s, tx| s.select_tab_by_id_with_tx(&doc_tab_id.to_string(), tx));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.sidebar_open);
+        assert!(rt.find("outline-toggle").is_some());
+        assert!(rt.find("outline-drawer").is_some());
+    }
+
+    #[test]
+    fn command_palette_commands_mode_footer_shows_command_hints() {
+        for lang in [crate::i18n::Language::Zh, crate::i18n::Language::En] {
+            let t = strings(lang);
+            let mut rt = runtime_with_markdown("# Doc\n");
+            rt.update(|s, tx| {
+                s.appearance.language = lang;
+                s.open_command_palette(crate::palette::CommandPaletteMode::Files, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            let files_texts: Vec<String> =
+                rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(files_texts.iter().any(|txt| txt == t.palette_hint_tab));
+            assert!(files_texts.iter().any(|txt| txt == t.palette_hint_nav));
+
+            rt.update(|s, tx| {
+                s.open_command_palette(crate::palette::CommandPaletteMode::Commands, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            let cmd_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(
+                cmd_texts
+                    .iter()
+                    .any(|txt| txt == t.palette_hint_tab_commands)
+            );
+            assert!(
+                cmd_texts
+                    .iter()
+                    .any(|txt| txt == t.palette_hint_nav_commands)
+            );
+            assert!(!cmd_texts.iter().any(|txt| txt == t.palette_hint_tab));
+            assert!(!cmd_texts.iter().any(|txt| txt == t.palette_hint_nav));
+        }
     }
 }

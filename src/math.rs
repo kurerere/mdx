@@ -1608,9 +1608,10 @@ pub(crate) fn render_math_memo<V: Hash>(
     k: &Kit,
     content_version: V,
 ) -> El {
+    let preset = crate::settings::ThemePreset::from_kit(k);
     memo(
         memo_key,
-        (content_version, k.dark, k.text_scale().to_bits(), lang),
+        (content_version, preset, k.text_scale().to_bits(), lang),
         || match render_math_block_drawing(block_id, body, lang, k) {
             Ok(math_el) => col().w_full().child(math_el),
             Err(err) => render_math_error_fallback(block_id, body, &err, lang, k),
@@ -1766,13 +1767,14 @@ pub(crate) fn render_inline_math_memo(
     lang: Language,
     k: &Kit,
 ) -> El {
+    let preset = crate::settings::ThemePreset::from_kit(k);
     memo(
         memo_key,
         (
             tex,
             font_size.to_bits(),
             color_bits(text_color),
-            k.dark,
+            preset,
             k.text_scale().to_bits(),
             lang,
             rune::text::font_epoch(),

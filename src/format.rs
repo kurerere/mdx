@@ -11,13 +11,13 @@ use rune::{
 };
 use rune_kit::{Kit, ScrollBar};
 
-use crate::app::{ImageSaveTarget, OverlayKind, PendingImageSave};
+use crate::app::{OverlayKind, PendingImageSave};
 use crate::doc_store::BlockStore;
-use crate::document::OpenDocument;
+use crate::document::{OpenDocument, PreviewPasteOutcome};
 use crate::i18n::{Language, strings};
-use crate::rich_md::{EditorBlock, RichBlockKind, apply_block_input_rule};
+use crate::rich_md::{EditorBlock, RichBlockKind};
 use crate::settings::{AttachmentFolderMode, AttachmentSettings, sanitize_attachment_subfolder};
-use crate::table::cell_key;
+use crate::table::{cell_key, subtle_scrollbar_style};
 use crate::{DocumentMode, State};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1033,6 +1033,7 @@ pub(crate) enum SmartPasteOutcome {
     },
 }
 
+#[cfg(test)]
 pub(crate) fn handle_smart_paste(
     edit: &mut TextEdit,
     content: &ClipboardContent,
@@ -1232,6 +1233,36 @@ pub(crate) fn copy_rich_target(
         .flatten()
 }
 
+pub(crate) fn handle_rich_format_shortcut_with_state(
+    s: &mut State,
+    block_id: u64,
+    table_cell: Option<(usize, usize)>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let Some(fmt) = format_shortcut_for_key(ev) else {
+        return false;
+    };
+    if matches!(fmt, InlineFormat::Link) {
+        let return_key = {
+            let Some(doc) = s.active_document_mut() else {
+                return false;
+            };
+            let key = target_widget_key(&doc.blocks, block_id, table_cell);
+            doc.open_link_popover(block_id, table_cell, tx);
+            doc.link_popover.is_some().then_some(key)
+        };
+        if let Some(key) = return_key {
+            s.push_overlay_focus(OverlayKind::LinkPopover, key, false);
+        }
+        return true;
+    }
+    let Some(doc) = s.active_document_mut() else {
+        return false;
+    };
+    handle_rich_format_shortcut(doc, block_id, table_cell, ev, tx)
+}
+
 pub(crate) fn handle_rich_format_shortcut(
     doc: &mut OpenDocument,
     block_id: u64,
@@ -1270,51 +1301,24 @@ pub(crate) fn handle_rich_target_paste(
     let doc_path = s
         .active_document()
         .and_then(|d| d.path().map(ToOwned::to_owned));
-    let Some(doc) = s.active_document_mut() else {
-        return false;
-    };
-    let is_footnote_def = table_cell.is_none() && doc.blocks.is_footnote_def_id(block_id);
-    doc.ensure_edit_snapshot(block_id, table_cell);
-    let (outcome, insert_offset) = {
-        let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell) else {
+    let outcome = {
+        let Some(doc) = s.active_document_mut() else {
             return false;
         };
-        let insert_offset = edit.anchor.min(edit.focus).min(edit.text.len());
-        (
-            handle_smart_paste(edit, content, doc_path.as_deref()),
-            insert_offset,
-        )
+        doc.paste_clipboard_at_target(block_id, table_cell, content, doc_path.as_deref(), tx)
     };
     match outcome {
-        SmartPasteOutcome::NotHandled => false,
-        SmartPasteOutcome::Applied => {
-            let mut full_refresh = false;
-            if table_cell.is_none()
-                && !is_footnote_def
-                && let Some(EditorBlock::Rich { kind, edit, .. }) =
-                    doc.blocks.materialize_by_id_mut(block_id)
-            {
-                let prev_kind = *kind;
-                apply_block_input_rule(kind, edit);
-                full_refresh = *kind != prev_kind;
-            }
-            doc.bump_block_rev(block_id);
-            if full_refresh {
-                doc.refresh_block_metadata();
-            } else {
-                doc.refresh_single_block_metadata(block_id);
-            }
-            doc.mark_block_modified(block_id);
-            doc.commit_edit_snapshot(block_id, table_cell, false);
+        PreviewPasteOutcome::NotHandled => false,
+        PreviewPasteOutcome::Applied => {
             s.errors.clear_for_clipboard_image(tab_id);
             true
         }
-        SmartPasteOutcome::DeferredImageSave { image, doc_path } => {
-            let target = match table_cell {
-                Some(cell) => ImageSaveTarget::TableCell { block_id, cell },
-                None if is_footnote_def => ImageSaveTarget::FootnoteDef { block_id },
-                None => ImageSaveTarget::RichBlock { block_id },
-            };
+        PreviewPasteOutcome::DeferredImageSave {
+            target,
+            insert_offset,
+            doc_path,
+            image,
+        } => {
             s.enqueue_pasted_image_save(
                 PendingImageSave {
                     tab_id,
@@ -1697,10 +1701,35 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             }
             doc.format_block_picker = false;
             doc.ensure_edit_snapshot(block_id, table_cell);
-            if let Some(edit) = rich_target_edit_mut(&mut doc.blocks, block_id, table_cell)
-                && apply_rich_format(edit, fmt)
-            {
-                edit.focused = true;
+            let applied = if let Some((r, c)) = table_cell {
+                if let Some(EditorBlock::Table { table, .. }) =
+                    doc.blocks.materialize_by_id_mut(block_id)
+                {
+                    let ok = table
+                        .cell_mut(r, c)
+                        .is_some_and(|edit| apply_rich_format(edit, fmt));
+                    if ok {
+                        table.active_cell = (r, c);
+                        if let Some(edit) = table.cell_mut(r, c) {
+                            edit.focused = true;
+                        }
+                        table.mark_cell_dirty(r, c);
+                    }
+                    ok
+                } else {
+                    false
+                }
+            } else {
+                rich_target_edit_mut(&mut doc.blocks, block_id, None).is_some_and(|edit| {
+                    let ok = apply_rich_format(edit, fmt);
+                    if ok {
+                        edit.focused = true;
+                    }
+                    ok
+                })
+            };
+            if applied {
+                doc.focused_block = Some(block_id);
                 let focus_key = target_widget_key(&doc.blocks, block_id, table_cell);
                 doc.bump_block_rev(block_id);
                 doc.refresh_single_block_metadata(block_id);
@@ -1781,24 +1810,39 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 },
             ));
         }
+        let [_, win_h_for_picker] = cx
+            .layout_size("app")
+            .unwrap_or([crate::DEFAULT_WINDOW_WIDTH, crate::DEFAULT_WINDOW_HEIGHT]);
         let picker_w = crate::ui::scaled_width(k, 152.0);
+        let row_h = crate::ui::scaled_height(k, 28.0).max(k.ty.ui_compact.line_height + 6.0);
+        let max_budget = (win_h_for_picker * 0.42).clamp(160.0, 320.0);
+        let visible_rows =
+            (((max_budget - 8.0 + 2.0) / (row_h + 2.0)).floor() as usize).clamp(2, 8);
+        let picker_max_h =
+            (visible_rows as f32 * row_h + (visible_rows.saturating_sub(1)) as f32 * 2.0 + 8.0)
+                .round();
         let picker_scroll = col()
             .w_full()
-            .max_h(260.0)
+            .max_h(picker_max_h)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(picker_list)
-            .scroll_bar(k);
+            .child(picker_list);
+        let picker_scrolled =
+            ScrollBar::scroll_bar_styled(picker_scroll, subtle_scrollbar_style(k));
+        let picker_inner = col()
+            .w_full()
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .child(picker_scrolled);
         let picker = col()
             .key("format-block-menu")
             .role("menu")
             .label(t.change_block_type)
             .w(picker_w)
             .radius(10.0)
-            .clip_rounded(10.0)
             .fill(surface.card)
-            .child(picker_scroll);
+            .child(picker_inner);
         stack = stack.child(crate::ui::surface::apply_floating_shadows(picker, surface));
     }
 
@@ -1871,6 +1915,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             if let Some(doc) = s.active_document_mut() {
                 doc.apply_link_popover(tx);
             }
+            s.clear_overlay_focus(OverlayKind::LinkPopover);
         });
 
         let apply_btn = crate::ui::accessible_button(
@@ -1894,6 +1939,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                 if let Some(doc) = s.active_document_mut() {
                     doc.apply_link_popover(tx);
                 }
+                s.clear_overlay_focus(OverlayKind::LinkPopover);
             },
         );
 
@@ -1953,6 +1999,7 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
                     if let Some(doc) = s.active_document_mut() {
                         doc.remove_link_popover(tx);
                     }
+                    s.clear_overlay_focus(OverlayKind::LinkPopover);
                 },
             );
             action_items.push(remove_btn);
@@ -2015,7 +2062,9 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         ));
     }
 
-    if let Some(caret) = cx.caret(&anchor_key)
+    let has_dismissible_popover =
+        (doc.format_block_picker && rich_kind.is_some()) || doc.link_popover.is_some();
+    let overlay = if let Some(caret) = cx.caret(&anchor_key)
         && caret[2] >= 0.0
         && caret[3] > 0.0
     {
@@ -2033,8 +2082,15 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
         } else {
             bar_w
         };
+        let row_h = crate::ui::scaled_height(k, 28.0).max(k.ty.ui_compact.line_height + 6.0);
+        let max_budget = (win_h * 0.42).clamp(160.0, 320.0);
+        let visible_rows =
+            (((max_budget - 8.0 + 2.0) / (row_h + 2.0)).floor() as usize).clamp(2, 8);
+        let picker_est_h =
+            (visible_rows as f32 * row_h + (visible_rows.saturating_sub(1)) as f32 * 2.0 + 8.0)
+                .round();
         let est_h = if doc.format_block_picker && rich_kind.is_some() {
-            bar_h + 6.0 + 264.0
+            bar_h + 6.0 + picker_est_h + 4.0
         } else if doc.link_popover.is_some() {
             let hint_h = if link_hint_visible {
                 crate::ui::scaled_height(k, 20.0) + 4.0
@@ -2059,11 +2115,24 @@ pub(crate) fn format_toolbar_overlay(s: &State, k: &Kit, cx: &Cx<State>, overlay
             k.text_scale(),
             doc.format_block_picker,
         );
-        overlays.push(stack.pin(Some(left), Some(top), None, None));
+        stack.pin(Some(left), Some(top), None, None)
     } else {
-        let anchored = stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0);
-        overlays.push(anchored);
-    }
+        stack.anchored_fit(anchor_key, Side::Top, Align::Start, 6.0)
+    };
+    let overlay = if has_dismissible_popover {
+        overlay.modal_tx(true, |s: &mut State, tx: &mut Tx| {
+            if s.active_document()
+                .is_some_and(|d| d.link_popover.is_some())
+            {
+                s.dismiss_link_popover(tx);
+            } else if s.active_document().is_some_and(|d| d.format_block_picker) {
+                s.dismiss_format_block_picker(tx);
+            }
+        })
+    } else {
+        overlay
+    };
+    overlays.push(overlay);
 }
 
 pub(crate) fn format_toolbar_top(
