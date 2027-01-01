@@ -51319,4 +51319,155 @@ Trailing paragraph.
             "closing backtick skip-over should apply inline code mark"
         );
     }
+
+    #[test]
+    fn enter_inserts_newline_in_source_and_multiline_block_editors_and_splits_paragraph() {
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new("```c".to_owned(), DocumentOrigin::Untitled);
+            doc.edit.set_caret(4);
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "input");
+        rt.frame(1.0 / 60.0);
+        assert!(open_document(&rt.state).edit.focused);
+        dispatch_key(&mut rt, enter.clone());
+        assert_eq!(open_document(&rt.state).edit.text, "```c\n");
+        assert_eq!(open_document(&rt.state).edit.focus, 5);
+        assert!(open_document(&rt.state).edit.focused);
+
+        let sample =
+            "---\ntitle: demo\n---\n\nParagraph text[^1]\n\n$$\nx = 1\n$$\n\n[^1]: Footnote body\n";
+        rt.update(|s, _| {
+            let mut doc = OpenDocument::new(sample.to_owned(), DocumentOrigin::Untitled);
+            doc.switch_to_preview();
+            s.tabs = vec![Tab::document(1, doc)];
+            s.active = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        let (fm_id, para_id, math_id, fn_id, initial_blocks) = {
+            let doc = open_document(&rt.state);
+            let mut fm = None;
+            let mut para = None;
+            let mut math = None;
+            let mut fn_def = None;
+            for i in 0..doc.blocks.len() {
+                let id = doc.blocks.id_at(i).unwrap();
+                match doc.blocks.kind_tag_at(i) {
+                    Some(crate::rich_md::BlockKindTag::Frontmatter) => fm = Some(id),
+                    Some(crate::rich_md::BlockKindTag::Rich(_)) => para = Some(id),
+                    Some(crate::rich_md::BlockKindTag::MathBlock) => math = Some(id),
+                    Some(crate::rich_md::BlockKindTag::FootnoteDef) => fn_def = Some(id),
+                    _ => {}
+                }
+            }
+            (
+                fm.expect("frontmatter block"),
+                para.expect("paragraph block"),
+                math.expect("math block"),
+                fn_def.expect("footnote def block"),
+                doc.blocks.len(),
+            )
+        };
+
+        let fm_input_key = format!("frontmatter-editor-{fm_id}/input");
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::Frontmatter { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fm_id)
+            {
+                edit.focused = true;
+                edit.set_caret(edit.text.len());
+            }
+            doc.focused_block = Some(fm_id);
+            doc.active_frontmatter_block = Some(fm_id);
+            doc.bump_block_rev(fm_id);
+            tx.focus(fm_input_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        dispatch_key(&mut rt, enter.clone());
+        let fm_text = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(fm_id, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::Frontmatter { edit, .. } => Some(edit.text.clone()),
+                _ => None,
+            })
+            .flatten()
+            .expect("frontmatter text");
+        assert_eq!(fm_text, "title: demo\n");
+
+        let math_input_key = format!("math-editor-{math_id}/input");
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::MathBlock { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(math_id)
+            {
+                edit.focused = true;
+                edit.set_caret(edit.text.len());
+            }
+            doc.focused_block = Some(math_id);
+            doc.active_math_block = Some(math_id);
+            doc.bump_block_rev(math_id);
+            tx.focus(math_input_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        dispatch_key(&mut rt, enter.clone());
+        let math_text = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(
+                math_id,
+                open_document(&rt.state).focused_block,
+                |b| match b {
+                    EditorBlock::MathBlock { edit, .. } => Some(edit.text.clone()),
+                    _ => None,
+                },
+            )
+            .flatten()
+            .expect("math text");
+        assert_eq!(math_text, "x = 1\n");
+
+        let fn_key = format!("footnote-block-{fn_id}");
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            if let Some(EditorBlock::FootnoteDef { edit, .. }) =
+                doc.blocks.materialize_by_id_mut(fn_id)
+            {
+                edit.focused = true;
+                edit.set_caret(edit.text.len());
+            }
+            doc.focused_block = Some(fn_id);
+            doc.bump_block_rev(fn_id);
+            tx.focus(fn_key.clone(), false);
+        });
+        rt.frame(1.0 / 60.0);
+        dispatch_key(&mut rt, enter.clone());
+        let fn_text = open_document(&rt.state)
+            .blocks
+            .with_block_by_id(fn_id, open_document(&rt.state).focused_block, |b| match b {
+                EditorBlock::FootnoteDef { edit, .. } => Some(edit.text.clone()),
+                _ => None,
+            })
+            .flatten()
+            .expect("footnote text");
+        assert_eq!(fn_text, "Footnote body\n");
+
+        rt.update(|s, tx| {
+            let doc = open_document_mut(s);
+            doc.clear_editor_focus();
+            doc.focus_rich_block(para_id, Some(9));
+            tx.focus(format!("rich-block-{para_id}"), false);
+        });
+        rt.frame(1.0 / 60.0);
+        dispatch_key(&mut rt, enter);
+        assert_eq!(open_document(&rt.state).blocks.len(), initial_blocks + 1);
+    }
 }

@@ -2044,6 +2044,7 @@ fn raw_block_text_input(
         .label(label)
         .w_full()
         .wrap_anywhere()
+        .return_inserts_newline(true)
         .color(c.text_base)
         .caret(c.text_base, k.selection())
         .placeholder(placeholder, c.text_faint)
@@ -2768,6 +2769,7 @@ fn render_footnote_def_block(
             .label(crate::i18n::footnote_ref_label(lang, label))
             .w_full()
             .wrap_anywhere()
+            .return_inserts_newline(true)
             .color(c.text_base)
             .caret(c.text_base, k.selection())
             .rich_style(rich_style)
@@ -5625,6 +5627,7 @@ pub(crate) fn source_content(
         .caret(c.text_base, k.selection())
         .label(t.markdown_source)
         .description_static(t.source_editor_a11y_description)
+        .return_inserts_newline(true)
         .w_full()
         .on_edit(move |s: &mut State| {
             let doc = s
@@ -5710,7 +5713,8 @@ pub(crate) fn source_content(
         .grow(1.0)
         .min_h(0.0)
         .pt(48.0)
-        .px(18.0)
+        .pl(18.0)
+        .pr(58.0)
         .pb(18.0)
         .gap(8.0);
     let mut pane = col()
